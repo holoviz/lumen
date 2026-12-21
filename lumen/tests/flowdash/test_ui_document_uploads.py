@@ -7,6 +7,8 @@ import os
 import pytest
 import yaml
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
 pytest.importorskip('pytest_playwright')
 
 from panel.tests.util import serve_component
@@ -15,8 +17,8 @@ from playwright.sync_api import expect
 from lumen.documents import DocumentError
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.policy import Policy
-from lumen.tests.documents.test_pdf import line, make_pdf
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._documents import app
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX'),

@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 import pytest
 
@@ -6,10 +5,7 @@ pytest.importorskip("duckdb")
 
 from panel_flowdash import AssetModel
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import (
-    ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
-)
-from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart
 
 from lumen.agent import AgentSession, _graph
 from lumen.agent.assistant import INSTRUCTIONS
@@ -20,6 +16,7 @@ from lumen.flowdash import (
 )
 from lumen.flowdash.nodes import result_table
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.agent._helpers import script
 
 TABLES = {
     "customers": "SELECT * FROM (VALUES (1, 'Ada', 'east'), (2, 'Bo', 'west'), (3, 'Cy', 'east')) AS t(customer_id, customer, region)",
@@ -30,29 +27,6 @@ PAID = (
     "ON o.customer_id = c.customer_id WHERE o.status = 'paid'"
 )
 BY_REGION = "SELECT region, SUM(amount) AS total FROM paid_by_region GROUP BY region"
-
-
-def script(*responses):
-    """A model answering each request with the next response, recording the requests it got."""
-    requests = []
-
-    def respond(messages, info):
-        requests.append(messages[-1])
-        return ModelResponse(parts=list(responses[len(requests) - 1]))
-
-    return FunctionModel(respond, model_name="scripted"), requests
-
-
-@pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 def _follower(session):
@@ -365,10 +339,10 @@ async def test_add_sql_takes_a_list_of_nodes_written_as_a_json_string(ctx, sessi
     assert _graph.output(session.ops, "joined", "data").values.tolist() == [["east", 2, 50], ["west", 1, 40]]
 
 
-@pytest.mark.parametrize("source", [[], "[]"])
-async def test_add_sql_refuses_an_empty_list(ctx, session, source):
+@pytest.mark.parametrize("upstream", [[], "[]"])
+async def test_add_sql_refuses_an_empty_list(ctx, session, upstream):
     with pytest.raises(ModelRetry, match="Pass a source, an earlier SQL node, or a list"):
-        await add_sql(ctx, source, "joined", JOIN_SQL)
+        await add_sql(ctx, upstream, "joined", JOIN_SQL)
 
 
 async def test_add_sql_joins_a_node_named_twice_once(ctx, session):

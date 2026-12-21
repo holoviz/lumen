@@ -31,7 +31,7 @@ CODES = "SELECT * FROM (VALUES ('CA', 'California'), ('TX', 'Texas')) AS t(code,
 def context():
     energy = DuckDBSource(uri=":memory:", tables={"fleet": FLEET, "codes": CODES, "secret": "SELECT 1 AS x"})
     other = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
-    return {
+    yield {
         SOURCES_KEY: {"energy": energy, "shop": other},
         CATALOG_KEY: Catalog(
             hidden={"energy": frozenset({"secret"})},
@@ -40,6 +40,8 @@ def context():
         IDENTITY_KEY: Identity("bob"),
         ADMIN_KEY: False,
     }
+    energy.close()
+    other.close()
 
 
 def texts(questions):

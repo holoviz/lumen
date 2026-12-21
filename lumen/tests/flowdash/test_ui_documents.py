@@ -13,8 +13,8 @@ from playwright.sync_api import expect
 
 from lumen.documents.index import PassageIndex
 from lumen.documents.policy import Policy
-from lumen.tests.documents.test_index import publish as publish_pages
-from lumen.tests.flowdash.test_documents import app, publish
+from lumen.tests.documents._helpers import publish as publish_pages
+from lumen.tests.flowdash._documents import app, publish
 
 pytestmark = [
     pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX"),

@@ -376,7 +376,7 @@ class _DocumentRunner(AgentRunner):
                 message = STALE
             elif self.error is None and output is not None:
                 message = _answer(output, turn)
-                self._previous = (prompt, turn.citations.copy())
+                self._previous = (prompt, turn.history())
         except asyncio.CancelledError:
             message = "Run cancelled."
             raise
@@ -1795,8 +1795,9 @@ class _DocumentChat:
         turn = request.turn
         if output != turn.verified or not await turn.current() or not turn.access.permits(request.model):
             return None
-        if turn.citations:
-            self.previous = turn.access, turn.citations.copy()
+        comparison = turn.comparison if turn.comparison and turn.comparison.rows else None
+        if turn.citations or comparison:
+            self.previous = turn.access, turn.history()
         view = pn.ui.Column(request.selection.caption)
         for chip in self.chips(run.identity) if turn.outside else ():
             if chip["kind"] != "document" or chip["id"].removeprefix(DOCUMENT_PREFIX) not in turn.outside:
@@ -1805,11 +1806,11 @@ class _DocumentChat:
             button.on_click(partial(self.add, request.selection, chip["id"]))
             request.selection.buttons[chip["id"]] = button
             view.append(button)
-        if turn.citations and self.interactive:
+        if (turn.citations or comparison) and self.interactive:
             from .answers import CitationAnswer
 
             answer = request.selection.answer = CitationAnswer(request.selection, turn.citations)
-            answer.render(output, _chat_text)
+            answer.render(output, _chat_text, comparison)
             view.insert(0, answer.view)
             return chat_policy.PrivateAnswer("", view=view)
         return chat_policy.PrivateAnswer(_answer(output, turn), view=view)
