@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
+pytest.importorskip("duckdb")
+
 from lumen.documents import DocumentError, worker
 from lumen.documents.connectors.base import ConnectionDenied, RemoteConnection
 from lumen.documents.connectors.http import HTTPConnector
