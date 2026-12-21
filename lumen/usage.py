@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
@@ -23,6 +26,17 @@ class Usage:
     cached_tokens: int = 0
     cost_usd: float | None = None
     cache_write_tokens: int = 0
+
+
+_DATE_SUFFIX = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
+def model_rates(pricing: Mapping[str, Any], model: str) -> Any:
+    """The rates of ``model`` in ``pricing``, also for a dated snapshot of a priced alias, or None."""
+    # OpenAI reports the dated snapshot (gpt-4.1-nano-2025-04-14) behind an alias.
+    if model in pricing:
+        return pricing[model]
+    return pricing.get(_DATE_SUFFIX.sub("", model))
 
 
 class UsageCollector:

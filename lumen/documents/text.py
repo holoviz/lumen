@@ -1,5 +1,7 @@
 """Text-only evidence for offline document fixtures."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -44,7 +46,7 @@ class TextLibrary:
     async def read(self, document_id, page=1):
         raise DocumentError('text_only', 'Text chunks have no PDF pages.')
 
-    def scan(self, search: 'Search', limit: int) -> list[TextEvidence]:
+    def scan(self, search: Search, limit: int) -> list[TextEvidence]:
         phrase = fold(search.query)
         hits = []
         for section in self.sections.values():
