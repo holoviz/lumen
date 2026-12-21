@@ -76,3 +76,19 @@ def test_a_quote_in_the_question_is_kept(shell):
 def test_a_stray_brace_is_a_usage_error(shell, cell):
     with pytest.raises(UsageError, match=r"brace|variable"):
         shell.run_cell_magic("lumen", "penguins", cell)
+
+
+@pytest.mark.parametrize("cell", [
+    "Rows in {year.__class__}?", "Rows in {year.__class__.__init__.__globals__}?",
+    "Rows in {penguins[0]}?", "Rows in {year!r}?", "Rows in {year:>10}?", "Rows in {}?",
+])
+def test_only_plain_variable_names_are_filled_in(shell, cell):
+    with patch("lumen.ai.notebook.ask") as ask, pytest.raises(UsageError, match="brace that is not a variable"):
+        shell.run_cell_magic("lumen", "penguins", cell)
+    ask.assert_not_called()
+
+
+def test_literal_braces_and_repeated_variables(shell):
+    with patch("lumen.ai.notebook.ask", return_value="answer") as ask:
+        shell.run_cell_magic("lumen", "penguins", "{{year}} {year}, {year}: {{}}")
+    ask.assert_called_once_with("the source", "{year} 2008, 2008: {}")

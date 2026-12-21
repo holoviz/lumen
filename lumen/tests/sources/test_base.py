@@ -226,6 +226,8 @@ def test_instance_caches_never_write_to_disk(tmp_path, backend):
                 source = duckdb.DuckDBSource(uri=':memory:')
                 stack.callback(source.close)
             elif backend == 'sqlite':
+                # lumen.sources.sqlalchemy raises a plain ImportError, which importorskip does not catch.
+                pytest.importorskip('sqlalchemy')
                 sqlalchemy = pytest.importorskip('lumen.sources.sqlalchemy')
                 source = sqlalchemy.SQLAlchemySource(url='sqlite:///:memory:')
                 stack.callback(source.close)

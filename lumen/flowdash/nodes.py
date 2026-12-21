@@ -84,10 +84,9 @@ from ..transforms.sql import (
 )
 from ..util import geometry_columns, get_dataframe_schema
 from .access import (
-    access_denied_metric, access_denied_source, access_denied_tables,
-    authorized_metrics, authorized_sources, authorized_tables,
-    can_access_metric, can_access_source, can_access_table, restricted_tables,
-    sql_access_denied,
+    access_denied_metric, access_denied_source, authorized_metrics,
+    authorized_sources, authorized_tables, can_access_metric,
+    can_access_source, can_access_table, restricted_tables, sql_access_denied,
 )
 from .audit import (
     in_session, query_source_of, reads_from, record_query, session_document,
@@ -144,6 +143,8 @@ SOURCE_ALIASES_KEY = "lumen.source_aliases"
 # Rows a SQL node keeps in memory and a table, filter or data node lets the source
 # return, unless the host sets another ceiling.
 RESULT_LIMIT = 100_000
+# The highest ceiling: queries ask for one row past it to tell a cut result, and a SQL LIMIT is a 64-bit integer.
+MAX_ROW_CEILING = 2**63 - 2
 # Seconds a query placed by add_sql may run; it runs off the event loop.
 QUERY_TIMEOUT = 30
 # Rows a table or filter node shows in its own preview.
@@ -493,9 +494,19 @@ def missing_source(ref: str, sources: Mapping[str, Source]) -> str:
     )
 
 
+def missing_table(source: Source, table: str, context: Mapping[str, Any] | None = None) -> str:
+    """
+    What a node naming ``table`` of ``source`` reports when the source has no
+    such table or the session may not read it: the same message either way,
+    listing only the tables the session may read.
+    """
+    tables = authorized_tables(source, context)
+    return f"The source has no table {table!r}. Its tables are: {', '.join(sorted(tables))}."
+
+
 def set_row_ceiling(editor: Any, rows: int) -> None:
-    """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``."""
-    _CEILINGS[editor] = rows
+    """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``, at most ``MAX_ROW_CEILING``."""
+    _CEILINGS[editor] = min(rows, MAX_ROW_CEILING)
 
 
 def row_ceiling(editor: Any) -> int:
@@ -718,7 +729,8 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT, *,
     data is read. On a SQL source the row limit is part of the query the
     source runs, as are the predicates a filter node adds later; on other
     sources ``fetch`` and the views reading it cut the rows after fetching,
-    and the predicates filter them first.
+    and the predicates filter them first. A missing table is reported with
+    the tables the session of ``context`` may read.
     """
     if is_failure(source):
         raise ValueError(f"The source failed: {failure_text(source)}")
@@ -728,9 +740,7 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT, *,
     if (document_read(source) or document_project(context)) and not can_access_table(source, table, context):
         raise PermissionError(DENIED)
     if table not in source.get_tables():
-        raise ValueError(
-            f"The source has no table {table!r}. Its tables are: {', '.join(sorted(listed_tables(source)))}."
-        )
+        raise ValueError(missing_table(source, table, context))
     if source._supports_sql:
         return make_pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
@@ -2829,7 +2839,8 @@ class TableNode(PipelineNode):
         if source is None or not self.table:
             return None
         if not can_access_table(source, self.table, self._context):
-            raise PermissionError(access_denied_tables([self.table], self.ref or None))
+            # A table the session may not read is reported like one the source lacks
+            raise ValueError(missing_table(source, self.table, self._context))
         return table_pipeline(source, self.table, effective_limit(self.editor, self.limit), context=self._context)
 
     @param.output(param.Parameter)
@@ -3061,7 +3072,8 @@ def check_metric_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     metrics = host_metrics()
     metric = metrics.get(name)
     if metric is not None and not can_access_metric(metric):
-        return CheckDiagnostic(access_denied_metric(name), field="metric")
+        # Reported like a metric that does not exist
+        return CheckDiagnostic(missing_metric(name, authorized_metrics()), field="metric")
     if metric is None:
         failure = getattr(metrics, "failures", {}).get(name)
         if failure is not None:
@@ -3155,8 +3167,9 @@ class MetricNode(PipelineNode):
             return None
         metrics = host_metrics(self._context)
         metric = metrics.get(self.metric)
+        # A metric the session may not use is reported like one that does not exist
         if metric is not None and not can_access_metric(metric, self._context):
-            raise PermissionError(access_denied_metric(self.metric))
+            raise ValueError(missing_metric(self.metric, authorized_metrics(self._context)))
         if metric is None:
             failure = getattr(metrics, "failures", {}).get(self.metric)
             if failure is not None:

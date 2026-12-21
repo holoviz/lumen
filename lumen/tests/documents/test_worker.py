@@ -127,7 +127,11 @@ async def test_revocation_during_validation_prevents_publication(queue, monkeypa
     access = queue.store._access
 
     async def revoke(*args):
-        queue.store._access = lambda *_: None
+        # Withdraw the collection, not the queue owner's write access: a queue whose owner
+        # lost write access refuses to claim at all (test_jobs covers that).
+        queue.store._access = lambda project, collection, document: None if collection else access(
+            project, collection, document,
+        )
         return b'{"pages":1}'
 
     monkeypatch.setattr(DocumentLibrary, 'parser_profile', lambda: 'test')

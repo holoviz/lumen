@@ -17,6 +17,7 @@ import panel as pn
 from panel_flowdash.admin import PermissionDialog, PermissionEditor, chip
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import Problem
+from panel_flowdash.ui.text import escape_markdown
 
 from ..documents.policy import Policy
 from .access import (
@@ -83,7 +84,7 @@ def document_access_editor(sharing, rules, *, document, on_save, on_cancel):
             assistant.visible = not inherit.value
             assistant.disabled = document and not parent.assistant
             save.disabled = bool(reason)
-            warning.object = reason
+            warning.object = escape_markdown(reason)
             summary.object = f"Readers: {names} · Assistant: {'On' if policy.assistant else 'Off'}"
 
     async def submit(event):
