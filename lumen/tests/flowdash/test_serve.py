@@ -745,7 +745,11 @@ async def test_local_document_chat_sends_no_request_on_a_closed_library(tmp_path
         requests.append(messages)
         return ModelResponse([TextPart("Answer")])
 
-    agent = lumen_explore_agent(FunctionModel(respond), documents=True)
+    async def stream(messages, info):
+        requests.append(messages)
+        yield "Answer"
+
+    agent = lumen_explore_agent(FunctionModel(respond, stream_function=stream), documents=True)
     library = DocumentLibrary.from_folder(tmp_path)
     store = MemoryAssetStore()
     chat = store.create_asset("local", "Ask about local PDFs", kind=CHAT_KIND)
