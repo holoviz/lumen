@@ -2,6 +2,7 @@ import asyncio
 import importlib
 import os
 import sys
+import threading
 import time
 import types
 
@@ -42,15 +43,23 @@ def bigquery_source_type(monkeypatch):
     sys.modules.pop('lumen.sources.bigquery', None)
 
 
-def bigquery_job(finishes: bool, done_delay: float = 0, download_delay: float = 0, done_error: Exception | None = None):
+def block(delay: float | threading.Event) -> None:
+    """Block the calling thread for ``delay`` seconds, or until the gate is opened (at most 10 seconds)."""
+    if isinstance(delay, threading.Event):
+        delay.wait(10)
+    else:
+        time.sleep(delay)
+
+
+def bigquery_job(finishes: bool, done_delay: float | threading.Event = 0, download_delay: float | threading.Event = 0, done_error: Exception | None = None):
     def done(**kwargs):
-        time.sleep(done_delay)
+        block(done_delay)
         if done_error is not None:
             raise done_error
         return finishes
 
     def to_dataframe():
-        time.sleep(download_delay)
+        block(download_delay)
         return pd.DataFrame({'a': [1]})
 
     job = MagicMock()
@@ -59,9 +68,9 @@ def bigquery_job(finishes: bool, done_delay: float = 0, download_delay: float = 
     return job
 
 
-def bigquery_client(job, submit_delay: float = 0):
+def bigquery_client(job, submit_delay: float | threading.Event = 0):
     def query(*args, **kwargs):
-        time.sleep(submit_delay)
+        block(submit_delay)
         return job
 
     client = MagicMock()
@@ -76,31 +85,6 @@ async def cancelled(job) -> bool:
             return True
         await asyncio.sleep(0.01)
     return False
-
-
-async def timed(query) -> tuple[float, int, BaseException | None]:
-    """
-    Seconds until ``query`` returns or raises, how often the event loop
-    ran another callback meanwhile, and what it raised.
-    """
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.005)
-            ticks += 1
-
-    ticker = asyncio.ensure_future(tick())
-    start = time.monotonic()
-    error = None
-    try:
-        await query
-    except Exception as e:
-        error = e
-    elapsed = time.monotonic() - start
-    ticker.cancel()
-    return elapsed, ticks, error
 
 
 async def test_bigquery_cancels_a_job_that_times_out(bigquery_source_type):
@@ -143,14 +127,34 @@ async def test_bigquery_returns_a_job_that_finishes_in_time(bigquery_source_type
 @pytest.mark.parametrize('delay', ['submit', 'done', 'download'])
 async def test_a_slow_bigquery_client_neither_blocks_the_loop_nor_outlasts_the_timeout(bigquery_source_type, fetch, delay):
     source = bigquery_source_type(project_id='p')
+    # The slow call stays blocked until the test opens the gate, so the checks
+    # below don't depend on how fast the runner is.
+    gate = threading.Event()
     job = bigquery_job(
-        finishes=True, done_delay=0.3 if delay == 'done' else 0, download_delay=0.3 if delay == 'download' else 0,
+        finishes=True, done_delay=gate if delay == 'done' else 0, download_delay=gate if delay == 'download' else 0,
     )
-    client = bigquery_client(job, submit_delay=0.3 if delay == 'submit' else 0)
+    client = bigquery_client(job, submit_delay=gate if delay == 'submit' else 0)
+    serviced = False
+
+    async def concurrent_task():
+        nonlocal serviced
+        await asyncio.sleep(0)
+        serviced = True
+
     with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
-        elapsed, ticks, error = await timed(source.execute_with_timeout('SELECT 1', 0.05, fetch=fetch))
-    assert isinstance(error, QueryTimeoutError)
-    assert elapsed < 0.2 and ticks >= 3
+        try:
+            task = asyncio.ensure_future(concurrent_task())
+            start = time.monotonic()
+            with pytest.raises(QueryTimeoutError):
+                await source.execute_with_timeout('SELECT 1', 0.05, fetch=fetch)
+            elapsed = time.monotonic() - start
+            # The loop ran another task while the client was blocked, and the timeout
+            # fired long before the gate would have released the client
+            assert not gate.is_set()
+            assert task.done() and serviced
+            assert elapsed < 5
+        finally:
+            gate.set()
     # Also a job whose submission returns after the timeout is cancelled
     assert await cancelled(job)
 
@@ -168,11 +172,22 @@ async def test_bigquery_cancels_a_job_whose_poll_raises(bigquery_source_type, fe
 
 async def test_the_event_loop_runs_while_a_bigquery_job_is_submitted(bigquery_source_type):
     source = bigquery_source_type(project_id='p')
-    job = bigquery_job(finishes=True)
-    client = bigquery_client(job, submit_delay=0.1)
+    gate = threading.Event()
+    client = bigquery_client(bigquery_job(finishes=True), submit_delay=gate)
+
+    async def other_coroutine():
+        await asyncio.sleep(0)
+        return 'ran'
+
     with patch.object(bigquery_source_type, '_sql_client', new_callable=PropertyMock, return_value=client):
-        elapsed, ticks, error = await timed(source.execute_with_timeout('SELECT 1', 5))
-    assert error is None and elapsed >= 0.1 and ticks >= 5
+        query = asyncio.ensure_future(source.execute_with_timeout('SELECT 1', 5))
+        try:
+            assert await asyncio.wait_for(other_coroutine(), 1) == 'ran'
+            assert not gate.is_set() and not query.done()
+        finally:
+            gate.set()
+        df = await asyncio.wait_for(query, 5)
+    assert list(df['a']) == [1]
 
 
 def recording_connection():
