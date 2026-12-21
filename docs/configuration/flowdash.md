@@ -145,7 +145,7 @@ Install `lumen[docs-tables]` to look for ruled tables and simple rows separated 
 
 FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-FlowDash doesn't publish document tables in the catalog. In a document session the assistant cannot read these tables or inspect the dashboard, even if you can.
+Detection alone never creates a source. A document manager can publish a reviewed table to authorized sessions as described below. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
 
 Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
@@ -178,7 +178,31 @@ Check the original before using the suggestions. Confidence is a heuristic, not 
 
 PDFium reads the text and a separate pdfplumber process finds the grids. Locally, both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
 
-The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `publish`.
+The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `PassageIndex.publish`.
+
+### Publish a reviewed table to FlowDash
+
+For a document indexed with the project's `PDFTables(launcher=...)` profile, get the session from `editor.context[DOCUMENT_SESSION]`. Review the original cells and warnings before approving a schema. This example assumes one candidate with two columns:
+
+```python
+from lumen.flowdash.project import DOCUMENT_SESSION
+
+session = editor.context[DOCUMENT_SESSION]
+review, = session.tables.candidates(document_id)
+print(review.candidate.headers, review.candidate.warnings)
+for row in review.candidate.data_rows:
+    print([(cell.page, cell.raw) for cell in row])
+
+# Only after checking the values and the document's sharing rules:
+publication = session.tables.publish(review, 'Sales 2026', [('Account', 'text'), ('Amount', 'decimal')])
+print(publication.ref, publication.table, publication.columns)
+```
+
+Use the returned ref for `Lumen/source` and the SQL name `sales_2026` in `SELECT SUM(amount) FROM sales_2026`. Each ref identifies one approval, even when two documents use the same table name. The private document database stores the Parquet bytes, reviewed schema and cell evidence together. The dashboard saves the ref, not the data or a file path. After binding, `session.tables.lineage(publication.ref).data_rows` gives the original cells in publication order, before SQL sorting or aggregation.
+
+Give every column a label and a type: `text`, signed 64-bit `integer`, `decimal` (up to 38 digits, stored and aggregated exactly in DuckDB, but SQL node and analysis results use 64-bit floats with about 15 significant digits) or `date` (`YYYY-MM-DD`). Blank non-text cells become null. Publication rejects incomplete or merged data rows, ambiguous conversions such as `1,234`, and names that collide after normalization. SQL names use lowercase ASCII letters, digits and underscores. Names starting with a digit and names DuckDB or the SQL node's parser treat as keywords get a `t_` prefix. For example, `Left` becomes `t_left` and `Force` becomes `t_force`, so you can query them without quotes.
+
+Only people who can read the parent and pass the source and table rules get a binding. Each analysis can impose additional access rules. To withdraw a table, call `session.tables.unpublish(publication.ref)`. Changing the stored collection or document sharing policy, replacing the document, deleting it or losing it during sync also withdraws the affected approvals. Restoring a document does not revive old dashboard refs. Review and publish again to get a new ref.
 
 Folder sync preserves the indexed cells when the PDF and text parser are unchanged. In FlowDash, **Needs OCR** can also mean that table detection failed on a page. Check `page.table_error` before deciding whether the scan needs OCR.
 
@@ -286,6 +310,8 @@ Set `documents.uploads: true` for admins only. To set byte limits or allow speci
 ```
 
 In **Data > Documents**, choose **Upload documents**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
+
+After each upload processing step, every open session rechecks access to each published table on the server event loop. When sizing a deployment, allow for the number of open sessions times the number of published tables.
 
 Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
 
