@@ -473,7 +473,7 @@ class DuckDBSource(BaseSQLSource):
 
     def _create_view(self, name: str, body: str) -> str | None:
         """Create a view `name` defined by `body`, returning its quoted name or None on failure."""
-        if isinstance(self.uri, str) and self.uri.startswith("md:"):
+        if isinstance(self.uri, str) and self.uri.lower().startswith(("md:", "motherduck:")):
             # A MotherDuck database is the customer's own: a helper view would persist in it, or replace one of theirs.
             # Temporary views are per connection, so the table is inlined into the queries that read it instead.
             return None

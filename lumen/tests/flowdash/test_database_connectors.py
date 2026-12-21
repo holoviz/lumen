@@ -426,6 +426,7 @@ def test_other_data_is_refused_and_counts_as_a_file_read_under_access_rules(dial
     ("mssql", "SELECT OBJECT_ID('dbo.secret') FROM dbo.orders"),
     ("mssql", "SELECT COL_NAME(1, 1) FROM dbo.orders"),
     ("mssql", "SELECT SCHEMA_NAME() FROM dbo.orders"),
+    ("mssql", "SELECT OBJECTPROPERTY(1, 'IsTable') FROM dbo.orders"),
 ])
 def test_engine_functions_that_read_the_session_server_or_other_data_are_refused(dialect, sql):
     with pytest.raises(ValueError, match="reads the engine's settings, environment, files or tables"):
@@ -454,6 +455,7 @@ def test_a_query_changing_clickhouse_settings_is_refused():
     "SELECT id /*!, LOAD_FILE('/etc/passwd') */ FROM sales.orders LIMIT 3",
     "SELECT id /*!50000, (SELECT authentication_string FROM mysql.user LIMIT 1) */ FROM sales.orders LIMIT 3",
     "SELECT id /*M!, LOAD_FILE('/etc/passwd') */ FROM sales.orders LIMIT 3",
+    "SELECT id /*m!, LOAD_FILE('/etc/passwd') */ FROM sales.orders LIMIT 3",
     "SELECT /*+ SET_VAR(max_execution_time=0) */ id FROM sales.orders LIMIT 3",
     "SELECT id FROM sales.orders /* ! x */ LIMIT 3",
 ])
@@ -478,11 +480,21 @@ def test_clauses_that_change_the_output_or_lock_rows_are_refused(dialect, sql, m
 @pytest.mark.parametrize(("dialect", "kept"), [
     ("mysql", "`status`"), ("bigquery", "`status`"), ("clickhouse", "`status`"), ("spark", "`status`"),
     ("postgres", '"status"'), ("duckdb", '"status"'), (None, '"status"'),
+    ("awsathena", '"status"'), ("cockroachdb", '"status"'),
 ])
 def test_backticks_become_double_quotes_only_where_those_quote_identifiers(dialect, kept):
     from lumen.data.utils import clean_sql
 
     assert clean_sql("SELECT `status` FROM t", dialect) == f"SELECT {kept} FROM t"
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT OBJECT_AGG(k, v) FROM db.orders",
+    "SELECT OBJECT_INSERT(payload, 'k', 1) FROM db.orders",
+    "SELECT OBJECT_PICK(payload, 'a') FROM db.orders",
+])
+def test_snowflake_object_functions_are_not_mistaken_for_sql_server_metadata(sql):
+    check_query(sql, _Database(tables=["db.orders"], dialect="snowflake"))
 
 
 def test_a_local_variable_or_bind_parameter_is_not_an_engine_variable():

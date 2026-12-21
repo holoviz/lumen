@@ -77,6 +77,9 @@ DENIED_FUNCTIONS = frozenset({
     "user_name", "user_id", "original_login", "app_name", "context_info", "session_context",
     "serverproperty", "databasepropertyex", "connectionproperty", "object_definition",
     "is_member", "is_srvrolemember",
+    "object_id", "object_name", "object_schema_name", "objectproperty", "objectpropertyex",
+    "col_name", "col_length", "columnproperty", "schema_id", "schema_name", "type_id", "type_name",
+    "typeproperty", "index_col", "indexproperty", "indexkey_property",
     # ClickHouse: the session, the server's settings and files
     "currentuser", "currentdatabase", "currentschemas", "currentprofiles", "currentroles",
     "enabledprofiles", "enabledroles", "defaultprofiles", "defaultroles", "getsetting",
@@ -90,8 +93,8 @@ DENIED_FUNCTIONS = frozenset({
 # which read dictionaries the query does not name.
 DENIED_PREFIXES = (
     "pg_ls_", "pg_file_", "dblink", "lo_", "system$", "dictget", "dicthas", "dictisin", "joinget", "filesystem",
-    # SQL Server's object-name functions and ClickHouse's structure probes
-    "object_", "col_", "schema_", "hascolumnin",
+    # ClickHouse's structure probes
+    "hascolumnin",
 )
 DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
 
@@ -105,7 +108,8 @@ def denied_function(name: str) -> bool:
         or "setting" in name
     )
 
-_MYSQL_EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)")
+
+_MYSQL_EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)", re.IGNORECASE)
 _CANDIDATE_BINDINGS_RE = re.compile(r'Candidate bindings:\s*(?::\s*)?"([^"]+)"')
 _LINE_BLOCK_RE = re.compile(
     r"(?m)^(?P<prefix>LINE\s+(?P<line>\d+):\s?)(?P<snippet>[^\n]*)\n(?P<carets>[ \t]*\^+)"

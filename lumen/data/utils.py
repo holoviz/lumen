@@ -413,11 +413,11 @@ def normalize_object_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     return df.astype(casts) if casts else df
 
 
-# Dialects where a double quote delimits an identifier. Elsewhere (MySQL, BigQuery, Spark,
-# ClickHouse, ...) backticks are the identifier quote and a double quote is a string.
-_DOUBLE_QUOTE_DIALECTS = frozenset({
-    "any", "duckdb", "postgres", "postgresql", "redshift", "snowflake", "sqlite", "trino",
-    "presto", "athena", "oracle", "tsql", "mssql", "teradata",
+# Dialects where backticks quote identifiers. Elsewhere a double quote does and backticks are
+# rewritten to double quotes.
+_BACKTICK_DIALECTS = frozenset({
+    "bigquery", "mysql", "mariadb", "spark", "spark2", "databricks", "hive", "clickhouse", "clickhousedb",
+    "doris", "starrocks", "singlestore", "singlestoredb",
 })
 
 
@@ -428,7 +428,7 @@ def clean_sql(sql_expr: str, dialect: str | None = None, prettify: bool = False)
     """
     sql_expr = SQLRemoveSourceSeparator.apply_to(sql_expr)
     cleaned_sql = sql_expr.replace("```sql", "").replace("```", "")
-    if dialect is None or dialect in _DOUBLE_QUOTE_DIALECTS:
+    if dialect not in _BACKTICK_DIALECTS:
         cleaned_sql = cleaned_sql.replace('`', '"')
     clean_sql = cleaned_sql.strip().rstrip(";")
     if prettify:

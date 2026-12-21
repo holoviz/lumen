@@ -471,8 +471,6 @@ def _server(values: Mapping[str, str], default_port: int, *names: str) -> tuple[
 def _postgres(values: dict[str, str]) -> Source:
     from sqlalchemy.engine import URL
 
-    from ..sources.sqlalchemy import SQLAlchemySource
-
     host, port = _server(values, 5432, "database")
     driver = "postgresql+psycopg2" if _importable("psycopg2") else "postgresql+psycopg"
     query = {"sslmode": values["sslmode"]} if values.get("sslmode") else {}
@@ -480,17 +478,11 @@ def _postgres(values: dict[str, str]) -> Source:
         driver, username=values["user"], password=values.get("password") or None, host=host, port=port,
         database=values["database"], query=query,
     )
-    params: dict[str, t.Any] = {"url": url.render_as_string(hide_password=False)}
-    if values.get("schema"):
-        params["schema"] = values["schema"]
-    if tables := _split(values.get("tables", "")):
-        params["tables"] = tables
-    return SQLAlchemySource(**params)
+    return _sqlalchemy_source(url, values, schema=values.get("schema"))
 
 
 def _postgres_location(values: dict[str, str]) -> str:
-    port = f":{values['port']}" if values.get("port") and values.get("port") != "5432" else ""
-    return f"postgresql://{values.get('user', '')}@{values.get('host', '')}{port}/{values.get('database', '')}"
+    return _location("postgresql", values, "5432", "database")
 
 
 POSTGRES = register_connector(Connector(
