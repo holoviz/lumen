@@ -583,7 +583,6 @@ S3 = register_connector(Connector(
 ))
 
 
-
 # ---------------------------------------------------------------------------
 # Databases and warehouses reached through SQLAlchemy
 
@@ -841,7 +840,7 @@ MOTHERDUCK = register_connector(Connector(
         Field("tables", "Tables", placeholder="All tables of the database; or e.g. orders, customers"),
     ),
     build=_motherduck, describe=lambda values: f"md:{values.get('database', '')}", requires=("duckdb",),
-    group="Warehouses",
+    location_fields=("database",), group="Warehouses",
     hint="Use a read scaling token, which can only read. The token is stored encrypted, or write it as "
          "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
 ))

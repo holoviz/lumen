@@ -82,7 +82,7 @@ def test_each_connector_is_offered_in_its_group_with_a_logo_from_simple_icons():
     (REDSHIFT, ["password"], ("host", "port", "database", "sslmode")),
     (CLICKHOUSE, ["password"], ("host", "port", "database", "secure")),
     (TRINO, ["password", "token"], ("host", "port", "catalog", "http_scheme")),
-    (MOTHERDUCK, ["token"], ()),
+    (MOTHERDUCK, ["token"], ("database",)),
 ])
 def test_each_connector_names_its_secrets_and_where_it_connects(connector, secrets, location):
     assert [f.name for f in connector.fields if f.secret] == secrets
@@ -325,6 +325,19 @@ def test_motherduck_is_connected_and_previewed_from_the_add_data_dialog(tmp_path
         source.close()
 
 
+def test_helper_views_on_a_writable_connection_leave_the_database_unchanged(motherduck):
+    source = MOTHERDUCK.build({"database": "my_db", "token": "t", "tables": "orders"})
+    try:
+        source._connection.execute("CREATE VIEW report AS SELECT 42 AS answer")
+        stored = "SELECT view_name, sql FROM duckdb_views() WHERE NOT temporary AND NOT internal"
+        before = source._connection.execute(stored).fetchall()
+        derived = source.create_sql_expr_source({"report": "SELECT id FROM orders"}, materialize=False)
+        assert derived.get("report").to_dict("records") == [{"id": 1}]
+        assert before and source._connection.execute(stored).fetchall() == before
+    finally:
+        source.close()
+
+
 # ---------------------------------------------------------------------------
 # Dialects: the query check, access rules and the name check
 
@@ -406,6 +419,13 @@ def test_other_data_is_refused_and_counts_as_a_file_read_under_access_rules(dial
     ("clickhouse", "SELECT joinGet('accounts', 'balance', id) FROM default.orders"),
     ("clickhouse", "SELECT file('secret.txt') FROM default.orders"),
     ("clickhouse", "SELECT hostName() FROM default.orders"),
+    ("clickhouse", "SELECT getServerSetting('path') FROM default.orders"),
+    ("clickhouse", "SELECT getMergeTreeSetting('index_granularity') FROM default.orders"),
+    ("clickhouse", "SELECT hasColumnInTable('system', 'users', 'name') FROM default.orders"),
+    ("mssql", "SELECT OBJECT_NAME(1) FROM dbo.orders"),
+    ("mssql", "SELECT OBJECT_ID('dbo.secret') FROM dbo.orders"),
+    ("mssql", "SELECT COL_NAME(1, 1) FROM dbo.orders"),
+    ("mssql", "SELECT SCHEMA_NAME() FROM dbo.orders"),
 ])
 def test_engine_functions_that_read_the_session_server_or_other_data_are_refused(dialect, sql):
     with pytest.raises(ValueError, match="reads the engine's settings, environment, files or tables"):
@@ -428,6 +448,41 @@ def test_a_query_changing_clickhouse_settings_is_refused():
         check_query("SELECT * FROM default.orders SETTINGS max_execution_time = 0", _Database(
             tables=TABLES["clickhouse"], dialect="clickhouse",
         ))
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT id /*!, LOAD_FILE('/etc/passwd') */ FROM sales.orders LIMIT 3",
+    "SELECT id /*!50000, (SELECT authentication_string FROM mysql.user LIMIT 1) */ FROM sales.orders LIMIT 3",
+    "SELECT id /*M!, LOAD_FILE('/etc/passwd') */ FROM sales.orders LIMIT 3",
+    "SELECT /*+ SET_VAR(max_execution_time=0) */ id FROM sales.orders LIMIT 3",
+    "SELECT id FROM sales.orders /* ! x */ LIMIT 3",
+])
+def test_a_comment_mysql_executes_is_refused(sql):
+    with pytest.raises(ValueError, match="comment MySQL executes"):
+        check_query(sql, _Database(tables=TABLES["mysql"], dialect="mysql"))
+
+
+def test_an_ordinary_comment_is_allowed():
+    check_query("SELECT id /* the id */ FROM sales.orders -- all\nLIMIT 3", _Database(tables=TABLES["mysql"], dialect="mysql"))
+
+
+@pytest.mark.parametrize(("dialect", "sql", "match"), [
+    ("clickhouse", "SELECT * FROM default.orders FORMAT JSON", "output format"),
+    ("mysql", "SELECT * FROM sales.orders FOR UPDATE", "locks rows"),
+])
+def test_clauses_that_change_the_output_or_lock_rows_are_refused(dialect, sql, match):
+    with pytest.raises(ValueError, match=match):
+        check_query(sql, _Database(tables=TABLES[dialect], dialect=dialect))
+
+
+@pytest.mark.parametrize(("dialect", "kept"), [
+    ("mysql", "`status`"), ("bigquery", "`status`"), ("clickhouse", "`status`"), ("spark", "`status`"),
+    ("postgres", '"status"'), ("duckdb", '"status"'), (None, '"status"'),
+])
+def test_backticks_become_double_quotes_only_where_those_quote_identifiers(dialect, kept):
+    from lumen.data.utils import clean_sql
+
+    assert clean_sql("SELECT `status` FROM t", dialect) == f"SELECT {kept} FROM t"
 
 
 def test_a_local_variable_or_bind_parameter_is_not_an_engine_variable():
