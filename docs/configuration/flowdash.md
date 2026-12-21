@@ -73,6 +73,8 @@ A figure citation supports **only the caption**. When `source.figure` is present
 
 Reprocess local PDFs published under the earlier parser profile to use layout-aware search. The new reading order can change offsets. Old citations remain tied to the original extraction.
 
+Page text leaves out text a reader cannot see: invisible text (render mode 3), unless it lies over an upright, unclipped scan covering at least half the page, as OCR tools produce; transparent text; and pale, translucent or clip-only text that doesn't stand out from what is painted under or through it, where pale means any colour that renders within 40 grey levels of white and isn't strongly saturated, so pure yellow is kept. Words hyphenated across a line break are joined, which also joins a compound word split at its hyphen, so `eighty-` at a line end followed by `five` reads `eightyfive`. These changes come with a new parser profile. The next sync reprocesses previously published PDFs, and until then reads of those documents ask for a sync and search leaves them out with a partial result. Lumen only compares pale, translucent and clip-only text with its surroundings, so dark text on an equally dark background is kept, and so is text hidden under later paint, by an unrelated clip path, or by a blend mode or soft mask.
+
 A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
 
 ### Run a local PDF queue without a browser
@@ -143,7 +145,7 @@ Install `lumen[docs-tables]` to look for ruled tables and simple rows separated 
 
 FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-FlowDash doesn't publish document tables in the catalog. In a document session the assistant cannot read these tables or inspect the dashboard, even if you can.
+Detection alone never creates a source. A document manager can publish a reviewed table to authorized sessions as described below. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
 
 Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
@@ -176,7 +178,31 @@ Check the original before using the suggestions. Confidence is a heuristic, not 
 
 PDFium reads the text and a separate pdfplumber process finds the grids. Locally, both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
 
-The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `publish`.
+The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `PassageIndex.publish`.
+
+### Publish a reviewed table to FlowDash
+
+For a document indexed with the project's `PDFTables(launcher=...)` profile, get the session from `editor.context[DOCUMENT_SESSION]`. Review the original cells and warnings before approving a schema. This example assumes one candidate with two columns:
+
+```python
+from lumen.flowdash.project import DOCUMENT_SESSION
+
+session = editor.context[DOCUMENT_SESSION]
+review, = session.tables.candidates(document_id)
+print(review.candidate.headers, review.candidate.warnings)
+for row in review.candidate.data_rows:
+    print([(cell.page, cell.raw) for cell in row])
+
+# Only after checking the values and the document's sharing rules:
+publication = session.tables.publish(review, 'Sales 2026', [('Account', 'text'), ('Amount', 'decimal')])
+print(publication.ref, publication.table, publication.columns)
+```
+
+Use the returned ref for `Lumen/source` and the SQL name `sales_2026` in `SELECT SUM(amount) FROM sales_2026`. Each ref identifies one approval, even when two documents use the same table name. The private document database stores the Parquet bytes, reviewed schema and cell evidence together. The dashboard saves the ref, not the data or a file path. After binding, `session.tables.lineage(publication.ref).data_rows` gives the original cells in publication order, before SQL sorting or aggregation.
+
+Give every column a label and a type: `text`, signed 64-bit `integer`, `decimal` (up to 38 digits, stored and aggregated exactly in DuckDB, but SQL node and analysis results use 64-bit floats with about 15 significant digits) or `date` (`YYYY-MM-DD`). Blank non-text cells become null. Publication rejects incomplete or merged data rows, ambiguous conversions such as `1,234`, and names that collide after normalization. SQL names use lowercase ASCII letters, digits and underscores. Names starting with a digit and names DuckDB or the SQL node's parser treat as keywords get a `t_` prefix. For example, `Left` becomes `t_left` and `Force` becomes `t_force`, so you can query them without quotes.
+
+Only people who can read the parent and pass the source and table rules get a binding. Each analysis can impose additional access rules. To withdraw a table, call `session.tables.unpublish(publication.ref)`. Changing the stored collection or document sharing policy, replacing the document, deleting it or losing it during sync also withdraws the affected approvals. Restoring a document does not revive old dashboard refs. Review and publish again to get a new ref.
 
 Folder sync preserves the indexed cells when the PDF and text parser are unchanged. In FlowDash, **Needs OCR** can also mean that table detection failed on a page. Check `page.table_error` before deciding whether the scan needs OCR.
 
@@ -285,6 +311,8 @@ Set `documents.uploads: true` for admins only. To set byte limits or allow speci
 
 In **Data > Documents**, choose **Upload documents**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
 
+After each upload processing step, every open session rechecks access to each published table on the server event loop. When sizing a deployment, allow for the number of open sessions times the number of published tables.
+
 Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
 
 A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
@@ -306,6 +334,12 @@ Turn on **Allow assistant access** for the collection. Ask lists only documents 
 Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
 
 Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
+
+#### Attach a PDF in Explore
+
+Choose **Attach PDF** in a signed-in chat. Check who can read the destination, confirm the choice, then drop one PDF or use the file picker. The same upload groups, byte limits and quota apply as in **Data > Documents**. Choose a collection you own with assistant access already on. An admin can instead opt in to assistant access for a new private collection. You still approve each question separately.
+
+Wait for **Ready** before asking about the file. Only that upload joins the chat, even if other files have the same name. If the destination was already in scope as a collection, the chat keeps its current files as individual choices. Choose **Try again** after a failure. Click a file chip to remove it from this chat without deleting the library copy. Leaving during processing keeps the upload in the library but doesn't attach it to the next chat.
 
 #### Compare reports
 
@@ -357,6 +391,8 @@ If you embed the app, pass all static directories as `static_roots` to `build_pr
 In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
 
 To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
+
+In Explore, select a short line in the PDF, check the quoted text and choose **Ask about selection**. Lumen matches up to 512 characters against the indexed page and the position of the text. If it can't identify one occurrence, select a more distinctive phrase. The chip previews the passage without pasting it into your draft or submitting a question. Click the chip to drop it. You can attach another PDF to compare before sending the question. After a cited answer, **Return to selected passage** reopens the highlight at the same zoom and rotation.
 
 #### Serve PDF ranges to a viewer
 

@@ -16,6 +16,7 @@ import time
 import typing as t
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import partial
 
 import panel as pn
@@ -27,8 +28,12 @@ from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
 
 from ..documents import DocumentError
+from ..documents.index import PassageIndex
+from ..documents.models import Page
 from ..documents.text import TextEvidence
-from .doc_viewer_pane import SourcePreview, plain_text
+from .doc_viewer_pane import (
+    SourcePreview, _chip_text, plain_text, selected_anchor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +228,18 @@ class CitationBadge(JSComponent):
     """
 
 
+@dataclass(frozen=True, repr=False)
+class PassageMention:
+    """The chip itself is the handle. No locator or passage enters editable text."""
+
+    chat_id: str
+    model_id: str
+    revision: int
+    citation: t.Any
+    viewport: dict
+    chip: pn.ui.Chip
+
+
 class ComparisonTable(JSComponent):
     """Render a snapshot of one answer. Build a new table if rows or headings change."""
 
@@ -295,7 +312,9 @@ class CitationAnswer:
         self.feed = selection.chat.app.editor.explore_feed
         chat = self.feed.chat if selection.run.surface == "explore" else selection.chat.app.agent_session.drawer.chat
         self.composer = chat.feed.active_widget
-        self.preview = SourcePreview(self._pdf_failed)
+        self.choice = pn.ui.Column(sizing_mode='stretch_width', visible=False)
+        choose = self._selected if selection.run.surface == 'explore' and selection.chat.attachments else None
+        self.preview = SourcePreview(self._pdf_failed, self._page_changed, text_selected=choose)
         self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
@@ -333,6 +352,9 @@ class CitationAnswer:
             ))
         else:
             self._lines(output, escape)
+        mention = self.selection.mention
+        if mention and mention.citation not in self.citations:
+            self.citations += (mention.citation,)
         if not self.citations:
             return
         sources = pn.ui.Column(sizing_mode="stretch_width")
@@ -344,6 +366,11 @@ class CitationAnswer:
             )
             button.on_click(partial(self.open, number))
             sources.append(button)
+        if mention:
+            number = self.citations.index(mention.citation) + 1
+            back = pn.ui.Button(label='Return to selected passage', icon='format_quote', size='small', variant='text')
+            back.on_click(partial(self.open, number))
+            self.view.append(back)
         self.view.append(pn.ui.Accordion(
             ("Sources", sources), active=[], title_variant="subtitle2", elevation=0, sizing_mode="stretch_width",
         ))
@@ -365,6 +392,49 @@ class CitationAnswer:
             return citation, doc
         self.unavailable()
         return None
+
+    def _page_changed(self, page):
+        if self.choice.visible:
+            self.choice[:] = [plain_text('Select a passage on this page.')]
+
+    def _selected(self, number, reader, detail):
+        from ..agent.citations import Citation
+
+        if not (source := self._authorize(number)):
+            return
+        self.choice.visible = True
+        self.choice[:] = [plain_text('Select a short, distinct line again on the current page.')]
+        if (not isinstance(detail, dict) or detail.get('page') != reader.page or
+                not 1 <= reader.page <= 2**31 - 1):
+            return
+        citation, doc = source
+        try:
+            page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
+        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
+            return
+        if (not isinstance(page, Page) or page.version != doc.version or page.extraction_id != citation.extraction_id
+                or not (anchor := selected_anchor(page, detail))):
+            return
+        selected = Citation.from_anchor(anchor, doc.title)
+        ask = pn.ui.Button(label='Ask about selection', icon='format_quote', size='small', variant='outlined')
+        self.choice[:] = [plain_text(f'Page {page.page} · “{selected.quote}”'), ask]
+
+        def confirm(event):
+            if (ask not in self.choice.objects or self.preview._reader is not reader or
+                    reader.page != selected.page or not self._authorize(number)):
+                return
+            short = _chip_text(selected.quote, 32)
+            chip = pn.ui.Chip(label=f'p. {selected.page} · {short}', description='Remove selected passage',
+                              icon='close', size='small', margin=0, color='primary')
+            viewport = dict(zoom=reader.zoom, rotation=reader.rotation)
+            run = self.selection.run
+            mention = PassageMention(run.chat_id, run.model_id, doc.revision, selected, viewport, chip)
+            if self.selection.chat.attachments.confirm(self.selection, mention):
+                self.choice[:] = [plain_text('Passage added. Type your question in the chat.')]
+            else:
+                self.choice[:] = [plain_text('Select the passage again in the current chat.')]
+
+        ask.on_click(confirm)
 
     def _pdf_failed(self, number, denied):
         if not self._authorize(number):
@@ -402,8 +472,13 @@ class CitationAnswer:
         data = pn.ui.Button(label="Open in Data", size="small", variant="outlined")
         data.on_click(partial(self._data, number))
         actions.append(data)
-        self.preview.show(citation.quote, pdf, page, citation, number)
-        self.body[:] = [plain_text(_passage(citation, doc)), actions, self.preview.layout]
+        self.choice.clear()
+        self.choice.visible = False
+        mention = self.selection.mention
+        viewport = mention.viewport if mention and mention.citation == citation else None
+        self.preview.show(citation.quote, pdf, page, citation, number, viewport)
+        choice = [self.choice] if pdf and self.preview._text_selected else []
+        self.body[:] = [plain_text(_passage(citation, doc)), actions, *choice, self.preview.layout]
         title = f"Source {number} of {len(self.citations)}"
         if self.selection.run.surface == "explore" and self.feed.inspector is not None and self.feed.shown:
             self.feed.open_inspector(self.body, title=title)
@@ -430,6 +505,7 @@ class CitationAnswer:
             chat.app.navigate(f"/data/documents/{doc.document_id}/{doc.version}")
 
     def close(self):
+        self.choice.clear()
         self.preview.clear()
         self.body.clear()
         if self.dialog is not None:

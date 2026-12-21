@@ -47,7 +47,8 @@ dependencies = [
     "packaging",
     "pandas",
     "panel >=1.11.3a0",
-    # lumen serve needs panel_flowdash.routing, new after rc38: raise to >=0.1.0rc39 once it is out.
+    # lumen serve needs panel_flowdash.routing and panel_flowdash.editor.component_registry
+    # with builtins=False, both new after rc38. Raise to >=0.1.0rc39 once it is out.
     "panel-flowdash[agent] >=0.1.0rc38",
     "panel-graphic-walker[kernel] >=0.6.4",
     "panel-splitjs >=0.4.0",
@@ -74,7 +75,7 @@ Source = "https://github.com/holoviz/lumen"
 HoloViz = "https://holoviz.org/"
 
 [project.optional-dependencies]
-docs = ['pypdfium2>=5', 'pypdf>=6.8']
+docs = ['panel-pdf>=0.1.0', 'pypdfium2>=5', 'pypdf>=6.8']
 docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
