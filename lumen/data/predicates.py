@@ -1396,6 +1396,22 @@ def wrap_query_as_subquery(
     return inner.subquery(safe_alias), with_clause
 
 
+def _dimension_expr(mapped: str | exp.Expression | None, name: str) -> exp.Expression | None:
+    """The expression a dimension *name* filters on, if it differs from the bare *name* column.
+
+    Returns ``None`` for the bare column itself, for no mapping, and for an
+    expression reading a table-qualified column, which only the base query can resolve.
+    """
+    if mapped is None:
+        return None
+    expr = mapped if isinstance(mapped, exp.Expression) else exp.column(mapped, quoted=True)
+    if isinstance(expr, exp.Column) and not expr.table and expr.name == name:
+        return None
+    if any(col.table for col in expr.find_all(exp.Column)):
+        return None
+    return expr
+
+
 def push_predicates_into_sql(
     sql: str,
     predicates: Sequence[SQLPredicate],
@@ -1411,8 +1427,8 @@ def push_predicates_into_sql(
     query boundary.
 
     ``pre_aggregation_columns`` maps a metric dimension to an expression over the
-    output columns of *sql*. An output column takes precedence over a dimension
-    of the same name, unless the dimension is a grain truncation of that column.
+    output columns of *sql*. A predicate on a dimension filters on that
+    expression, also when *sql* has an output column of the same name.
     """
     if not predicates:
         return sql, []
@@ -1432,27 +1448,28 @@ def push_predicates_into_sql(
         cols = pred.columns
         if len(cols) == 1:
             col_name = next(iter(cols))
-            # 1. Time dimension named like the output column it truncates: filter on
-            #    the truncation expression, so every op selects whole buckets.
-            mapped = pre_col_map.get(col_name)
-            if col_name in output_names and isinstance(mapped, exp.Expression):
-                raw_col = extract_truncated_column(mapped)
-                if raw_col is not None and not raw_col.table and raw_col.name == col_name:
-                    pushable = can_push and col_name in plain_cols
-                    if pushable:
-                        plain_col = plain_cols[col_name]
-                        mapped = mapped.transform(lambda n, raw=raw_col, col=plain_col: col.copy() if n == raw else n)
-                    expr = compile_predicate(
-                        pred,
-                        dialect=norm_dialect,
-                        column_types=column_types,
-                        column_map={col_name: mapped},
+            mapped = _dimension_expr(pre_col_map.get(col_name), col_name)
+            if col_name in output_names and mapped is not None:
+                # A dimension shadowing an output column of the same name filters on
+                # its own expression, pushed into WHERE when every column it reads
+                # is a plain output column and on the result otherwise.
+                refs = list(mapped.find_all(exp.Column))
+                pushable = can_push and all(ref.name in plain_cols for ref in refs)
+                if pushable:
+                    mapped = mapped.transform(
+                        lambda n: plain_cols[n.name].copy() if isinstance(n, exp.Column) else n
                     )
-                    if expr is not None:
-                        (pre_exprs if pushable else post_exprs).append(expr)
-                    continue
+                expr = compile_predicate(
+                    pred,
+                    dialect=norm_dialect,
+                    column_types=column_types,
+                    column_map={col_name: mapped},
+                )
+                if expr is not None:
+                    (pre_exprs if pushable else post_exprs).append(expr)
+                continue
 
-            # 2. Plain column pushable into WHERE (below GROUP BY if grouped).
+            # 1. Plain column pushable into WHERE (below GROUP BY if grouped).
             if can_push and col_name in plain_cols:
                 expr = compile_predicate(
                     pred,
@@ -1464,7 +1481,7 @@ def push_predicates_into_sql(
                     pre_exprs.append(expr)
                 continue
 
-            # 3. Grain-truncated time dimension: filter on the truncation expression
+            # 2. Grain-truncated time dimension: filter on the truncation expression
             #    below GROUP BY, so every op selects whole buckets.
             if can_push and col_name in trunc_cols:
                 expr = compile_predicate(
@@ -1477,7 +1494,7 @@ def push_predicates_into_sql(
                     pre_exprs.append(expr)
                 continue
 
-            # 4. Pre-aggregation source column not in output projections (e.g. metric dimension).
+            # 3. Pre-aggregation source column not in output projections (e.g. metric dimension).
             if col_name in pre_col_map and col_name not in output_names:
                 if can_push:
                     expr = compile_predicate(
@@ -1494,7 +1511,7 @@ def push_predicates_into_sql(
                     )
                 continue
 
-            # 5. Simple non-aggregated SELECT (SELECT * or unprojected base column).
+            # 4. Simple non-aggregated SELECT (SELECT * or unprojected base column).
             if can_push and not has_agg and col_name not in output_names:
                 if has_star or pre_aggregation_columns is None:
                     expr = compile_predicate(
@@ -1506,7 +1523,7 @@ def push_predicates_into_sql(
                         pre_exprs.append(expr)
                     continue
 
-            # 6. Non-output column when query has explicit projections and cannot push.
+            # 5. Non-output column when query has explicit projections and cannot push.
             if has_explicit_outputs and col_name not in output_names:
                 reason = (
                     f"cannot push filter on {col_name!r} past aggregation"

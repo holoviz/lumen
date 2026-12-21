@@ -541,15 +541,17 @@ class TestAggregationAndMetricPushdown:
         assert unapplied == []
         assert p_empty.column_span("online") is None
 
-    @pytest.mark.parametrize("sql", [
-        "SELECT * FROM t",
-        "SELECT ts, v FROM t",
-        "SELECT raw_ts AS ts, v FROM aliased",
-        "SELECT ts + INTERVAL 0 DAY AS ts, v FROM t",
-        "SELECT ts, v FROM t LIMIT 10",
-        "SELECT ts, SUM(v) AS v FROM t GROUP BY ts",
-    ], ids=["star", "named", "aliased", "computed", "limited", "grouped"])
-    def test_time_dimension_named_like_its_column_keeps_whole_buckets(self, sql):
+    @pytest.mark.parametrize("sql, filtered_on", [
+        ("SELECT * FROM t", "rows"),
+        ("SELECT ts, v FROM t", "rows"),
+        ("SELECT raw_ts AS ts, v FROM aliased", "rows"),
+        ("SELECT ts, SUM(v) AS v FROM t GROUP BY ts", "rows"),
+        ("SELECT ts + INTERVAL 0 DAY AS ts, v FROM t", "result"),
+        ("SELECT ts, v FROM t LIMIT 10", "result"),
+        ("SELECT DATE_TRUNC('day', ts) AS ts, v FROM t", "result"),
+    ], ids=["star", "named", "aliased", "grouped", "computed", "limited", "truncated"])
+    def test_time_dimension_named_like_its_column_keeps_whole_buckets(self, sql, filtered_on):
+        pytest.importorskip("duckdb")
         from lumen.sources.duckdb import DuckDBSource
 
         df = pd.DataFrame({
@@ -577,11 +579,96 @@ class TestAggregationAndMetricPushdown:
             filtered, unapplied = p.apply_filters([pred])
             assert unapplied == []
             assert sorted(filtered.to_frame()["total"].to_list()) == expected
+            # The month filter applies to the base rows when it can, else to the base query's result
+            sql_out = filtered.compiled_sql()
+            assert ("_lumen_filtered" in sql_out) is (filtered_on == "result")
+            assert "DATE_TRUNC('MONTH'" in sql_out.upper().split("GROUP BY")[0]
 
         # A range still filters the rows' own times
         days, unapplied = p.apply_filters([Predicate("ts", "range", (dt.datetime(2025, 1, 10), feb))])
         assert unapplied == []
         assert days.to_frame()["total"].to_list() == [20]
+
+    @pytest.mark.parametrize("limit", ["", " LIMIT 10"], ids=["pushed", "limited"])
+    def test_dimension_shadowing_an_output_column_filters_on_its_expression(self, limit):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "order_date": pd.to_datetime(["2025-01-01", "2025-01-15", "2025-02-03"]),
+            "ts": pd.to_datetime(["2024-06-01"] * 3),
+            "country": ["x", "x", "x"],
+            "nation": ["a", "b", "b"],
+            "v": [10, 20, 40],
+        })
+        src = DuckDBSource.from_df({"t": df})
+        src.tables = {
+            "by_month": f"SELECT order_date, ts, v FROM t{limit}",
+            "by_nation": f"SELECT country, nation, v FROM t{limit}",
+        }
+        monthly = MetricAggregate(
+            dimensions=[("ts", "DATE_TRUNC('month', order_date)")],
+            measures=[("total", "SUM(v)")],
+            columns=["order_date", "ts", "v"],
+            temporal=["ts"],
+            read="duckdb",
+            write="duckdb",
+        )
+        by_nation = MetricAggregate(
+            dimensions=[("country", "nation")],
+            measures=[("total", "SUM(v)")],
+            columns=["country", "nation", "v"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p_month = Pipeline(source=src, table="by_month", sql_transforms=[monthly])
+        p_nation = Pipeline(source=src, table="by_nation", sql_transforms=[by_nation])
+        jan, feb = dt.datetime(2025, 1, 1), dt.datetime(2025, 2, 1)
+
+        for p, pred, expected in [
+            (p_month, Eq("ts", jan), [30]),
+            (p_month, Predicate("ts", "range", (dt.datetime(2025, 1, 10), feb)), [20]),
+            (p_nation, Eq("country", "b"), [60]),
+        ]:
+            filtered, unapplied = p.apply_filters([pred])
+            assert unapplied == []
+            assert filtered.to_frame()["total"].to_list() == expected
+
+    @pytest.mark.parametrize("dimension", [
+        "DATE(ts, 'start of month')",
+        "STRFTIME('%Y-%m-01', ts)",
+    ], ids=["date", "strftime"])
+    def test_sqlite_time_dimension_named_like_its_column_keeps_whole_buckets(self, tmp_path, dimension):
+        pytest.importorskip("sqlalchemy")
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        db_path = tmp_path / "sales.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE t (raw_ts TEXT, v REAL)")
+        conn.executemany(
+            "INSERT INTO t VALUES (?, ?)",
+            [("2025-01-01", 10.0), ("2025-01-15", 20.0), ("2025-02-03", 40.0)],
+        )
+        conn.commit()
+        conn.close()
+
+        src = SQLAlchemySource(
+            url=f"sqlite:///{db_path}",
+            tables={"sales": "SELECT raw_ts AS ts, v FROM t"},
+        )
+        monthly = MetricAggregate(
+            dimensions=[("ts", dimension)],
+            measures=[("total", "SUM(v)")],
+            columns=["ts", "v"],
+            temporal=["ts"],
+            read="sqlite",
+            write="sqlite",
+        )
+        p = Pipeline(source=src, table="sales", sql_transforms=[monthly])
+        filtered, unapplied = p.apply_filters([Eq("ts", dt.date(2025, 1, 1))])
+        assert unapplied == []
+        assert filtered.to_frame()["total"].to_list() == [30.0]
+        assert "_lumen_filtered" not in filtered.compiled_sql()
 
     def test_compiled_input_sql_holds_the_predicates_that_filter_before_a_step(self):
         pytest.importorskip("duckdb")
