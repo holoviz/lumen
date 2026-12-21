@@ -415,3 +415,26 @@ async def test_no_shared_stats_descriptions_or_enrichment(session, tmp_path, mon
 class Double(Analysis):
     def __call__(self, pipeline, context):
         return pipeline.data * 2
+
+
+@pytest.mark.parametrize("derived", [
+    {"summary": "SELECT SUM(amount) AS total FROM private_orders"},
+    {"private_orders": "SELECT 900 AS amount"},
+])
+def test_deriving_from_a_document_source_leaves_its_catalog_and_answers_alone(session, derived):
+    s = session()
+    parent = s.source
+
+    def catalog():
+        with parent.connection.cursor() as cursor:
+            return sorted(name for (name,) in cursor.execute("SHOW TABLES").fetchall())
+
+    before = catalog()
+    child = parent.create_sql_expr_source(derived)
+    assert catalog() == before
+    assert parent.execute(SQL).total.tolist() == [25]
+    if "summary" in derived:
+        assert child.execute("SELECT total FROM summary").total.tolist() == [25]
+    else:
+        assert child.execute(SQL).total.tolist() == [900]
+    assert parent.execute(SQL).total.tolist() == [25]

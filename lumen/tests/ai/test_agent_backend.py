@@ -1206,10 +1206,18 @@ async def test_a_change_to_what_a_session_is_for_starts_a_new_one_with_only_the_
         assert before.requests[sent:] == []
 
 
-async def test_a_derived_alias_changes_nothing_the_parents_chat_answers():
-    parent = DuckDBSource(
-        uri=":memory:", tables=TABLES, initializers=["CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"],
-    )
+@pytest.mark.parametrize("kind", ["select", "from_df", "initializer"])
+async def test_a_derived_alias_changes_nothing_the_parents_chat_answers(kind):
+    new_data = "CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"
+    if kind == "select":
+        parent = DuckDBSource(uri=":memory:", tables=TABLES, initializers=[new_data])
+    elif kind == "from_df":
+        parent = DuckDBSource.from_df({"orders": pd.DataFrame({"region": ["north", "south", "north"], "amount": [10, 20, 5]})})
+        parent.connection.execute(new_data)
+    else:
+        parent = DuckDBSource(
+            uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW orders AS {TABLES['orders']}", new_data],
+        )
     # Each chat's session describes the table before its first query
     model = Scripted(
         DESCRIBE, *total_turn("Reply-a", "a"), DESCRIBE, *total_turn("Reply-b", "b"),

@@ -2413,3 +2413,84 @@ def test_a_table_redefined_as_itself_drops_the_old_view():
     source.tables['orders'] = 'orders'
     with pytest.raises(duckdb.CatalogException):
         source.execute('SELECT SUM(amount) AS s FROM orders')
+
+
+def _orders_parent(kind):
+    frame = pd.DataFrame({'region': ['north', 'south'], 'amount': [15, 20]})
+    new_data = "CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"
+    if kind == 'select':
+        return DuckDBSource(uri=':memory:', tables={'orders': PARENT_ORDERS}, initializers=[new_data])
+    if kind == 'from_df':
+        parent = DuckDBSource.from_df({'orders': frame})
+        parent.connection.execute(new_data)
+        return parent
+    return DuckDBSource(
+        uri=':memory:', tables=['orders'], initializers=[f'CREATE VIEW orders AS {PARENT_ORDERS}', new_data],
+    )
+
+
+@pytest.mark.parametrize('kind', ['select', 'from_df', 'initializer'])
+@pytest.mark.parametrize('definition', ['new_data', 'WITH n AS (SELECT * FROM new_data) SELECT * FROM n'])
+def test_a_derived_alias_never_changes_what_the_parent_reads(kind, definition):
+    parent = _orders_parent(kind)
+    query = 'SELECT SUM(amount) AS s FROM orders'
+    assert parent.execute(query)['s'].tolist() == [35]
+    derived = parent.create_sql_expr_source({'orders': definition}, materialize=False)
+    for source, total in ((derived, 900), (parent, 35), (derived, 900)):
+        assert source.execute(query)['s'].tolist() == [total]
+        assert source.get('orders')['amount'].sum() == total
+    with parent.connection.cursor() as cursor:
+        assert cursor.execute(query).fetchall() == [(35,)]
+
+
+@pytest.mark.parametrize('kind', ['select', 'from_df', 'initializer'])
+def test_a_derived_table_stays_out_of_the_parents_catalog(kind):
+    parent = _orders_parent(kind)
+    with parent.connection.cursor() as cursor:
+        before = sorted(cursor.execute('SHOW TABLES').fetchall())
+    # Definitions other than a query or table function were never views on the connection
+    derived = parent.create_sql_expr_source(
+        {'big': 'summary', 'summary': 'WITH t AS (SELECT SUM(amount) AS total FROM orders) SELECT * FROM t'},
+        materialize=False,
+    )
+    with parent.connection.cursor() as cursor:
+        assert sorted(cursor.execute('SHOW TABLES').fetchall()) == before
+    assert derived.execute('SELECT total FROM big')['total'].tolist() == [35]
+
+
+def _mirrored(frame):
+    from lumen.pipeline import Pipeline
+
+    upstream = Pipeline(source=DuckDBSource.from_df({'orders': frame}), table='orders')
+    return upstream, DuckDBSource(uri=':memory:', mirrors={'orders': upstream})
+
+
+def test_a_notified_in_place_edit_reaches_the_mirror():
+    upstream, mirror = _mirrored(pd.DataFrame({'amount': [10, 20, 5]}))
+    query = 'SELECT SUM(amount) AS s FROM orders'
+    assert mirror.execute(query)['s'].tolist() == [35]
+    revision = mirror.mirror_revision
+    upstream.data['amount'] = [2, 2, 2]
+    upstream.param.trigger('data')
+    assert mirror.mirror_revision > revision
+    assert mirror.execute(query)['s'].tolist() == [6]
+    assert mirror.get('orders')['amount'].sum() == 6
+
+
+def test_a_new_frame_equal_to_an_edited_ingested_one_reaches_the_mirror():
+    upstream, mirror = _mirrored(pd.DataFrame({'amount': [10, 20, 5]}))
+    assert mirror.get('orders')['amount'].sum() == 35
+    ingested = upstream.data
+    ingested['amount'] = [2, 2, 2]
+    upstream.data = ingested.copy()
+    assert mirror.get('orders')['amount'].sum() == 6
+
+
+def test_recomputing_the_same_rows_leaves_the_mirror_as_it_is():
+    upstream, mirror = _mirrored(pd.DataFrame({'amount': [10, 20, 5]}))
+    revision = mirror.mirror_revision
+    upstream.data = upstream.data.copy()
+    assert mirror.mirror_revision == revision
+    upstream.data = pd.DataFrame({'amount': [10, 20, 6]})
+    assert mirror.mirror_revision > revision
+    assert mirror.execute('SELECT SUM(amount) AS s FROM orders')['s'].tolist() == [36]
