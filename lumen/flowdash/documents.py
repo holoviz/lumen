@@ -34,14 +34,13 @@ from panel_flowdash.admin import project_admins
 from panel_flowdash.admin.access import (
     admin_names, is_admin, shared_password_sign_in,
 )
-from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.asset_store import CHAT_KIND
 from panel_flowdash.auth import Identity
 from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
 from panel_flowdash.permissions import assistant_allowed, effective_auth_config
 from panel_flowdash.ui.text import escape_markdown, text_typography
-from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.exceptions import UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents._pdf_viewer import pdf_components
@@ -66,6 +65,7 @@ from ..documents.text import TextEvidence
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
+from .document_connections import RemoteCollection, RemoteDocuments
 from .documents_tables import DocumentTables
 from .home import (
     CHIP_SEPARATOR, COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home,
@@ -343,67 +343,55 @@ class _DocumentState(RunState):
 
 
 class _DocumentRunner(AgentRunner):
+    """Runs the local PDF chat's document turns, one at a time, on the editor showing them."""
+
     def __init__(self, editor, agent, access):
-        deps = FlowDashDeps(DashboardOps(editor), surface="explore")
-        super().__init__(agent, state=_DocumentState(), deps=deps)
+        super().__init__(agent, state=_DocumentState(), run_kwargs={"model": agent.model})
+        self.editor = editor
         self.access = access
+        self.turn = None
         self._previous = ("", [])
 
     async def run(self, prompt):
         from ..agent.documents import (
-            DOCUMENTS_KEY, STALE, WITHHELD, DocumentTurn,
+            CANCELLED, FAILED, WITHHELD, DocumentTurn, run_document_turn,
         )
-        from ..agent.history import document_prompt
 
-        editor = self.deps.ops.editor
-        if self.access is None or DOCUMENTS_KEY in editor.context:
+        if self.access is None or self.turn is not None:
             return
         access, model = self.access, self.agent.model
-        turn = DocumentTurn(access, model, prompt)
-        editor.context[DOCUMENTS_KEY] = turn
-        previous, citations = self._previous
-        self._previous = ("", [])
+        turn = self.turn = DocumentTurn(access, model, prompt)
+        previous, self._previous = self._previous, ("", [])
         self.state.start(turn, prompt)
-        self.deps.start_request()
-        message = "Document request failed. Please try again."
+        message = f"{FAILED} Please try again."
         try:
-            if not access.permits(model) or chat_scope(editor.dashboard) != [_FOLDER]:
+            if chat_scope(self.editor.dashboard) != [_FOLDER]:
                 message = WITHHELD
                 return
-            evidence = await turn.reissue(citations, previous)
-            output = await super().run(document_prompt(prompt, previous, evidence), run_id=turn.run_id, model=model)
-            if isinstance(self.error, RunCancelled):
-                message = "Run cancelled."
-            elif self.access is None or not access.permits(model) or not await turn.current():
-                message = STALE
-            elif self.error is None and output is not None:
+            output, error = await run_document_turn(self, turn, model, previous, run=super().run)
+            if error is None:
                 message = _answer(output, turn)
                 self._previous = (prompt, turn.history())
+            elif error != FAILED:
+                message = error
         except asyncio.CancelledError:
-            message = "Run cancelled."
+            message = CANCELLED
             raise
-        except DocumentError:
-            message = STALE
         finally:
             self.clear()
             # AgentRunner keeps arguments for approval checks even with no approval policy.
             self._validated.clear()
-            self.deps.end_request()
-            editor.context.pop(DOCUMENTS_KEY, None)
+            self.turn = None
             self.state.finish(message)
 
     def close(self):
-        from ..agent.documents import DOCUMENTS_KEY
-
         super().close()
         self._previous = ("", [])
         if self.access is None:
             return
         self.access.library.close()
         self.access = None
-        editor = self.deps.ops.editor
-        editor.context.pop(DOCUMENTS_KEY, None)
-        editor.dispose()
+        self.editor.dispose()
 
 
 @dataclass(frozen=True, repr=False)
@@ -570,6 +558,7 @@ class Scan:
     errors: dict[str, int]
     running: bool
     ocr_language: str | None = None
+    remote: RemoteCollection | None = None
 
 
 @dataclass(frozen=True)
@@ -589,6 +578,7 @@ class LibraryPage:
     upload_limit: int
     upload_progress: dict[str, str]
     uploads_pending: bool
+    providers: tuple[str, ...]
     uploaded: dict[str, LibraryFile] = field(default_factory=dict)
 
 
@@ -619,6 +609,7 @@ class ProjectDocuments:
                 retention_days=config.retention_days,
             )
             self._store._service = self
+            self._remotes = RemoteDocuments(self._store, project)
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
                 Publications.initialize(db)
@@ -802,6 +793,9 @@ class ProjectDocuments:
                 folders[key] = Folder(alias, subfolder, patterns, seconds, language)
         return folders
 
+    def _syncs(self, db, config):
+        return self._folders(db, config) | self._remotes.collections(db)
+
     def _notify(self):
         for session in list(self._sessions):
             session.tables.changed()
@@ -823,7 +817,7 @@ class ProjectDocuments:
         # worker also cannot prove absence from a group with old sign-in claims.
         with store.transaction() as db:
             store._collection(db, collection)
-            folder = self._folders(db, config).get(collection)
+            folder = self._syncs(db, config).get(collection)
             if not folder:
                 raise unavailable()
             ids = {row[0] for row in db.execute(
@@ -836,7 +830,10 @@ class ProjectDocuments:
             rules = [config.collections.get(collection), *(config.documents[key] for key in restricted)]
             if any(rule and rule.deny_groups for rule in rules):
                 raise unavailable()
-        source = folder.connect(self)
+        if isinstance(folder, RemoteCollection):
+            source = self._remotes.bind(store, collection, folder)
+        else:
+            source = folder.connect(self)
         job = SyncJob(JobQueue(store), collection, source, launcher=config.launcher, ocr_language=folder.ocr_language)
         job.interval = folder.seconds or None
         return job
@@ -906,7 +903,7 @@ class ProjectDocuments:
         _, config = self._current()
         now = time.time()
         with self._store.transaction() as db:
-            folders = self._folders(db, config)
+            folders = self._syncs(db, config)
             due = {key for key, folder in folders.items() if folder.seconds}
             if folders:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
@@ -1070,7 +1067,7 @@ class DocumentSession:
         if not self._rights.admin:
             return collections, scans
         config = self._rights.settings
-        folders = self._service._folders(db, config)
+        folders = self._service._syncs(db, config)
         running = self._service._tasks.copy()
         for row in db.execute("SELECT *, NULL AS document_id, NULL AS restriction FROM collections WHERE project=?",
                               (config.project_id,)):
@@ -1105,8 +1102,9 @@ class DocumentSession:
                     f"SELECT {field}, count(*) FROM ({VISIBLE_WORK}) WHERE collection_id=? AND state='failed' GROUP BY 1",
                     (key,),
                 ))
-            scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running,
-                              folders[key].ocr_language))
+            folder = folders[key]
+            scans.append(Scan(key, folder.alias, state, files, queued, size, errors, key in running,
+                              folder.ocr_language, folder if isinstance(folder, RemoteCollection) else None))
         return collections, scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False,
@@ -1247,7 +1245,8 @@ class DocumentSession:
         if resume and self._service._loop:
             self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
-                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending, uploaded)
+                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending,
+                           tuple(self._service._remotes.providers) if self._rights.can_sync else (), uploaded)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""
@@ -1919,7 +1918,9 @@ class _PrivateRequest:
     @asynccontextmanager
     async def run_stream_events(self, prompt, *, deps, model, **kwargs):
         from ..agent.assistant import create_document_agent
-        from ..agent.documents import DocumentAccess, DocumentTurn
+        from ..agent.documents import (
+            DocumentAccess, DocumentDeps, DocumentTurn,
+        )
         from ..agent.history import document_prompt
 
         selection = self.selection
@@ -1961,7 +1962,5 @@ class _PrivateRequest:
             raise unavailable()
         record_document(session._service._project, "assistant_list")
         agent = create_document_agent(model)
-        private = FlowDashDeps(DashboardOps(chat.app.editor), surface=run.surface)
-        private.document_turn = turn
-        async with agent.run_stream_events(prompt, deps=private, model=model, **kwargs) as events:
+        async with agent.run_stream_events(prompt, deps=DocumentDeps(turn), model=model, **kwargs) as events:
             yield events
