@@ -1,7 +1,10 @@
 """Drop bounded batches straight into the signed-in user's document queue."""
 
+import asyncio
 import sqlite3
 
+from contextlib import ExitStack
+from dataclasses import replace
 from uuid import uuid4
 
 import panel as pn
@@ -9,12 +12,20 @@ import param
 
 # FileDropper keys by filename and FileInput rejects entire mixed-size batches.
 from panel.custom import JSComponent
-from panel_flowdash.ui.text import escape_markdown
+from panel.util import edit_readonly
+from panel_flowdash.home import DataChip
+from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from ..documents import DocumentError
+from ..documents.connectors.base import ConnectionDenied
 from ..documents.connectors.upload import MAX_BATCH, MAX_FILE, MAX_FILES
-from ..documents.extractors.base import FORMATS
-from .doc_viewer_pane import plain_text
+from ..documents.extractors.base import FORMATS, mime_type
+from ..documents.jobs import TransientError
+from ..documents.policy import unavailable
+from .add_data import AddDataDialog, _keep_out_of_log
+from .doc_viewer_pane import _chip_text, plain_text
+from .document_connections import PROVIDERS, SCHEDULE, RemoteSetup
+from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
 _ERRORS = {
     'format': 'Choose a PDF, Markdown, HTML or text file.',
@@ -29,8 +40,163 @@ _ERRORS = {
     'corrupt': 'Repair the file and try again.',
     'unavailable': 'Check your access and try again.',
 }
-_STATES = {'queued': 'Queued', 'running': 'Indexing', 'cancelled': 'Cancelled',
+_STATES = {'queued': 'Queued', 'running': 'Indexing', 'paused': 'Paused', 'cancelled': 'Cancelled',
            'Ready': 'Ready', 'Needs OCR': 'Needs OCR', 'Direct': 'Direct'}
+
+
+class AddRemote:
+    """Keep the submitted destination and credentials out of saved form models."""
+
+    def __init__(self, view):
+        self.view = view
+        self.providers = {}
+        self.button = pn.ui.Button(label='Connect remote', icon='cloud_download', size='small', margin=0, visible=False)
+        self.button.on_click(lambda _: self.open())
+        self.dialog = pn.ui.Dialog(title='Connect remote documents', width_option='sm', show_close_button=True)
+        self.dialog.param.watch(self._toggle, 'open')
+        self._scan = self._draft = None
+
+    @staticmethod
+    def editable(scan):
+        # A held job ignores the sync request that saving an edit sends, so resume it first.
+        return not scan.running and not scan.state.startswith('held_')
+
+    def update(self, snapshot):
+        self.providers = {key: PROVIDERS[key] for key in snapshot.providers}
+        self.button.visible = bool(self.providers)
+        if self.dialog.open and (not self.providers or (self._scan and not any(
+            s.collection == self._scan.collection and s.remote == self._scan.remote and self.editable(s)
+            for s in snapshot.scans
+        ))):
+            self.dialog.open = False
+
+    def _toggle(self, event):
+        if not event.new and self.dialog.objects:
+            with pn.io.hold():
+                for widget in self._fields.values():
+                    if isinstance(widget, pn.ui.PasswordInput):
+                        AddDataDialog._set(widget, '')
+                self.fields.objects = self.dialog.objects = []
+            self._draft = self._scan = None
+            self._fields = {}
+
+    def open(self, scan=None):
+        if not self.providers or (scan and (scan.remote.kind not in self.providers or not self.editable(scan))):
+            return
+        self._scan = scan
+        self.provider = pn.ui.Select(
+            label='Provider', options={spec.label: key for key, spec in self.providers.items()},
+            value=scan.remote.kind if scan else next(iter(self.providers)), disabled=bool(scan) or len(self.providers) == 1,
+            sizing_mode='stretch_width', margin=0,
+        )
+        self.fields = pn.ui.Column(sizing_mode='stretch_width', sx={'gap': 2})
+        self.schedule = pn.ui.Select(label='Sync schedule', options=SCHEDULE, value=scan.remote.seconds if scan else 0,
+                                     sizing_mode='stretch_width', margin=0)
+        self.assistant = pn.ui.Switch(label='Allow assistant access', visible=not scan, margin=0)
+        policy = ('Leave credentials blank to keep them. To change the URL or size limit, create a new connection. '
+                  'Manage access on the collection.' if scan else
+                  'Private to you. You can invite readers in collection access after sync.')
+        self.notice = pn.ui.Typography('', variant='body2', margin=0)
+        self.test = pn.ui.Button(label='Test connection', variant='outlined', margin=0)
+        self.submit = pn.ui.Button(label='Save and sync', variant='contained', color='primary', margin=0, disabled=True)
+        self.test.on_click(self._estimate)
+        self.submit.on_click(self._save)
+        self.provider.param.watch(self._build, 'value')
+        self._build()
+        with pn.io.hold():
+            self.dialog.title = f'Edit connection · {scan.collection[:8]}' if scan else 'Connect remote documents'
+            self.dialog.objects = [pn.ui.Column(
+                self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
+                self.assistant, self.notice,
+                pn.ui.FlexBox(self.test, self.submit, sx={'gap': 1}, sizing_mode='stretch_width'),
+                sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1},
+            )]
+            self.dialog.open = True
+
+    def _build(self, event=None):
+        self._fields = {}
+        for field in self.providers[self.provider.value].fields:
+            options = dict(label=field.label, sizing_mode='stretch_width', margin=0)
+            if field.options:
+                if self._scan:
+                    continue
+                widget = pn.ui.Select(options=dict(field.options), value=field.default, **options)
+                widget.param.watch(self._reset, 'value')
+            else:
+                fixed = bool(self._scan and not field.secret)
+                widget = _keep_out_of_log(pn.ui.PasswordInput(
+                    **options, disabled=fixed, placeholder='Saved destination' if fixed else field.placeholder,
+                    max_length=8192,
+                ))
+                widget.param.watch(self._reset, 'value_input')
+            self._fields[field.name] = widget
+        self.fields.objects = list(self._fields.values())
+        self._reset()
+
+    def _reset(self, event=None):
+        self._draft = None
+        with pn.io.hold():
+            self.submit.disabled = True
+            self.test.disabled = False
+            self.notice.object = ''
+
+    async def _estimate(self, event):
+        if self.test.disabled or not self.dialog.open:
+            return
+        values = {key: w.value if isinstance(w, pn.ui.Select) else w.value_input
+                  for key, w in self._fields.items() if not w.disabled}
+        scan = self._scan
+        self._draft = draft = RemoteSetup(self.view.session, self.provider.value, values,
+                                          scan.collection if scan else None, scan.remote if scan else None)
+        with pn.io.hold():
+            self.submit.disabled = self.test.disabled = True
+            self.notice.param.update(object='Checking access and size…', color='primary')
+        try:
+            count, size = await draft.estimate()
+        except ConnectionDenied:
+            message = 'Connection blocked. Check the approved origin, public address, credentials and server key.'
+        except TransientError:
+            message = 'Server busy or unreachable. Try again later.'
+        except DocumentError as exc:
+            message = {
+                'limit': 'File too large. Check the size limit.',
+                'missing': 'Document not found. Check the URL.',
+            }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
+        else:
+            if self._draft is draft:
+                amount = 'size unknown' if size is None else f'{size:,} bytes'
+                files = '1 PDF' if count == 1 else f'{count:,} PDFs'
+                with pn.io.hold():
+                    self.notice.param.update(
+                        object=escape_markdown(f'Estimated transfer: {files} · {amount}. No model calls.'),
+                        color='success',
+                    )
+                    self.submit.disabled = self.test.disabled = False
+            return
+        if self._draft is draft:
+            self.notice.param.update(object=escape_markdown(message), color='error')
+            self.test.disabled = False
+
+    async def _save(self, event):
+        draft = self._draft
+        if self.submit.disabled or not draft or not self.dialog.open:
+            return
+        with pn.io.hold():
+            self.submit.disabled = self.test.disabled = True
+            self.dialog.loading = True
+        try:
+            key = await asyncio.to_thread(draft.save, self.schedule.value, self.assistant.value)
+        except (ConnectionDenied, TransientError):
+            if self._draft is draft:
+                with pn.io.hold():
+                    self.notice.param.update(object='Cannot save. Recheck access and test again.', color='error')
+                    self.test.disabled = False
+        else:
+            if self._draft is draft:
+                self.dialog.open = False
+            await self.view._control(key, 'sync', event)
+        finally:
+            self.dialog.loading = False
 
 
 class DocumentDrop(JSComponent):
@@ -45,6 +211,9 @@ class DocumentDrop(JSComponent):
     count = param.Integer(default=MAX_FILES, doc="""
         Maximum number of files per drop.""")
 
+    label = param.String(default='Drop documents here or choose files', doc="""
+        Text shown in the drop zone.""")
+
     limit = param.Integer(doc="""
         Maximum bytes to read from each file.""")
 
@@ -57,7 +226,7 @@ class DocumentDrop(JSComponent):
       picker.hidden = true
       const zone = document.createElement('button')
       zone.type = 'button'
-      zone.textContent = 'Drop documents here or choose files'
+      zone.textContent = model.label
       zone.style.cssText = `width:100%;height:88px;border-radius:8px;border:2px dashed currentColor;
         background:transparent;color:inherit;font:inherit;cursor:pointer`
       zone.onclick = () => picker.click()
@@ -97,7 +266,7 @@ class DocumentDrop(JSComponent):
         self.request = uuid4().hex
 
     async def _handle_msg(self, data):
-        if not isinstance(data, list) or not 1 <= len(data) <= MAX_FILES:
+        if not isinstance(data, list) or not 1 <= len(data) <= min(self.count, MAX_FILES):
             return
         files = []
         total = 0
@@ -231,3 +400,291 @@ class AddDocuments:
                 self.dialog.open = False
             elif self._receipts:
                 self._progress(snapshot.upload_progress)
+
+
+class ChatAttachments(AddDocuments):
+    """One composer per session. A pending drop belongs to one open chat only."""
+
+    def __init__(self, chat):
+        super().__init__(chat)
+        self.chat = chat
+        self.feed = chat.app.editor.explore_feed
+        self._asset = self._composer = None
+        self._upload_hooks = ExitStack()
+        self._pending = self._progress_chip = None
+        self.updating = False
+        self.mention = None
+        self.attach = pn.ui.Button(label='Attach PDF', icon='attach_file', size='small', variant='text',
+                                   visible=chat.session.uploads_enabled, margin=0)
+        self.attach.on_click(self._open)
+        self.items = pn.ui.FlexBox(margin=0, sx={'alignItems': 'center', 'gap': 0.5})
+        self.layout = pn.ui.Column(self.items, self.dialog, margin=0)
+        self._render()
+
+    def _current_chat(self):
+        app = self.chat.app
+        session = self.chat.session
+        return (session is not None and session.chat is self.chat and not app._access_ended and
+                self._asset is not None and self._asset is app.editor.dashboard and
+                not app.editor.read_only and app.identity == self.chat.turns.identity)
+
+    def _active(self):
+        return self.feed.shown and self._current_chat()
+
+    def clear(self, *_):
+        self._upload_hooks.close()
+        # The answer can already be gone after an attachment changed scope.
+        composer, self._composer = self._composer, None
+        if composer is not None and self.chat.session is not None:
+            with edit_readonly(composer):
+                composer.value_input = ''
+        self._asset = self.chat.app.editor.dashboard
+        self._pending = self._progress_chip = self.mention = None
+        self.attach.label = 'Attach PDF'
+        self.dialog.open = False
+        self._render()
+
+    def _open(self, event):
+        self._asset = self.chat.app.editor.dashboard
+        if not self._active() or self._pending:
+            return
+        self._composer = self.feed.chat.feed.active_widget
+        try:
+            snapshot = self.chat.session.library()
+        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Notify without exposing file names.
+            self.chat.app._notify('info', 'Upload unavailable. Check your access.')
+            return
+        if not snapshot.upload_limit:
+            return
+        self.update(snapshot)
+        self.open()
+        self.dialog.title = 'Attach a PDF to this chat'
+
+    @pn.io.hold()
+    def _choose(self, event=None):
+        super()._choose(event)
+        if not self.dialog.open or self.destination.disabled:
+            return
+        new = not self.destination.value
+        if (new and not self.chat.session._rights.admin) or (not new and not (self._chosen and self._chosen.assistant)):
+            self.hint.object = 'Choose a collection with assistant access. Only an admin can enable it.'
+            self._input = None
+            self.body.clear()
+            return
+        self.hint.object = f'One PDF up to {self._limit / 1024**2:g} MiB. Removing it from chat keeps the library copy.'
+        if new:
+            self.notice.object = 'Private to you. Sending text to a model requires separate consent.'
+        grant = pn.ui.Checkbox(label=('Enable assistant access for this new private collection' if new else
+                                     'Add the uploaded PDF to this chat'), margin=0)
+        self._pdf_drop(grant)
+
+    def _pdf_drop(self, grant):
+        # A refused drop leaves the previous zone disabled, so it is replaced.
+        self._input = DocumentDrop(self._submit, count=1, accept='.pdf', limit=self._limit, height=92,
+                                   label='Drop a PDF here or choose a file', sizing_mode='stretch_width',
+                                   visible=grant.param.value)
+        self.body[:] = [grant, self._input]
+
+    async def _submit(self, source, files):
+        if (not self._active() or not self.dialog.open or source is not self._input or
+                len(files) != 1 or not self.body[0].value):
+            return
+        if mime_type(files[0][0]) != 'application/pdf':
+            self._pdf_drop(self.body[0])
+            self.notice.object = 'Choose a PDF file.'
+            return
+        session, destination = self.chat.session, self._chosen
+        self._input = None
+        self.destination.disabled = True
+        self.body[:] = [pn.ui.Typography('Saving file…')]
+        self._pending = source.request
+        try:
+            if destination:
+                self._pin_collection(destination.collection)
+            receipts = await session.upload(source.request, files, destination, new_assistant=destination is None)
+        except (DocumentError, OSError, sqlite3.Error):  # cleanup: ignore[silent-except] Only the original dialog may report a failure.
+            if self._pending == source.request:
+                self._pending = None
+                self.body[:] = [plain_text('Upload unavailable. Close and try again.')]
+            return
+        if self._pending != source.request or not self._current_chat() or not self.dialog.open:
+            return
+        self.dialog.open = False
+        receipt, = receipts
+        self._pending = receipt.job or None
+        if self._pending:
+            # ChatPolicy reports even a refused run as an error and clears the last answer.
+            interface = self.feed.chat.feed
+            if hasattr(interface, 'on_submit'):
+                self._upload_hooks.enter_context(interface.param.update(on_submit=self._refuse_submission))
+        self._status(receipt.title, receipt.error or 'queued')
+
+    def _toggle(self, event):
+        if not event.new:
+            self._pending = None
+        super()._toggle(event)
+
+    def _status(self, title, code):
+        status = _STATES.get(code, 'Failed')
+        self._progress_chip = pn.ui.Chip(
+            label=f'{_chip_text(title, 24)} · {status}', icon='close', size='small', margin=0,
+            description=_ERRORS.get(code, 'Remove from chat'), color='primary' if self._pending else 'error',
+        )
+        self._progress_chip.on_click(self._remove_pending)
+        self.attach.label = 'Attach PDF' if self._pending else 'Try again'
+        self._render()
+
+    def _refuse_submission(self, event, instance):
+        if not event.new or not self._active() or not self.wait_for_upload():
+            return
+        # The browser clears the submitted text after the server acknowledges it.
+        composer = event.obj
+
+        def restore(change):
+            composer.param.unwatch(watcher)
+            if not change.new and composer is self._composer and self._current_chat():
+                with edit_readonly(composer):
+                    composer.value_input = event.new
+
+        watcher = composer.param.watch(restore, 'value_input')
+
+    def wait_for_upload(self, run=None):
+        if not self._pending:
+            return False
+        self.chat.app._notify('info', 'Wait for the upload or remove it from this chat.')
+        if (run is not None and self._active() and self._asset.asset_id == run.chat_id and
+                self._composer is not None and not self._composer.value_input):
+            with edit_readonly(self._composer):
+                self._composer.value_input = run.question
+        return True
+
+    def _remove_pending(self, event):
+        if event.obj is not self._progress_chip:
+            return
+        self._upload_hooks.close()
+        self._pending = self._progress_chip = None
+        self.attach.label = 'Attach PDF'
+        self._render()
+
+    def refresh(self):
+        if self.dialog.open:
+            try:
+                self.update(self.chat.session.library())
+            except (DocumentError, sqlite3.Error):
+                self.dialog.open = False
+            return
+        if not self._pending:
+            return
+        if not self._current_chat():
+            self.clear()
+            return
+        if not self.feed.shown:
+            return
+        try:
+            snapshot = self.chat.session.library(upload_ids=[self._pending])
+            code = snapshot.upload_progress.get(self._pending, 'unavailable')
+            if code in ('running', 'queued', 'paused'):
+                return
+            item = snapshot.uploaded.get(self._pending)
+        except (DocumentError, sqlite3.Error):
+            item, code = None, 'unavailable'
+        self._upload_hooks.close()
+        self._pending = None
+        if not item or not self._add(item):
+            self._status('Upload', code if code in _ERRORS else 'unavailable')
+
+    def _pin_collection(self, collection):
+        # Don't let an upload silently grow a collection already in scope, even
+        # if the user dismisses the pending chip before publication.
+        scope = self.chat.turns.scope(self._asset)
+        key = COLLECTION_PREFIX + collection
+        if not any(c.id == key for c in scope):
+            return
+        keep = {c.id: c for c in scope if c.id != key}
+        files = [d for d in self.chat._catalog or () if d.collection == collection]
+        expected = {(d.document_id, d.version, d.revision) for d in files}
+        if not files or expected != {(d.document_id, d.version, d.revision) for d in self.chat.select({key})}:
+            raise unavailable()
+        for chip in self.chat._chips(files):
+            if chip['kind'] == 'document':
+                keep.setdefault(chip['id'], DataChip.coerce(chip))
+        self._set_scope(list(keep.values()), extending=True)
+
+    def _add(self, item):
+        files = self.chat.files()
+        offered = {c['id']: DataChip.coerce(c) for c in self.chat._chips(files)}
+        key = DOCUMENT_PREFIX + item.key
+        if key not in offered or not any(d.document_id == item.key and d.version == item.version and
+                                         d.revision == item.revision for d in files):
+            return False
+        scope = {c.id: c for c in self.chat.turns.scope(self._asset)}
+        if not scope.keys() <= offered.keys():
+            return False
+        self._progress_chip = None
+        # Keep the removal control with the session's scope, not the visible feed.
+        scope[key] = replace(offered[key], kind='attachment')
+        self._set_scope(list(scope.values()), extending=True)
+        return True
+
+    def _set_scope(self, chips, *, extending=False):
+        self.updating = True
+        try:
+            self.chat.set_scope(chips, extending=extending)
+        finally:
+            self.updating = False
+        self._render()
+
+    def _remove(self, item):
+        if not self._active():
+            return
+        scope = self.chat.turns.scope(self._asset)
+        if not any(c is item for c in scope):
+            return
+        if self.mention and DOCUMENT_PREFIX + self.mention.citation.document_id == item.id:
+            self.mention = None
+        self._set_scope([c for c in scope if c is not item])
+
+    def confirm(self, selection, mention):
+        self._asset = self.chat.app.editor.dashboard
+        if (not self._active() or self._asset.asset_id != selection.run.chat_id or not selection.current() or
+                self.chat._views.get('explore') is not selection):
+            return False
+        self._composer = self.feed.chat.feed.active_widget
+        self.mention = mention
+        mention.chip.on_click(lambda _: self._discard(mention))
+        self._render()
+        return True
+
+    def _discard(self, mention):
+        if self.mention is mention:
+            self.mention = None
+            self._render()
+
+    def take(self, run, files):
+        if mention := self.mention:
+            self._discard(mention)
+            citation = mention.citation
+            if (not self._active() or mention.chat_id != run.chat_id or mention.model_id != run.model_id or
+                    not any(d.document_id == citation.document_id and d.version == citation.version and
+                            d.revision == mention.revision for d in files or ())):
+                self.chat.app._notify('info', 'Select the passage again in the current documents.')
+                raise unavailable()
+            return mention
+
+    def _render(self):
+        chips = []
+        current = self._current_chat()
+        scope = self.chat.turns.scopes.get(self._asset.asset_id, ()) if current else ()
+        for item in scope:
+            if item.kind != 'attachment':
+                continue
+            chip = pn.ui.Chip(label=f'{_chip_text(item.label, 24)} · Ready', icon='close', color='success', size='small',
+                              description='Remove from chat', margin=0)
+            chip.on_click(lambda _, item=item: self._remove(item))
+            chips.append(chip)
+        if current and self._progress_chip:
+            chips.append(self._progress_chip)
+        if current and self.mention:
+            chips.append(self.mention.chip)
+        self.attach.disabled = bool(self._pending)
+        self.items[:] = [self.attach, *chips]

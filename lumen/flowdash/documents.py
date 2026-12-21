@@ -34,14 +34,13 @@ from panel_flowdash.admin import project_admins
 from panel_flowdash.admin.access import (
     admin_names, is_admin, shared_password_sign_in,
 )
-from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.asset_store import CHAT_KIND
 from panel_flowdash.auth import Identity
 from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
 from panel_flowdash.permissions import assistant_allowed, effective_auth_config
 from panel_flowdash.ui.text import escape_markdown, text_typography
-from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.exceptions import UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents._pdf_viewer import pdf_components
@@ -55,6 +54,7 @@ from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
+from ..documents.publications import Publications
 from ..documents.retrieval import IndexedLibrary
 from ..documents.store import _CURRENT, Sharing, SQLiteStore
 from ..documents.strategy import ReadPolicy
@@ -65,6 +65,8 @@ from ..documents.text import TextEvidence
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
+from .document_connections import RemoteCollection, RemoteDocuments
+from .documents_tables import DocumentTables
 from .home import (
     CHIP_SEPARATOR, COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home,
     count_text,
@@ -341,67 +343,55 @@ class _DocumentState(RunState):
 
 
 class _DocumentRunner(AgentRunner):
+    """Runs the local PDF chat's document turns, one at a time, on the editor showing them."""
+
     def __init__(self, editor, agent, access):
-        deps = FlowDashDeps(DashboardOps(editor), surface="explore")
-        super().__init__(agent, state=_DocumentState(), deps=deps)
+        super().__init__(agent, state=_DocumentState(), run_kwargs={"model": agent.model})
+        self.editor = editor
         self.access = access
+        self.turn = None
         self._previous = ("", [])
 
     async def run(self, prompt):
         from ..agent.documents import (
-            DOCUMENTS_KEY, STALE, WITHHELD, DocumentTurn,
+            CANCELLED, FAILED, WITHHELD, DocumentTurn, run_document_turn,
         )
-        from ..agent.history import document_prompt
 
-        editor = self.deps.ops.editor
-        if self.access is None or DOCUMENTS_KEY in editor.context:
+        if self.access is None or self.turn is not None:
             return
         access, model = self.access, self.agent.model
-        turn = DocumentTurn(access, model, prompt)
-        editor.context[DOCUMENTS_KEY] = turn
-        previous, citations = self._previous
-        self._previous = ("", [])
+        turn = self.turn = DocumentTurn(access, model, prompt)
+        previous, self._previous = self._previous, ("", [])
         self.state.start(turn, prompt)
-        self.deps.start_request()
-        message = "Document request failed. Please try again."
+        message = f"{FAILED} Please try again."
         try:
-            if not access.permits(model) or chat_scope(editor.dashboard) != [_FOLDER]:
+            if chat_scope(self.editor.dashboard) != [_FOLDER]:
                 message = WITHHELD
                 return
-            evidence = await turn.reissue(citations, previous)
-            output = await super().run(document_prompt(prompt, previous, evidence), run_id=turn.run_id, model=model)
-            if isinstance(self.error, RunCancelled):
-                message = "Run cancelled."
-            elif self.access is None or not access.permits(model) or not await turn.current():
-                message = STALE
-            elif self.error is None and output is not None:
+            output, error = await run_document_turn(self, turn, model, previous, run=super().run)
+            if error is None:
                 message = _answer(output, turn)
                 self._previous = (prompt, turn.history())
+            elif error != FAILED:
+                message = error
         except asyncio.CancelledError:
-            message = "Run cancelled."
+            message = CANCELLED
             raise
-        except DocumentError:
-            message = STALE
         finally:
             self.clear()
             # AgentRunner keeps arguments for approval checks even with no approval policy.
             self._validated.clear()
-            self.deps.end_request()
-            editor.context.pop(DOCUMENTS_KEY, None)
+            self.turn = None
             self.state.finish(message)
 
     def close(self):
-        from ..agent.documents import DOCUMENTS_KEY
-
         super().close()
         self._previous = ("", [])
         if self.access is None:
             return
         self.access.library.close()
         self.access = None
-        editor = self.deps.ops.editor
-        editor.context.pop(DOCUMENTS_KEY, None)
-        editor.dispose()
+        self.editor.dispose()
 
 
 @dataclass(frozen=True, repr=False)
@@ -442,10 +432,12 @@ class _ProjectStore(SQLiteStore):
     _service: ProjectDocuments
     _rights: _Rights
 
-    def upload_queue(self):
+    def upload_queue(self, *, new_assistant=False):
+        if new_assistant and not (self._rights.admin and self._rights.assistant):
+            raise unavailable()
         config = self._rights.settings
         store = self.with_access(self._rights.upload_access)
-        return UploadQueue(store, config.launcher, config.uploads, config.schedule)
+        return UploadQueue(store, config.launcher, config.uploads, config.schedule, new_assistant=new_assistant)
 
     def _check_removal(self, db, row):
         if self._check is None or self._rights.admin or not self._rights.can_upload:
@@ -566,6 +558,7 @@ class Scan:
     errors: dict[str, int]
     running: bool
     ocr_language: str | None = None
+    remote: RemoteCollection | None = None
 
 
 @dataclass(frozen=True)
@@ -585,6 +578,8 @@ class LibraryPage:
     upload_limit: int
     upload_progress: dict[str, str]
     uploads_pending: bool
+    providers: tuple[str, ...]
+    uploaded: dict[str, LibraryFile] = field(default_factory=dict)
 
 
 class ProjectDocuments:
@@ -614,8 +609,10 @@ class ProjectDocuments:
                 retention_days=config.retention_days,
             )
             self._store._service = self
+            self._remotes = RemoteDocuments(self._store, project)
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
+                Publications.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
@@ -720,6 +717,7 @@ class ProjectDocuments:
         except DocumentError:  # cleanup: ignore[silent-except] No handle for an unauthorized session.
             return
         context[DOCUMENT_SESSION] = session
+        session.tables.attach(app.editor, doc)
         if hasattr(app, "document_chat") and getattr(app, "agent_session", None) is not None:
             try:
                 app.document_chat.attach(session, doc)
@@ -773,6 +771,7 @@ class ProjectDocuments:
                 async with self._slots:
                     if not await queue.process():
                         break
+                    self._notify()
         except (DocumentError, OSError, sqlite3.Error):
             logger.warning("Document upload processing interrupted.")
         finally:
@@ -794,8 +793,12 @@ class ProjectDocuments:
                 folders[key] = Folder(alias, subfolder, patterns, seconds, language)
         return folders
 
+    def _syncs(self, db, config):
+        return self._folders(db, config) | self._remotes.collections(db)
+
     def _notify(self):
         for session in list(self._sessions):
+            session.tables.changed()
             if callback := session.on_change:
                 callback()
 
@@ -814,7 +817,7 @@ class ProjectDocuments:
         # worker also cannot prove absence from a group with old sign-in claims.
         with store.transaction() as db:
             store._collection(db, collection)
-            folder = self._folders(db, config).get(collection)
+            folder = self._syncs(db, config).get(collection)
             if not folder:
                 raise unavailable()
             ids = {row[0] for row in db.execute(
@@ -827,7 +830,10 @@ class ProjectDocuments:
             rules = [config.collections.get(collection), *(config.documents[key] for key in restricted)]
             if any(rule and rule.deny_groups for rule in rules):
                 raise unavailable()
-        source = folder.connect(self)
+        if isinstance(folder, RemoteCollection):
+            source = self._remotes.bind(store, collection, folder)
+        else:
+            source = folder.connect(self)
         job = SyncJob(JobQueue(store), collection, source, launcher=config.launcher, ocr_language=folder.ocr_language)
         job.interval = folder.seconds or None
         return job
@@ -897,7 +903,7 @@ class ProjectDocuments:
         _, config = self._current()
         now = time.time()
         with self._store.transaction() as db:
-            folders = self._folders(db, config)
+            folders = self._syncs(db, config)
             due = {key for key, folder in folders.items() if folder.seconds}
             if folders:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
@@ -951,6 +957,7 @@ class DocumentSession:
         self._source_target = None
         self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
+        self.tables = DocumentTables(self)
         self.chat = None
         self.on_change = self.on_close = None
         service._sessions.add(self)
@@ -1016,6 +1023,7 @@ class DocumentSession:
 
     def close(self):
         self._closed = True
+        self.tables.close()
         self._source_target = None
         if self.chat:
             self.chat.close()
@@ -1029,15 +1037,20 @@ class DocumentSession:
         self._check()
         return self._rights.can_upload
 
-    async def upload(self, request, files, destination=None, *, replace=None):
+    async def upload(self, request, files, destination=None, *, replace=None, new_assistant=False):
         """Use a new random request ID per drop; repeat it only to retry that batch."""
         service = self._active_service()
+
+        def created(collection):
+            record_document(service._project, 'create', collection)
+            if new_assistant:
+                record_document(service._project, 'policy', collection)
 
         def submit():
             if not self.uploads_enabled:
                 raise unavailable()
-            queue = self._store.upload_queue()
-            return queue, queue.submit(request, files, destination, replace)
+            queue = self._store.upload_queue(new_assistant=new_assistant)
+            return queue, queue.submit(request, files, destination, replace, on_create=created)
 
         queue, receipts = await asyncio.to_thread(submit)
         if any(item.job for item in receipts):
@@ -1054,7 +1067,7 @@ class DocumentSession:
         if not self._rights.admin:
             return collections, scans
         config = self._rights.settings
-        folders = self._service._folders(db, config)
+        folders = self._service._syncs(db, config)
         running = self._service._tasks.copy()
         for row in db.execute("SELECT *, NULL AS document_id, NULL AS restriction FROM collections WHERE project=?",
                               (config.project_id,)):
@@ -1089,8 +1102,9 @@ class DocumentSession:
                     f"SELECT {field}, count(*) FROM ({VISIBLE_WORK}) WHERE collection_id=? AND state='failed' GROUP BY 1",
                     (key,),
                 ))
-            scans.append(Scan(key, folders[key].alias, state, files, queued, size, errors, key in running,
-                              folders[key].ocr_language))
+            folder = folders[key]
+            scans.append(Scan(key, folder.alias, state, files, queued, size, errors, key in running,
+                              folder.ocr_language, folder if isinstance(folder, RemoteCollection) else None))
         return collections, scans
 
     def library(self, *, name="", collection="", kind="", status="", offset=0, selected="", number=1, boost=False,
@@ -1102,7 +1116,7 @@ class DocumentSession:
         matches = 0
         selection = page = priority = None
         queue = self._store.upload_queue() if self._rights.can_upload else None
-        progress, published_jobs = {}, {}
+        progress, published_jobs, uploaded = {}, {}, {}
         uploads_pending = False
         with self._store.transaction() as db:
             tables = self._service._tables(db)
@@ -1135,13 +1149,13 @@ class DocumentSession:
                     if job['stage'] != 'upload' or job['collection_id'] not in destinations:
                         continue
                     if job['state'] == 'succeeded':
-                        published_jobs[job['collection_id'], job['external_id']] = job_id
+                        published_jobs[job['collection_id'], job['external_id']] = job
                     else:
                         progress[job_id] = job['error'] if job['state'] == 'failed' else job['state']
             builds = "passage_builds" if "passage_builds" in tables else "(SELECT NULL extraction_id, NULL build, NULL partial WHERE 0)"
             rows = db.execute(f"""
                 WITH work AS ({work})
-                SELECT c.*, d.document_id, d.restriction, d.external_id, d.title, v.size, v.version,
+                SELECT c.*, d.document_id, d.restriction, d.external_id, d.title, v.size, v.version, d.generation,
                        v.extraction_id, b.build, b.partial, v.parser_profile, w.state
                 FROM collections c JOIN documents d USING (collection_id)
                 JOIN versions v ON v.version=d.current_version
@@ -1149,7 +1163,7 @@ class DocumentSession:
                 LEFT JOIN work w USING (collection_id, external_id)
                 WHERE c.project=? AND d.deleted_at IS NULL
                 UNION ALL
-                SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, NULL, NULL, w.state
+                SELECT c.*, NULL, NULL, w.external_id, json_extract(w.item, '$.label'), w.size, NULL, NULL, NULL, NULL, NULL, NULL, w.state
                 FROM collections c JOIN work w USING (collection_id)
                 LEFT JOIN documents d ON d.collection_id=w.collection_id AND d.external_id=w.external_id
                                      AND d.deleted_at IS NULL
@@ -1163,8 +1177,13 @@ class DocumentSession:
                 collections.add(key)
                 state = row["state"]
                 published = "Needs OCR" if row["partial"] else "Ready" if row["build"] else "Direct"
-                if job_id := published_jobs.get((key, row['external_id'])):
-                    progress[job_id] = published
+                if job := published_jobs.get((key, row['external_id'])):
+                    progress[job['id']] = published
+                    # A later replacement or policy edit must not inherit the upload's consent.
+                    if (row['generation'] == job['generation'] + 1 and row['policy_revision'] == job['policy_revision']
+                            and self._store._allowed(row, assistant=True)):
+                        uploaded[job['id']] = LibraryFile(doc, row['title'], key, row['size'], published,
+                                                          row['version'], revision=row['policy_revision'])
                 if state in ('waiting', 'running'):
                     uploads_pending = True
                 stage = {"waiting": "Queued", "queued": "Indexing", "running": "Indexing", "failed": "Failed"}.get(state, published)
@@ -1226,7 +1245,8 @@ class DocumentSession:
         if resume and self._service._loop:
             self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
-                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending)
+                           self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending,
+                           tuple(self._service._remotes.providers) if self._rights.can_sync else (), uploaded)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""
@@ -1487,6 +1507,7 @@ class _Selection:
     run: Any
     documents: tuple[_ChatFile, ...]
     generation: int
+    mention: Any = None
     caption: Any = field(init=False)
     buttons: dict = field(default_factory=dict)
     answer: Any = None
@@ -1548,6 +1569,7 @@ class _DocumentChat:
         self.app = app
         self.models = models
         self.interactive = False
+        self.attachments = None
         self.session = None
         self.previous = None
         self.pending = {}
@@ -1580,7 +1602,10 @@ class _DocumentChat:
             callable(getattr(feed, "open_inspector", None)) and callable(getattr(feed, "close_inspector", None))
         )
         if self.interactive and not feed.chat_configured:
-            feed.configure_chat(inspector=True, on_close=self._inspector_closed)
+            from .add_documents import ChatAttachments
+
+            self.attachments = ChatAttachments(self)
+            feed.configure_chat(inspector=True, on_close=self._inspector_closed, composer_action=self.attachments.layout)
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
         self._cleanup.callback(self._monitor.close)
@@ -1622,8 +1647,11 @@ class _DocumentChat:
 
     def forget(self, *_):
         self.previous = None
+        updating = self.attachments and self.attachments.updating
+        if self.attachments and not updating:
+            self.attachments.clear()
         for selection in self._views.values():
-            selection.dispose()
+            selection.dispose(clear_draft=not updating)
         self._views.clear()
 
     def _scope_changed(self, event):
@@ -1652,6 +1680,8 @@ class _DocumentChat:
             self.session._check()
             version = self._monitor.execute("PRAGMA data_version").fetchone()
             if self._catalog is not None and self._version == version:
+                if self.attachments:
+                    self.attachments.refresh()
                 return
             self._version = version
             files = self.files()
@@ -1674,6 +1704,8 @@ class _DocumentChat:
                 if page and page.ask:
                     page.ask.load_chips()
             self._sync_picker(chips=chips)
+            if self.attachments:
+                self.attachments.refresh()
 
     def _refresh_scopes(self, previous, files):
         turns = self.turns
@@ -1761,25 +1793,43 @@ class _DocumentChat:
         offered = {c["id"]: DataChip.coerce(c) for c in self.chips(self.app.identity)}
         self.set_scope([offered[key] for key in event.new] if offered.keys() >= set(event.new) else [])
 
-    def set_scope(self, chips):
+    def set_scope(self, chips, *, extending=False):
         asset = self.app.editor.dashboard
         if asset is None:
             return
+        previous = self.previous if extending else None
         self.forget()
         self.turns.set_scope(asset.asset_id, chips)
         self.app.editor.explore_feed._sync_scope()
         self._sync_picker()
+        if previous:
+            access, _ = previous
+            prior = access.selection
+            # Only an explicit attachment can carry context into a larger scope.
+            # Keep the original question, model and generation for the consent checks.
+            run = replace(prior.run, scope=self.turns.scope(asset))
+            files = self.selection(run)
+            if (prior.run.chat_id == asset.asset_id and prior.run.surface == 'explore' and
+                    _fingerprint(prior.documents) <= _fingerprint(files or ())):
+                # Access checks only need run, documents, generation and current(), not a live view or caption.
+                access.selection = replace(prior, run=run, documents=files)
+                self.previous = previous
 
     def begin(self, run):
-        previous, self.previous = self.previous, None
         if self.session is None:
             return None
+        attachments = self.attachments if run.surface == 'explore' else None
+        if attachments and attachments.wait_for_upload(run):
+            return None
+        files = self.selection(run)
+        mention = attachments.take(run, files) if attachments else None
+        previous, self.previous = self.previous, None
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)
-        if not (files := self.selection(run)):
+        if not files:
             self.app._notify("info", "Pick an available document or collection to ask about.")
             return None
-        selection = _Selection(self, run, files, self.generation)
+        selection = _Selection(self, run, files, self.generation, mention)
         if not selection.current():
             return None
         if not selection.direct and not any(d.indexed for d in files):
@@ -1852,6 +1902,8 @@ class _PrivateRequest:
         if len(files) > 3:
             titles += f" and {len(files) - 3} more"
         message = f"Send your question, selected filenames and passages to {run.model_id}? "
+        if self.selection.mention:
+            message += "This includes your selected passage. "
         if reuse:
             message += "This includes your last question and its verified passages. "
         confirmation = pn.ui.Paper(
@@ -1866,7 +1918,9 @@ class _PrivateRequest:
     @asynccontextmanager
     async def run_stream_events(self, prompt, *, deps, model, **kwargs):
         from ..agent.assistant import create_document_agent
-        from ..agent.documents import DocumentAccess, DocumentTurn
+        from ..agent.documents import (
+            DocumentAccess, DocumentDeps, DocumentTurn,
+        )
         from ..agent.history import document_prompt
 
         selection = self.selection
@@ -1885,15 +1939,22 @@ class _PrivateRequest:
             raise unavailable()
         if selection.partial:
             turn.errors.add("partial")
-        evidence = None
+        previous = ''
+        evidence = selected = None
+        if selection.mention:
+            selected = await turn.reissue([selection.mention.citation], '')
+            if not selected:
+                chat.app._notify('info', 'Select the passage again in the current documents.')
+                raise unavailable()
         if self.previous:
             previous_access, citations = self.previous
             prior = previous_access.selection
             if (prior.run.surface == run.surface and prior.run.model_id == run.model_id and
                     prior.run.chat_id == run.chat_id and prior.run.scope is run.scope and
                     _fingerprint(prior.documents) == _fingerprint(selection.documents) and previous_access.permits(model)):
-                evidence = await turn.reissue(citations, prior.run.question)
-                prompt = document_prompt(prompt, prior.run.question, evidence)
+                previous = prior.run.question
+                evidence = await turn.reissue(citations, previous)
+        prompt = document_prompt(prompt, previous, evidence, selected=selected)
         if not access.permits(model):
             raise unavailable()
         await self.consent(bool(evidence))
@@ -1901,7 +1962,5 @@ class _PrivateRequest:
             raise unavailable()
         record_document(session._service._project, "assistant_list")
         agent = create_document_agent(model)
-        private = FlowDashDeps(DashboardOps(chat.app.editor), surface=run.surface)
-        private.document_turn = turn
-        async with agent.run_stream_events(prompt, deps=private, model=model, **kwargs) as events:
+        async with agent.run_stream_events(prompt, deps=DocumentDeps(turn), model=model, **kwargs) as events:
             yield events

@@ -755,3 +755,49 @@ def test_descriptions_apply_to_a_source_added_while_the_app_runs(project):
     uploads.descriptions.put("sales", {"sales": {"description": "Saved before"}})
     upload = uploads.add(b"id,amount\n1,30\n", "sales.csv", app=Session(project, admin=True))
     assert uploads.sources[upload.ref].get_metadata("sales")["description"] == "Saved before"
+
+
+def test_the_description_store_reads_its_file_again_only_once_it_changed(tmp_path, monkeypatch):
+    import json
+    import os
+
+    from lumen.flowdash.metadata import DescriptionStore
+
+    store = DescriptionStore(tmp_path / "descriptions.json")
+    assert store.get("shop", "orders") is None
+    assert store.save("shop", "orders", "Orders", {"id": "Key"}, check_admin=False) == []
+    reads = []
+    read = store._read_raw
+    monkeypatch.setattr(store, "_read_raw", lambda: reads.append(1) or read())
+    assert store.get("shop", "orders").description == "Orders"
+    assert store.get("shop", "orders").columns == {"id": "Key"} and len(reads) == 1
+    # Changed by another process: read again.
+    data = json.loads(store.path.read_text())
+    data["sources"]["shop"]["orders"]["description"] = "All the orders"
+    store.path.write_text(json.dumps(data))
+    stat = store.path.stat()
+    os.utime(store.path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert store.get("shop", "orders").description == "All the orders" and len(reads) == 2
+    # Saved here, or removed: read again too.
+    assert store.save("shop", "orders", "", {}, check_admin=False) == []
+    assert store.get("shop", "orders") is None
+    store.path.unlink()
+    assert store.load() == {}
+
+
+def test_the_description_store_reads_a_same_size_replacement_with_the_old_mtime(tmp_path):
+    import os
+
+    from lumen.flowdash.metadata import DescriptionStore
+
+    store = DescriptionStore(tmp_path / "descriptions.json")
+    assert store.save("shop", "orders", "Orders", {}, check_admin=False) == []
+    assert store.get("shop", "orders").description == "Orders"
+    # Another worker replaces the file within the filesystem's mtime granularity.
+    stat = store.path.stat()
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text(store.path.read_text().replace('"Orders"', '"Orderz"'))
+    os.replace(replacement, store.path)
+    os.utime(store.path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert store.path.stat().st_size == stat.st_size
+    assert store.get("shop", "orders").description == "Orderz"

@@ -428,3 +428,29 @@ def test_document_detail_ignores_supplied_stats(session):
 class Double(Analysis):
     def __call__(self, pipeline, context):
         return pipeline.data * 2
+
+
+@pytest.mark.parametrize("derived", [
+    {"summary": "SELECT SUM(amount) AS total FROM private_orders"},
+    {"private_orders": "SELECT 900 AS amount"},
+    {"private_orders": "WITH r AS (SELECT 900 AS amount) SELECT * FROM r"},
+    {"private_orders": "FROM (SELECT 900 AS amount)"},
+])
+def test_a_document_result_reads_its_definition_and_leaves_its_parent_alone(session, derived):
+    s = session()
+    parent = s.source
+
+    def catalog():
+        with parent.connection.cursor() as cursor:
+            return sorted(name for (name,) in cursor.execute("SHOW TABLES").fetchall())
+
+    before = catalog()
+    child = parent.create_sql_expr_source(derived)
+    assert catalog() == before
+    if "summary" in derived:
+        assert child.execute("SELECT total FROM summary").total.tolist() == [25]
+    else:
+        assert child.execute(SQL).total.tolist() == [900]
+        assert child.get("private_orders").amount.sum() == 900
+    assert parent.execute(SQL).total.tolist() == [25]
+    assert catalog() == before
