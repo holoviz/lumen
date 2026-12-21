@@ -25,6 +25,9 @@ from panel_flowdash.audit import AUDIT_FILE
 from panel_flowdash.auth import Identity
 from tornado.ioloop import IOLoop
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.command.serve import LumenServe
 from lumen.documents import DocumentError
 from lumen.documents.connectors.local import LocalConnector
@@ -148,6 +151,7 @@ def test_never_fall_back_to_an_ordinary_project(tmp_path, monkeypatch, caplog, s
     assert CANARY not in caplog.text + str(error.value)
 
 
+@posix
 def test_registration_does_not_open_storage(spec, tmp_path):
     config = parse_project(yaml.safe_dump(spec)).get("documents")
     assert config.launcher.limits.pages == 10

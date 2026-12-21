@@ -20,7 +20,7 @@ from lumen.flowdash import (
     selection_warnings,
 )
 from lumen.flowdash.nodes import set_row_ceiling
-from lumen.tests.flowdash.util import read_output
+from lumen.tests.flowdash.util import data_queries, read_output
 
 BRUSH = {
     "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}],
@@ -39,9 +39,6 @@ def output(ops, name, port):
 def instance(ops, name):
     return ops.editor.node_component(ops.instance_id(name))
 
-
-def data_queries(executed):
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def brushed_dashboard(source, spec=BRUSH):

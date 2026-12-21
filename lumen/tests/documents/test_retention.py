@@ -12,6 +12,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.documents import DocumentError, store
 from lumen.documents.connectors.base import ConnectionDenied
 from lumen.documents.connectors.local import LocalConnector

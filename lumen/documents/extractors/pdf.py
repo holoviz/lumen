@@ -55,7 +55,20 @@ def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS, *, file_si
 
 
 def peak_memory(resource):
-    """Peak resident memory in bytes. macOS reports bytes and Linux KiB."""
+    """Peak resident memory of this process image in bytes.
+
+    Linux carries ru_maxrss across exec, so a helper started by a large server would
+    report the server's peak. VmHWM only covers the current address space. macOS
+    reports ru_maxrss in bytes and Linux in KiB.
+    """
+    if sys.platform == 'linux':
+        try:
+            with open('/proc/self/status', 'rb') as status:
+                for line in status:
+                    if line.startswith(b'VmHWM:'):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return peak * (1 if sys.platform == 'darwin' else 1024)
 
