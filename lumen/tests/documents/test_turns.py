@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 policy = pytest.importorskip('panel_flowdash.agent.chat_policy')
+pytest.importorskip('duckdb')
 
 from panel_flowdash.editor import export_model
 
