@@ -7,6 +7,7 @@ import panel as pn
 import pytest
 
 pytest.importorskip('panel_flowdash')
+pytest.importorskip('duckdb')
 
 from panel.util import edit_readonly
 from panel_flowdash.home import DataChip
