@@ -4,8 +4,7 @@ reusable ``PermissionEditor`` and ``PermissionDialog`` in Lumen's Data section.
 
 Shows each resource's effective access rule including inheritance (source to
 table, source and tables to metric), previews changes live, warns and refuses
-rules that would lock out the saving admin, and hides interactive editors when
-running against a ``panel-flowdash`` release without ``permission_editor``.
+rules that would lock out the saving admin.
 """
 from __future__ import annotations
 
@@ -15,9 +14,10 @@ from collections.abc import Callable, Sequence
 
 import panel as pn
 
-from panel_flowdash.admin import chip
+from panel_flowdash.admin import PermissionDialog, PermissionEditor, chip
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import Problem
+from panel_flowdash.ui.text import escape_markdown
 
 from ..documents.policy import Policy
 from .access import (
@@ -84,7 +84,7 @@ def document_access_editor(sharing, rules, *, document, on_save, on_cancel):
             assistant.visible = not inherit.value
             assistant.disabled = document and not parent.assistant
             save.disabled = bool(reason)
-            warning.object = reason
+            warning.object = escape_markdown(reason)
             summary.object = f"Readers: {names} · Assistant: {'On' if policy.assistant else 'Off'}"
 
     async def submit(event):
@@ -116,19 +116,6 @@ def document_access_editor(sharing, rules, *, document, on_save, on_cancel):
                          variant="body2", margin=0), warning,
         pn.ui.Row(save, cancel, sx={"gap": 1}), variant="outlined", sizing_mode="stretch_width", sx={"p": 2, "gap": 1.5},
     )
-
-
-def _permission_editor_classes() -> tuple[t.Any, t.Any] | None:
-    try:
-        from panel_flowdash.admin import PermissionDialog, PermissionEditor
-    except ImportError:
-        return None
-    return PermissionEditor, PermissionDialog
-
-
-def permission_editor_supported() -> bool:
-    """Whether ``panel_flowdash`` provides the reusable ``PermissionEditor`` and ``PermissionDialog``."""
-    return _permission_editor_classes() is not None
 
 
 def effective_access_html(effective: EffectiveAccess, *, compact: bool = False) -> str:
@@ -203,12 +190,7 @@ def build_access_editor(
     project: t.Any = None,
     on_save: Callable[[Permission], Sequence[Problem]] | None = None,
     on_cancel: Callable[[], t.Any] | None = None,
-) -> t.Any:
-    """Create a ``PermissionEditor`` configured for Lumen's Data pages, or None if unavailable."""
-    classes = _permission_editor_classes()
-    if classes is None:
-        return None
-    PermissionEditor, _ = classes
+) -> PermissionEditor:
     return PermissionEditor(
         title=title,
         caption_text="Comma-separated user or group names. Leave all fields empty to clear this resource's own rule.",
@@ -224,12 +206,7 @@ def build_access_editor(
     )
 
 
-def build_access_dialog(*, app: t.Any = None, project: t.Any = None) -> t.Any:
-    """Create a ``PermissionDialog`` configured for Lumen's source cards, or None if unavailable."""
-    classes = _permission_editor_classes()
-    if classes is None:
-        return None
-    _, PermissionDialog = classes
+def build_access_dialog(*, app: t.Any = None, project: t.Any = None) -> PermissionDialog:
     return PermissionDialog(
         app=app,
         project=project,

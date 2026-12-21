@@ -2,7 +2,6 @@
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import using_app
@@ -322,15 +321,12 @@ def test_only_a_lumen_app_shows_the_metrics_admin_and_key_numbers(tmp_path, monk
     from panel_flowdash.admin.wizard import DataStep, wizard_steps
     from panel_flowdash.app import FlowDashApp
 
-    from lumen.flowdash.data_section import data_section
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap,t_cap\nAlta,CA,2010,6.0,3000\n")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db")
     with set_curdoc(Document()):
         lumen_app = routes["/"]()
-        # With sidebar sections the metrics are in the Data section rather than the admin view.
-        assert ("metrics" in [s.name for s in admin_sections()]) == (data_section() is None)
+        assert "metrics" not in [s.name for s in admin_sections()]
         steps = wizard_steps(lumen_app.settings_project(), lumen_app)
         assert isinstance(steps[1], KeyNumbersStep)
         assert not any(isinstance(step, DataStep) for step in steps)

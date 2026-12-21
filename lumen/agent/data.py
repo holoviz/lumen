@@ -51,6 +51,7 @@ from ..flowdash.access import (
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
+from ..flowdash.documents_tables import DENIED, document_project, document_read
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import (
@@ -122,6 +123,11 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     scope = scope_of(ops)
     found: dict[str, tuple[str | None, Source | None]] = {}
     for name in _graph.nodes(ops, SOURCE_ID):
+        if document_project(context):
+            ref = _graph.config_of(ops, name).get("ref")
+            bound = lookup_source(ref, context)
+            if bound is None or document_read(bound):
+                continue
         try:
             value = _graph.output(ops, name, "source")
         except OperationError:
@@ -134,6 +140,8 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     shown = {id(value) for _, value in found.values() if value is not None}
     aliases = _graph.host_aliases(ops)
     for ref, value in authorized_sources(context).items():
+        if document_read(value):
+            continue
         if scope is not None and not scope.allows_source(value):
             continue
         if id(value) not in shown:
@@ -148,11 +156,13 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     if source in found:
         name = source
     elif source is not None and (value := lookup_source(_graph.host_ref(deps.ops, source), context)) is not None:
+        if document_read(value):
+            raise ModelRetry(DENIED)
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
         found.setdefault(name, (None, value))
-    elif source is not None and _HOST_ALIAS.fullmatch(source):
+    elif source is not None and (_HOST_ALIAS.fullmatch(source) or document_project(context)):
         raise ModelRetry(f"No source {source!r}. The sources are: {', '.join(found) or 'none'}.")
     else:
         named = list(found)
@@ -184,6 +194,8 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     node, value = found[name]
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"Source {name!r} has no SQL source yet.")
+    if document_read(value):
+        raise ModelRetry(DENIED)
     if not can_access_source(value, context):
         raise ModelRetry(refused(access_denied_source(name), "access", name, source=value, context=context))
     if (scope := scope_of(deps.ops)) is not None and not scope.allows_source(value):
@@ -244,8 +256,10 @@ def allow_host_sources(ops) -> None:
         return
 
     def allow_source(component: str, config: dict) -> bool:
-        if component == SOURCE_ID and set(config) == {"ref"} and config["ref"] in bound_sources(ops.editor):
-            return True
+        if component == SOURCE_ID and set(config) == {"ref"}:
+            source = bound_sources(ops.editor).get(config["ref"])
+            if source is not None:
+                return not document_read(source)
         return allow(component, config)
 
     allow_source.host_sources = True
@@ -258,6 +272,8 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
     listed table by default, computed once per source, set of tables and
     metadata revision.
     """
+    if document_read(source):
+        raise PermissionError(DENIED)
     tables_key = tuple(listed_tables(source) if tables is None else tables)
     revision = source._metadata_revision
     cached = getattr(source, _METASET, None)
@@ -684,6 +700,8 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
         raise ModelRetry(str(exc)) from exc
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"SQL node {name!r} has no result yet.")
+    if document_read(value):
+        raise ModelRetry(DENIED)
     return name, value
 
 
@@ -793,6 +811,8 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     dashboard without nodes. The widgets keep their values; only what the
     model reads changes.
     """
+    if document_project(ops.editor.context):
+        return {}
     if not _restricted() or not isinstance(doc, dict):
         return doc
     doc = copy.deepcopy(doc)
@@ -921,6 +941,8 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
     else FlowDash would not read as a dashboard, e.g. one whose nodes or
     edges are not mappings, is withheld whole.
     """
+    if document_project(ops.editor.context):
+        return UNREADABLE_DASHBOARD
     if not _restricted() or not isinstance(text, str):
         return text
     if _DASHBOARD_STATUS.fullmatch(text.strip()):
@@ -958,12 +980,12 @@ class WithheldDashboard(AbstractCapability[FlowDashDeps]):
     shows_data = frozenset({"preview_dashboard", "view_dashboard"})
 
     async def prepare_tools(self, ctx, tool_defs):
-        if not _restricted():
+        if not _restricted() and not document_project(ctx.deps.ops.editor.context):
             return tool_defs
         return [tool_def for tool_def in tool_defs if tool_def.name not in self.shows_data]
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
-        if _restricted() and tool_def.name in self.shows_data:
+        if tool_def.name in self.shows_data and (_restricted() or document_project(ctx.deps.ops.editor.context)):
             return (f"Refused: data sharing keeps the dashboard's data from you, which {tool_def.name} shows; "
                     "read the dashboard with get_dashboard and the results with list_tables.")
         if _restricted() and WITHHELD in json.dumps(args, default=str):
@@ -1018,6 +1040,8 @@ def earlier_results(ops) -> str | None:
     source. Their columns come from the results, not from the catalog of
     the source's tables.
     """
+    if document_project(ops.editor.context):
+        return None
     names = [n["name"] for n in reversed(ops.nodes()) if n["component"] in (SQL_ID, METRIC_ID)][:NODES_SHOWN]
     lines = [line for name in names if (line := _result_line(ops, name)) is not None]
     if not lines:
@@ -1026,6 +1050,8 @@ def earlier_results(ops) -> str | None:
 
 
 def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
+    if document_project(ops.editor.context):
+        return None
     line = _describe_node(ops, name, sql_chars)
     if line is None or _graph.component_of(ops, name) == METRIC_ID:
         return line
@@ -1261,6 +1287,8 @@ def placed_nodes(ops) -> str | None:
     did not place itself. At most ``NODES_SHOWN`` are listed, followed by
     how many more there are.
     """
+    if document_project(ops.editor.context):
+        return None
     limit = NODES_SHOWN
     names = [n for n in reversed(_graph.nodes(ops)) if listed(_graph.component_of(ops, n))]
     lines = [_node_line(ops, name, NODE_SQL_CHARS) for name in names[:limit]]
@@ -1332,6 +1360,8 @@ def read_refusal(src: Source, sql: str, name: str | None, context=None, scope=No
     the assistant, files and table functions may not be read either, as a
     kept table may be defined by one. Raises what ``expand`` raises.
     """
+    if document_read(src):
+        return DENIED
     root, statement = expand(sql, src)
     for source, query in [(src, sql), *([(root, statement)] if root is not src else [])]:
         hidden = frozenset()
@@ -1364,6 +1394,8 @@ def table_refusal(ops, name: str, src: Source, table: str) -> str | None:
     it off or the chat's scope leaves it out.
     """
     context, scope = ops.editor.context, scope_of(ops)
+    if document_read(src):
+        return DENIED
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
     if table in hidden_tables(src, context):
@@ -1380,6 +1412,8 @@ def lineage_refusal(ops, node: str) -> str | None:
     from the assistant.
     """
     context, scope = ops.editor.context, scope_of(ops)
+    if document_project(context):
+        return DENIED
     edges = _graph._edges(ops)
     seen: set[str] = set()
     todo = [node]
@@ -1437,7 +1471,7 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
         text += "Nodes on the dashboard, most recent first:\n" + placed + "\n\n"
     found = _sources_by_name(ctx.deps)
     scope = scope_of(ops)
-    if scope is not None:
+    if scope is not None and not document_project(ops.editor.context):
         text += f"This chat is limited to this data: {scope.describe()}.\n\n"
     if source is None and len(found) > 1:
         lines = [

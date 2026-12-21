@@ -33,6 +33,7 @@ from .catalog import (
     SAMPLE_TIMEOUT, TableDetail, TableInfo, forget_catalog, plain_text,
     remember_info, remember_tables, safe_error, table_detail, table_info,
 )
+from .documents_tables import DENIED, document_read, require_access
 from .project import Problem
 
 logger = logging.getLogger(__name__)
@@ -226,6 +227,8 @@ class DescriptionStore:
         ``source`` when given. Requires a live admin session unless
         ``check_admin=False``. Returns any problems that stopped the save.
         """
+        if document_read(source):
+            return [Problem("Document table descriptions cannot be stored in the shared catalog.")]
         if check_admin and not _is_admin(app):
             return [Problem(NOT_ADMIN_ENRICH)]
         desc_text = (description or "").strip()
@@ -264,7 +267,7 @@ class DescriptionStore:
         restored = 0
         for ref, tables in self.load().items():
             source = sources.get(ref)
-            if source is None:
+            if source is None or document_read(source):
                 continue
             for table, entry in tables.items():
                 if entry.description or entry.columns:
@@ -320,7 +323,8 @@ def invalidate_table(source: Source, table: str) -> None:
     forget_catalog(source, table)
     source._clear_schema_cache(table)
     invalidate_source_schemas(source, table)
-    get_stats_store().invalidate(source, table)
+    if not document_read(source):
+        get_stats_store().invalidate(source, table)
     _invalidate_agent_metaset(source)
 
 
@@ -336,7 +340,8 @@ def invalidate_source(source: Source, tables: Sequence[str] = ()) -> None:
     forget_catalog(source)
     source._clear_schema_cache()
     invalidate_source_schemas(source)
-    get_stats_store().invalidate(source, tables=tables)
+    if not document_read(source):
+        get_stats_store().invalidate(source, tables=tables)
     _invalidate_agent_metaset(source)
 
 
@@ -374,6 +379,7 @@ def refresh_source(
     """
     from .nodes import listed_tables
 
+    require_access(source)
     if tables is None:
         try:
             names = list(listed_tables(source))
@@ -386,7 +392,7 @@ def refresh_source(
     invalidate_source(source, names)
     if tables is None:
         remember_tables(source, names)
-    store = get_stats_store()
+    store = None if document_read(source) else get_stats_store()
     infos: dict[str, TableInfo] = {}
     for i, table in enumerate(names[:limit]):
         info = table_info(source, table)
@@ -401,7 +407,7 @@ def refresh_source(
                 info.rows = length
             if info.columns is None:
                 info.columns = [str(k) for k in schema if k != "__len__"]
-        if i < profile:
+        if store is not None and i < profile:
             try:
                 stats = store.compute(source, table)
             except Exception as exc:
@@ -413,6 +419,9 @@ def refresh_source(
                     info.columns = [c.name for c in stats.columns]
         remember_info(source, table, info)
         infos[table] = info
+    if store is None:
+        require_access(source)
+        return infos, None
     try:
         store.infer_references(source, names[:profile])
     except Exception as exc:
@@ -515,6 +524,8 @@ def build_enrichment_prompt(
     source: Source | None = None,
 ) -> str:
     """Build the user prompt summarizing ``table``'s schema, stats and sample rows for LLM enrichment."""
+    if document_read(source):
+        raise PermissionError(DENIED)
     kind = type(source).__name__.removesuffix("Source") if source is not None else ""
     header = f"Table: {table}"
     if ref:
@@ -597,6 +608,8 @@ async def enrich_table(
     the draft before saving. ``context`` holds the access rules to check
     (``dashboard_context()`` by default).
     """
+    if document_read(source):
+        raise PermissionError(DENIED)
     if check_admin and not _is_admin(app):
         raise PermissionError(NOT_ADMIN_ENRICH)
     if check_admin:

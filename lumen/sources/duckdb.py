@@ -377,6 +377,15 @@ class DuckDBSource(BaseSQLSource):
         if any(_fold_ident(name) == folded for name in self.mirrors):
             self._table_cache_keys.setdefault(folded, set()).add(key)
 
+    def _evicted(self, key: str) -> None:
+        if self._disk_cache_enabled:
+            # Its file stays, so a mirror update still has to drop it
+            return
+        for table, keys in list(self._table_cache_keys.items()):
+            keys.discard(key)
+            if not keys:
+                del self._table_cache_keys[table]
+
     def clear_cache(self, *events: param.parameterized.Event):
         super().clear_cache(*events)
         if not self._disk_cache_enabled:

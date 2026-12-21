@@ -12,7 +12,6 @@ import pytest
 import yaml
 
 pytest.importorskip('duckdb')
-pytest.importorskip('panel_flowdash')
 
 from lumen.documents import DocumentError
 from lumen.documents.connectors.upload import MAX_BATCH, MAX_FILE, MAX_FILES

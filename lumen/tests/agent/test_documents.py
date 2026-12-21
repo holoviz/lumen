@@ -16,6 +16,9 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.agent import AgentSession, answer_parts
 from lumen.agent.assistant import (
     MAX_TOKENS, MODEL_SETTINGS, create_document_agent,
@@ -51,8 +54,7 @@ def hosted_project(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def hosted(hosted_project, monkeypatch):
-    pytest.importorskip('panel_flowdash.agent.chat_policy')
+def hosted(hosted_project, monkeypatch, require_document_chat):
     from panel_flowdash.auth import Identity
     from pydantic_ai.models.function import DeltaToolCall
 
@@ -462,8 +464,7 @@ def test_older_host_disables_document_chat(hosted_project, monkeypatch):
         host.store.close()
 
 
-def test_hosted_model_error_names_the_setting_not_provider_details(hosted_project, monkeypatch):
-    pytest.importorskip('panel_flowdash.agent.chat_policy')
+def test_hosted_model_error_names_the_setting_not_provider_details(hosted_project, monkeypatch, require_document_chat):
     from pydantic_ai.exceptions import UserError
 
     from lumen.flowdash.app import build_project_routes

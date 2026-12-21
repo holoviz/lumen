@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -35,6 +37,9 @@ MISSING_TABLE_PATTERNS = {
     "mysql": re.compile(r"Table\s+'(?:[^'.]+\.)?([^'.]+)'\s+doesn't exist"),
 }
 
+
+# Seconds a statement may run, set while execute_with_timeout runs one
+_STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar('_STATEMENT_TIMEOUT', default=None)
 
 # What ``text()`` reads as a bind parameter, e.g. ``:name``, but not ``::cast``.
 _BIND_PARAM = re.compile(r"(?<![:\w\\]):(\w+)(?!:)")
@@ -330,6 +335,8 @@ class SQLAlchemySource(BaseSQLSource):
 
         # Use context manager to ensure connection is closed
         with self._connection as connection:
+            if limit := self._statement_timeout_sql():
+                connection.exec_driver_sql(limit)
             result = connection.execute(_text(sql_query, params), params, *args, **kwargs)
             df = pd.DataFrame(result.fetchall(), columns=result.keys())
             return self._cast_to_supported_dtypes(df)
@@ -370,6 +377,8 @@ class SQLAlchemySource(BaseSQLSource):
         sql_query, params = self._convert_params(sql_query, params)
 
         async with self._engine.connect() as connection:
+            if limit := self._statement_timeout_sql():
+                await connection.exec_driver_sql(limit)
             result = await connection.execute(_text(sql_query, params), params, *args, **kwargs)
             rows = result.fetchall()
             df = pd.DataFrame(rows, columns=result.keys())
@@ -381,7 +390,24 @@ class SQLAlchemySource(BaseSQLSource):
         if self._thread_bound:
             # Running inline is the only way to reach the data, so the timeout cannot apply.
             return self.fetch(sql_query) if fetch else self.execute(sql_query)
-        return await super().execute_with_timeout(sql_query, timeout, fetch)
+        # The worker thread inherits the context, so the engine stops the statement too where it can
+        token = _STATEMENT_TIMEOUT.set(timeout)
+        try:
+            return await super().execute_with_timeout(sql_query, timeout, fetch)
+        finally:
+            _STATEMENT_TIMEOUT.reset(token)
+
+    def _statement_timeout_sql(self) -> str | None:
+        """
+        The statement that makes the engine stop this transaction's query
+        after the timeout execute_with_timeout gives it, on dialects that
+        support a transaction-scoped timeout; None elsewhere.
+        """
+        timeout = _STATEMENT_TIMEOUT.get()
+        if timeout is None or self.dialect != 'postgresql':
+            return None
+        # SET LOCAL ends with the transaction, so a pooled connection does not keep it
+        return f"SET LOCAL statement_timeout = {max(1, math.ceil(timeout * 1000))}"
 
     def get_tables(self) -> list[str]:
         """Return the list of available tables."""
