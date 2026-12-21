@@ -286,8 +286,10 @@ class SourceSummary:
 
 # How people name the databases of connection strings, by scheme.
 _SCHEMES = {
-    "bigquery": "BigQuery", "duckdb": "DuckDB", "mssql": "SQL Server", "mysql": "MySQL", "oracle": "Oracle", "postgresql": "PostgreSQL",
-    "snowflake": "Snowflake", "sqlite": "SQLite",
+    "abfss": "Azure Storage", "az": "Azure Storage", "azure": "Azure Storage", "bigquery": "BigQuery",
+    "databricks": "Databricks", "duckdb": "DuckDB", "gcs": "Google Cloud Storage", "gs": "Google Cloud Storage",
+    "mssql": "SQL Server", "mysql": "MySQL", "oracle": "Oracle", "postgresql": "PostgreSQL", "snowflake": "Snowflake",
+    "sqlite": "SQLite",
 }
 
 

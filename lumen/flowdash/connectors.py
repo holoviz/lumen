@@ -99,6 +99,11 @@ class Connector[Input, Output]:
     """Groups of fields given all or none, e.g. an access key ID and its secret."""
     hosts: tuple[str, ...] = ()
     """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
+    group: str = "Other"
+    """Where the Add data dialog groups it: "Files and URLs", "Warehouses", "Databases", "Lakes and object storage",
+    "Semantic layers" or "Other"."""
+    icon: str = ""
+    """The file name of its logo under ``lumen/flowdash/static/connectors/``; empty for the generic glyph."""
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
@@ -500,11 +505,18 @@ def _sql_text(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _s3_tables(paths: list[str]) -> dict[str, str]:
+def _file_tables(
+    paths: list[str], valid: Callable[[str], bool], kind: str, *, delta: bool = False,
+) -> dict[str, str]:
+    """
+    A table for each of ``paths``, read by DuckDB, named after its file;
+    ``valid`` says which paths are ``kind``. With ``delta`` a folder, a
+    path without a file suffix or a ``*``, is read as a Delta table.
+    """
     tables: dict[str, str] = {}
     for path in paths:
-        if not path.startswith("s3://"):
-            raise ConnectorError(f"{path} is not an s3:// path.")
+        if not valid(path):
+            raise ConnectorError(f"{path} is not {kind}.")
         name = re.sub(r"\W+", "_", path.rstrip("/").rsplit("/", 1)[-1].split(".", 1)[0].replace("*", "")).strip("_")
         name = base = name or "data"
         n = 1
@@ -516,10 +528,21 @@ def _s3_tables(paths: list[str]) -> dict[str, str]:
             reader = "read_csv_auto"
         elif lower.endswith((".parquet", ".parq")):
             reader = "read_parquet"
+        elif delta and "*" not in path and "." not in path.rstrip("/").rsplit("/", 1)[-1]:
+            reader = "delta_scan"
+        elif delta:
+            raise ConnectorError(
+                f"{path} is not a Parquet or CSV file or a Delta table; give a path ending in .parquet or .csv, "
+                "or the folder of a Delta table."
+            )
         else:
             raise ConnectorError(f"{path} is not a Parquet or CSV file; give a path ending in .parquet or .csv.")
         tables[name] = f"SELECT * FROM {reader}({_sql_text(path)})"
     return tables
+
+
+def _s3_tables(paths: list[str]) -> dict[str, str]:
+    return _file_tables(paths, lambda path: path.startswith("s3://"), "an s3:// path")
 
 
 def _s3(values: dict[str, str]) -> Source:
@@ -543,9 +566,13 @@ def _s3(values: dict[str, str]) -> Source:
     return DuckDBSource(uri=":memory:", initializers=initializers, tables=tables)
 
 
-def _s3_location(values: dict[str, str]) -> str:
+def _paths_location(values: dict[str, str], empty: str) -> str:
     paths = _split(values.get("paths", ""))
-    return paths[0] + (f" and {len(paths) - 1} more" if len(paths) > 1 else "") if paths else "s3://"
+    return paths[0] + (f" and {len(paths) - 1} more" if len(paths) > 1 else "") if paths else empty
+
+
+def _s3_location(values: dict[str, str]) -> str:
+    return _paths_location(values, "s3://")
 
 
 S3 = register_connector(Connector(
@@ -565,9 +592,340 @@ S3 = register_connector(Connector(
 ))
 
 
+def _host(value: str, label: str, example: str) -> str:
+    """``value``, a host name or ``https://`` and one, as a bare host name; a port goes in its own field."""
+    from .outbound import OutboundError, endpoint_host
+
+    bare = value.strip().removeprefix("https://").rstrip("/").lower().rstrip(".")
+    try:
+        if endpoint_host(value) == bare:
+            return bare
+    except OutboundError:
+        pass
+    raise ConnectorError(f"The {label} is a host name, e.g. {example}, without a path or port.")
+
+
+def _port(values: dict[str, str], default: int) -> int:
+    try:
+        port = int(values.get("port") or default)
+    except ValueError:
+        raise ConnectorError("The port is not a number.") from None
+    if not 0 < port < 65536:
+        raise ConnectorError("The port is not a port number.")
+    return port
+
+
+class _DatabricksOAuth:
+    """
+    The ``credentials_provider`` of a Databricks service principal signing
+    in with OAuth machine-to-machine: a token from the workspace's own
+    token endpoint, fetched again shortly before it expires. Reads nothing
+    from the environment or a config file, as the Databricks SDK would.
+    """
+
+    def __init__(self, host: str, client_id: str, client_secret: str):
+        import threading
+
+        self._url = f"https://{host}/oidc/v1/token"
+        self._auth = (client_id, client_secret)
+        self._lock = threading.Lock()
+        self._token = ""
+        self._expires = 0.0
+
+    def __call__(self) -> Callable[[], dict[str, str]]:
+        return self._headers
+
+    def _headers(self) -> dict[str, str]:
+        import time
+
+        import requests
+
+        with self._lock:
+            if not self._token or time.monotonic() > self._expires - 60:
+                response = requests.post(
+                    self._url, data={"grant_type": "client_credentials", "scope": "all-apis"}, auth=self._auth,
+                    timeout=30, allow_redirects=False,
+                )
+                if response.status_code != 200:
+                    raise ConnectorError(
+                        f"Databricks refused the service principal's client ID and secret (HTTP {response.status_code})."
+                    )
+                token = response.json()
+                self._token = token["access_token"]
+                self._expires = time.monotonic() + float(token.get("expires_in") or 3600)
+            return {"Authorization": f"Bearer {self._token}"}
+
+
+# A warehouse's HTTP path, e.g. /sql/1.0/warehouses/abc123, or a cluster's, sql/protocolv1/o/123/0123-456-abc.
+_HTTP_PATH = re.compile(r"/?[A-Za-z0-9_.\-]+(/[A-Za-z0-9_.\-]+)*")
+
+
+def _databricks(values: dict[str, str]) -> Source:
+    from sqlalchemy.engine import URL
+
+    from ..sources.sqlalchemy import SQLAlchemySource
+
+    host = _host(values["server_hostname"], "server hostname", "dbc-a1b2c3d4-e5f6.cloud.databricks.com")
+    http_path = values["http_path"].strip()
+    if not _HTTP_PATH.fullmatch(http_path):
+        raise ConnectorError("The HTTP path is the warehouse's path, e.g. /sql/1.0/warehouses/abc123.")
+    query = {"http_path": http_path}
+    for name in ("catalog", "schema"):
+        if values.get(name):
+            query[name] = values[name].strip()
+    params: dict[str, t.Any] = {}
+    if values.get("auth") == "oauth":
+        url = URL.create("databricks", host=host, query=query)
+        params["connect_args"] = {
+            "credentials_provider": _DatabricksOAuth(host, values["client_id"].strip(), values["client_secret"]),
+        }
+    else:
+        url = URL.create("databricks", username="token", password=values["token"].strip(), host=host, query=query)
+    params["url"] = url.render_as_string(hide_password=False)
+    if values.get("schema"):
+        params["schema"] = values["schema"].strip()
+    if tables := _split(values.get("tables", "")):
+        params["tables"] = tables
+    return SQLAlchemySource(**params)
+
+
+def _databricks_location(values: dict[str, str]) -> str:
+    path = "/".join(part for part in (values.get("catalog"), values.get("schema")) if part)
+    return f"databricks://{values.get('server_hostname', '').removeprefix('https://').strip('/')}" + (
+        f"/{path}" if path else ""
+    )
+
+
+DATABRICKS = register_connector(Connector(
+    name="databricks", label="Databricks",
+    fields=(
+        Field("server_hostname", "Server hostname", required=True,
+              placeholder="e.g. dbc-a1b2c3d4-e5f6.cloud.databricks.com"),
+        Field("http_path", "HTTP path", required=True, placeholder="e.g. /sql/1.0/warehouses/abc123"),
+        Field("auth", "Sign in with", options={
+            "Personal access token": "token", "OAuth service principal": "oauth",
+        }),
+        Field("token", "Access token", secret=True, required=True, when=("auth", "token")),
+        Field("client_id", "Client ID", required=True, when=("auth", "oauth"),
+              placeholder="The service principal's application ID"),
+        Field("client_secret", "Client secret", secret=True, required=True, when=("auth", "oauth")),
+        Field("catalog", "Catalog", placeholder="The workspace's default, e.g. main"),
+        Field("schema", "Schema", placeholder="e.g. default"),
+        Field("tables", "Tables", placeholder="All tables of the schema; or e.g. orders, customers"),
+    ),
+    build=_databricks, describe=_databricks_location, requires=("sqlalchemy", "databricks.sqlalchemy"),
+    extra="databricks", location_fields=("server_hostname", "http_path"), hosts=("server_hostname",),
+    group="Warehouses", icon="databricks.svg",
+    hint="From the warehouse's Connection details. The token or client secret is stored encrypted, or write it as "
+         "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
+))
+
+
+# The ODBC drivers that sign in with an Entra ID service principal, newest first.
+_ODBC_DRIVERS = ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server")
+
+
+def _odbc_driver() -> str | None:
+    """The newest Microsoft ODBC driver for SQL Server pyodbc has here, if any."""
+    if not _importable("pyodbc"):
+        return None
+    try:
+        import pyodbc
+
+        installed = set(pyodbc.drivers())
+    except Exception:  # pyodbc loads the system's unixODBC, which may be missing or broken
+        return None
+    return next((driver for driver in _ODBC_DRIVERS if driver in installed), None)
+
+
+def _azure_sql(values: dict[str, str]) -> Source:
+    from sqlalchemy.engine import URL
+
+    from ..sources.sqlalchemy import SQLAlchemySource
+
+    host = _host(values["server"], "server", "myserver.database.windows.net")
+    port = _port(values, 1433)
+    # pymssql and the ODBC connection string take the database as written; these would start options there.
+    if any(char in values["database"] for char in "/?#&;={}"):
+        raise ConnectorError("The database is a name, without a path or options.")
+    database = values["database"].strip()
+    driver = _odbc_driver()
+    if values.get("auth") == "service_principal":
+        if driver is None:
+            raise ConnectorError(
+                "Signing in with an Entra ID service principal needs pyodbc and Microsoft's ODBC Driver 18 for "
+                "SQL Server, which this server does not have. Sign in with a SQL login instead."
+            )
+        url = URL.create(
+            "mssql+pyodbc", username=values["client_id"].strip(), password=values["client_secret"], host=host,
+            port=port, database=database,
+            query={"driver": driver, "Encrypt": "yes", "Authentication": "ActiveDirectoryServicePrincipal"},
+        )
+    elif _importable("pymssql") or driver is None:
+        url = URL.create(
+            "mssql+pymssql", username=values["user"].strip(), password=values["password"], host=host, port=port,
+            database=database, query={"encryption": "require"},
+        )
+    else:
+        url = URL.create(
+            "mssql+pyodbc", username=values["user"].strip(), password=values["password"], host=host, port=port,
+            database=database, query={"driver": driver, "Encrypt": "yes"},
+        )
+    params: dict[str, t.Any] = {"url": url.render_as_string(hide_password=False)}
+    if values.get("schema"):
+        params["schema"] = values["schema"].strip()
+    if tables := _split(values.get("tables", "")):
+        params["tables"] = tables
+    return SQLAlchemySource(**params)
+
+
+def _azure_sql_location(values: dict[str, str]) -> str:
+    port = f":{values['port']}" if values.get("port") and values.get("port") != "1433" else ""
+    user = values.get("client_id") if values.get("auth") == "service_principal" else values.get("user")
+    server = values.get("server", "").removeprefix("https://").strip("/")
+    return f"mssql://{user or ''}@{server}{port}/{values.get('database', '')}"
+
+
+def _azure_sql_connector(name: str, label: str, server: str, group: str) -> Connector:
+    return Connector(
+        name=name, label=label,
+        fields=(
+            Field("server", "Server", required=True, placeholder=f"e.g. {server}"),
+            Field("port", "Port", placeholder="1433"),
+            Field("database", "Database", required=True, placeholder="e.g. analytics"),
+            Field("auth", "Sign in with", options={
+                "SQL login": "sql", "Entra ID service principal": "service_principal",
+            }),
+            Field("user", "User", required=True, when=("auth", "sql"), placeholder="e.g. lumen_reader"),
+            Field("password", "Password", secret=True, required=True, when=("auth", "sql")),
+            Field("client_id", "Client ID", required=True, when=("auth", "service_principal"),
+                  placeholder="The app registration's application ID"),
+            Field("client_secret", "Client secret", secret=True, required=True, when=("auth", "service_principal")),
+            Field("schema", "Schema", placeholder="dbo"),
+            Field("tables", "Tables", placeholder="All tables of the schema; or e.g. orders, customers"),
+        ),
+        build=_azure_sql, describe=_azure_sql_location, requires=("sqlalchemy", "pymssql|pyodbc"),
+        extra="azure-sql", location_fields=("server", "port", "database"), hosts=("server",),
+        group=group,
+        hint="The password or client secret is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it "
+             "from the server's environment. A service principal signs in through Microsoft's ODBC Driver 18 for "
+             "SQL Server, which the server needs installed.",
+    )
+
+
+AZURE_SQL = register_connector(_azure_sql_connector(
+    "azure_sql", "Azure SQL Database", "myserver.database.windows.net", "Databases",
+))
+
+SYNAPSE = register_connector(_azure_sql_connector(
+    "synapse", "Azure Synapse SQL", "myworkspace.sql.azuresynapse.net", "Warehouses",
+))
+
+
+# A storage account's name, which Azure makes its host, e.g. mystorage.blob.core.windows.net.
+_AZURE_ACCOUNT = re.compile(r"[a-z0-9]{3,24}")
+# A path in a container of that account; a path naming another account's or cloud's host is refused.
+_AZURE_PATH = re.compile(r"(az|azure|abfss)://[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}/\S+")
+_AZURE_KEY = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_AZURE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-]*")
+
+
+def _azure_storage(values: dict[str, str]) -> Source:
+    from ..sources.duckdb import DuckDBSource
+
+    account = values["account"].strip()
+    if not _AZURE_ACCOUNT.fullmatch(account):
+        raise ConnectorError("The storage account is its name, 3 to 24 lower-case letters and digits.")
+    paths = _split(values.get("paths", ""))
+    if not paths:
+        raise ConnectorError("Give at least one az:// or abfss:// path.")
+    tables = _file_tables(
+        paths, _AZURE_PATH.fullmatch, "an az://container/path or abfss://container/path of the storage account",
+        delta=True,
+    )
+    auth = values.get("auth") or "key"
+    if auth == "key":
+        key = values["account_key"].strip()
+        # The key is written into a connection string, so anything but base64 could add another endpoint to it.
+        if not _AZURE_KEY.fullmatch(key):
+            raise ConnectorError("The account key is not a storage account key; copy key1 or key2 from Access keys.")
+        connection = f"DefaultEndpointsProtocol=https;AccountName={account};AccountKey={key};EndpointSuffix=core.windows.net"
+        secret = ["TYPE azure", f"CONNECTION_STRING {_sql_text(connection)}"]
+    elif auth == "service_principal":
+        for name, label in (("tenant_id", "tenant ID"), ("client_id", "client ID")):
+            if not _AZURE_ID.fullmatch(values[name].strip()):
+                raise ConnectorError(f"The {label} is an ID, e.g. 00000000-0000-0000-0000-000000000000.")
+        secret = [
+            "TYPE azure", "PROVIDER service_principal", f"TENANT_ID {_sql_text(values['tenant_id'].strip())}",
+            f"CLIENT_ID {_sql_text(values['client_id'].strip())}",
+            f"CLIENT_SECRET {_sql_text(values['client_secret'])}", f"ACCOUNT_NAME {_sql_text(account)}",
+        ]
+    else:
+        secret = ["TYPE azure", "PROVIDER config", f"ACCOUNT_NAME {_sql_text(account)}"]
+    initializers = ["INSTALL azure;", "LOAD azure;"]
+    if any("delta_scan(" in table for table in tables.values()):
+        initializers += ["INSTALL delta;", "LOAD delta;"]
+    initializers.append(f"CREATE OR REPLACE SECRET ({', '.join(secret)});")
+    return DuckDBSource(uri=":memory:", initializers=initializers, tables=tables)
+
+
+AZURE_STORAGE = register_connector(Connector(
+    name="azure_storage", label="Azure Blob Storage or ADLS Gen2",
+    fields=(
+        Field("account", "Storage account", required=True, placeholder="e.g. mystorage"),
+        Field("paths", "Files", required=True, multiline=True,
+              placeholder="az://container/sales/orders.parquet, one per line; a * matches many files, a folder is "
+                          "a Delta table"),
+        Field("auth", "Sign in with", options={
+            "Account key": "key", "Service principal": "service_principal", "Public container": "none",
+        }),
+        Field("account_key", "Account key", secret=True, required=True, when=("auth", "key")),
+        Field("tenant_id", "Tenant ID", required=True, when=("auth", "service_principal")),
+        Field("client_id", "Client ID", required=True, when=("auth", "service_principal")),
+        Field("client_secret", "Client secret", secret=True, required=True, when=("auth", "service_principal")),
+    ),
+    build=_azure_storage, describe=lambda values: _paths_location(values, "az://") + (
+        f" in {values['account']}" if values.get("account") else ""
+    ),
+    requires=("duckdb",), location_fields=("account", "tenant_id"), group="Lakes and object storage",
+    hint="Each Parquet or CSV file, or Delta table folder, is a table, read by DuckDB. The key or client secret is "
+         "stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
+))
+
+
+def _gcs(values: dict[str, str]) -> Source:
+    from ..sources.duckdb import DuckDBSource
+
+    paths = _split(values.get("paths", ""))
+    if not paths:
+        raise ConnectorError("Give at least one gs:// path.")
+    tables = _file_tables(paths, lambda path: path.startswith(("gs://", "gcs://")), "a gs:// path")
+    initializers = ["INSTALL httpfs;", "LOAD httpfs;"]
+    if values.get("key_id") and values.get("secret"):
+        secret = f"TYPE gcs, KEY_ID {_sql_text(values['key_id'].strip())}, SECRET {_sql_text(values['secret'])}"
+        initializers.append(f"CREATE OR REPLACE SECRET ({secret});")
+    return DuckDBSource(uri=":memory:", initializers=initializers, tables=tables)
+
+
+GCS = register_connector(Connector(
+    name="gcs", label="Google Cloud Storage (Parquet or CSV)",
+    fields=(
+        Field("paths", "Files", required=True, multiline=True,
+              placeholder="gs://bucket/sales/orders.parquet, one per line; a * matches many files"),
+        Field("key_id", "HMAC access key", placeholder="Empty for a public bucket"),
+        Field("secret", "HMAC secret", secret=True),
+    ),
+    build=_gcs, describe=lambda values: _paths_location(values, "gs://"), requires=("duckdb",),
+    together=(("key_id", "secret"),), group="Lakes and object storage", icon="googlecloudstorage.svg",
+    hint="Each file is a table, read by DuckDB with an HMAC key of a service account (Cloud Storage, Settings, "
+         "Interoperability). The secret is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from "
+         "the server's environment.",
+))
+
+
 __all__ = [
-    "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "POSTGRES", "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE",
-    "Connector",
+    "AZURE_SQL", "AZURE_STORAGE", "BIGQUERY", "DATABRICKS", "DEFAULT_SECRET_ENV_VARS", "GCS", "LOCATION", "POSTGRES",
+    "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE", "SYNAPSE", "Connector",
     "ConnectorError", "Field", "allowed_env_vars", "check_references", "connectors", "expand_references",
     "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "reuse_secrets",
     "stored_values", "value_of",
