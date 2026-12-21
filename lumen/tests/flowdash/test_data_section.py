@@ -12,7 +12,6 @@ from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import admin_sections
-from panel_flowdash.auth import Identity
 from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
@@ -25,6 +24,7 @@ from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import DOCUMENT_SESSION, PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import FakeSession as Session, make_project
 from lumen.tests.flowdash.util import (
     MARKUP, assert_shown_as_text, markdown_html,
 )
@@ -52,30 +52,6 @@ metrics:
 """
 
 
-class Session:
-    """The parts of a FlowDash app's session the Data section's pages use."""
-
-    def __init__(self, project, admin=False, user="bo", store=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = store or MemoryAssetStore()
-        self.identity = Identity(user)
-        self.notified = []
-
-    def still_admin(self):
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self):
-        return False
-
-    def notify(self, severity, message, duration=3000):
-        self.notified.append((severity, message))
-
-
 class Context:
     def __init__(self, app):
         self.app = app
@@ -89,13 +65,10 @@ class Context:
 @pytest.fixture
 def project(tmp_path):
     source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(YAML)
-    project = load_project(path, {SOURCES_KEY: sources})
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
+    project = make_project(tmp_path, YAML, source)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    return project
+    yield project
+    source.close()
 
 
 def page(project, path="", search="", admin=False, **params):
@@ -462,6 +435,16 @@ def test_the_metric_page_shows_the_definition_and_runs_try_it(project):
     result = metric.run()
     assert result.error is None and result.rows == [["paid", 5]]
     assert "LIMIT" in result.sql and metric._sql_card.visible
+
+
+def test_a_cleared_field_of_the_metric_page_asks_for_nothing(project):
+    metric = page(project, "metrics/paid").metric
+    assert metric.query().order_by == ["-amount"]
+    metric._order._process_events({"value_input": ""})
+    metric._inputs["since"][0]._process_events({"value_input": ""})
+    assert metric._order.value == "-amount"
+    query = metric.query()
+    assert query.order_by == [] and "since" not in query.parameters
 
 
 def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):

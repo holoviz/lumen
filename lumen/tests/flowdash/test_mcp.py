@@ -7,50 +7,32 @@ pytest.importorskip("duckdb")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.auth import Identity
 
-from lumen.flowdash import METRICS_KEY, SOURCES_KEY
+from lumen.flowdash import METRICS_KEY
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.data_section import MOVED, DataPage, data_view
 from lumen.flowdash.mcp import visible_mcp_servers
 from lumen.flowdash.metrics import ProjectMetrics
-from lumen.flowdash.project import PROJECT_FILE, load_project
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.flowdash.project import PROJECT_FILE
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import FakeSession, make_project
 
 TABLES = {"orders": "SELECT 1 AS order_id"}
 
-class Session:
-    """Minimal FlowDashApp session stub matching ``test_data_section.py``."""
-
+class Session(FakeSession):
     def __init__(self, project, admin=False, user="bo", groups=(), mcp_servers=None, tool_authorize=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = Identity(user, groups=frozenset(groups)) if user is not None else None
+        super().__init__(project, admin, user, groups=groups)
         self.mcp_servers = dict(mcp_servers or {})
         self.tool_authorize = tool_authorize
-        self.notified = []
 
     @property
     def _identity(self):
-        # FlowDash's own MCP views read this.
         return self.identity
-
-    def still_admin(self):
-        return self.admin
-
-    def settings_project(self):
-        return self.project
 
     def _tool_authorized(self, tool_name):
         if self.tool_authorize is None:
             return True
         return bool(self.tool_authorize(self.identity, tool_name))
-
-    def notify(self, severity, message, duration=3000):
-        self.notified.append((severity, message))
 
 
 class Context:
@@ -78,11 +60,7 @@ def _card_classes(view):
 
 def _make_project(tmp_path, yaml_text=""):
     source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(yaml_text)
-    project = load_project(path, {SOURCES_KEY: sources})
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
+    project = make_project(tmp_path, yaml_text, source)
     project.context[METRICS_KEY] = ProjectMetrics(project)
     return project
 

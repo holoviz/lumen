@@ -506,9 +506,11 @@ def _s3_tables(paths: list[str]) -> dict[str, str]:
         if not path.startswith("s3://"):
             raise ConnectorError(f"{path} is not an s3:// path.")
         name = re.sub(r"\W+", "_", path.rstrip("/").rsplit("/", 1)[-1].split(".", 1)[0].replace("*", "")).strip("_")
-        name = name or "data"
+        name = base = name or "data"
+        n = 1
         while name in tables:
-            name += "_2"
+            n += 1
+            name = f"{base}_{n}"
         lower = path.lower()
         if lower.endswith((".csv", ".csv.gz", ".tsv")):
             reader = "read_csv_auto"

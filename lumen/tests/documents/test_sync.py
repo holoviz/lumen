@@ -19,7 +19,7 @@ from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.strategy import ReadPolicy
 from lumen.documents.sync import SyncJob
-from lumen.tests.documents.test_index import page
+from lumen.tests.documents._helpers import Folder, page
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 
@@ -315,7 +315,7 @@ async def test_scan_needs_ocr_counts_as_partial(job, folder):
 async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue, monkeypatch):
     pytest.importorskip('pypdfium2')
     pytest.importorskip('pypdf')
-    from lumen.tests.documents.test_pdf import line, make_pdf
+    from lumen.tests.documents.pdfs import line, make_pdf
 
     root = tmp_path / 'reports'
     root.mkdir()
@@ -579,47 +579,3 @@ async def test_local_denial_and_restoration(tmp_path, job, queue):
         path.chmod(0o600)
         assert (await sync.run()).ready == 1
         assert sync.index.search('glacier').hits
-
-
-class Folder:
-    source_id = 'mount'
-
-    def __init__(self):
-        self.files = {}
-        self.items = {}
-        self.downloads = []
-        self.cursors = []
-        self.denied = set()
-        self.failures = {}
-        self.block = None
-        self.started = asyncio.Event()
-        self.resume = asyncio.Event()
-
-    def put(self, key, data, validator='v1'):
-        self.files[key] = data
-        self.items[key] = RemoteItem(key, f'{key}.pdf', len(data), 'application/pdf', validator)
-
-    async def list_page(self, cursor, limit):
-        self.cursors.append(cursor)
-        start = int(cursor or 0)
-        batch = tuple(self.items.values())[start:start + limit]
-        if start + limit < len(self.items):
-            return Listing(batch, str(start + limit))
-        return Listing(batch, complete=True)
-
-    async def stat(self, item):
-        if item.external_id in self.denied:
-            raise PermissionError('provider detail')
-        return self.items[item.external_id]
-
-    async def stream(self, item, max_bytes):
-        key = item.external_id
-        self.downloads.append(key)
-        if key == self.block:
-            self.started.set()
-            await self.resume.wait()
-        if key in self.failures:
-            raise self.failures.pop(key)
-        data = self.files[key]
-        yield data[:1]
-        yield data[1:]

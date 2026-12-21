@@ -23,7 +23,7 @@ import panel as pn
 import param
 
 # panel.ui.Tooltip doesn't send hover or focus requests to Python.
-from panel.custom import JSComponent
+from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
 
@@ -82,21 +82,29 @@ def _label_from(entry: t.Any) -> str | None:
 
 def _column_entries(source: t.Any, skip: t.Collection[str] = ()) -> t.Iterator[tuple[str, t.Any]]:
     """
-    Each described column of ``source`` with its catalog entry, set
-    descriptions before the source's metadata, leaving out the tables in
-    ``skip``.
+    Each described column of ``source`` with its catalog entry, leaving out
+    the tables in ``skip``. A column the set descriptions describe is not
+    given again from the source's metadata: an admin's entry replaces the
+    source's whole entry, not field by field as ``Source._apply_descriptions``
+    merges them, as a ``label`` kept from the metadata would win over the
+    admin's new description.
     """
     skipped = {str(table).lower() for table in skip}
+    seen: set[tuple[str, str]] = set()
     for attr in ("descriptions", "metadata"):
         tables = getattr(source, attr, None) or {}
         if not isinstance(tables, Mapping):
             continue
         for name, table in tables.items():
-            if str(name).lower() in skipped:
+            if (table_key := str(name).lower()) in skipped:
                 continue
             columns = table.get("columns") if isinstance(table, Mapping) else None
-            if isinstance(columns, Mapping):
-                yield from columns.items()
+            if not isinstance(columns, Mapping):
+                continue
+            for column, entry in columns.items():
+                if (key := (table_key, str(column))) not in seen:
+                    seen.add(key)
+                    yield column, entry
 
 
 def column_labels(context: Mapping[str, t.Any] | None, identity: t.Any = None) -> dict[str, str]:
@@ -229,6 +237,69 @@ class PassageMention:
     chip: pn.ui.Chip
 
 
+class ComparisonTable(JSComponent):
+    """Render a snapshot of one answer. Build a new table if rows or headings change."""
+
+    badges = Children(doc="""Citation controls in row order.""")
+
+    headings = param.List(doc="""Literal topic labels.""")
+
+    rows = param.List(doc="""Report titles and verified text or status for each topic.""")
+
+    _esm = """
+    export function render({model, el}) {
+      const badges = model.get_child('badges')
+      const style = document.createElement('style')
+      style.textContent = `
+        .reports {max-width:100%; overflow-x:auto; container-type:inline-size}
+        table {width:100%; border-spacing:0; color:inherit; font:inherit}
+        th,td {text-align:left; vertical-align:top; padding:.75rem; min-width:8rem;
+          border-bottom:1px solid var(--mui-palette-divider,#8885); overflow-wrap:anywhere}
+        th {font-weight:600; background:var(--mui-palette-background-paper,Canvas)}
+        th:first-child {position:sticky; left:0; z-index:1; min-width:6rem; max-width:12rem}
+        td div {display:flex; align-items:center; gap:.5rem}
+        td span {white-space:pre-wrap; font-variant-numeric:tabular-nums}
+        .missing {font-style:italic; color:var(--mui-palette-text-secondary,inherit)}
+        @container (max-width:32rem) {
+          th,td {padding:.5rem; min-width:7rem}
+          th:first-child {min-width:5rem; max-width:6rem}
+        }
+      `
+      const region = document.createElement('div')
+      region.className = 'reports'
+      region.role = 'region'
+      region.ariaLabel = 'Compare reports'
+      region.tabIndex = 0
+      const table = document.createElement('table')
+      table.ariaLabel = 'Document comparison'
+      const header = (row, label, scope) => {
+        const th = document.createElement('th')
+        th.scope = scope
+        th.textContent = label
+        row.append(th)
+      }
+      const head = table.createTHead().insertRow()
+      for (const label of ['Report', ...model.headings]) header(head, label, 'col')
+      const body = table.createTBody()
+      for (const [title, cells] of model.rows) {
+        const row = body.insertRow()
+        header(row, title, 'row')
+        for (const [value, number] of cells) {
+          const box = document.createElement('div')
+          const text = document.createElement('span')
+          text.textContent = value
+          box.append(text)
+          if (number) box.append(badges[number - 1])
+          else text.className = 'missing'
+          row.insertCell().append(box)
+        }
+      }
+      region.append(table)
+      el.append(style, region)
+    }
+    """
+
+
 class CitationAnswer:
     """One verified private turn. No file handles or browser-provided locators."""
 
@@ -246,23 +317,43 @@ class CitationAnswer:
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
         self.closed = False
 
-    def render(self, output, escape):
+    def _badge(self, number):
+        badge = CitationBadge(number=number, width=32, height=28, margin=0, align="center")
+        badge.on_event("preview", partial(self._preview, number, badge))
+        badge.on_event("inspect", partial(self.open, number))
+        return badge
+
+    def _lines(self, output, escape):
         for line in output.splitlines():
             match = _NUMBERED.fullmatch(line)
             if not match or int(match[2]) > len(self.citations):
                 self.view.append(untrusted_markdown(escape(line), sizing_mode="stretch_width"))
                 continue
             number = int(match[2])
-            badge = CitationBadge(number=number, width=32, height=28, margin=0, align="center")
-            badge.on_event("preview", partial(self._preview, number, badge))
-            badge.on_event("inspect", partial(self.open, number))
+            badge = self._badge(number)
             self.view.append(pn.ui.FlexBox(
                 untrusted_markdown(escape(match[1].rstrip() + match[3]), margin=0, align="center"), badge,
                 sx={"alignItems": "center", "gap": 0.5}, sizing_mode="stretch_width",
             ))
+
+    def render(self, output, escape, comparison=None):
+        if comparison:
+            self.view.append(ComparisonTable(
+                headings=comparison.topics,
+                rows=[
+                    [title, [[cell.text, cell.number] for cell in row]]
+                    for title, row in zip(comparison.documents.values(), comparison.rows, strict=True)
+                ],
+                badges=[self._badge(i) for i in range(1, len(self.citations) + 1)],
+                sizing_mode="stretch_width", min_width=0, margin=0,
+            ))
+        else:
+            self._lines(output, escape)
         mention = self.selection.mention
         if mention and mention.citation not in self.citations:
             self.citations += (mention.citation,)
+        if not self.citations:
+            return
         sources = pn.ui.Column(sizing_mode="stretch_width")
         for number, citation in enumerate(self.citations, 1):
             button = pn.ui.Button(

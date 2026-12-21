@@ -11,6 +11,8 @@ from uuid import uuid4
 import pytest
 import yaml
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
 pytest.importorskip('duckdb')
 
 from lumen.documents import DocumentError
@@ -20,9 +22,9 @@ from lumen.documents.models import Version
 from lumen.documents.policy import Policy
 from lumen.flowdash.documents import Folder, ProjectDocuments
 from lumen.flowdash.project import ProjectError, load_project
-from lumen.tests.documents.test_index import page
-from lumen.tests.documents.test_pdf import line, make_pdf
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.documents._helpers import page
+from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._documents import app
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX')
 PDF = make_pdf(line('Private revenue'))

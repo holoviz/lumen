@@ -14,6 +14,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
+
 from lumen.documents import DocumentError, DocumentLibrary, worker
 from lumen.documents.chunking import _TOKEN, row_groups
 from lumen.documents.coords import quad
@@ -28,9 +31,8 @@ from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import Tier
 from lumen.documents.sync import SyncJob
 from lumen.documents.tables import stitch
-from lumen.tests.documents.test_layout import at
-from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
-from lumen.tests.documents.test_sync import Folder
+from lumen.tests.documents._helpers import Folder, at
+from lumen.tests.documents.pdfs import _serialize, make_pdf, pypdf
 
 pytestmark = pytest.mark.skipif(os.name != 'posix' or not find_spec('pdfplumber'), reason='Requires docs-tables on POSIX')
 

@@ -21,9 +21,7 @@ from lumen.pipeline import Pipeline
 from lumen.pipeline_viewer import PipelineViewer, mimebundle, summarize
 from lumen.sources.base import InMemorySource
 from lumen.state import state
-from lumen.tests.flowdash.test_import_boundary import (
-    ROOT, _forbidden, _imported,
-)
+from lumen.tests.flowdash._imports import ROOT, _forbidden, _imported
 from lumen.tests.threads import collect
 from lumen.transforms.base import Columns, Transform
 from lumen.transforms.sql import SQLColumns, SQLLimit
