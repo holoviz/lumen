@@ -252,7 +252,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 Until Lumen 2.0 is released, `pip install lumen` gets 1.x. Lumen 2.0 also needs an unreleased panel-flowdash, which builds its components with esbuild, so install both from git with Node.js and `esbuild` on your `PATH`:
 
 ```bash
-pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@54d5f0e77dea7fd768354ea8749b5ca5ab9f5620" "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
+pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@69a95df007a2a863b9143694b65efb31f7f443c0" "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
 ```
 
 </div>
