@@ -15,6 +15,7 @@ import time
 from contextlib import aclosing, contextmanager
 from dataclasses import asdict, replace
 from functools import partial
+from importlib.metadata import version as package_version
 from io import BytesIO
 from threading import Lock
 from uuid import uuid4
@@ -25,6 +26,9 @@ from .connectors.base import (
 )
 from .connectors.local import LocalConnector
 from .extractors import ocr
+from .extractors.base import (
+    mime_type, profile_for, sections, text_reader,
+)
 from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, JobQueue, TransientError
@@ -160,6 +164,11 @@ class _Parser:
             with self._lock:
                 self._task = None
 
+    def text(self, launcher, data, candidate):
+        read = launcher.read_text if launcher is not None else worker.read_text
+        payload = asyncio.run(self.call(read, data, text_reader(candidate.parser_profile)))
+        return sections(payload, candidate)
+
     async def publish(self, func, *args):
         task = asyncio.create_task(asyncio.to_thread(func, self, *args))
         try:
@@ -208,7 +217,17 @@ class SyncJob:
         self.launcher = launcher
         self.policy = policy or ReadPolicy()
         self.page_size = page_size
-        base = launcher.profile if launcher is not None else DocumentLibrary.parser_profile()
+        if launcher is not None:
+            base = self._text_base = launcher.profile
+        else:
+            self._text_base = f"local:lxml-{package_version('lxml')}:markdown-it-{package_version('markdown-it-py')}"
+            try:
+                base = DocumentLibrary.parser_profile()
+            except DocumentError as exc:
+                if exc.code != 'missing_extra':
+                    raise
+                # The validator reports missing PDF extras per file, not for the whole folder.
+                base = 'local:no-pdf'
         self.ocr_language = ocr_language
         self.profile = ocr.profile(base, ocr_language) if ocr_language is not None else base
         limits = launcher.limits if launcher is not None else worker.Limits()
@@ -393,6 +412,10 @@ class SyncJob:
                 AND m.publication=documents.current_version)
         ''', (self.collection, item.external_id)).rowcount
 
+    def _profile(self, item):
+        mime = mime_type(item.label, item.mime)
+        return profile_for(self.profile if mime == 'application/pdf' else self._text_base, mime)
+
     def _prepare(self, token, item, exclusion, content_digest):
         with self._write(token) as db:
             if exclusion:
@@ -425,7 +448,7 @@ class SyncJob:
                 db.execute('RELEASE probe')
                 return target, row['digest']
             target = self.store._prepare(db, self.collection, item.external_id)
-            if row and row['build'] and compatible_profile(target.expected.parser_profile, self.profile) and (
+            if row and row['build'] and compatible_profile(target.expected.parser_profile, self._profile(item)) and (
                 row['validator'], row['provider_version'], row['size'], row['content_digest']
             ) == (item.validator, item.version, item.size, item.fingerprint):
                 if row['title'] != item.label:
@@ -446,16 +469,19 @@ class SyncJob:
 
         with blobs.stage(self.store._directory, BytesIO(data), self.limit) as staged:
             old = target.expected
-            if old and digest == staged.digest and compatible_profile(old.parser_profile, self.profile):
+            profile = self._profile(item)
+            if old and digest == staged.digest and compatible_profile(old.parser_profile, profile):
                 candidate = old
             else:
-                candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, self.profile)
+                candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, profile)
 
             rebuilt = False
 
             def extract():
                 nonlocal rebuilt
                 rebuilt = True
+                if text_reader(profile):
+                    return parser.text(self.launcher, data, candidate)
                 if self.launcher is not None:
                     count = asyncio.run(parser.call(self.launcher.validate, data))
                     reader = self.launcher.read_page

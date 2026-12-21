@@ -11,6 +11,9 @@ from io import BytesIO
 from uuid import uuid4
 
 from .. import blobs
+from ..extractors.base import (
+    READERS, mime_type, profile_for, text_reader,
+)
 from ..index import PassageIndex
 from ..jobs import JobQueue
 from ..library import pdf_pages
@@ -22,8 +25,6 @@ from ..sync import _Parser
 MAX_FILES = 10
 MAX_BATCH = 8 * 1024**2
 MAX_FILE = 4 * 1024**2
-# The hosted parser image currently supplies only the PDF reader.
-FORMATS = {'.pdf': ('application/pdf', b'%PDF-')}
 
 
 @dataclass(frozen=True, repr=False)
@@ -61,10 +62,10 @@ def display_name(name):
 
 
 def sniff(name, data):
-    for suffix, (mime, magic) in FORMATS.items():
-        if name.lower().endswith(suffix) and data.startswith(magic):
-            return mime
-    return None
+    mime = mime_type(name)
+    if (mime == 'application/pdf') != data.startswith(b'%PDF-'):
+        return None
+    return mime
 
 
 class UploadQueue(JobQueue):
@@ -157,7 +158,8 @@ class UploadQueue(JobQueue):
         )''', args).fetchone()[0]
         if used + staged.size > self.quota:
             raise DocumentError('quota', 'Storage quota exceeded.')
-        job = self._insert(db, target, staged, title, 'upload', self.launcher.profile, False, 0)
+        profile = profile_for(self.launcher.profile, mime_type(title))
+        job = self._insert(db, target, staged, title, 'upload', profile, False, 0)
         db.execute('INSERT INTO upload_receipts VALUES (?,?,?,?,?)',
                    (self.owner, request, slot, key if destination else '', job))
         return job, key if created else None
@@ -208,13 +210,17 @@ class UploadQueue(JobQueue):
             data = self.read(lease, self.limit)
 
             def extract():
+                if text_reader(candidate.parser_profile):
+                    return parser.text(self.launcher, data, candidate)
                 count = asyncio.run(parser.call(self.launcher.validate, data))
                 return pdf_pages(candidate, lambda: data, partial(parser.call, self.launcher.read_page), {},
                                  partial(self.heartbeat, lease), count=count)
 
             return PassageIndex(self.store)._stage(candidate, extract, check)
 
-        self._complete(lease, contained_profile=self.launcher.profile, stage_index=stage_index)
+        if lease.profile not in {profile_for(self.launcher.profile, mime) for mime in READERS}:
+            raise DocumentError('containment_required', 'Upload requires the matching parser image.')
+        self._complete(lease, contained_profile=lease.profile, stage_index=stage_index)
 
     async def process(self):
         lease = await asyncio.to_thread(self.claim, 'upload')

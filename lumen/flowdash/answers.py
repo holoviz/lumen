@@ -30,6 +30,7 @@ from panel_agents.security import untrusted_markdown
 from ..documents import DocumentError
 from ..documents.index import PassageIndex
 from ..documents.models import Page
+from ..documents.text import TextEvidence
 from .doc_viewer_pane import (
     SourcePreview, _chip_text, plain_text, selected_anchor,
 )
@@ -51,6 +52,8 @@ _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 
 
 def _passage(citation, document):
+    if isinstance(citation, TextEvidence):
+        return f"{document.title}\n{document.collection_label} · {citation.location}"
     method = "PDF text"
     if citation.ocr_confidence is not None:
         method = f"OCR · lowest word confidence {citation.ocr_confidence:.0f}/100. Check the original."
@@ -356,8 +359,9 @@ class CitationAnswer:
             return
         sources = pn.ui.Column(sizing_mode="stretch_width")
         for number, citation in enumerate(self.citations, 1):
+            location = citation.location if isinstance(citation, TextEvidence) else f"page {citation.page}"
             button = pn.ui.Button(
-                label=f"[{number}] {citation.title}, page {citation.page}", variant="text", margin=0,
+                label=f"[{number}] {citation.title}, {location}", variant="text", margin=0,
                 sx={"justifyContent": "flex-start", "overflowWrap": "anywhere", "textTransform": "none"},
             )
             button.on_click(partial(self.open, number))
@@ -450,7 +454,11 @@ class CitationAnswer:
             return
         citation, doc = source
         try:
-            pdf = self.selection.chat.session.viewer_source(doc.document_id, doc.version)
+            if isinstance(citation, TextEvidence):
+                pdf = page = None
+            else:
+                pdf = self.selection.chat.session.viewer_source(doc.document_id, doc.version)
+                page = citation.page
         except (DocumentError, sqlite3.Error):
             return self.unavailable()
         actions = pn.ui.FlexBox(sizing_mode="stretch_width", sx={"alignItems": "center"})
@@ -468,7 +476,7 @@ class CitationAnswer:
         self.choice.visible = False
         mention = self.selection.mention
         viewport = mention.viewport if mention and mention.citation == citation else None
-        self.preview.show(citation.quote, pdf, citation.page, citation, number, viewport)
+        self.preview.show(citation.quote, pdf, page, citation, number, viewport)
         choice = [self.choice] if pdf and self.preview._text_selected else []
         self.body[:] = [plain_text(_passage(citation, doc)), actions, *choice, self.preview.layout]
         title = f"Source {number} of {len(self.citations)}"

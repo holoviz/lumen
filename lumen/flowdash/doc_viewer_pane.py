@@ -248,6 +248,9 @@ class DocumentDetail(pn.viewable.Viewer):
         if item and item.status in ("Queued", "Indexing", "Failed"):
             self.note.object = escape_markdown(item.status) + (". Showing the last good version." if item.version else "")
         self.version.object = f"Version {item.version}" if item and item.version else ""
+        unit = 'section' if isinstance(page, Section) else 'page'
+        self.previous.label = f'Previous {unit}'
+        self.next.label = f'Next {unit}'
         self.pager.visible = isinstance(page, Page) and page.page_count > 1
         if isinstance(page, Page):
             self.version.object += f"\nPage {page.page} of {page.page_count} · Characters 0:{len(page.text)}"
@@ -261,8 +264,19 @@ class DocumentDetail(pn.viewable.Viewer):
             self.previous.disabled = page.page == 1
             self.next.disabled = page.page == page.page_count
         elif isinstance(page, Section):
-            self.version.object += f"\nSection {page.locator} · Characters 0:{len(page.text)}"
-            self.preview.show(page.text, None, None)
+            self.pager.visible = page.count > 1
+            self.previous.disabled = page.position == 1
+            self.next.disabled = page.position == page.count
+            start, end = (target[0].start, target[0].end) if target else (0, len(page.text))
+            self.version.object += f"\nSection {page.locator} · Characters {start}:{end}"
+            if page.lines:
+                self.version.object += f" · Lines {page.lines[0]}:{page.lines[1]} · {page.kind}"
+            if target and target[0].cell:
+                cell = target[0].cell
+                self.version.object += f" · Row {cell.row + 1}, column {cell.column + 1}"
+            if page.headings:
+                self.version.object += "\n" + " / ".join(page.headings)
+            self.preview.show(page.text[start:end], None, None)
             return
         else:
             text = "No indexed text available."

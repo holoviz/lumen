@@ -16,21 +16,23 @@ from panel_flowdash.home import DataChip
 from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
-from ..documents.connectors.upload import (
-    FORMATS, MAX_BATCH, MAX_FILE, MAX_FILES,
-)
+from ..documents.connectors.upload import MAX_BATCH, MAX_FILE, MAX_FILES
+from ..documents.extractors.base import FORMATS
 from ..documents.policy import unavailable
 from .doc_viewer_pane import _chip_text, plain_text
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
 _ERRORS = {
-    'format': 'Choose a PDF with a .pdf extension.',
+    'format': 'Choose a PDF, Markdown, HTML or text file.',
+    'encoding': 'Save the file as UTF-8 and retry.',
+    'output_limit': 'Split the document into smaller sections.',
+    'empty': 'Choose a file with readable text.',
     'limit': 'File or batch too large. Try a smaller upload.',
     'quota': 'Storage quota exceeded.',
     'read': 'Could not read the file. Choose it again.',
     'busy': 'Another replacement is in progress.',
     'encrypted': 'Remove password protection and try again.',
-    'corrupt': 'Repair the PDF and try again.',
+    'corrupt': 'Repair the file and try again.',
     'unavailable': 'Check your access and try again.',
 }
 _STATES = {'queued': 'Queued', 'running': 'Indexing', 'paused': 'Paused', 'cancelled': 'Cancelled',
@@ -61,7 +63,7 @@ class DocumentDrop(JSComponent):
       picker.hidden = true
       const zone = document.createElement('button')
       zone.type = 'button'
-      zone.textContent = 'Drop PDFs here or choose files'
+      zone.textContent = 'Drop documents here or choose files'
       zone.style.cssText = `width:100%;height:88px;border-radius:8px;border:2px dashed currentColor;
         background:transparent;color:inherit;font:inherit;cursor:pointer`
       zone.onclick = () => picker.click()
@@ -125,7 +127,7 @@ class AddDocuments:
         self._limit = 0
         self._receipts = []
         self._replace = self._chosen = self._input = None
-        self.button = pn.ui.Button(label='Upload PDFs', icon='upload_file', size='small', margin=0, visible=False)
+        self.button = pn.ui.Button(label='Upload documents', icon='upload_file', size='small', margin=0, visible=False)
         self.button.on_click(lambda _: self.open())
         self.destination = pn.ui.Select(label='Destination', sizing_mode='stretch_width', margin=0)
         self.notice = pn.ui.Typography('', variant='body2', margin=0)
@@ -135,7 +137,7 @@ class AddDocuments:
         self.dialog = pn.ui.Dialog(
             pn.ui.Column(self.destination, self.notice, self.target, self.hint, self.body,
                          sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1}),
-            width_option='sm', title='Upload PDFs', show_close_button=True,
+            width_option='sm', title='Upload documents', show_close_button=True,
         )
         self.destination.param.watch(self._choose, 'value')
         self.dialog.param.watch(self._toggle, 'open')
@@ -153,7 +155,7 @@ class AddDocuments:
     def open(self, item=None):
         with pn.io.hold():
             self._replace = item
-            self.dialog.title = 'Replace PDF' if item else 'Upload PDFs'
+            self.dialog.title = 'Replace document' if item else 'Upload documents'
             self.hint.visible = True
             self.target.visible = bool(item)
             self.target.object = f'Replace {item.title}' if item else ''
@@ -175,16 +177,16 @@ class AddDocuments:
                      else 'Assistant access is off.')
         size = f'{self._limit / 1024**2:g} MiB'
         if self._replace:
-            hint = f'One PDF up to {size}. The current version stays available until the new one is ready.'
+            hint = f'One file up to {size}. The current version stays available until the new one is ready.'
         else:
-            hint = (f'Up to {MAX_FILES} PDFs, {size} each, {MAX_BATCH // 1024**2} MiB total. '
+            hint = (f'Up to {MAX_FILES} files, {size} each, {MAX_BATCH // 1024**2} MiB total. '
                     'Files with the same name stay separate.')
         self._chosen = destination
         self._input = DocumentDrop(self._submit, count=1 if self._replace else MAX_FILES, limit=self._limit,
                                    height=92, sizing_mode='stretch_width')
         with pn.io.hold():
             self.notice.object = escape_markdown(f'{access} {assistant} Sending text to a model requires separate consent.')
-            self.hint.object = escape_markdown(hint)
+            self.hint.object = escape_markdown('PDF, Markdown, HTML or plain text. ' + hint)
             self.body.objects = [self._input]
 
     async def _submit(self, source, files):
