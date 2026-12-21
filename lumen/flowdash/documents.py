@@ -34,14 +34,13 @@ from panel_flowdash.admin import project_admins
 from panel_flowdash.admin.access import (
     admin_names, is_admin, shared_password_sign_in,
 )
-from panel_flowdash.agent import DashboardOps, FlowDashDeps
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.asset_store import CHAT_KIND
 from panel_flowdash.auth import Identity
 from panel_flowdash.home import DataChip, chat_scope, set_chat_scope
 from panel_flowdash.permissions import assistant_allowed, effective_auth_config
 from panel_flowdash.ui.text import escape_markdown, text_typography
-from pydantic_ai.exceptions import RunCancelled, UserError
+from pydantic_ai.exceptions import UserError
 
 from ..documents import Document, DocumentError, DocumentLibrary
 from ..documents._pdf_viewer import pdf_components
@@ -55,6 +54,7 @@ from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
+from ..documents.publications import Publications
 from ..documents.retrieval import IndexedLibrary
 from ..documents.store import _CURRENT, Sharing, SQLiteStore
 from ..documents.strategy import ReadPolicy
@@ -65,6 +65,7 @@ from ..documents.text import TextEvidence
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
+from .documents_tables import DocumentTables
 from .home import (
     CHIP_SEPARATOR, COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home,
     count_text,
@@ -341,67 +342,55 @@ class _DocumentState(RunState):
 
 
 class _DocumentRunner(AgentRunner):
+    """Runs the local PDF chat's document turns, one at a time, on the editor showing them."""
+
     def __init__(self, editor, agent, access):
-        deps = FlowDashDeps(DashboardOps(editor), surface="explore")
-        super().__init__(agent, state=_DocumentState(), deps=deps)
+        super().__init__(agent, state=_DocumentState(), run_kwargs={"model": agent.model})
+        self.editor = editor
         self.access = access
+        self.turn = None
         self._previous = ("", [])
 
     async def run(self, prompt):
         from ..agent.documents import (
-            DOCUMENTS_KEY, STALE, WITHHELD, DocumentTurn,
+            CANCELLED, FAILED, WITHHELD, DocumentTurn, run_document_turn,
         )
-        from ..agent.history import document_prompt
 
-        editor = self.deps.ops.editor
-        if self.access is None or DOCUMENTS_KEY in editor.context:
+        if self.access is None or self.turn is not None:
             return
         access, model = self.access, self.agent.model
-        turn = DocumentTurn(access, model, prompt)
-        editor.context[DOCUMENTS_KEY] = turn
-        previous, citations = self._previous
-        self._previous = ("", [])
+        turn = self.turn = DocumentTurn(access, model, prompt)
+        previous, self._previous = self._previous, ("", [])
         self.state.start(turn, prompt)
-        self.deps.start_request()
-        message = "Document request failed. Please try again."
+        message = f"{FAILED} Please try again."
         try:
-            if not access.permits(model) or chat_scope(editor.dashboard) != [_FOLDER]:
+            if chat_scope(self.editor.dashboard) != [_FOLDER]:
                 message = WITHHELD
                 return
-            evidence = await turn.reissue(citations, previous)
-            output = await super().run(document_prompt(prompt, previous, evidence), run_id=turn.run_id, model=model)
-            if isinstance(self.error, RunCancelled):
-                message = "Run cancelled."
-            elif self.access is None or not access.permits(model) or not await turn.current():
-                message = STALE
-            elif self.error is None and output is not None:
+            output, error = await run_document_turn(self, turn, model, previous, run=super().run)
+            if error is None:
                 message = _answer(output, turn)
                 self._previous = (prompt, turn.history())
+            elif error != FAILED:
+                message = error
         except asyncio.CancelledError:
-            message = "Run cancelled."
+            message = CANCELLED
             raise
-        except DocumentError:
-            message = STALE
         finally:
             self.clear()
             # AgentRunner keeps arguments for approval checks even with no approval policy.
             self._validated.clear()
-            self.deps.end_request()
-            editor.context.pop(DOCUMENTS_KEY, None)
+            self.turn = None
             self.state.finish(message)
 
     def close(self):
-        from ..agent.documents import DOCUMENTS_KEY
-
         super().close()
         self._previous = ("", [])
         if self.access is None:
             return
         self.access.library.close()
         self.access = None
-        editor = self.deps.ops.editor
-        editor.context.pop(DOCUMENTS_KEY, None)
-        editor.dispose()
+        self.editor.dispose()
 
 
 @dataclass(frozen=True, repr=False)
@@ -619,6 +608,7 @@ class ProjectDocuments:
             self._store._service = self
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
+                Publications.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
@@ -723,6 +713,7 @@ class ProjectDocuments:
         except DocumentError:  # cleanup: ignore[silent-except] No handle for an unauthorized session.
             return
         context[DOCUMENT_SESSION] = session
+        session.tables.attach(app.editor, doc)
         if hasattr(app, "document_chat") and getattr(app, "agent_session", None) is not None:
             try:
                 app.document_chat.attach(session, doc)
@@ -776,6 +767,7 @@ class ProjectDocuments:
                 async with self._slots:
                     if not await queue.process():
                         break
+                    self._notify()
         except (DocumentError, OSError, sqlite3.Error):
             logger.warning("Document upload processing interrupted.")
         finally:
@@ -799,6 +791,7 @@ class ProjectDocuments:
 
     def _notify(self):
         for session in list(self._sessions):
+            session.tables.changed()
             if callback := session.on_change:
                 callback()
 
@@ -954,6 +947,7 @@ class DocumentSession:
         self._source_target = None
         self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
+        self.tables = DocumentTables(self)
         self.chat = None
         self.on_change = self.on_close = None
         service._sessions.add(self)
@@ -1019,6 +1013,7 @@ class DocumentSession:
 
     def close(self):
         self._closed = True
+        self.tables.close()
         self._source_target = None
         if self.chat:
             self.chat.close()
@@ -1911,7 +1906,9 @@ class _PrivateRequest:
     @asynccontextmanager
     async def run_stream_events(self, prompt, *, deps, model, **kwargs):
         from ..agent.assistant import create_document_agent
-        from ..agent.documents import DocumentAccess, DocumentTurn
+        from ..agent.documents import (
+            DocumentAccess, DocumentDeps, DocumentTurn,
+        )
         from ..agent.history import document_prompt
 
         selection = self.selection
@@ -1953,7 +1950,5 @@ class _PrivateRequest:
             raise unavailable()
         record_document(session._service._project, "assistant_list")
         agent = create_document_agent(model)
-        private = FlowDashDeps(DashboardOps(chat.app.editor), surface=run.surface)
-        private.document_turn = turn
-        async with agent.run_stream_events(prompt, deps=private, model=model, **kwargs) as events:
+        async with agent.run_stream_events(prompt, deps=DocumentDeps(turn), model=model, **kwargs) as events:
             yield events

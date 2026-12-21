@@ -8,7 +8,7 @@ import traceback
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import bokeh.command.subcommands.serve as bokeh_serve
 import panel as pn
@@ -726,6 +726,44 @@ def test_document_source_key_keeps_each_title_and_quote_on_one_line():
     assert answer.split("\n\n") == [
         r"Growth \[1\]", "**Sources**", r"\[1\] Results \[final\]\.pdf, page 8", r"“Net growth was \*28\* percent\.”",
     ]
+
+
+async def test_local_document_chat_sends_no_request_on_a_closed_library(tmp_path):
+    from panel_flowdash import MemoryAssetStore
+    from panel_flowdash.asset_store import CHAT_KIND
+    from panel_flowdash.home import set_chat_scope
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from lumen.agent.documents import STALE, DocumentAccess
+    from lumen.documents import DocumentLibrary
+    from lumen.flowdash.app import lumen_explore_agent
+
+    requests = []
+
+    def respond(messages, info):
+        requests.append(messages)
+        return ModelResponse([TextPart("Answer")])
+
+    async def stream(messages, info):
+        requests.append(messages)
+        yield "Answer"
+
+    agent = lumen_explore_agent(FunctionModel(respond, stream_function=stream), documents=True)
+    library = DocumentLibrary.from_folder(tmp_path)
+    store = MemoryAssetStore()
+    chat = store.create_asset("local", "Ask about local PDFs", kind=CHAT_KIND)
+    set_chat_scope(chat, [documents._FOLDER])
+    editor = FlowDash(user="local", store=store, dashboard=chat, history=False)
+    runner = documents._DocumentRunner(editor, agent, DocumentAccess(library, agent.model, allowed=True))
+    finish = runner.state.finish = Mock(wraps=runner.state.finish)
+    try:
+        library.close()
+        await runner.run("What is the final value?")
+    finally:
+        runner.close()
+    assert requests == []
+    finish.assert_called_once_with(STALE)
 
 
 def test_document_steps_remain_distinct_when_provider_reuses_ids():
