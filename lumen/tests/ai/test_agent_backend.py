@@ -1434,9 +1434,13 @@ async def test_cache_hits_on_a_mirror_add_no_watchers_and_follow_its_updates(cac
     hit_sources = [weakref.ref(hit.pipeline.source) for hit in hits]
     hits[0].pipeline.source.close()
     del hits
-    # The future of the last ask holds its answer until the next await
-    await asyncio.sleep(0)
-    gc.collect()
+    # The future of the last ask holds its answer until the loop runs again, and a busy
+    # runner can take a few iterations; a real leak keeps them alive however long we wait.
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        gc.collect()
+        if all(ref() is None for ref in hit_sources):
+            break
     assert all(ref() is None for ref in hit_sources)
     upstream.data = pd.DataFrame({"region": ["north", "south", "north"], "amount": [2, 2, 2]})
     assert source.execute("SELECT SUM(amount) AS total FROM orders")["total"][0] == 6

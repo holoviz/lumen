@@ -230,7 +230,7 @@ async def test_caption_locator_survives_indexing_and_citation(index, drawing):
         assert iou(hit.figure.region, (45, 510, 245, 640)) >= .85
         assert hit.figure.kind == 'caption'
         assert bounds(hit)[3] < 510  # Quote quads still point at the caption.
-        access = SimpleNamespace(library=library, permits=lambda model: True)
+        access = SimpleNamespace(library=library, permits=lambda model: True, selection=None)
         model = SimpleNamespace(context_window=16384)
         turn = DocumentTurn(access, model, 'rainfall')
         await turn.listing()
@@ -241,6 +241,7 @@ async def test_caption_locator_survives_indexing_and_citation(index, drawing):
         followup = DocumentTurn(access, model, 'how much?')
         reissued, = (await followup.reissue([citation], 'rainfall'))['passages']
         ctx = Mock(run_id=followup.run_id, model=model)
+        ctx.deps.document_turn = None
         ctx.deps.ops.editor.context = {DOCUMENTS_KEY: followup}
         narrowed, = (await quote_passage(ctx, reissued['marker'], '81 mm'))['passages']
         for item in (reissued, narrowed):

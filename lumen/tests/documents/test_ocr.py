@@ -100,7 +100,7 @@ async def test_mixed_scan_is_searchable_and_citable_after_opt_in(sync, fake):
     assert [page.text[w.start:w.end] for w in page.ocr_words] == ['Glacier', '28.4']
     hit = sync.index.search('Glacier').hits[0]
     library = IndexedLibrary(sync.index)
-    access = SimpleNamespace(library=library, permits=lambda model: True)
+    access = SimpleNamespace(library=library, permits=lambda model: True, selection=None)
     turn = DocumentTurn(access, SimpleNamespace(context_window=16384), 'Glacier')
     await turn.listing()
     row, = turn.deliver([hit])['passages']

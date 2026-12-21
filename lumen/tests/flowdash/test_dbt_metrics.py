@@ -561,3 +561,30 @@ metrics:
     ms.open_metric("local_orders")
     assert not ms._editor._yaml.disabled and ms._save.visible and ms._cancel.label == "Cancel"
     assert all(part.visible for part in ms._editor._preview_parts)
+
+
+DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
+QUOTED = {"mysql": "`", "bigquery": "`"}
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_compiled_sql_is_read_in_the_source_dialect(dialect):
+    from lumen.flowdash.dbt_metrics import _clean_query
+
+    q = QUOTED.get(dialect, '"')
+    sql = f"SELECT {q}t_state{q}, SUM({q}t_cap{q}) AS mw FROM {q}turbines{q} GROUP BY {q}t_state{q};"
+    assert _clean_query(sql, "metric 'mw'", dialect) == sql.rstrip(";")
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_dbt_column_dimension_groups_by_its_column_in_every_dialect(dialect):
+    import sqlglot
+
+    from lumen.flowdash.dbt_metrics import _dimension
+    from lumen.flowdash.metrics import Measure, Metric, table_sql
+
+    name, dimension = _dimension(types.SimpleNamespace(name="state", expr="t_state"), None, {"t_state": "str"}, dialect)
+    metric = Metric("mw", "data", table="turbines", measures={"n": Measure("n", "COUNT(*)")}, dimensions={name: dimension})
+    sql = aggregate(metric, Query(["n"], [name]), {}, dialect).apply(table_sql("turbines", dialect))
+    group = sqlglot.parse_one(sql, read=dialect).find(sqlglot.exp.Group)
+    assert [(type(e).__name__, e.name) for e in group.expressions] == [("Column", "t_state")]

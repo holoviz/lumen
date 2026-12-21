@@ -14,6 +14,7 @@ import importlib.util
 import inspect
 import itertools
 import json
+import math
 import os
 import re
 import sys
@@ -46,7 +47,6 @@ import param
 import sqlglot
 import yaml
 
-from markdown_it import MarkdownIt
 from panel.config import panel_extension
 from panel.pane.vega import ds_to_records  # Not exported by panel.ui.
 from panel.ui import (
@@ -73,7 +73,13 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._agent_backend import AgentBackend, AgentState, questions_only
-from .export import format_output, make_md_cell, make_preamble
+from ._text import (
+    code_block, escape_markdown, markdown_pane, text_alert,
+)
+from .export import (
+    _MARKDOWN, format_output, inert_html, inert_markdown, make_md_cell,
+    make_preamble,
+)
 from .models import _check_options, as_model
 from .selection import about, ask_box, watch_clicks
 from .sharing import sharing
@@ -91,7 +97,19 @@ if TYPE_CHECKING:
 
 
 # HTML off: the answer is LLM output and goes into the notebook's text/html
-_MARKDOWN = MarkdownIt("gfm-like", {"html": False})
+def _text_markdown(text: str = "", **params):
+    """
+    A Markdown pane for LLM or data text: formatting is kept, raw HTML shows
+    as typed and MathJax is off in the browser too.
+    """
+    return markdown_pane(text, renderer_options={"html": False}, **params)
+
+
+def _image_width(width: Any) -> str:
+    """The ``width`` attribute for a chart image: only a positive finite number, else none."""
+    if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width) or width <= 0:
+        return ""
+    return f' width="{width:g}"'
 
 
 def _load_extensions() -> None:
@@ -1288,7 +1306,7 @@ class Chat(param.Parameterized):
             answer = await _on_loop(self._aask(contents, in_widget=True))
         except Exception as e:
             # A failed call, e.g. a rate limit, must not leave the widget dead
-            return Alert(object=format_error(e), title="Lumen could not answer", severity="error")
+            return text_alert(format_error(e), title="Lumen could not answer", severity="error")
         return answer.__panel__()
 
     def _repr_mimebundle_(self, include=None, exclude=None):
@@ -1326,7 +1344,7 @@ class Chat(param.Parameterized):
         cells, extensions = [], []
         for answer in self.answers:
             text = answer.value if not answer.error else f"{answer.value}\n\n{answer.error}"
-            cells.append(make_md_cell(f"## {answer.question}\n\n{answer._prose(text)}"))
+            cells.append(make_md_cell(f"## {escape_markdown(answer.question)}\n\n{inert_markdown(answer._prose(text))}"))
             component = answer.view if answer.view is not None else answer.pipeline
             if answer.status != "success" or component is None:
                 continue
@@ -1352,17 +1370,23 @@ class Chat(param.Parameterized):
 
         views: list = []
         for answer in self.answers:
-            views.append(Markdown(f"## {answer.question}\n\n{answer._prose(answer.value)}", sizing_mode="stretch_width"))
+            # The question is shown literally, the answer keeps its formatting
+            heading = markdown_pane(f"## {escape_markdown(answer.question)}", sizing_mode="stretch_width")
+            # Word takes the heading as plain text, not as the escaped Markdown source
+            heading._docx_heading = (2, answer.question)
+            views.append(heading)
+            if prose := answer._prose(answer.value):
+                views.append(_text_markdown(prose, sizing_mode="stretch_width"))
             if answer.view is not None:
                 views.append(LumenEditor(component=answer.view))
         return Report.from_views(views, title=title)
 
     def _html(self) -> str:
         """Each question as a heading over its answer's static card."""
-        return "\n".join(
+        return inert_html("\n".join(
             f"<h3>{html.escape(answer.question)}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
             for answer in self.answers
-        )
+        ))
 
     async def aask(self, question: str, *, returns: Any = None, **options) -> Answer:
         """Ask the next question and wait for the Answer."""
@@ -1481,14 +1505,14 @@ class Answers(list):
     def __panel__(self) -> Column:
         return Column(*(
             part for i, answer in enumerate(self)
-            for part in (Markdown(f"### {html.escape(self._heading(i))}"), answer.__panel__())
+            for part in (markdown_pane(f"### {escape_markdown(self._heading(i))}"), answer.__panel__())
         ), sizing_mode="stretch_width")
 
     def _html(self) -> str:
-        return "\n".join(
+        return inert_html("\n".join(
             f"<h3>{html.escape(self._heading(i))}</h3>\n{answer._static_bundle(answer._chart_bundle())['text/html']}"
             for i, answer in enumerate(self)
-        )
+        ))
 
     def _repr_mimebundle_(self, include=None, exclude=None):
         if not _in_kernel():
@@ -2206,10 +2230,10 @@ class Answer(param.Parameterized):
         if self.status in ("error", "unanswerable"):
             # The data lacking what was asked is not a failure, so it is not red
             severity = "info" if self.status == "unanswerable" else "error"
-            parts = [Alert(object=self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
+            parts = [text_alert(self.error, severity=severity, title=self.value, sizing_mode="stretch_width")]
             if self.sql:
                 parts.append(Card(
-                    Markdown(f"```sql\n{self.sql}\n```"), title="Failed SQL" if self._sql_failed else "SQL",
+                    markdown_pane(code_block(self.sql, "sql")), title="Failed SQL" if self._sql_failed else "SQL",
                     collapsed=not self._sql_failed, sizing_mode="stretch_width",
                 ))
         else:
@@ -2218,22 +2242,22 @@ class Answer(param.Parameterized):
 
                 parts = document_parts(self)
             else:
-                parts = [Markdown(self.value, sizing_mode="stretch_width")] if self.value else []
+                parts = [_text_markdown(self.value, sizing_mode="stretch_width")] if self.value else []
             if self.view is not None:
                 parts.append(self._chart_part(self.view))
                 parts.append(ask_box(self, self._ask_from_box))
             if self._cap_note:
-                parts.append(Alert(object=self._cap_note, severity="info", sizing_mode="stretch_width"))
+                parts.append(text_alert(self._cap_note, severity="info", sizing_mode="stretch_width"))
             if self.sql:
                 parts.append(Card(
-                    Markdown(f"```sql\n{self.sql}\n```"), title="SQL", collapsed=True,
+                    markdown_pane(code_block(self.sql, "sql")), title="SQL", collapsed=True,
                     sizing_mode="stretch_width",
                 ))
             if (chart_spec := self._chart_spec()) is not None:
                 parts.append(self._spec_card(*chart_spec, chart_index=1 if self.value else 0))
         if self._steps_text:
             parts.append(Card(
-                Markdown(self._steps_text, sizing_mode="stretch_width"), title="Steps", collapsed=True,
+                _text_markdown(self._steps_text, sizing_mode="stretch_width"), title="Steps", collapsed=True,
                 sizing_mode="stretch_width",
             ))
         if self._usage_note:
@@ -2274,8 +2298,8 @@ class Answer(param.Parameterized):
             # notebook shows none, so the chart would just be missing
             view.get_panel()
         except Exception as e:
-            return Alert(
-                object=f"{type(e).__name__}: {e}", title="The chart could not be drawn",
+            return text_alert(
+                f"{type(e).__name__}: {e}", title="The chart could not be drawn",
                 severity="error", sizing_mode="stretch_width",
             )
         self._streams += watch_clicks(view, lambda rows: setattr(self, "selection", rows))
@@ -2292,7 +2316,7 @@ class Answer(param.Parameterized):
         Unlike with_spec, which returns a new Answer, a redraw here changes
         this answer, since the card shows it.
         """
-        code = Markdown(f"```{language}\n{text}\n```", sizing_mode="stretch_width")
+        code = markdown_pane(code_block(text, language), sizing_mode="stretch_width")
         edit = Button(label="Edit", icon="edit", variant="outlined")
         editor = CodeEditor(
             value=text, language=language, sizing_mode="stretch_width", visible=False,
@@ -2318,12 +2342,13 @@ class Answer(param.Parameterized):
             try:
                 redrawn = self.with_spec(editor.value)
             except Exception as e:
-                error.param.update(object=f"{type(e).__name__}: {e}", visible=True)
+                error.param.update(object=escape_markdown(f"{type(e).__name__}: {e}"), visible=True)
                 return
             # The card shows this answer, so it takes the redrawn chart
             self.param.update(spec=redrawn.spec, view=redrawn.view)
             self._card[chart_index] = self._chart_part(redrawn.view)
-            code.object = "```{}\n{}\n```".format(*self._chart_spec())
+            spec_language, spec_text = self._chart_spec()
+            code.object = code_block(spec_text, spec_language)
             editing(False)
 
         edit.on_click(start)
@@ -2453,11 +2478,11 @@ class Answer(param.Parameterized):
     def _static_bundle(self, chart: dict | None) -> dict:
         # A viewer shows one mime type per output, so the HTML carries the
         # whole card (answer, chart, SQL) and is what notebook viewers prefer
-        sql = f"\n\n```sql\n{self.sql}\n```" if self.sql else ""
+        sql = f"\n\n{code_block(self.sql, 'sql')}" if self.sql else ""
         chart_spec = self._chart_spec()
         if chart_spec is not None:
-            sql += f"\n\n```{chart_spec[0]}\n{chart_spec[1]}\n```"
-        bundle = {"text/plain": repr(self), "text/markdown": f"{self._prose(self._text)}{sql}"}
+            sql += f"\n\n{code_block(chart_spec[1], chart_spec[0])}"
+        bundle = {"text/plain": repr(self), "text/markdown": f"{inert_markdown(self._prose(self._text))}{sql}"}
         prose = self._prose(self.value)
         card = [_MARKDOWN.render(prose)] if prose else []
         if self.error:
@@ -2466,8 +2491,7 @@ class Answer(param.Parameterized):
             bundle.update({k: v for k, v in chart.items() if k != "text/plain"})
             # Rendered at twice the size for sharpness, shown at the spec
             # width; a faceted or concatenated chart has none of its own
-            width = chart["application/vnd.vegalite.v5+json"].get("width")
-            size = f' width="{width}"' if width else ""
+            size = _image_width(chart["application/vnd.vegalite.v5+json"].get("width"))
             card.append(f'<img src="data:image/png;base64,{chart["image/png"]}"{size} style="max-width: 100%">')
         if self._cap_note:
             card.append(f"<p><em>{html.escape(self._cap_note)}</em></p>")
@@ -2480,7 +2504,7 @@ class Answer(param.Parameterized):
         if self._usage_note:
             card.append(f"<p><small>{html.escape(self._usage_note)}</small></p>")
             bundle["text/markdown"] += f"\n\n*{self._usage_note}*"
-        bundle["text/html"] = "\n".join(card)
+        bundle["text/html"] = inert_html("\n".join(card))
         return bundle
 
     def _repr_mimebundle_(self, include=None, exclude=None):
@@ -2501,13 +2525,15 @@ class Answer(param.Parameterized):
         # tooltips. IPython is present, since this runs in a kernel.
         from IPython.display import display
         if self._text:
-            display({"text/markdown": self._text, "text/plain": self._text}, raw=True)
+            # Front-ends render raw HTML and math in either rich type, so both are inert
+            text_html = inert_markdown(self._text)
+            display({"text/html": text_html, "text/markdown": text_html, "text/plain": self._text}, raw=True)
         if (chart := self._chart_bundle()) is not None:
             display(chart, raw=True)
         if not self.sql:
             return {"text/plain": ""}
         return {
-            "text/markdown": f"```sql\n{self.sql}\n```",
+            "text/markdown": code_block(self.sql, "sql"),
             "text/html": self._sql_html(),
             "text/plain": self.sql,
         }

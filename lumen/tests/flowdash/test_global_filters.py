@@ -22,6 +22,7 @@ from lumen.flowdash import (
 )
 from lumen.flowdash.nodes import condition_predicate
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import data_queries
 from lumen.util import geometry_columns
 
 SALES = (
@@ -168,7 +169,7 @@ class TestColumnValues:
         values = column_values(table_pipeline(source, "many"), "n", limit=10)
         assert values == list(range(10))
         # Besides the schema queries a pipeline makes once, one query, which fetches no rows.
-        fetched = [q for q in executed if "__count" not in q and not q.endswith(" LIMIT 1")]
+        fetched = data_queries(executed)
         assert len(fetched) == 1
         assert 'SELECT DISTINCT "n"' in fetched[0] and fetched[0].endswith("LIMIT 11")
 

@@ -458,8 +458,8 @@ def _result_text(result: Any) -> str:
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None, limit: int | None = None) -> list[ToolCall]:
     """
-    Each tool call of ``messages`` with its arguments and result, as the Lumen
-    subject records them. ``returned`` results by tool call id take precedence over the
+    Each tool call of ``messages`` with its arguments and result.
+    ``returned`` results by tool call id take precedence over the
     history, which may hold shortened results; ``limit`` cuts each result to that many characters.
     """
     calls = []
@@ -516,18 +516,20 @@ def _turn_steps(turn: TurnResult) -> list[TurnStep]:
     return steps
 
 
-def _response_usage(response: ModelResponse) -> Usage:
-    """
-    The tokens of one model response as a Lumen ``Usage``, priced by
-    ``genai-prices`` when it knows the model, else without a cost.
-    """
+def response_tokens(response: ModelResponse, cost: float | None = None) -> Usage:
+    """The tokens of one model response as a Lumen ``Usage`` request record, with ``cost`` if given."""
     tokens = response.usage
+    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
+                 cost, tokens.cache_write_tokens)
+
+
+def _response_usage(response: ModelResponse) -> Usage:
+    """``response_tokens`` priced by ``genai-prices`` when it knows the model, else without a cost."""
     try:
         cost = float(response.cost().total_price)
     except (LookupError, ValueError):
         cost = None
-    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
-                 cost, tokens.cache_write_tokens)
+    return response_tokens(response, cost)
 
 
 def _turn_usage(responses: Iterable[ModelResponse]) -> UsageCollector:

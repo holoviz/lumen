@@ -13,7 +13,7 @@ import threading
 import warnings
 import weakref
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent import futures
 from contextvars import ContextVar
 from functools import wraps
@@ -91,45 +91,6 @@ def source_root(root: Path | None):
         yield
     finally:
         _SOURCE_ROOT.reset(token)
-
-
-def _to_enum_list(values: Any, has_nulls: bool) -> list:
-    """
-    Normalizes an array aggregate result into a list of distinct values.
-
-    Arguments
-    ---------
-    values: Any
-        The aggregate as the driver returned it: a list, an array, a JSON
-        string (snowflake) or NULL if the table was empty.
-    has_nulls: bool
-        Whether the column contained NULL. Dialects disagree on whether an
-        array aggregate retains NULLs, so it is reinstated here rather than
-        relied on, to match what SELECT DISTINCT would have returned.
-    """
-    if values is None:
-        values = []
-    elif isinstance(values, np.ndarray):
-        values = values.tolist()
-    elif isinstance(values, str):
-        # snowflake returns ARRAY columns as JSON strings
-        values = json.loads(values)
-    elif isinstance(values, (list, tuple, set)):
-        values = list(values)
-    elif pd.isna(values):
-        # an aggregate over zero rows yields NULL rather than an array
-        values = []
-    else:
-        values = list(values)
-
-    if has_nulls and not any(
-        value is None or (
-            not isinstance(value, (str, bytes, list, dict, tuple, np.ndarray))
-            and pd.isna(value)
-        ) for value in values
-    ):
-        values.append(None)
-    return values
 
 
 def cached(method, locks=None):
@@ -399,6 +360,9 @@ class Source(MultiTypeComponent):
     # Valid keys incude all parameters (except _internal_params)
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
+    # Query results kept in memory; the least recently used is dropped first.
+    max_cached_queries: ClassVar[int] = 128
+
     # Bumped on each instance when its data may have changed, so caches of query results refresh
     _cache_generation: int = 0
 
@@ -500,7 +464,7 @@ class Source(MultiTypeComponent):
         super().__init__(**params)
         self._cache_scope = None
         self.param.watch(self.clear_cache, self._reload_params)
-        self._cache = {}
+        self._cache: OrderedDict[str, DataFrame] = OrderedDict()
         self._schema_cache = {}
         self._metadata_cache = {}
         # A load started before invalidation must not repopulate either cache.
@@ -632,8 +596,10 @@ class Source(MultiTypeComponent):
         if not self.cache_data:
             return None, not bool(query)
         key = self._get_key(table, **query)
-        if key in self._cache:
-            return self._cache[key], not bool(query)
+        if (data := self._cache.get(key)) is not None:
+            with contextlib.suppress(KeyError):
+                self._cache.move_to_end(key)
+            return data, not bool(query)
         elif self._disk_cache_enabled:
             path = self.root / self.cache_dir / f'{key}.parq'
             if path.is_file():
@@ -671,6 +637,10 @@ class Source(MultiTypeComponent):
         query.pop('__dask', None)
         key = self._get_key(table, **query)
         self._cache[key] = data
+        with contextlib.suppress(KeyError):
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.max_cached_queries:
+                self._evicted(self._cache.popitem(last=False)[0])
         self._cached(key, table)
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
@@ -708,6 +678,9 @@ class Source(MultiTypeComponent):
     def _cached(self, key: str, table: str) -> None:
         """Called with the key of each result _set_cache keeps for table."""
 
+    def _evicted(self, key: str) -> None:
+        """Called with the key of each result _set_cache drops to stay within max_cached_queries."""
+
     def _get_table_metadata(self, tables: list[str]) -> dict:
         return {}
 
@@ -726,7 +699,7 @@ class Source(MultiTypeComponent):
                 self._clear_schema_cache(metadata_only=True)
                 self._metadata_revision += 1
                 return
-            self._cache = {}
+            self._cache = OrderedDict()
             self._schema_cache.clear()
             self._metadata_cache.clear()
             self._schema_generation += 1
@@ -1323,6 +1296,10 @@ class BaseSQLSource(Source):
     # it times out, rather than leaving it running in a worker thread.
     cancels_queries: ClassVar[bool] = False
 
+    # A column with more distinct values than this gets no `enum` in the
+    # full schema: the values are neither fetched nor listed.
+    max_enum_values: ClassVar[int] = 1000
+
     dataframe_backend = param.Selector(default=None, objects=[None, *DATAFRAME_BACKENDS], doc="""
         The dataframe library table data is returned as. Leave unset to get
         pandas, which is what every source has always produced. Only the data
@@ -1657,7 +1634,10 @@ class BaseSQLSource(Source):
             sql_expr, params, enums, min_maxes
         )
         for col, values in enum_values.items():
-            schema[col]['enum'] = values
+            if values is None:
+                schema[col].pop('enum', None)
+            else:
+                schema[col]['enum'] = values
 
         schema['__len__'] = count
         for col in min_maxes:
@@ -1690,12 +1670,14 @@ class BaseSQLSource(Source):
     def _get_schema_stats(
         self, sql_expr: str, params: list | dict | None, enums: list[str],
         min_maxes: list[str], batch: bool | None = None
-    ) -> tuple[int, dict[str, list], dict[str, tuple[Any, Any]]]:
+    ) -> tuple[int, dict[str, list | None], dict[str, tuple[Any, Any]]]:
         """
         Computes the row count, distinct values and min/max of a table.
 
-        Uses a single aggregate query where the dialect supports an array
-        aggregate, otherwise one query per statistic.
+        The count and min/max come from a single aggregate query where the
+        dialect supports it, otherwise one query each; the distinct values
+        of each column come from a query that stops one row past
+        `max_enum_values`.
 
         Arguments
         ---------
@@ -1707,18 +1689,20 @@ class BaseSQLSource(Source):
         -------
         count: int
             The total number of rows.
-        enum_values: dict[str, list]
-            The distinct values of each column in `enums`.
+        enum_values: dict[str, list | None]
+            The distinct values of each column in `enums`, None for a
+            column with more than `max_enum_values` of them.
         minmax_values: dict[str, tuple]
             The (min, max) of each column in `min_maxes`.
         """
         if batch is None:
             batch = self.dialect in ARRAY_AGG_DISTINCT_DIALECTS
+        stats = None
         if batch:
+            # Only the count and ranges are batched: an array aggregate would
+            # collect every distinct value of a column before any cap applied
             try:
-                stats_expr = SQLSchemaStats(
-                    enum_columns=enums, minmax_columns=min_maxes, read=self.dialect
-                ).apply(sql_expr)
+                stats_expr = SQLSchemaStats(minmax_columns=min_maxes, read=self.dialect).apply(sql_expr)
                 stats_expr = ' '.join(stats_expr.splitlines())
                 stats_data = self.execute(stats_expr, params)
 
@@ -1729,16 +1713,8 @@ class BaseSQLSource(Source):
                     str(col).lower(): stats_data[col].iloc[0]
                     for col in stats_data.columns
                 }
-                count = int(row[SQLSchemaStats.count_alias])
-                return (
-                    count,
-                    {
-                        col: _to_enum_list(
-                            row[SQLSchemaStats.enum_alias(i)],
-                            int(row[SQLSchemaStats.nonnull_alias(i)]) < count
-                        )
-                        for i, col in enumerate(enums)
-                    },
+                stats = (
+                    int(row[SQLSchemaStats.count_alias]),
                     {
                         col: (
                             row[SQLSchemaStats.min_alias(i)],
@@ -1753,26 +1729,32 @@ class BaseSQLSource(Source):
                     f"falling back to one query per column: {e}"
                 )
 
-        count = self._get_count(sql_expr, params)
-        enum_values = {}
+        if stats is not None:
+            count, minmax_values = stats
+        else:
+            count = self._get_count(sql_expr, params)
+            minmax_values = {}
+            if min_maxes:
+                minmax_expr = SQLMinMax(columns=min_maxes, read=self.dialect).apply(sql_expr)
+                minmax_expr = ' '.join(minmax_expr.splitlines())
+                minmax_data = self.execute(minmax_expr, params)
+                for col in min_maxes:
+                    # some dialects, like snowflake output column names to UPPERCASE regardless of input case
+                    min_col = f'{col}_min' if f'{col}_min' in minmax_data else f'{col}_MIN'
+                    max_col = f'{col}_max' if f'{col}_max' in minmax_data else f'{col}_MAX'
+                    minmax_values[col] = (
+                        minmax_data[min_col].iloc[0], minmax_data[max_col].iloc[0]
+                    )
+
+        # NULL counts as one of the values, and one value past the cap
+        # is enough to know a column has too many
+        enum_values: dict[str, list | None] = {}
         for col in enums:
             distinct_expr = SQLDistinct(columns=[col], read=self.dialect).apply(sql_expr)
+            distinct_expr = SQLLimit(limit=self.max_enum_values + 1, read=self.dialect).apply(distinct_expr)
             distinct_expr = ' '.join(distinct_expr.splitlines())
-            distinct = self.execute(distinct_expr, params)
-            enum_values[col] = distinct[col].tolist()
-
-        minmax_values = {}
-        if min_maxes:
-            minmax_expr = SQLMinMax(columns=min_maxes, read=self.dialect).apply(sql_expr)
-            minmax_expr = ' '.join(minmax_expr.splitlines())
-            minmax_data = self.execute(minmax_expr, params)
-            for col in min_maxes:
-                # some dialects, like snowflake output column names to UPPERCASE regardless of input case
-                min_col = f'{col}_min' if f'{col}_min' in minmax_data else f'{col}_MIN'
-                max_col = f'{col}_max' if f'{col}_max' in minmax_data else f'{col}_MAX'
-                minmax_values[col] = (
-                    minmax_data[min_col].iloc[0], minmax_data[max_col].iloc[0]
-                )
+            values = self.execute(distinct_expr, params)[col].tolist()
+            enum_values[col] = None if len(values) > self.max_enum_values else values
         return count, enum_values, minmax_values
 
 

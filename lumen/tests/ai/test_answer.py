@@ -361,7 +361,10 @@ def test_answer_repr_is_one_line(chart_answer):
 
 def test_answer_static_bundle_outside_a_kernel(chart_answer):
     bundle = chart_answer._repr_mimebundle_()
-    assert bundle["text/markdown"].startswith("**B** is largest.\nA is second.\n\n```sql\nSELECT * FROM tiny\n```\n\n```json\n")
+    assert bundle["text/markdown"].startswith(
+        '<div class="tex2jax_ignore mathjax_ignore"><p><strong>B</strong> is largest.&#10;A is second.</p>&#10;</div>'
+        "\n\n```sql\nSELECT * FROM tiny\n```\n\n```json\n"
+    )
     spec = bundle["application/vnd.vegalite.v5+json"]
     assert spec["data"]["values"][0] == {"category": "A", "value": 10.5}
     assert base64.b64decode(bundle["image/png"]).startswith(b"\x89PNG")
@@ -404,7 +407,7 @@ def test_answer_static_bundle_without_a_chart():
     answer = Answer(question="q", value="Three rows.", status="success")
     bundle = answer._repr_mimebundle_()
     assert set(bundle) == {"text/plain", "text/markdown", "text/html"}
-    assert bundle["text/html"] == "<p>Three rows.</p>\n"
+    assert bundle["text/html"] == '<div class="tex2jax_ignore mathjax_ignore"><p>Three rows.</p>&#10;</div>'
 
 
 def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
@@ -433,7 +436,8 @@ def test_answer_falls_back_to_separate_outputs_when_panel_cannot_render(chart_an
     ):
         last = chart_answer._repr_mimebundle_()
     (text,), (chart,) = (c.args for c in display.call_args_list)
-    assert text["text/markdown"].startswith("**B** is largest.")
+    assert "<strong>B</strong> is largest." in text["text/markdown"]
+    assert text["text/markdown"] == text["text/html"]
     # Its own output, so front-ends draw it as interactive Vega-Lite
     assert chart["application/vnd.vegalite.v5+json"]["mark"] == "bar"
     assert "image/png" in chart
@@ -1429,7 +1433,7 @@ def test_chat_to_notebook_runs_without_an_llm(two_answer_chat, tmp_path):
 def test_chat_to_report_has_each_answer_and_its_chart(two_answer_chat, chart_answer):
     report = two_answer_chat.to_report("Penguins")
     assert report.title == "Penguins"
-    titles = [view.object.splitlines()[0] for view in report.views if isinstance(view, pn.ui.Markdown)]
+    titles = [view.object for view in report.views if isinstance(view, pn.ui.Markdown) and view.object.startswith("#")]
     assert titles == ["## Value by category?", "## Total value?", "## Wingspan?"]
     assert any(getattr(view, "component", None) is chart_answer.view for view in report.views)
     assert "## Total value?" in report.to_notebook()

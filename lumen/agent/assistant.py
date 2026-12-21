@@ -578,7 +578,10 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         such failures, and gives a run at most ``REQUEST_BUDGET`` model
         requests, the last without tools.
     **kwargs
-        Passed on to ``panel_flowdash.agent.create_agent``.
+        Passed on to ``panel_flowdash.agent.create_agent``, except
+        ``instrument``: pydantic-ai instrumentation for this agent, False
+        unless given, so ``Agent.instrument_all()`` does not trace its
+        requests.
     """
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
@@ -626,11 +629,15 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         capabilities.append(_LayoutInstructions(layout.strip()))
     if lays_out:
         kwargs.setdefault("local_filter", "add_filter_control")
+    instrument = kwargs.pop("instrument", False)
     agent = create_flowdash_agent(
         model, instructions=text, toolsets=toolsets, tools=dashboard_tools, model_settings=settings,
         default_instructions=dashboard_instructions, catalogue="full" if dashboard_instructions else "none",
         capabilities=capabilities, **kwargs,
     )
+    # Like the document agent, never inherit a process-wide Agent.instrument_all():
+    # requests carry schemas, rows and SQL.
+    agent.instrument = instrument
 
     # A tool call cut off at the output limit fails its argument validation and is retried by
     # pydantic-ai; a cut-off final answer would otherwise pass as complete.

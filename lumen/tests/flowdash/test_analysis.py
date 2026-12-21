@@ -597,11 +597,12 @@ def test_analysis_access_choices_presets_and_config_check(duck):
             assert analysis_choices({}, {}) == {"analysis": ["SummaryView"]}
             assert [p["config"]["analysis"] for p in analysis_presets(editor.context)] == ["SummaryView"]
             diag = check_analysis_config({"analysis": "ScaleAmount"}, {})
-            assert diag is not None and "permission" in str(diag).lower()
             missing = check_analysis_config({"analysis": "DoesNotExist"}, {})
             assert missing is not None and "ScaleAmount" not in str(missing) and "SummaryView" in str(missing)
+            # An analysis the user may not run is reported like one that does not exist
+            assert str(diag) == str(missing).replace("DoesNotExist", "ScaleAmount")
 
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no analysis `ScaleAmount`"):
             ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount"}, name="nope")
 
         # When every registered analysis is restricted, missing_analysis avoids host-setup advice.
@@ -659,7 +660,7 @@ def test_analysis_access_saved_dashboard_fails_closed(duck):
         nodes = ops.preview()["nodes"]
         assert nodes["public"]["status"] == "ok"
         assert nodes["restricted"]["status"] in ("invalid", "failed")
-        assert "permission" in nodes["restricted"]["message"].lower()
+        assert "no analysis `ScaleAmount`" in nodes["restricted"]["message"]
     finally:
         viewer.dispose()
 
@@ -717,7 +718,7 @@ def test_bind_and_unbind_analysis_access(duck):
         ops.connect("sales.pipeline", "bound.pipeline")
         assert _component(ops, "bound")._error is None
         bind_analysis(editor, ScaleAmount, access={"allow_groups": ["hr"]})
-        assert "permission" in (_component(ops, "bound")._error or "").lower()
+        assert "no analysis `ScaleAmount`" in (_component(ops, "bound")._error or "")
         unbind_analysis(editor, "ScaleAmount")
         assert "ScaleAmount" not in editor.context[ANALYSES_ACCESS_KEY]
     finally:

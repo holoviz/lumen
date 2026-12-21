@@ -21,6 +21,7 @@ from lumen.flowdash import (
     VIEW_ID, bind_source,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import data_queries
 
 N = 2000
 
@@ -51,9 +52,6 @@ SCATTER = {
     },
 }
 
-
-def data_queries(executed):
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def open_dashboard(page, spec, *, linked=False):
