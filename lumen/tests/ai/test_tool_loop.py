@@ -97,7 +97,6 @@ async def test_unknown_tool_is_answered_with_closest_match(llm, lookup, monkeypa
     assert known["content"].startswith("value of b")
 
 
-
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_tools_with_an_execute_method_run_it(llm, is_async):
     tool = function_tool(lambda value: value)
@@ -117,6 +116,7 @@ async def test_tools_with_an_execute_method_run_it(llm, is_async):
 def test_tools_that_are_neither_specs_nor_tool_objects_are_refused(tool):
     with pytest.raises(TypeError, match="Tools must be spec dicts or objects with an argument model"):
         OpenAI._normalize_tools([tool])
+
 
 async def test_invalid_json_arguments_are_reported_without_running_the_tool(llm, lookup, calls, monkeypatch):
     script = Script(_response(("lookup", '{"key": "a"')), _response(), _final)
