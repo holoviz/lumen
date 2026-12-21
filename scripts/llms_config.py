@@ -77,25 +77,19 @@ SECTIONS = {
             "Data sources", "what lumen.read and the app take: files, URLs, DataFrames, xarray, databases, remote Parquet and Zarr",
         ),
     },
-    ("Chat app and dashboards", "The browser app built on the same agents."): {
-        "getting_started/launching_lumen.md": ("Launching Lumen", "lumen-ai serve from the command line or Python"),
-        "getting_started/using_lumen_ai.md": ("Using Lumen AI", "asking, refining and exporting in the chat app"),
-        "configuration/cli.md": ("Command line", "every lumen-ai serve option"),
-        "configuration/ui.md": ("UI", "configuring the chat app"),
-        "getting_started/building_lumen_apps.md": ("Building apps", "embedding Lumen in Panel apps"),
+    ("App and dashboards", "The FlowDash app that lumen serve opens."): {
+        "configuration/flowdash.md": (
+            "The FlowDash app", "lumen serve, sources, metrics, nodes, documents and embedding the app in your own",
+        ),
+        "configuration/cli.md": ("Command line", "every lumen-ai serve option, and lumen serve --documents"),
     },
-    ("Customize and extend", "Add agents, tools, analyses and context for a domain."): {
+    ("Customize and extend", "Add analyses and packaged components."): {
         "extending.md": ("Extending Lumen", "where custom components plug in"),
-        "configuration/agents.md": ("Agents", "built-in agents and writing your own"),
-        "configuration/tools.md": ("Tools", "giving agents functions, documents and context"),
         "configuration/analyses.md": ("Analyses", "custom deterministic analyses the LLM can call"),
-        "configuration/coordinators.md": ("Coordinators", "how a question is planned across agents"),
-        "configuration/context.md": ("Context", "what agents share between steps"),
-        "configuration/prompts.md": ("Prompts", "overriding agent prompts"),
     },
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),
-        "examples/tutorials/index.md": ("Tutorials", "end-to-end example apps"),
+        "examples/index.md": ("Examples", "example projects and what they show"),
         "contributing.md": ("Contributing", "repository setup and workflow for changing Lumen itself"),
     },
 }

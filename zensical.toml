@@ -9,63 +9,49 @@ repo_name = "holoviz/lumen"
 edit_uri = "edit/main/docs/"
 extra_css = ["assets/extra.css"]
 nav = [
-  {"Overview" = "index.md"},
-  {"Quick Start" = "quick_start.md"},
-  {"Installation" = "installation.md"},
-  {"FAQ" = "faq.md"},
-  {"Getting Started" = [
-    {"Launching Lumen" = "getting_started/launching_lumen.md"},
-    {"Navigating the UI" = "getting_started/navigating_the_ui.md"},
-    {"Using Lumen AI" = "getting_started/using_lumen_ai.md"},
-    {"Lumen in Notebooks" = "getting_started/lumen_in_notebooks.md"},
-    {"Building Lumen Apps" = "getting_started/building_lumen_apps.md"}
+  {"Home" = "index.md"},
+  {"Get started" = [
+    {"Quick start" = "quick_start.md"},
+    {"Installation" = "installation.md"},
+    {"Your first answer and dashboard" = "get-started/first-dashboard.md"},
+    {"Ask questions in a notebook" = "getting_started/lumen_in_notebooks.md"}
   ]},
-  {"Examples" = [
-    {"Tutorials" = [
-      {"Overview" = "examples/tutorials/index.md"},
-      {"Weather Data AI Explorer" = "examples/tutorials/weather_data_ai_explorer.md"},
-      {"SaaS Company Report Dashboard" = "examples/tutorials/saas_company_report_dashboard.md"},
-      {"Census Data AI Explorer" = "examples/tutorials/census_data_ai_explorer.md"},
-      {"Mesonet Weather Explorer" = "examples/tutorials/mesonet_weather_explorer.md"},
-      {"Weather API Explorer" = "examples/tutorials/weather_openapi_explorer.md"},
-      {"Massive Stock Explorer" = "examples/tutorials/massive_stock_explorer.md"}
+  {"How-to guides" = [
+    {"The FlowDash app" = "configuration/flowdash.md"},
+    {"Connect data" = [
+      {"Data sources" = "configuration/sources.md"},
+      {"Choose what the assistant may read" = "how-to/data/catalog.md"}
+    ]},
+    {"Chat with data and documents" = [
+      {"Ask and check an answer" = "how-to/chat/check-an-answer.md"},
+      {"Decide over the rows of a table" = "configuration/decisions.md"}
+    ]},
+    {"Dashboards and reports" = [
+      {"Plot hundreds of millions of points" = "how-to/dashboards/large-point-maps.md"},
+      {"Write a report with live numbers" = "how-to/dashboards/reports.md"}
+    ]},
+    {"Share, permissions and deploy" = [
+      {"Control who sees which data" = "how-to/share/access-rules.md"},
+      {"Deploy to a cloud host" = "how-to/share/deploy.md"}
+    ]},
+    {"Models" = [
+      {"Choose models and providers" = "configuration/llm_providers.md"},
+      {"Run on local models" = "configuration/local_models.md"}
+    ]},
+    {"Extend" = [
+      {"Write an analysis" = "configuration/analyses.md"},
+      {"Package your components" = "extending.md"}
     ]}
   ]},
-  {"Configuration" = [
-    {"CLI" = "configuration/cli.md"},
-    {"FlowDash App" = "configuration/flowdash.md"},
-    {"Prompts" = "configuration/prompts.md"},
-    {"Data Sources" = "configuration/sources.md"},
-    {"LLM Providers" = "configuration/llm_providers.md"},
-    {"Local Models" = "configuration/local_models.md"},
-    {"Decisions" = "configuration/decisions.md"},
-    {"Analyses" = "configuration/analyses.md"},
-    {"UI" = "configuration/ui.md"},
-    {"Controls" = "configuration/controls.md"},
-    {"Context" = "configuration/context.md"},
-    {"Agents" = "configuration/agents.md"},
-    {"Tools" = "configuration/tools.md"},
-    {"Reports" = "configuration/reports.md"},
-    {"Coordinator" = "configuration/coordinators.md"},
-    {"Embeddings" = "configuration/embeddings.md"},
-    {"Vector Stores" = "configuration/vector_stores.md"}
+  {"Concepts" = [
+    {"Lumen and FlowDash" = "concepts/lumen-and-flowdash.md"},
+    {"Queries run where the data lives" = "concepts/queries.md"}
   ]},
-  {"Extending Lumen" = "extending.md"},
   {"Reference" = [
-    {"Lumen for LLMs" = "reference/lumen_for_llms.md"},
-    {"API" = [
+    {"Command line" = "configuration/cli.md"},
+    {"Python API" = [
       "reference/api.md",
-      {"AI" = [
-        "reference/api/ai.md",
-        {"User Interface" = "reference/api/ai/ui.md"},
-        {"Agents" = "reference/api/ai/agents.md"},
-        {"Coordinator" = "reference/api/ai/coordinator.md"},
-        {"Models" = "reference/api/ai/models.md"},
-        {"Tools" = "reference/api/ai/tools.md"},
-        {"Analyses" = "reference/api/ai/analyses.md"},
-        {"Reports" = "reference/api/ai/reports.md"},
-        {"Core" = "reference/api/ai/core.md"}
-      ]},
+      {"Analysis" = "reference/api/ai/analyses.md"},
       {"Data" = "reference/api/data.md"},
       {"Pipeline" = "reference/api/pipeline.md"},
       {"Filters" = "reference/api/filters.md"},
@@ -73,15 +59,20 @@ nav = [
       {"Transforms" = "reference/api/transforms.md"},
       {"Views" = "reference/api/views.md"}
     ]},
+    {"Lumen for LLMs" = "reference/lumen_for_llms.md"},
+    {"FAQ" = "faq.md"},
+    {"Releases" = "releases.md"},
+    {"Contributing" = "contributing.md"}
   ]},
-  {"Releases" = "releases.md"},
-  {"Contributing" = "contributing.md"}
+  {"Examples" = "examples/index.md"}
 ]
 
 # Theme configuration
 [project.theme]
 variant = "modern"  # Use "classic" if you want the Material for MkDocs look
 logo = "assets/logo.svg"
+font.text = "Roboto"
+font.code = "Roboto Mono"
 favicon = "assets/favicon.ico"
 features = [
   "announce.dismiss",
@@ -96,6 +87,7 @@ features = [
   "navigation.instant.prefetch",
   "navigation.instant.progress",
   "navigation.sections",
+  "navigation.tabs",
   "navigation.top",
   "navigation.tracking",
   "search.highlight",
@@ -117,7 +109,7 @@ name = "Switch to light mode"
 media = "(prefers-color-scheme: light)"
 scheme = "default"
 primary = "custom"
-accent = "blue"
+accent = "custom"
 
 [project.theme.palette.toggle]
 icon = "material/brightness-7"
@@ -127,7 +119,7 @@ name = "Switch to dark mode"
 media = "(prefers-color-scheme: dark)"
 scheme = "slate"
 primary = "custom"
-accent = "black"
+accent = "custom"
 
 [project.theme.palette.toggle]
 icon = "material/brightness-4"
@@ -180,7 +172,14 @@ paths = ["."]
 
 [project.plugins.mkdocstrings.handlers.python.options]
 docstring_style = "numpy"
+docstring_section_style = "table"
 show_if_no_docstring = true
+show_symbol_type_heading = true
+show_symbol_type_toc = true
+separate_signature = true
+show_signature_annotations = true
+signature_crossrefs = true
+members_order = "source"
 filters = ["!^_"]
 
 # Extra configuration
