@@ -13,7 +13,7 @@ from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import ReadPolicy, Tier
-from lumen.tests.documents.test_index import page
+from lumen.tests.documents._helpers import page
 
 
 @pytest.mark.parametrize(('counts', 'tier'), [

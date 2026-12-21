@@ -20,14 +20,6 @@ from lumen.flowdash import (
 from lumen.sources.duckdb import DuckDBSource
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_a_table_dragged_from_the_palette_reads_its_source(page):
     source = DuckDBSource(uri=":memory:", tables={
         "sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20)) AS t(category, amount)",

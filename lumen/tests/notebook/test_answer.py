@@ -47,7 +47,7 @@ from lumen.notebook.export import _records, _table_files, _write_table_files
 from lumen.notebook.testing import MissingRecording, ReplayModel, record
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
-from lumen.tests.notebook.test_agent import Scripted
+from lumen.tests.ai._scripted import Scripted
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLLimit
 from lumen.views.base import VegaLiteView, hvPlotView

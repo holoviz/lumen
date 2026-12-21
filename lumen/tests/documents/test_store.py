@@ -245,7 +245,7 @@ def test_expiry_keeps_blob_shared_with_current_parser(tmp_path):
 async def test_library_resolves_a_quote_from_a_published_pdf(repository):
     pytest.importorskip('pypdfium2')
     pytest.importorskip('pypdf')
-    from lumen.tests.documents.test_pdf import line, make_pdf
+    from lumen.tests.documents.pdfs import line, make_pdf
 
     collection = repository.create_collection(Policy(assistant=True))
     first = publish(

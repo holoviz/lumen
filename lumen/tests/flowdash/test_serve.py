@@ -39,6 +39,7 @@ from lumen.flowdash.app import (
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads, stored_name
 from lumen.sources.base import FileSource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._serve import parse
 from lumen.tests.flowdash.util import read_output
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -48,19 +49,29 @@ def output(ops, name, port):
     return read_output(ops, name, port)
 
 
+@pytest.fixture(autouse=True)
+def close_sources(monkeypatch):
+    """Close the DuckDB sources a test makes: each keeps ~90 threads until closed, which starves later tests."""
+    made = []
+    init = DuckDBSource.__init__
+
+    def tracked(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(DuckDBSource, "__init__", tracked)
+    yield
+    monkeypatch.undo()
+    for source in made:
+        source.close()
+
+
 @pytest.fixture
 def csv(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "sales.csv"
     path.write_text("category,amount\nA,10\nB,20\nA,5\n")
     return path
-
-
-def parse(*argv):
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers()
-    LumenServe(sub.add_parser("serve"))
-    return parser.parse_args(["serve", *argv])
 
 
 def assistant(app):
@@ -1767,7 +1778,7 @@ assert not loaded, f"Unexpectedly imported: {{loaded}}"
 assert callable(app.agent_report_context)
 app.editor.dispose()
 """
-    subprocess.run([sys.executable, "-c", code], check=True)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 def test_lazy_report_context_loads_on_first_call(csv):

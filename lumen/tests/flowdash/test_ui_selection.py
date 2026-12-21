@@ -25,14 +25,6 @@ from lumen.tests.flowdash.util import data_queries
 
 N = 2000
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 ROWS = pd.DataFrame({
     "category": np.random.default_rng(0).choice(list("ABCDEF"), N),
     "price": np.round(np.random.default_rng(1).gamma(2.0, 20.0, N), 2),
