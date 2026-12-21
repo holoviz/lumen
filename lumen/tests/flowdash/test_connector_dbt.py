@@ -15,9 +15,7 @@ from lumen.flowdash.connectors import (
     DBT, Configured, ConnectorError, connectors,
 )
 from lumen.flowdash.data import metric_statuses
-from lumen.flowdash.dbt_metrics import (
-    DBT_CLIENT_KEY, check_connection, clear_dbt_cache,
-)
+from lumen.flowdash.dbt_metrics import check_connection, clear_dbt_cache
 from lumen.flowdash.metrics import METRICS_KEY, ProjectMetrics
 from lumen.flowdash.metrics_edit import raw_section
 from lumen.flowdash.project import PROJECT_FILE, load_project
@@ -114,7 +112,7 @@ def test_checking_lists_the_metrics_with_one_call(dbt_client):
 
 def test_checking_keeps_the_metrics_allowed_and_refuses_one_dbt_does_not_have(dbt_client):
     assert check_connection({**VALUES, "metrics": "order_count"}).names == ("order_count",)
-    with pytest.raises(ConnectorError, match="no metric margin in this environment. It has revenue, order_count"):
+    with pytest.raises(ConnectorError, match=r"no metric margin in this environment\. It has revenue, order_count"):
         check_connection({**VALUES, "metrics": "revenue, margin"})
 
 
@@ -154,6 +152,8 @@ def test_reading_runs_only_for_an_admin_on_a_sql_source(project, dbt_client):
             uploads.read_configured("dbt", {**VALUES, "source": source}, app=Admin())
         with pytest.raises(UploadError, match=f"no SQL source '{source}'"):
             uploads.configure("dbt", {**VALUES, "source": source}, app=Admin(), checked=Configured("", (), ""))
+    with pytest.raises(UploadError, match="Only admins"):
+        uploads.configure("dbt", VALUES, app=Admin(admin=False), checked=Configured("", (), ""))
     assert dbt_client == [] and "dbt" not in raw_section(project)
     assert uploads.read_configured("dbt", VALUES, app=Admin()).names == ("revenue", "order_count")
 

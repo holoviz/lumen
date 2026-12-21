@@ -44,7 +44,7 @@ import re
 import threading
 import time
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -490,12 +490,7 @@ class _Converter:
         )
 
     async def run(self) -> tuple[dict[str, Metric], dict[str, MetricFailure]]:
-        session = self.client.session()
-        if hasattr(session, "__aenter__"):
-            async with session:
-                return await self._convert_all()
-        with session:
-            return await self._convert_all()
+        return await _in_session(self.client, self._convert_all)
 
     async def _convert_once(self, dbt_metric: Any) -> Metric:
         known = self.known.get(_text(dbt_metric, "name"))
@@ -680,13 +675,20 @@ def _connection(values: Mapping[str, str]) -> tuple[int, str, tuple[str, ...] | 
     return int(text), host, names or None
 
 
-async def _list_metrics(client: Any) -> list[Any]:
+async def _in_session(client: Any, work: Callable[[], Awaitable[Any]]) -> Any:
     session = client.session()
     if hasattr(session, "__aenter__"):
         async with session:
-            return list(await _call_maybe_async(client.metrics))
+            return await work()
     with session:
+        return await work()
+
+
+async def _list_metrics(client: Any) -> list[Any]:
+    async def work() -> list[Any]:
         return list(await _call_maybe_async(client.metrics))
+
+    return await _in_session(client, work)
 
 
 def check_connection(values: Mapping[str, str]) -> Configured:

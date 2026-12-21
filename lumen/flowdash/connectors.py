@@ -117,9 +117,9 @@ class Connector[Input, Output]:
     hosts: tuple[str, ...] = ()
     """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
     group: str = "Other"
-    """The group of tiles it is offered in, e.g. "Warehouses" or "Semantic layers"."""
+    """The heading its tile is under in the Add data dialog, e.g. "Warehouses"."""
     icon: str = ""
-    """The file name of its logo under ``static/connectors``; empty for the generic glyph."""
+    """The file name of its logo under ``lumen/flowdash/static/connectors``; empty for a generic glyph."""
     configure: Callable[[Project, dict[str, str], bool], None] | None = None
     """
     For a connector that configures the project rather than adding a
@@ -628,7 +628,7 @@ DBT = register_connector(Connector(
     group="Semantic layers", icon="dbt.svg",
     hint="Inherits the metrics of a dbt Cloud Semantic Layer, run as the SQL dbt compiles on the source picked. "
          "The token is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
-         "environment.",
+         "environment. Connect the SQL source it runs on first.",
 ))
 
 
