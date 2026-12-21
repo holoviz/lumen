@@ -24,14 +24,6 @@ from lumen.flowdash.project import PROJECT_FILE, load_project
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
@@ -61,8 +53,10 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     manifest = json.loads((tmp_path / "uploads" / "manifest.json").read_text())
     assert [u["ref"] for u in manifest["uploads"]] == ["regional_sales"]
 
-    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true")
-    expect(page.get_by_text("regional_sales (source)").first).to_be_visible(timeout=20000)
+    # Without a view the editor switches to Layout once it has measured the window, which
+    # hides the Dataflow palette listing the sources; slow runners see only the switched view.
+    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true&view=dataflow")
+    expect(page.get_by_text("regional_sales (source)")).to_be_visible(timeout=20000)
 
     page.goto(f"{base}/data")
     row = page.locator(".flowdash-admin-row-regional-sales--regional-sales")

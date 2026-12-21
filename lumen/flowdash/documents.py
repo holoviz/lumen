@@ -375,7 +375,7 @@ class _DocumentRunner(AgentRunner):
                 message = STALE
             elif self.error is None and output is not None:
                 message = _answer(output, turn)
-                self._previous = (prompt, turn.citations.copy())
+                self._previous = (prompt, turn.history())
         except asyncio.CancelledError:
             message = "Run cancelled."
             raise
@@ -1979,8 +1979,9 @@ class _DocumentChat:
         turn = request.turn
         if output != turn.verified or not await turn.current() or not turn.access.permits(request.model):
             return None
-        if turn.citations:
-            self.previous = turn.access, turn.citations.copy()
+        comparison = turn.comparison if turn.comparison and turn.comparison.rows else None
+        if turn.citations or comparison:
+            self.previous = turn.access, turn.history()
         view = pn.ui.Column(request.selection.caption)
         for chip in self.chips(run.identity) if turn.outside else ():
             if chip["kind"] != "document" or chip["id"].removeprefix(DOCUMENT_PREFIX) not in turn.outside:
@@ -1989,17 +1990,17 @@ class _DocumentChat:
             button.on_click(partial(self.add, request.selection, chip["id"]))
             request.selection.buttons[chip["id"]] = button
             view.append(button)
-        answer = self._render(request.selection, output, turn.citations, view)
+        answer = self._render(request.selection, output, turn.citations, view, comparison)
         if self.history and turn.citations and run.surface == 'explore':
             return replace(answer, save=True)
         return answer
 
-    def _render(self, selection, output, citations, view):
-        if citations and self.interactive:
+    def _render(self, selection, output, citations, view, comparison=None):
+        if (citations or comparison) and self.interactive:
             from .answers import CitationAnswer
 
             answer = selection.answer = CitationAnswer(selection, citations)
-            answer.render(output, _chat_text)
+            answer.render(output, _chat_text, comparison)
             view.insert(0, answer.view)
             return chat_policy.PrivateAnswer("", view=view)
         return chat_policy.PrivateAnswer(_cited_text(output, citations), view=view)

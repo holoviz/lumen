@@ -80,9 +80,12 @@ def values_sql():
     return f"SELECT * FROM (VALUES {rows}) AS t(p_name, t_state, p_year, online, t_cap)"
 
 
+TABLES = {"turbines": values_sql()}
+
+
 @pytest.fixture
-def duck():
-    return DuckDBSource(uri=":memory:", tables={"turbines": values_sql()})
+def duck(source):
+    return source
 
 
 @pytest.fixture

@@ -9,7 +9,6 @@ import time
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -34,56 +33,23 @@ from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
-from lumen.documents.policy import Access, Policy
+from lumen.documents.policy import Policy
 from lumen.documents.sync import SyncJob
 from lumen.flowdash.access import IDENTITY_KEY
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents import PAGE_SIZE, Folder, ProjectDocuments
 from lumen.flowdash.documents_ui import DocumentsView, _bytes
 from lumen.flowdash.project import (
-    DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError, load_project,
-    parse_project,
+    DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError, parse_project,
 )
 from lumen.flowdash.redact import redact_spec
-from lumen.tests.documents.test_index import page, publish as publish_pages
-from lumen.tests.flowdash.test_serve import parse
+from lumen.tests.documents._helpers import page, publish as publish_pages
+from lumen.tests.flowdash._documents import (  # noqa: F401 (pytest fixtures)
+    CANARY, app, document_project, document_service, document_spec, publish,
+)
+from lumen.tests.flowdash._serve import parse
 
 posix = pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX")
-CANARY = "privatecanary"
-
-
-def app(user="alice", admin=True, groups=()):
-    return SimpleNamespace(
-        identity=Identity(user, oauth_user=user, groups=frozenset(groups)),
-        still_admin=lambda: admin,
-    )
-
-
-@pytest.fixture
-def spec(tmp_path):
-    root = tmp_path / CANARY
-    root.mkdir()
-    return {
-        "general": {"admins": ["auth:alice"]},
-        "documents": {
-            "project_id": "reports", "storage": str(tmp_path / "private"), "image": "a" * 64,
-            "roots": {"annual": str(root)}, "limits": {"pages": 10},
-            "access": {"allow_users": ["alice"], "allow_groups": ["staff"], "deny_users": ["eve"]},
-            "assistant_models": ["approved"],
-        },
-    }
-
-
-@pytest.fixture
-def project(tmp_path, spec):
-    path = tmp_path / "flowdash.yaml"
-    path.write_text(yaml.safe_dump(spec))
-    return load_project(path)
-
-
-@pytest.fixture
-def service(project):
-    return ProjectDocuments(project)
 
 
 @pytest.fixture
@@ -113,13 +79,6 @@ def signed_in(project, service, tmp_path, monkeypatch):
     for session in sessions:
         session.editor.dispose()
         session.store.close()
-
-
-def publish(service, collection, title):
-    store = service._store.with_access(lambda *_: Access("alice", write=True))
-    return store.publish(
-        store.prepare(collection, title), BytesIO(b"test"), title=title, parser_profile=service._config.launcher.profile,
-    ).document_id
 
 
 @pytest.mark.parametrize("lazy", [False, True])

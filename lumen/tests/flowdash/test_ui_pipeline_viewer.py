@@ -10,7 +10,6 @@ pytest.importorskip("pytest_playwright")
 
 import panel as pn
 
-from panel.io.state import state
 from panel.tests.util import serve_component
 from panel_flowdash.queryable import Predicate
 from playwright.sync_api import expect
@@ -21,12 +20,6 @@ from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLLimit
 
 ROWS = "SELECT * FROM (VALUES (1, 'East', 2.5), (2, 'West', 4.0), (3, 'East', 1.5)) v(id, region, amount)"
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    state.kill_all_servers()
 
 
 def _pipeline(**params):

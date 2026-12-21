@@ -8,10 +8,8 @@ pytest.importorskip("duckdb")
 from panel_flowdash import AssetModel
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, _graph
+from lumen.agent import _graph
 from lumen.agent.authoring import CheckedConfig, add_sql
 from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
@@ -30,16 +28,9 @@ TABLES = {
 
 
 @pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(session):
     session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="Orders", kind="chat")
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
+    return session
 
 
 def scope(session, *ids):

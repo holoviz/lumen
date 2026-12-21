@@ -13,6 +13,8 @@ import panel_flowdash
 import pytest
 import yaml
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
 pytest.importorskip('pytest_playwright')
 pytest.importorskip('panel_flowdash.agent.chat_policy')
 
@@ -29,9 +31,8 @@ from lumen.documents.worker import _decode
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE
-from lumen.tests.documents.test_pdf import line, make_pdf
-from lumen.tests.flowdash.test_document_routes import _login
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._documents import _login, app
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX'),

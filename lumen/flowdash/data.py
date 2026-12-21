@@ -421,7 +421,7 @@ def _with_cached_dbt(snapshot: t.Any, context: Mapping[str, t.Any]) -> t.Any:
     from .nodes import SOURCES_KEY
 
     config = getattr(snapshot, "dbt_config", None)
-    cached = cached_dbt_metrics(config) if config is not None else None
+    cached = cached_dbt_metrics(config, context) if config is not None else None
     if not cached:
         return snapshot
     inherited = MetricSet({name: m for name, m in cached.items() if name not in snapshot})
