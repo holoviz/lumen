@@ -256,8 +256,8 @@ def test_view_from_spec_loads_nested_objects_without_runtime_keys(source, spec):
 
 
 @pytest.mark.parametrize('load', [
-    lambda spec: Source.from_spec(spec),
-    lambda spec: DuckDBSource.from_spec(spec),
+    Source.from_spec,
+    DuckDBSource.from_spec,
 ], ids=['Source', 'DuckDBSource'])
 def test_duckdb_refuses_root_before_loading_mirrors(monkeypatch, load):
     def fail(*args, **kwargs):
@@ -297,3 +297,46 @@ def test_download_view_kwargs_parameter_is_not_flattened(source):
     spec = view.to_spec()
     assert 'kwargs' not in spec
     assert 'sep' not in spec
+
+
+def test_download_view_kwargs_round_trip(source):
+    pipeline = Pipeline(source=source, table='t')
+    view = DownloadView(pipeline=pipeline, format='csv', kwargs={'sep': ';'})
+    spec = view.to_spec()
+    View.validate(dict(spec, table='t'))
+    loaded = View.from_spec(dict(spec, pipeline=pipeline))
+    assert isinstance(loaded, DownloadView)
+    assert loaded.kwargs == {'sep': ';'}
+    assert loaded.to_spec() == spec
+
+
+def test_download_view_loads_spec_with_flattened_kwargs(source):
+    pipeline = Pipeline(source=source, table='t')
+    # Specs written before kwargs was serialized as one key also carry
+    # its entries flattened next to it.
+    spec = {'type': 'download', 'format': 'csv', 'kwargs': {'sep': ';'}, 'sep': ';'}
+    loaded = View.from_spec(dict(spec, pipeline=pipeline))
+    assert loaded.kwargs == {'sep': ';'}
+    assert 'sep' not in loaded.to_spec()
+
+
+def test_assigned_internal_params_list_is_left_out_of_spec():
+    class ListedSettings(Settings):
+        _internal_params = ['name', 'value']
+
+    spec = ListedSettings(value=2, cache={'hits': 1}).to_spec()
+    assert 'value' not in spec
+    assert 'cache' not in spec
+
+
+@pytest.mark.parametrize('load, prefix', [
+    (lambda: Settings.validate({'value': 1, 'cache': {}}), 'Settings'),
+    (lambda: View._materialize_dimension({'name': 'x', 'cache': 1}), 'CachedDimension'),
+])
+def test_unserializable_key_errors_share_one_format(monkeypatch, load, prefix):
+    class CachedDimension(hv.Dimension):
+        cache = param.Integer(default=0, serializable=False)
+
+    monkeypatch.setattr('lumen.views.base.Dimension', CachedDimension)
+    with pytest.raises(ValidationError, match=f"^{prefix} component specification contained unknown key 'cache'"):
+        load()

@@ -723,21 +723,20 @@ class DuckDBSource(BaseSQLSource):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        if self._excluded_from_spec('tables'):
-            pass
-        elif self.ephemeral:
-            spec['tables'] = self._serialize_tables()
-        # Handle tables that are either a list or dictionary
-        elif isinstance(self.tables, list):
-            spec['tables'] = [self._process_sql_paths(table_name) for table_name in self.tables]
-        elif isinstance(self.tables, dict):
-            # For dictionary case, process each SQL expression
-            processed_tables = {}
-            for table_name, sql_expr in self.tables.items():
-                if table_name in self._file_based_tables:
-                    sql_expr = self._file_based_tables[table_name]
-                processed_tables[table_name] = self._process_sql_paths(sql_expr)
-            spec['tables'] = processed_tables
+        if not self._excluded_from_spec('tables'):
+            if self.ephemeral:
+                spec['tables'] = self._serialize_tables()
+            # Handle tables that are either a list or dictionary
+            elif isinstance(self.tables, list):
+                spec['tables'] = [self._process_sql_paths(table_name) for table_name in self.tables]
+            elif isinstance(self.tables, dict):
+                # For dictionary case, process each SQL expression
+                processed_tables = {}
+                for table_name, sql_expr in self.tables.items():
+                    if table_name in self._file_based_tables:
+                        sql_expr = self._file_based_tables[table_name]
+                    processed_tables[table_name] = self._process_sql_paths(sql_expr)
+                spec['tables'] = processed_tables
 
         if 'mirrors' not in spec:
             return spec

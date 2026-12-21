@@ -73,6 +73,8 @@ from ..util import (
 from ..validation import ValidationError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from bokeh.document import Document  # type: ignore
 
 DOWNLOAD_FORMATS = ['csv', 'xlsx', 'json', 'parquet']
@@ -278,15 +280,12 @@ class View(MultiTypeComponent, Viewer):
         return [p for p in Pipeline.param if p != 'name' and p in spec]
 
     @classmethod
-    def _refuse_unserializable_(cls, spec: dict[str, Any]):
+    def _spec_key_resolver(cls, spec: dict[str, Any]) -> Callable[[str], param.Parameter | None]:
         pipeline_keys = cls._pipeline_override_keys(spec)
-        for key in spec:
-            if key in pipeline_keys:
-                pobj = Pipeline._unserializable_param(key)
-            else:
-                pobj = cls._unserializable_param(key)
-            if pobj is not None:
-                cls._raise_unknown_key_(spec, key)
+        return lambda key: (
+            Pipeline._unserializable_param(key) if key in pipeline_keys
+            else cls._unserializable_param(key)
+        )
 
     @classmethod
     def _unserializable_param(cls, key: str) -> param.Parameter | None:

@@ -44,8 +44,8 @@ packaging = "*"
 pandas = "*"
 # TODO: Move Panel to conda-forge once 1.11.3 is out.
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
-# Param 2.6 (holoviz/param#1282) is not released yet: remove both git overrides and go back
-# to conda-forge `>=2.6` when it ships.
+# The `serializable` trait (holoviz/param#1282) is unreleased; Param 2.6.0 does not have it. Remove
+# both git overrides and go back to conda-forge `>=2.7` once the release containing #1282 ships.
 param = { git = "https://github.com/holoviz/param.git", rev = "7c2a7ee80381ad312ed4b6454e5b74f9d626883e" }
 pillow = ">=13.0.0"
 pip = "*"

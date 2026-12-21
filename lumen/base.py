@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import warnings
 
+from collections.abc import Callable, Collection
+from functools import partial
 from typing import Any, ClassVar, Literal
 
 import param  # type: ignore
@@ -33,20 +35,39 @@ from .validation import (
 )
 
 
-def refuse_unserializable_keys(ptype: Any, spec: dict[str, Any]) -> None:
+def unserializable_param(ptype: Any, key: str) -> param.Parameter | None:
+    """
+    The parameter ``key`` names on the Parameterized class ``ptype`` if
+    it is declared with ``serializable=False``, i.e. runtime state a
+    specification may not set.
+    """
+    if not (isinstance(ptype, type) and issubclass(ptype, Parameterized)) or key not in ptype.param:
+        return None
+    pobj = ptype.param[key]
+    return None if pobj.serializable else pobj
+
+
+def refuse_unserializable_keys(
+    ptype: Any, spec: dict[str, Any],
+    resolve: Callable[[str], param.Parameter | None] | None = None
+) -> None:
     """
     Raises a ValidationError if ``spec`` sets a parameter of the
-    Parameterized class ``ptype`` declared with ``serializable=False``,
-    i.e. runtime state a specification may not set. Loaders call it on
-    the resolved class before processing the spec's values.
+    Parameterized class ``ptype`` declared with ``serializable=False``.
+    Loaders call it on the resolved class before processing the spec's
+    values. ``resolve`` maps a key to the parameter it sets, for classes
+    that route some keys to another class.
     """
-    if not (isinstance(ptype, type) and issubclass(ptype, Parameterized)):
-        return
+    if resolve is None:
+        resolve = partial(unserializable_param, ptype)
     for key in spec:
-        if key in ptype.param and not ptype.param[key].serializable:
-            raise ValidationError(
-                f'{ptype.__name__} specification contained unknown key {key!r}.', spec, key
-            )
+        if resolve(key) is None:
+            continue
+        valid = getattr(ptype, '_valid_keys_', None)
+        if valid is None:
+            valid = [p for p in ptype.param if ptype.param[p].serializable]
+        msg = f'{ptype.__name__} component specification contained unknown key {key!r}.'
+        raise ValidationError(match_suggestion_message(key, valid, msg), spec, key)
 
 
 class Component(Parameterized):
@@ -398,11 +419,14 @@ class Component(Parameterized):
     @classmethod
     def _unserializable_param(cls, key: str) -> param.Parameter | None:
         """
-        The parameter ``key`` refers to if it is declared with
-        ``serializable=False``, i.e. runtime state a spec may not set.
+        The unserializable parameter a spec key sets, if any. Subclasses
+        that route keys to other classes override this.
         """
-        pobj = cls.param[key] if key in cls.param else None
-        return pobj if pobj is not None and not pobj.serializable else None
+        return unserializable_param(cls, key)
+
+    @classmethod
+    def _spec_key_resolver(cls, spec: dict[str, Any]) -> Callable[[str], param.Parameter | None]:
+        return cls._unserializable_param
 
     @classmethod
     def _refuse_unserializable_(cls, spec: dict[str, Any]):
@@ -413,24 +437,18 @@ class Component(Parameterized):
         constructing anything, so a spec cannot inject runtime state
         even where the class accepts arbitrary keys.
         """
-        for key in spec:
-            if cls._unserializable_param(key) is not None:
-                cls._raise_unknown_key_(spec, key)
+        refuse_unserializable_keys(cls, spec, cls._spec_key_resolver(spec))
 
-    @classmethod
-    def _raise_unknown_key_(cls, spec: dict[str, Any], key: str):
-        msg = f'{cls.__name__} component specification contained unknown key {key!r}.'
-        msg = match_suggestion_message(key, cls._valid_keys_ or [], msg)
-        raise ValidationError(msg, spec, key)
-
-    def _excluded_from_spec(self, p: str) -> bool:
+    def _excluded_from_spec(self, p: str, internal: Collection[str] | None = None) -> bool:
         """
         Whether parameter ``p`` is left out of this instance's spec,
         honouring a ``serializable`` trait switched off on the instance.
         """
-        if p in self._internal_params:
+        if p == 'name' or (p in self.param and not self.param[p].serializable):
             return True
-        return p in self.param and not self.param[p].serializable
+        if internal is None:
+            internal = self._internal_params
+        return p in internal
 
     @classmethod
     def _validate_keys_(cls, spec: dict[str, Any]):
@@ -684,10 +702,11 @@ class Component(Parameterized):
             Declarative specification of this component.
         """
         spec = {}
+        internal = set(self._internal_params)
         for p in self.param:
             # Excluded values are not read, so a lazily computed one (a
             # Pipeline's schema) is not computed just to be dropped.
-            if self._excluded_from_spec(p):
+            if self._excluded_from_spec(p, internal):
                 continue
             value = getattr(self, p)
             pobj = self.param[p]
@@ -732,7 +751,7 @@ class Component(Parameterized):
         if context is not None:
             spec.update({
                 key: ref for key, ref in self._refs.items()
-                if not self._excluded_from_spec(key.split('.')[0])
+                if not self._excluded_from_spec(key.split('.')[0], internal)
             })
         return spec
 
