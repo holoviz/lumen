@@ -124,8 +124,27 @@ async def quote_passage(ctx: RunContext[FlowDashDeps], marker: str, quote: str, 
 DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage)
 
 
+def _account(model: Any) -> Any:
+    """
+    Who a model's client acts as and where it sends requests, as it is now
+    (see lumen.model_identity.model_identity), else the client object itself
+    when its credentials are decided per request.
+    """
+    from ..model_identity import model_identity
+
+    identity = model_identity(model)
+    if identity is not None:
+        return identity
+    target = _target(model)
+    return type(target), id(getattr(target, 'client', target))
+
+
 class DocumentAccess:
-    """A session's permission is for this library and model, not a future replacement."""
+    """
+    A session's permission is for this library and model, as it was when
+    it was given: not a future replacement, nor the same model object once
+    its client acts as another account or sends elsewhere.
+    """
 
     def __init__(self, library: DocumentLibrary | TextLibrary, model: Any, allowed: bool, *, selection=None):
         self.library = library
@@ -133,11 +152,18 @@ class DocumentAccess:
         self._target = _target(model)
         self._approved = model if allowed is True and not isinstance(self._target, (FallbackModel, InstrumentedModel)) else None
         self._endpoint = model.system, model.model_name, model.base_url
+        self._account = _account(model)
+
+    def approves(self, model) -> bool:
+        """Whether model is the one approved, still acting as the same account at the same endpoint."""
+        return (
+            model is self._approved and _target(model) is self._target and
+            (model.system, model.model_name, model.base_url) == self._endpoint and _account(model) == self._account
+        )
 
     def permits(self, model):
         return (
-            sharing.share == 'sample' and not sharing.mask_pii and model is self._approved and
-            _target(model) is self._target and (model.system, model.model_name, model.base_url) == self._endpoint and
+            sharing.share == 'sample' and not sharing.mask_pii and self.approves(model) and
             (self.selection is None or self.selection.current())
         )
 
