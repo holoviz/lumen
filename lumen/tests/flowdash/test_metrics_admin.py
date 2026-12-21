@@ -457,6 +457,78 @@ def test_reads_do_not_wait_on_a_slow_retry(project, monkeypatch):
         retrying.join(10)
 
 
+def test_a_read_during_the_first_load_waits_for_its_metrics(project, monkeypatch):
+    import threading
+
+    from lumen.flowdash import metrics as module
+
+    metrics = ProjectMetrics(project)
+    loading, release = threading.Event(), threading.Event()
+    read = module.read_metrics
+
+    def slow_read(project):
+        loading.set()
+        release.wait(10)
+        return read(project)
+
+    monkeypatch.setattr(module, "read_metrics", slow_read)
+    first, second = [], []
+    loader = threading.Thread(target=lambda: first.append(list(metrics.snapshot())))
+    loader.start()
+    assert loading.wait(10)
+    reader = threading.Thread(target=lambda: second.append(list(metrics.snapshot())))
+    reader.start()
+    reader.join(0.2)
+    release.set()
+    loader.join(10)
+    reader.join(10)
+    assert first == second == [["fleet"]]
+
+
+_EDIT_ELSEWHERE = """
+import sys
+from lumen.flowdash.project import load_project
+
+def add(section):
+    print("locked", flush=True)
+    sys.stdin.readline()
+    return {**section, "elsewhere": section["fleet"]}
+
+load_project(sys.argv[1], lazy=True).update("metrics", add)
+"""
+
+
+def test_an_edit_another_process_makes_meanwhile_is_kept(project):
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    from pathlib import Path
+
+    import lumen
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(lumen.__file__).parents[1]), *sys.path])}
+    other = subprocess.Popen(
+        [sys.executable, "-c", _EDIT_ELSEWHERE, project.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, env=env,
+    )
+    try:
+        assert other.stdout.readline().strip() == "locked"
+        saved = []
+        saving = threading.Thread(target=lambda: saved.append(save_metric(project, "capacity", CAPACITY, app=Admin())))
+        saving.start()
+        saving.join(0.5)
+        other.stdin.write("\n")
+        other.stdin.flush()
+        assert other.wait(30) == 0
+        saving.join(30)
+    finally:
+        other.kill()
+    assert saved == [[]]
+    assert list(raw_section(project)) == ["fleet", "elsewhere", "capacity"]
+
+
 def test_a_metric_deleted_while_the_metrics_are_read_does_not_break_the_reading(project):
     from lumen.flowdash.nodes import host_metrics
 
