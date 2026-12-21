@@ -176,11 +176,32 @@ def _who(app: t.Any) -> str:
     return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
-def _write(project: Project, section: dict[str, t.Any]) -> list[Problem]:
+class _Refused(Exception):
+    def __init__(self, problems: list[Problem]):
+        self.problems = problems
+
+
+def _update(
+    project: Project, change: t.Callable[[dict[str, t.Any]], dict[str, t.Any] | list[Problem]],
+) -> list[Problem]:
+    """
+    Write the ``metrics:`` section ``change`` makes of the section as the
+    file has it now, or return the problems ``change`` refused it with. The
+    read, ``change`` and the write hold the project's write lock, which other
+    processes serving the same file take too, so no concurrent edit is lost.
+    """
     from panel_flowdash.value_text import error_text
 
+    def apply(raw: t.Any) -> dict[str, t.Any]:
+        result = change(raw if isinstance(raw, dict) else {})
+        if isinstance(result, list):
+            raise _Refused(result)
+        return result
+
     try:
-        project.set(SECTION, section)
+        project.update(SECTION, apply)
+    except _Refused as exc:
+        return exc.problems
     except ProjectError as exc:
         return masked(exc.problems)
     except OSError as exc:
@@ -200,15 +221,9 @@ def save_metric(
     Only an admin (``app.still_admin()``) may save. Returns the problems
     that stopped it; none when it was written.
     """
-    from panel_flowdash.project import FILE_LOCK
-
-    with FILE_LOCK:
+    def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
             return [Problem(NOT_ADMIN)]
-        try:
-            current = raw_section(project)
-        except ProjectError as exc:
-            return masked(exc.problems)
         if original is not None and base is not UNSET:
             if original not in current:
                 return [_problem(name, (), f"Metric {original!r} was deleted since you opened it; "
@@ -225,7 +240,9 @@ def save_metric(
                 return access_problems
             if reason := lockout_reason(perm, session_identity(project.context or {}, app=app)):
                 return [_problem(name, ("access",), reason)]
-        problems = _write(project, replace_metric(current, original, name, spec))
+        return replace_metric(current, original, name, spec)
+
+    problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s saved metric %r.", _who(app), name)
         from .nodes import metrics_changed
@@ -236,26 +253,21 @@ def save_metric(
 
 def delete_metric(project: Project, name: str, *, app: t.Any, base: t.Any = UNSET) -> list[Problem]:
     """Delete metric ``name`` from the project file; only an admin may. Returns the problems that stopped it."""
-    from panel_flowdash.project import FILE_LOCK
-
-    with FILE_LOCK:
+    def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
             return [Problem(NOT_ADMIN.replace("saved", "deleted"))]
         if name == DBT_KEY:
             return [_problem(name, (), "'dbt' is the dbt Semantic Layer connection, not a metric.")]
         if (origin := _readonly_origin(project, name)):
             return [_problem(name, (), f"Metric {name!r} comes from {origin} and is read-only.")]
-        try:
-            current = raw_section(project)
-        except ProjectError as exc:
-            return masked(exc.problems)
         if name not in current:
             return [_problem(name, (), f"Metric {name!r} is not in the project file any more.")]
         if base is not UNSET and current[name] != base:
             return [_problem(name, (), f"Metric {name!r} was changed since you opened it; look again before "
                              "deleting it.")]
-        rest = {key: value for key, value in current.items() if key != name}
-        problems = _write(project, rest)
+        return {key: value for key, value in current.items() if key != name}
+
+    problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s deleted metric %r.", _who(app), name)
         from .nodes import metrics_changed
@@ -278,9 +290,7 @@ def set_metric_access(
     would lock out the saving admin. ``base`` is the metric's ``access:`` value
     when the editor opened, so another admin's concurrent edit is not overwritten.
     """
-    from panel_flowdash.project import FILE_LOCK
-
-    with FILE_LOCK:
+    def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
             return [Problem(NOT_ADMIN_ACCESS)]
         perm, problems = normalize_access(access, section=SECTION, keys=(name, "access"))
@@ -289,10 +299,6 @@ def set_metric_access(
         identity = session_identity(project.context or {}, app=app)
         if reason := lockout_reason(perm, identity):
             return [_problem(name, ("access",), reason)]
-        try:
-            current = raw_section(project)
-        except ProjectError as exc:
-            return masked(exc.problems)
         if name not in current or not isinstance(current[name], dict):
             return [_problem(name, (), f"Metric {name!r} is not in the project file any more.")]
         if base is not UNSET and current[name].get("access") != base:
@@ -304,7 +310,9 @@ def set_metric_access(
             updated["access"] = access_dict
         else:
             updated.pop("access", None)
-        problems = _write(project, replace_metric(current, name, name, updated))
+        return replace_metric(current, name, name, updated)
+
+    problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s updated access rules for metric %r.", _who(app), name)
         from .nodes import metrics_changed

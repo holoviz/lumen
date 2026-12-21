@@ -23,14 +23,6 @@ from lumen.sources.duckdb import DuckDBSource
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def _serve(page, tmp_path, **params):
     (tmp_path / "turbines.csv").write_text(
         "p_name,t_state,p_year,p_cap\nAlta,CA,2010,6.0\nRoscoe,TX,2012,4.5\nBison,ND,2014,3.0\n"

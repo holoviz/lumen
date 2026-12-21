@@ -45,7 +45,9 @@ SOURCE_THEN_TABLE = {
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    yield source
+    source.close()
 
 
 def editor(sources, **context):

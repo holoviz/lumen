@@ -19,7 +19,7 @@ import panel_flowdash
 from lumen.agent import AgentSession
 from lumen.agent.evals import build_model
 from lumen.agent.sessions import save_session
-from lumen.ai.evals.harness import Inputs
+from lumen.evals.cases import Inputs
 
 from .cases import metrics, source
 

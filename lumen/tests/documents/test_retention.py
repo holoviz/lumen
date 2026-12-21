@@ -12,6 +12,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.documents import DocumentError, store
 from lumen.documents.connectors.base import ConnectionDenied
 from lumen.documents.connectors.local import LocalConnector
@@ -23,9 +26,9 @@ from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import ReadPolicy
 from lumen.flowdash.documents import Folder, ProjectDocuments
-from lumen.tests.documents.test_index import page, publish
-from lumen.tests.flowdash.test_documents import (
-    app, project, service, spec,
+from lumen.tests.documents._helpers import page, publish
+from lumen.tests.flowdash._documents import (  # noqa: F401 (pytest fixtures)
+    app, document_project, document_service, document_spec,
 )
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')

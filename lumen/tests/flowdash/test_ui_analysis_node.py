@@ -24,7 +24,7 @@ from lumen.flowdash import (
 from lumen.flowdash.analysis import AnalysisNode
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.test_analysis import Cells, LoadCells
+from lumen.tests.flowdash._analyses import Cells, LoadCells
 
 
 class TotalCard(Analysis):
@@ -34,14 +34,6 @@ class TotalCard(Analysis):
 
     def __call__(self, pipeline, context):
         return pn.ui.Markdown(f"Total amount: {pipeline.data['amount'].sum()}")
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def test_missing_analysis_shows_an_error_alert(page):

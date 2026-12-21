@@ -16,10 +16,10 @@ from pydantic_ai.models.function import FunctionModel
 from lumen.agent.citations import Citation
 from lumen.agent.documents import UNVERIFIED
 from lumen.agent.evals import FlowDashSubject
-from lumen.ai.evals.harness import Inputs
 from lumen.documents.evals import (
     PDF, fixture_library, rank, references, retrieval_metrics,
 )
+from lumen.evals.cases import Inputs
 
 pytest.importorskip('pypdfium2', reason='The PDF quality checks require the lumen[docs] extra.')
 pytest.importorskip('pypdf', reason='The PDF fixtures require pypdf.')
@@ -37,7 +37,7 @@ def reader(query):
         assert CANARY not in repr(messages) or query == CANARY
         assert 'Private.pdf' not in repr(messages) and '99 meters' not in repr(messages)
         assert {tool.name for tool in info.function_tools} == {
-            'list_documents', 'search_documents', 'read_passage', 'quote_passage',
+            'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
         }
         part = messages[-1].parts[-1]
         if isinstance(part, ToolReturnPart):
