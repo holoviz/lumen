@@ -1380,8 +1380,8 @@ class DocumentSession:
         record_document(self._service._project, "assistant_list")
         return documents
 
-    def create_collection(self, *, delegated=False, policy=None) -> str:
-        collection = self._store.create_collection(policy, delegated=delegated)
+    def create_collection(self, *, delegated=False) -> str:
+        collection = self._store.create_collection(delegated=delegated)
         record_document(self._service._project, "create", collection)
         return collection
 

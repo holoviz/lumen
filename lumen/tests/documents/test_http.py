@@ -15,10 +15,12 @@ from lumen.documents.connectors.transport import OutboundPolicy, Transport
 from lumen.documents.jobs import JobQueue, TransientError
 from lumen.documents.sync import SyncJob
 from lumen.flowdash import document_connections
+from lumen.flowdash.add_documents import AddRemote
 from lumen.flowdash.document_connections import (
-    HTTP, DocumentConnections, RemoteSetup,
+    HTTP, PROVIDERS, DocumentConnections, RemoteCollection, RemoteSetup,
 )
-from lumen.flowdash.documents import ProjectDocuments
+from lumen.flowdash.documents import ProjectDocuments, Scan
+from lumen.flowdash.documents_ui import _ScanCard
 from lumen.tests.documents.test_transport import (
     CDN, ORIGIN, PUBLIC, Wire,
 )
@@ -251,6 +253,46 @@ async def test_setup_requires_current_owner_and_fresh_estimate(project, setup, a
     with pytest.raises(ConnectionDenied):
         draft.save(0, False)
     assert not service.session(app()).library().collections
+
+
+@pytest.mark.parametrize('status', ['404 Not Found', '410 Gone'])
+async def test_preview_names_a_missing_document_but_sync_hides_it(wire, status):
+    wire.reply(status)
+    with pytest.raises(DocumentError) as error:
+        await source(wire).estimate()
+    assert error.value.code == 'missing'
+    wire.reply(status)
+    with pytest.raises(ConnectionDenied):
+        await source(wire).list_page(None, 1)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_setup_preview_reports_a_missing_document(project, setup, approved):
+    owner = ProjectDocuments(project).session(app())
+    approved.reply('404 Not Found')
+    with pytest.raises(DocumentError) as error:
+        await RemoteSetup(owner, 'http', {'endpoint': URL}).estimate()
+    assert error.value.code == 'missing' and 'signature' not in str(error.value)
+
+
+@pytest.mark.parametrize(('state', 'running', 'editable'), [
+    ('complete', False, True), ('held_indexing', False, False), ('held_discovering', False, False),
+    ('indexing', True, False),
+])
+def test_edit_is_offered_only_when_saving_can_start_a_sync(state, running, editable):
+    remote = AddRemote(SimpleNamespace(session=None))
+    remote.update(SimpleNamespace(providers=list(PROVIDERS), scans=[]))
+    connection = RemoteCollection('http', 'Web PDF', 'ref', 0, 1)
+    scan = Scan('c' * 32, 'Web PDF', state, 1, 0, 9, {}, running, remote=connection)
+    card = _ScanCard(scan, lambda *args: None, remote)
+    card.update(scan)
+    assert card.edit.disabled is not editable
+    remote.open(scan)
+    assert remote.dialog.open is editable
+    idle = Scan('c' * 32, 'Web PDF', 'complete', 1, 0, 9, {}, False, remote=connection)
+    remote.open(idle)
+    remote.update(SimpleNamespace(providers=list(PROVIDERS), scans=[scan]))
+    assert remote.dialog.open is editable
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')

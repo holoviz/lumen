@@ -10,7 +10,7 @@ import param
 
 # FileDropper keys by filename and FileInput rejects entire mixed-size batches.
 from panel.custom import JSComponent
-from panel_flowdash.ui.text import escape_markdown
+from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from ..documents import DocumentError
 from ..documents.connectors.base import ConnectionDenied
@@ -48,11 +48,17 @@ class AddRemote:
         self.dialog.param.watch(self._toggle, 'open')
         self._scan = self._draft = None
 
+    @staticmethod
+    def editable(scan):
+        # A held job ignores the sync request that saving an edit sends, so resume it first.
+        return not scan.running and not scan.state.startswith('held_')
+
     def update(self, snapshot):
         self.providers = {key: PROVIDERS[key] for key in snapshot.providers}
         self.button.visible = bool(self.providers)
         if self.dialog.open and (not self.providers or (self._scan and not any(
-            s.collection == self._scan.collection and s.remote == self._scan.remote for s in snapshot.scans
+            s.collection == self._scan.collection and s.remote == self._scan.remote and self.editable(s)
+            for s in snapshot.scans
         ))):
             self.dialog.open = False
 
@@ -67,7 +73,7 @@ class AddRemote:
             self._fields = {}
 
     def open(self, scan=None):
-        if not self.providers or (scan and scan.remote.kind not in self.providers):
+        if not self.providers or (scan and (scan.remote.kind not in self.providers or not self.editable(scan))):
             return
         self._scan = scan
         self.provider = pn.ui.Select(
@@ -92,7 +98,7 @@ class AddRemote:
         with pn.io.hold():
             self.dialog.title = f'Edit connection · {scan.collection[:8]}' if scan else 'Connect remote documents'
             self.dialog.objects = [pn.ui.Column(
-                self.provider, self.fields, self.schedule, pn.ui.Typography(policy, variant='body2', margin=0),
+                self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
                 self.assistant, self.notice,
                 pn.ui.FlexBox(self.test, self.submit, sx={'gap': 1}, sizing_mode='stretch_width'),
                 sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1},
@@ -144,19 +150,23 @@ class AddRemote:
         except TransientError:
             message = 'Server busy or unreachable. Try again later.'
         except DocumentError as exc:
-            message = ('File too large. Check the size limit.' if exc.code == 'limit' else
-                       'Check that the server supports HEAD and serves a PDF without compression.')
+            message = {
+                'limit': 'File too large. Check the size limit.',
+                'missing': 'Document not found. Check the URL.',
+            }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
         else:
             if self._draft is draft:
                 amount = 'size unknown' if size is None else f'{size:,} bytes'
                 files = '1 PDF' if count == 1 else f'{count:,} PDFs'
                 with pn.io.hold():
-                    self.notice.param.update(object=f'Estimated transfer: {files} · {amount}. No model calls.',
-                                             color='success')
+                    self.notice.param.update(
+                        object=escape_markdown(f'Estimated transfer: {files} · {amount}. No model calls.'),
+                        color='success',
+                    )
                     self.submit.disabled = self.test.disabled = False
             return
         if self._draft is draft:
-            self.notice.param.update(object=message, color='error')
+            self.notice.param.update(object=escape_markdown(message), color='error')
             self.test.disabled = False
 
     async def _save(self, event):

@@ -97,7 +97,7 @@ class _ScanCard:
     def update(self, scan):
         self.scan = scan
         self.edit.visible = bool(scan.remote and scan.remote.kind in self.remote.providers)
-        self.edit.disabled = scan.running
+        self.edit.disabled = not self.remote.editable(scan)
         state = scan.state
         held = state.startswith("held_")
         stage = "Paused" if held else "Awaiting confirmation" if state == "paused" else state.capitalize()

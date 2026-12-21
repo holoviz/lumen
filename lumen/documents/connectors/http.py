@@ -62,12 +62,13 @@ class HTTPConnector:
         self._connection = connection
         self._url = connection.location['endpoint']
         self._secure = self._url.lower().startswith('https://')
+        # Builds the transport synchronously: construct the connector off the event loop.
         self._limit = min(connection.transport().max_bytes, int(connection.location.get('max_bytes', 64 << 20)))
         self.previous = None
         self._snapshot = self._data = None
 
     @asynccontextmanager
-    async def _open(self, method, headers, limit):
+    async def _open(self, method, headers, limit, *, hide_missing=True):
         transport = await asyncio.to_thread(self._connection.transport)
         credentials = await asyncio.to_thread(self._connection.credentials)
         if credentials:
@@ -78,14 +79,15 @@ class HTTPConnector:
             async with transport.open(method, self._url, headers=headers, max_bytes=limit) as response:
                 yield response
         except DocumentError as exc:
-            if exc.code != 'missing':
+            if exc.code != 'missing' or not hide_missing:
                 raise
             raise ConnectionDenied() from None
 
     async def estimate(self) -> tuple[int, int | None]:
         # A URL signed for GET need not authorize HEAD. Plain HTTP forbids request headers.
         method, headers = ('GET', {'Range': 'bytes=0-0'}) if self._secure else ('HEAD', {})
-        async with self._open(method, headers, self._limit) as response:
+        # Only sync hides a missing file like a denied one; the preview names the cause.
+        async with self._open(method, headers, self._limit, hide_missing=False) as response:
             if response.status == 206 and self._secure:
                 _size(response, 1)
                 match = re.fullmatch(r'bytes 0-0/([0-9]{1,16})', response.headers.get('content-range', ''))

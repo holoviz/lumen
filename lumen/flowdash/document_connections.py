@@ -333,7 +333,10 @@ class RemoteSetup:
             self._tested = True
             return result
         except Exception as exc:  # cleanup: ignore[blind-except] Never expose a provider response to the form.
-            error = _provider_error(exc)
+            if isinstance(exc, DocumentError) and exc.code == 'missing':
+                error = DocumentError('missing', 'Document not found.')
+            else:
+                error = _provider_error(exc)
         raise error
 
     @_private
