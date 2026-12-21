@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -22,8 +23,8 @@ from panel_flowdash.port_types import port_type_color
 from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
 from lumen.flowdash import (
-    COMPONENTS, DATA_ID, FILTER_ID, NODE_TIMEOUT, PREVIEW_ROWS, RESULT_LIMIT,
-    SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID, TABLE_VIEW_ID, VIEW_ID, SQLNode,
+    COMPONENTS, DATA_ID, FILTER_ID, PREVIEW_ROWS, RESULT_LIMIT, SOURCE_ID,
+    SOURCES_KEY, SQL_ID, TABLE_ID, TABLE_VIEW_ID, VIEW_ID, SQLNode,
     bind_source, check_chart, check_query, compile_sql,
     nodes as flowdash_nodes, primed_result, result_sql, set_row_ceiling,
     unbind_source,
@@ -263,13 +264,16 @@ def test_sql_node_limit_cannot_exceed_host_ceiling():
     assert len(output(ops, "rows", "data")) == 50
 
 
-def test_node_path_stops_slow_query_after_node_timeout(source):
+def test_node_path_stops_slow_query_after_node_timeout(source, monkeypatch):
     ops = dashboard(source)
+    # compile_sql binds NODE_TIMEOUT at definition time.
+    timeout = 0.2
+    monkeypatch.setattr(flowdash_nodes, "compile_sql", partial(compile_sql, timeout=timeout))
     endless = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n, sales"
     started = time.monotonic()
     ops.set_config("by_category", {"sql": endless})
     assert "did not finish" in failure(ops, "by_category")
-    assert time.monotonic() - started < NODE_TIMEOUT + 5
+    assert time.monotonic() - started < flowdash_nodes.NODE_TIMEOUT
 
 
 @pytest.mark.parametrize("multiple", [False, True])

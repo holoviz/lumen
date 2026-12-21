@@ -10,6 +10,8 @@ import textwrap
 
 from pathlib import Path
 
+import pytest
+
 BLOCKED = ("openai", "instructor", "anthropic", "pydantic_ai", "mistralai", "lumen.ai")
 
 SCRIPT = textwrap.dedent("""
@@ -120,6 +122,10 @@ def legacy_ai_imports(package: str, allowed: dict[str, tuple[str, ...]] | None =
 NOTEBOOK_API = {"lumen.sources.base": ("lumen.ai.answer", "lumen.ai.checks", "lumen.ai.overview")}
 
 
+def test_lumen_flowdash_imports_nothing_from_lumen_ai():
+    assert legacy_ai_imports("lumen.flowdash") == {}
+
+
 def test_lumen_sources_imports_nothing_from_lumen_ai_but_the_notebook_api():
     assert legacy_ai_imports("lumen.sources", NOTEBOOK_API) == {}
 
@@ -151,16 +157,58 @@ SOURCES_SCRIPT = textwrap.dedent("""
 
     result = read_file_to_dataframes(io.BytesIO(b"a,b\\n1,2\\n"), "csv", alias="t")
     assert list(result.tables["t"].columns) == ["a", "b"]
-    print("ok")
+    print("sources ok")
+""")
+
+# Run after SOURCES_SCRIPT so the lumen.ai import blocker stays installed.
+FLOWDASH_SCRIPT = textwrap.dedent("""
+    import os
+    import types
+
+    import lumen.flowdash
+
+    for info in pkgutil.walk_packages(lumen.flowdash.__path__, "lumen.flowdash."):
+        importlib.import_module(info.name)
+
+    from lumen.flowdash.analysis import _analysis_base
+    from lumen.flowdash.checks import check_chart
+    from lumen.flowdash.dbt_metrics import DbtConfig, _make_client
+
+    assert _analysis_base().__module__ == "lumen.analysis"
+    spec = {"mark": "bar", "transform": [{"calculate": "datum.a", "as": "b"}],
+            "encoding": {"x": {"field": "a", "type": "nominal"}, "y": {"field": "b", "type": "quantitative"}}}
+    check_chart(spec, ["a"])
+
+    dbtsl = types.ModuleType("dbtsl.asyncio")
+    dbtsl.AsyncSemanticLayerClient = lambda **kwargs: kwargs
+    sys.modules["dbtsl"] = types.ModuleType("dbtsl")
+    sys.modules["dbtsl.asyncio"] = dbtsl
+    os.environ["DBT_AUTH_TOKEN"] = "token"
+    client = _make_client(DbtConfig(source="s", environment_id=1))
+    assert client == {"environment_id": 1, "auth_token": "token", "host": "semantic-layer.cloud.getdbt.com"}
+    print("flowdash ok")
 """)
 
 
-def test_lumen_sources_loads_no_lumen_ai_module():
-    result = subprocess.run(
-        [sys.executable, "-c", SOURCES_SCRIPT], capture_output=True, text=True, timeout=120,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().endswith("ok")
+@pytest.fixture(scope="module")
+def without_legacy_ai():
+    # Both package walks must fail on even an attempted import of lumen.ai.
+    script = SOURCES_SCRIPT
+    if importlib.util.find_spec("duckdb") is not None:
+        script += FLOWDASH_SCRIPT
+    return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=180)
+
+
+@pytest.mark.xdist_group("without_legacy_ai")
+def test_lumen_sources_loads_no_lumen_ai_module(without_legacy_ai):
+    assert "sources ok" in without_legacy_ai.stdout.splitlines(), without_legacy_ai.stderr
+
+
+@pytest.mark.xdist_group("without_legacy_ai")
+def test_lumen_flowdash_loads_no_lumen_ai_module(without_legacy_ai):
+    pytest.importorskip("duckdb")
+    assert without_legacy_ai.returncode == 0, without_legacy_ai.stderr
+    assert without_legacy_ai.stdout.strip().endswith("flowdash ok")
 
 
 def test_imported_modules_skips_type_checking_imports_only(tmp_path):

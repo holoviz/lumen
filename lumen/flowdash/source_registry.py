@@ -33,8 +33,8 @@ from panel_flowdash.sources import (
 )
 
 from .connectors import (
-    LOCATION, Connector, ConnectorError, connectors, get_connector, masked,
-    reuse_secrets,
+    LOCATION, Connector, ConnectorError, allowed_env_vars, connectors,
+    get_connector, masked, reuse_secrets,
 )
 from .uploads import (
     Connection, UploadError, Uploads, resolved_location,
@@ -82,6 +82,11 @@ class SourceRegistry(_SourceRegistry):
         self.uploads = uploads
         self.app = app
 
+    @property
+    def allowed_env(self) -> tuple[str, ...]:  # type: ignore[override]
+        """The environment variables a connection may reference, as the connectors allow them."""
+        return allowed_env_vars()
+
     # ------------------------------------------------------------------
     # Kinds
 
@@ -117,7 +122,10 @@ class SourceRegistry(_SourceRegistry):
             return values
         if not connection.connector:
             if values.get("location") == connection.shown:
-                values["location"] = resolved_location(connection)
+                try:
+                    values["location"] = resolved_location(connection)
+                except UploadError as exc:
+                    raise SourceError(str(exc)) from None
             return values
         connector = self._connector(connection.connector)
         if not any(f.secret and not values.get(f.name) for f in connector.fields):

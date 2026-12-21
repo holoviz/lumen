@@ -34,6 +34,7 @@ from lumen.flowdash import SOURCES_KEY, nodes
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.agent._access import _session as access_session
 
 TABLES = {
     "people": (
@@ -105,9 +106,11 @@ class GridSource(DuckDBSource):
         return {"air": "K"} if table == "air" else {}
 
 
-@pytest.fixture
-def source():
-    return GridSource(uri=":memory:", tables=TABLES)
+@pytest.fixture(scope="module")
+def read_only_source():
+    source = GridSource(uri=":memory:", tables=TABLES.copy())
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -116,11 +119,6 @@ def session(source):
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])), metrics=metrics)
     yield session
     session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 @pytest.fixture(params=["sample", "schema", "none"])
@@ -487,6 +485,7 @@ def places(request):
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield SimpleNamespace(deps=session.deps)
     session.close()
+    source.close()
 
 
 async def test_a_spatial_self_join_without_a_predicate_is_reviewed_once(places):
@@ -597,7 +596,7 @@ class PickColumn(Analysis):
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none")])
 async def test_editing_an_analysis_on_a_pivot_withholds_its_headings(ctx, monkeypatch, setting):
     from lumen.agent.authoring import add_analysis
-    from lumen.tests.agent.test_analysis_agent import RankByName
+    from lumen.tests.flowdash._analyses import RankByName
 
     monkeypatch.setattr(sharing, *setting)
     ctx.deps.ops.editor.context["lumen.analyses"] = [RankByName, PickColumn]
@@ -750,7 +749,7 @@ async def test_none_leaves_out_the_metric_advice(ctx, monkeypatch):
 
 
 @pytest.fixture
-def analysis_session():
+def analysis_session(source):
     pytest.importorskip("instructor")
     from lumen.ai.analysis import Analysis
 
@@ -787,7 +786,7 @@ def analysis_session():
             return pipeline.data
 
     session = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
+        source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
         analyses=[Passthrough, Renamed, Disguised, Spread, Amounts],
     )
     yield session
@@ -1247,7 +1246,6 @@ def _spy_samples(monkeypatch, source):
 async def test_a_restricted_identity_never_reads_a_denied_table_through_the_query_tools(monkeypatch, sql):
     from lumen.agent.data import run_sql
     from lumen.flowdash.access import unauthorized_reads
-    from lumen.tests.agent.test_access_agent import _session as access_session
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     session, ctx = access_session(Identity("bob", groups=frozenset({"finance"})))
@@ -1274,7 +1272,6 @@ async def test_a_restricted_identity_never_reads_a_denied_table_through_the_quer
 
 async def test_a_sample_reads_only_the_tables_the_identity_may_read(monkeypatch):
     from lumen.agent.data import prepare_shown
-    from lumen.tests.agent.test_access_agent import _session as access_session
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     session, _ = access_session(Identity("bob", groups=frozenset({"finance"})))

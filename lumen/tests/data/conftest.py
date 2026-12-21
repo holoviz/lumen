@@ -2,16 +2,7 @@ import sys
 
 import pytest
 
-from lumen.data.stats import TableStatsStore, set_stats_store
-
-
-@pytest.fixture(autouse=True)
-def table_stats_store():
-    """A fresh statistics store per test that never touches the user cache."""
-    store = TableStatsStore(cache_dir=None)
-    set_stats_store(store)
-    yield store
-    set_stats_store(None)
+from lumen.tests.data._fixtures import table_stats_store  # noqa: F401
 
 
 def pytest_collection_modifyitems(config, items):
