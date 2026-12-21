@@ -384,15 +384,16 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs
-    # passed these and failed other checks of their own): capacities left in MW when asked for
-    # GW, unit KPIs placed anew instead of edited, a quake count over the model's own filter
-    # (845 rather than 901), a summer flight count summed from a monthly metric across airports,
-    # and a one-go penguin dashboard that ran out of requests before its last charts and table.
-    "units_gw": {"1/numbers": "W2"},
-    "kpi_penguin_units": {"2/in_place": "W2"},
+    # passed these and failed other checks of their own): a quake count over the model's own
+    # filter, a California count over the model's own match of the place, a summer flight count
+    # summed from a monthly metric across airports, its mean delays by origin and the mean across
+    # airports taken over other rows than the reference's, and a one-go penguin dashboard that ran
+    # out of requests before its count KPI, last charts and table.
     "kpi_quakes_row": {"1/kpi_values": "W4"},
-    "summer_dashboard": {"1/kpi_values": "W6"},
-    "penguin_batch": {"1/chart_visible": "W1", "1/table_visible": "W1"},
+    "california_quakes": {"1/value": "W4"},
+    "summer_dashboard": {"1/kpi_values": "W6", "1/numbers": "W6"},
+    "mean_across_airports": {"1/kpi_values": "W6"},
+    "penguin_batch": {"1/chart_visible": "W1", "1/table_visible": "W1", "1/kpi_values": "W4"},
 }
 
 for _scenario in SCENARIOS:
