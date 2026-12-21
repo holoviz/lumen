@@ -2418,19 +2418,21 @@ def test_a_table_redefined_as_itself_drops_the_old_view():
 def _orders_parent(kind):
     frame = pd.DataFrame({'region': ['north', 'south'], 'amount': [15, 20]})
     new_data = "CREATE TABLE new_data AS SELECT 'east' AS region, 900 AS amount"
+    new_data = [new_data, new_data.replace('new_data', 'selected_data')]
     if kind == 'select':
-        return DuckDBSource(uri=':memory:', tables={'orders': PARENT_ORDERS}, initializers=[new_data])
+        return DuckDBSource(uri=':memory:', tables={'orders': PARENT_ORDERS}, initializers=new_data)
     if kind == 'from_df':
         parent = DuckDBSource.from_df({'orders': frame})
-        parent.connection.execute(new_data)
+        for statement in new_data:
+            parent.connection.execute(statement)
         return parent
     return DuckDBSource(
-        uri=':memory:', tables=['orders'], initializers=[f'CREATE VIEW orders AS {PARENT_ORDERS}', new_data],
+        uri=':memory:', tables=['orders'], initializers=[f'CREATE VIEW orders AS {PARENT_ORDERS}', *new_data],
     )
 
 
 @pytest.mark.parametrize('kind', ['select', 'from_df', 'initializer'])
-@pytest.mark.parametrize('definition', ['new_data', 'WITH n AS (SELECT * FROM new_data) SELECT * FROM n'])
+@pytest.mark.parametrize('definition', ['new_data', 'selected_data', 'WITH n AS (SELECT * FROM new_data) SELECT * FROM n'])
 def test_a_derived_alias_never_changes_what_the_parent_reads(kind, definition):
     parent = _orders_parent(kind)
     query = 'SELECT SUM(amount) AS s FROM orders'
@@ -2486,11 +2488,32 @@ def test_a_new_frame_equal_to_an_edited_ingested_one_reaches_the_mirror():
     assert mirror.get('orders')['amount'].sum() == 6
 
 
-def test_recomputing_the_same_rows_leaves_the_mirror_as_it_is():
+def test_restoring_the_original_rows_reaches_the_mirror():
     upstream, mirror = _mirrored(pd.DataFrame({'amount': [10, 20, 5]}))
-    revision = mirror.mirror_revision
+    query = 'SELECT SUM(amount) AS s FROM orders'
+    assert mirror.execute(query)['s'].tolist() == [35]
+    original = upstream.data.copy()
+    upstream.data.loc[:, 'amount'] = 2
+    upstream.data = original
+    assert mirror.execute(query)['s'].tolist() == [35]
+
+
+@pytest.mark.parametrize('old, new, check', [
+    (['10', '20', '5'], [10, 20, 5], lambda df: df['m'].tolist() == [5]),
+    (pd.Series(['a', 'b'], dtype=pd.CategoricalDtype(['a', 'b'])),
+     pd.Series(['a', 'b'], dtype=pd.CategoricalDtype(['b', 'a'])),
+     lambda df: df['m'].tolist() == ['b']),
+])
+def test_a_recomputed_frame_with_other_types_reaches_the_mirror(old, new, check):
+    upstream, mirror = _mirrored(pd.DataFrame({'amount': old}))
+    mirror.get('orders')
+    upstream.data = pd.DataFrame({'amount': new})
+    assert check(mirror.execute('SELECT MIN(amount) AS m FROM orders'))
+
+
+def test_recomputing_the_same_rows_still_serves_the_rows():
+    upstream, mirror = _mirrored(pd.DataFrame({'amount': [10, 20, 5]}))
     upstream.data = upstream.data.copy()
-    assert mirror.mirror_revision == revision
+    assert mirror.execute('SELECT SUM(amount) AS s FROM orders')['s'].tolist() == [35]
     upstream.data = pd.DataFrame({'amount': [10, 20, 6]})
-    assert mirror.mirror_revision > revision
     assert mirror.execute('SELECT SUM(amount) AS s FROM orders')['s'].tolist() == [36]

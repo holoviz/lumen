@@ -86,16 +86,17 @@ def _only_reads(connection, sql: str) -> bool:
     )
 
 
-def _frame_fingerprint(df: pd.DataFrame) -> tuple | None:
+def _is_query(sql: str, dialect: str | None) -> bool:
     """
-    The columns, dtypes and a hash of every row, index included, of df as it is now, or
-    None where a cell cannot be hashed, so a frame is never taken to match without it.
+    Whether sql parses as a SELECT or set operation without a WITH clause,
+    rather than a bare identifier or anything else, by the parser the source
+    uses, never by its leading characters.
     """
     try:
-        hashes = pd.util.hash_pandas_object(df, index=True).to_numpy()
+        parsed = sqlglot.parse_one(sql, read=dialect)
     except Exception:
-        return None
-    return tuple(map(str, df.columns)), tuple(map(str, df.dtypes)), hashes.tobytes()
+        return False
+    return isinstance(parsed, sqlglot.exp.Select | sqlglot.exp.SetOperation) and not parsed.args.get('with')
 
 
 class _MirrorRegistration:
@@ -112,13 +113,6 @@ class _MirrorRegistration:
         self._key = ('mirror', _fold_ident(table))
         self._readers: weakref.WeakSet[DuckDBSource] = weakref.WeakSet([reader])
         self._watcher = None if isinstance(mirror, pd.DataFrame | tuple) else mirror.param.watch(self._update, 'data')
-        self._ingested: pd.DataFrame | None = None
-        self._fingerprint: tuple | None = None
-
-    def ingested(self, df: pd.DataFrame) -> None:
-        """Record the frame the table now holds and its contents as they are now."""
-        self._ingested, self._fingerprint = df, _frame_fingerprint(df)
-
     def _live_readers(self) -> list[DuckDBSource]:
         return [reader for reader in list(self._readers) if reader._connection is not None]
 
@@ -158,16 +152,7 @@ class _MirrorRegistration:
         df = as_pandas(event.new)
         for col in df.select_dtypes(include=['string']).columns:
             df[col] = df[col].astype(object)
-        # A recomputed frame holding the rows last ingested leaves the table as it is. The frame
-        # the table was made from may have been edited in place since, and the Pipeline then
-        # notifies with that frame, so only a new frame matching what was ingested is skipped.
-        if (
-            event.new is not event.old and df is not self._ingested and self._fingerprint is not None
-            and _frame_fingerprint(df) == self._fingerprint
-        ):
-            return
         readers[0]._ingest_table(self.table, df)
-        self.ingested(df)
         for reader in readers:
             reader._refresh_mirror(self._key[1], df)
 
@@ -313,7 +298,6 @@ class DuckDBSource(BaseSQLSource):
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
-            registration.ingested(df)
 
     def _defined_tables(self) -> dict | list:
         """
@@ -434,7 +418,7 @@ class DuckDBSource(BaseSQLSource):
         # Any other definition it makes is a view on its own query cursors, so deriving one never
         # changes what the others read or list.
         local = not self._owns_connection and not (
-            self._shares_views and (stripped.upper().startswith('SELECT') or TABLE_FUNCTION.match(stripped))
+            self._shares_views and (TABLE_FUNCTION.match(stripped) or _is_query(stripped, self.dialect))
         )
         failed = False
         if body is not None and name.strip('"').lower() not in names:
