@@ -309,7 +309,7 @@ class AgentBackend:
 
     def _session(self, identity: tuple) -> Conversation:
         from ..agent import AgentSession
-        from ..flowdash.nodes import set_row_ceiling
+        from ..flowdash.nodes import MAX_ROW_CEILING, set_row_ceiling
 
         if (access := self.document_access) is not None:
             # Even alongside a Pipeline, document tools must not see the underlying
@@ -320,7 +320,7 @@ class AgentBackend:
         from ..agent.headless import streamable
 
         session = AgentSession(self.source, PolicyGuard(streamable(self.model)), instructions=self._instructions())
-        set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else 2**63 - 1)
+        set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else MAX_ROW_CEILING)
         if self.visible_slugs is not None:
             self._keep_to_visible(session)
         conversation = Conversation(session)
