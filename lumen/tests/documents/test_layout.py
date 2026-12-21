@@ -12,6 +12,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
+
 from lumen.documents import DocumentError, DocumentLibrary, worker
 from lumen.documents.extractors import pdf
 from lumen.documents.index import PassageIndex
@@ -19,25 +22,10 @@ from lumen.documents.library import pdf_pages
 from lumen.documents.policy import Access, Policy
 from lumen.documents.retrieval import IndexedLibrary, Search, ranked_passages
 from lumen.documents.store import SQLiteStore
-from lumen.tests.documents.test_pdf import _serialize, make_pdf, pypdf
+from lumen.tests.documents._helpers import at, bounds, iou
+from lumen.tests.documents.pdfs import _serialize, make_pdf, pypdf
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires POSIX PDF workers')
-
-
-def at(x, y, value, size=12):
-    return f'BT /F {size} Tf {x} {y} Td ({value}) Tj ET\n'.encode('cp1252')
-
-
-def iou(actual, reference):
-    x, y, x1, y1 = actual
-    l, b, r, t = reference
-    intersection = max(0, min(x1, r) - max(x, l)) * max(0, min(y1, t) - max(y, b))
-    return intersection / ((x1 - x) * (y1 - y) + (r - l) * (t - b) - intersection)
-
-
-def bounds(anchor):
-    xs, ys = zip(*(point for quad in anchor.quads for point in quad), strict=True)
-    return min(xs), min(ys), max(xs), max(ys)
 
 
 @pytest.fixture
@@ -137,7 +125,7 @@ def test_rotated_shifted_page_indexes_each_occurrence_in_original_space(index):
         anchor = page.resolve('28.4', start=start)
         # Helvetica at 12 pt: 3 digits at .556 em plus the .278 em decimal point.
         assert iou(bounds(anchor), (71.4, y, 80, y + 23.35)) >= .85
-    assert version.parser_profile.startswith('layout-v2:')
+    assert version.parser_profile.startswith('layout-v3:')
 
 
 @pytest.mark.parametrize('title', ['Figure 1 - Sales', 'Figure 2 (left): Rainfall', 'Figure 2, Rainfall'])

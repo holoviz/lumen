@@ -18,21 +18,7 @@ from lumen.agent.data import (
 )
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_agent import BY_REGION, TABLES
-
-
-@pytest.fixture
-def session():
-    session = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
-    )
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
+from ._helpers import BY_REGION, TABLES
 
 
 @pytest.fixture

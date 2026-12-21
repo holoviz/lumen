@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 import pytest
 
@@ -43,18 +42,13 @@ metrics:
 
 
 @pytest.fixture
-def session():
+def session(source):
     model = FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
     sess = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), model, metrics=read_metrics(parse_project(METRICS_YAML, {})),
+        source, model, metrics=read_metrics(parse_project(METRICS_YAML, {})),
     )
     yield sess
     sess.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 async def test_add_metric_waits_for_the_metric_node_to_settle_before_reading_it(ctx, session, monkeypatch):

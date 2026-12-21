@@ -151,6 +151,8 @@ class DescriptionStore:
     def __init__(self, path: str | os.PathLike):
         self.path = Path(path)
         self._lock = threading.RLock()
+        # What ``load`` read last, by the file's (mtime_ns, size), so drawing the catalog does not parse it each time.
+        self._cached: tuple[tuple[int, int, int], dict[str, dict[str, dict[str, t.Any]]]] | None = None
 
     def _read_raw(self) -> dict[str, dict[str, dict[str, t.Any]]]:
         if not self.path.is_file():
@@ -183,11 +185,28 @@ class DescriptionStore:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        finally:
+            self._cached = None
+
+    def _read_cached(self) -> dict[str, dict[str, dict[str, t.Any]]]:
+        """What ``_read_raw`` reads, read again only once the file changed; callers must not change it."""
+        try:
+            stat = self.path.stat()
+        except OSError:
+            self._cached = None
+            return {}
+        # The inode catches a same-size rewrite within the filesystem's mtime granularity: writes replace the file.
+        key = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        if self._cached is not None and self._cached[0] == key:
+            return self._cached[1]
+        raw = self._read_raw()
+        self._cached = (key, raw)
+        return raw
 
     def load(self) -> dict[str, dict[str, TableDescriptions]]:
         """All persisted descriptions, keyed by source ref and table name."""
         with self._lock:
-            raw = self._read_raw()
+            raw = self._read_cached()
         loaded: dict[str, dict[str, TableDescriptions]] = {}
         for ref, tables in raw.items():
             by_table: dict[str, TableDescriptions] = {}

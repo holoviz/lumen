@@ -114,7 +114,7 @@ from .documents_tables import (
 from .metrics import (
     METRICS_KEY, Metric, MetricError, MetricPreFilter, Query, aggregate,
     bind_sql, coerce_dimension_values, column_kind, default_limit,
-    metrics_page, prepare, table_sql,
+    metrics_page, prepare, table_columns, table_sql,
 )
 from .redact import redact_spec
 from .results import (
@@ -241,6 +241,20 @@ def _cache_state(source: Any) -> tuple | None:
     if not lineage or not all(getattr(s, "cache_data", True) for s in lineage):
         return None
     return tuple((_GENERATIONS.get(s, 0), getattr(s, "_cache", None), _tables_token(s)) for s in lineage)
+
+
+def source_token(source: Any) -> tuple[tuple, tuple] | None:
+    """
+    ``_cache_state`` of ``source`` split into a hashable token, which
+    changes when its tables change or its shared entries are dropped, and
+    the data caches of its lineage, to compare by identity since a cleared
+    cache is replaced; None when it has caching off.
+    """
+    with _SOURCE_CACHE_LOCK:
+        state = _cache_state(source)
+    if state is None:
+        return None
+    return tuple((generation, tables) for generation, _, tables in state), tuple(cache for _, cache, _ in state)
 
 
 def _same_state(a: tuple | None, b: tuple | None) -> bool:
@@ -405,17 +419,24 @@ def bind_source(editor: Any, source: Source, ref: str = "data") -> str:
         # Removing the last publication must not relax the rest of the session.
         editor.context[DOCUMENT_ENGINES] = True
     editor.context.setdefault(SOURCES_KEY, {})[ref] = source
-    aliases = editor.context.get(SOURCE_ALIASES_KEY) or {}
-    for node in list(_SOURCE_NODES.get(editor, ())):
-        if ref in (node.ref, aliases.get(node.ref)):
-            node._refresh()
+    _refresh_ref(editor, ref)
     _context_changed(editor)
     return ref
 
 
+def _refresh_ref(editor, ref):
+    aliases = editor.context.get(SOURCE_ALIASES_KEY) or {}
+    for node in list(_SOURCE_NODES.get(editor, ())):
+        if ref in (node.ref, aliases.get(node.ref)):
+            node._refresh()
+
+
 def unbind_source(editor: Any, ref: str) -> None:
     """Forget a source bound with ``bind_source``."""
-    editor.context.get(SOURCES_KEY, {}).pop(ref, None)
+    source = editor.context.get(SOURCES_KEY, {}).pop(ref, None)
+    # Only document withdrawal must clear results from nodes already on the canvas.
+    if document_read(source):
+        _refresh_ref(editor, ref)
     _context_changed(editor)
 
 
@@ -2927,7 +2948,7 @@ def _read_tables(sql: str, source: BaseSQLSource) -> dict[str, list[str]]:
     for arm in OuterRelations(parsed, dict.fromkeys(source.get_tables(), ())).arms:
         for table, _ in arm:
             if table not in read:
-                read[table] = [str(c) for c in source.get_schema(table) if c != "__len__"]
+                read[table] = list(table_columns(source, table))
     return read
 
 
@@ -2985,7 +3006,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
     if metric.form == "structured":
         if metric.table not in source.get_tables():
             raise MetricError(f"The source {metric.source!r} has no table {metric.table!r}.")
-        columns = {str(c): spec for c, spec in source.get_schema(metric.table).items() if c != "__len__"}
+        columns = table_columns(source, metric.table)
         values = coerce_dimension_values(metric, values, columns)
         transform = aggregate(metric, query, values, dialect)
         transform.columns = list(columns)

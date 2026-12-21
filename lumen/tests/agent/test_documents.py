@@ -4,6 +4,7 @@ import os
 
 from contextlib import closing
 from dataclasses import replace
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -64,8 +65,8 @@ def hosted(hosted_project, monkeypatch, require_document_chat):
     from lumen.flowdash.project import (
         DOCUMENT_SERVICE, DOCUMENT_SESSION, load_project,
     )
-    from lumen.tests.documents.test_index import publish
-    from lumen.tests.flowdash.test_documents import app
+    from lumen.tests.documents._helpers import publish
+    from lumen.tests.flowdash._documents import app
 
     path = hosted_project
     calls, steps = [], []
@@ -157,7 +158,7 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
-    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage'} for _, tools in hosted.calls)
+    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents'} for _, tools in hosted.calls)
     assert 'OTHER' not in repr(hosted.calls) and 'FORGED' not in repr(hosted.calls)
     session = host.agent_session
     for runner in session.runners:
@@ -197,6 +198,31 @@ async def test_hosted_refuses_before_sending_the_prompt(hosted, bad):
         slot = await _ask(host)
     assert not hosted.calls and not slot.visible and not host.document_chat.pending
     assert 'CANARY' not in repr(host.agent_session.explore_runner.state.events)
+
+
+async def test_read_passage_redirects_to_search_for_indexed_sections(hosted):
+    from lumen.agent.documents import (
+        DocumentAccess, DocumentTurn, read_passage, search_documents,
+    )
+    from lumen.documents.extractors.base import profile_for, sections
+    from lumen.documents.extractors.text import extract
+    from lumen.documents.retrieval import IndexedLibrary
+
+    notes = hosted.index.publish(
+        hosted.index.store.prepare(hosted.key, 'notes'), BytesIO(b'# Findings\n\nRainfall increased.'),
+        title='Notes.md', parser_profile=profile_for('local', 'text/markdown'),
+        extract=lambda stream, version: sections(json.dumps(extract(stream.read(), 'markdown')), version),
+    )
+    model = hosted.models['test']
+    with IndexedLibrary(hosted.index) as library:
+        turn = DocumentTurn(DocumentAccess(library, model, True), model, 'What changed?')
+        ctx = SimpleNamespace(deps=SimpleNamespace(document_turn=turn), model=model, run_id=turn.run_id)
+        await turn.listing()
+        result = await read_passage(ctx, notes.document_id, 1)
+        assert result['status'] == 'error' and 'search_documents' in result['reason']
+        hit, = (await search_documents(ctx, 'rainfall'))['passages']
+        assert hit['quote'] == 'Rainfall increased.' and hit['section'] == 'markdown:2'
+        assert (await read_passage(ctx, hosted.first, 1))['status'] == 'ok'
 
 
 @pytest.mark.parametrize('user', ['alice', 'bob'])
@@ -266,8 +292,8 @@ async def test_hosted_discards_the_whole_prior_question(hosted, change, monkeypa
 async def test_hosted_sync_preserves_the_answer_until_a_selected_file_changes(hosted, selected):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import DOCUMENT_PREFIX
-    from lumen.tests.documents.test_index import page
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.documents._helpers import page
+    from lumen.tests.flowdash._documents import publish
 
     key = hosted.owner.create_collection()
     hosted.owner.set_policy(key, Policy(assistant=True))
@@ -311,7 +337,7 @@ async def test_hosted_sync_preserves_the_answer_until_a_selected_file_changes(ho
 async def test_hosted_revocation_between_polls_clears_a_new_selection(hosted):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import DOCUMENT_PREFIX
-    from lumen.tests.documents.test_index import publish
+    from lumen.tests.documents._helpers import publish
 
     host = hosted.open()
     key = hosted.owner.create_collection()
@@ -343,7 +369,7 @@ def test_hosted_folder_alias_is_only_shown_to_the_manager(hosted):
     from lumen.documents.policy import Policy
     from lumen.flowdash.documents import Folder
     from lumen.flowdash.home import COLLECTION_PREFIX
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.flowdash._documents import publish
 
     key = hosted.owner.add_folder(Folder('annual'))
     hosted.owner.set_policy(key, Policy(assistant=True, readers=frozenset({'bob'})))
@@ -376,7 +402,7 @@ async def test_hosted_revocation_before_display_discards_the_draft(hosted):
 
 async def test_hosted_partial_index_cannot_report_absence(hosted):
     from lumen.flowdash.home import COLLECTION_PREFIX
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.flowdash._documents import publish
 
     publish(hosted.service, hosted.key, 'Waiting.pdf')
     host = hosted.open()
@@ -392,7 +418,7 @@ async def test_hosted_partial_index_cannot_report_absence(hosted):
 async def test_hosted_large_selection_needs_indexing(hosted):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import COLLECTION_PREFIX
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.flowdash._documents import publish
 
     collection = hosted.owner.create_collection()
     hosted.owner.set_policy(collection, Policy(assistant=True))
@@ -408,8 +434,8 @@ async def test_hosted_direct_read_uses_the_project_launcher(hosted, monkeypatch)
     from lumen.documents.isolation import PodmanLauncher
     from lumen.documents.models import Version
     from lumen.flowdash.home import DOCUMENT_PREFIX
-    from lumen.tests.documents.test_index import page
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.documents._helpers import page
+    from lumen.tests.flowdash._documents import publish
 
     doc = publish(hosted.service, hosted.key, 'Direct.pdf')
     host = hosted.open()
@@ -503,8 +529,8 @@ def test_hosted_incompatible_drawer_leaves_the_library_available(hosted, monkeyp
 
 @pytest.fixture
 def pdf():
-    from lumen.tests.documents import test_pdf
-    return test_pdf
+    pytest.importorskip('pypdfium2')
+    return pytest.importorskip('lumen.tests.documents.pdfs')
 
 
 @pytest.fixture
@@ -571,7 +597,7 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
     assert [step.tool for step in parts.steps] == ['list_documents', 'read_passage']
     for messages, info in requests:
         assert {t.name for t in info.function_tools} == {
-            'list_documents', 'search_documents', 'read_passage', 'quote_passage',
+            'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
         }
         assert str(tmp_path) not in repr(messages)
         for forbidden in ('quads', 'geometry', '%PDF', page.version):

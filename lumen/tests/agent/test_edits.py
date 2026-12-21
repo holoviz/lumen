@@ -59,18 +59,6 @@ def script(*responses):
     return FunctionModel(respond, model_name="scripted"), requests
 
 
-@pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
-
-
 def tiles(session):
     return {tile["node"]: tile for tile in yaml.safe_load(session.graph())["layout"]["tiles"]}
 

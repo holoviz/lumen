@@ -6,7 +6,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity, Permission
 
 from lumen.flowdash import (
@@ -16,7 +15,7 @@ from lumen.flowdash.access import (
     EffectiveAccess, InheritedRule, access_badge, access_to_dict, can_access,
     can_access_metric, can_access_source, can_access_table,
     describe_permission, effective_metric_access, effective_source_access,
-    effective_table_access, lockout_reason, normalize_access,
+    effective_table_access, lockout_reason, normalize_access, section_access,
 )
 from lumen.flowdash.access_editor import (
     build_access_editor, effective_access_html, load_access_editor,
@@ -34,6 +33,9 @@ from lumen.flowdash.metrics_edit import (
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import (
+    AccessSession as FakeSession, make_project,
+)
 
 HR_TABLES = {
     "employees": "SELECT * FROM (VALUES (1, 'Ada', 'eng'), (2, 'Bo', 'sales')) AS t(id, name, dept)",
@@ -90,61 +92,11 @@ metrics:
 """
 
 
-class FakeSession:
-    def __init__(
-        self,
-        project,
-        *,
-        user: str = "ana",
-        groups: tuple[str, ...] = ("admins",),
-        admin: bool = True,
-        oauth_user: str | None = None,
-        system_user: str | None = None,
-        identity: Identity | None = ...,
-    ):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = (
-            Identity(user=user, oauth_user=oauth_user, system_user=system_user, groups=frozenset(groups))
-            if identity is ...
-            else identity
-        )
-        self.notified: list[tuple[str, str]] = []
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def _authorize_admin(self, *, fresh: bool = False) -> bool:
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self):
-        return False
-
-    def _known_users(self):
-        return ["alice", "ana", "bob"]
-
-    def _known_groups(self):
-        return ["admins", "finance", "hr"]
-
-    def notify(self, severity, message, duration=3000):
-        self.notified.append((severity, message))
-
-
 def _make_project(tmp_path, yaml_text: str = BASE_YAML):
     hr = DuckDBSource(uri=":memory:", tables=HR_TABLES, name="hr")
-    sources = {"hr": hr}
-    context = {SOURCES_KEY: sources, SOURCE_ALIASES_KEY: {"people": "hr"}}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(yaml_text, encoding="utf-8")
-    project = load_project(path, context)
+    project = make_project(tmp_path, yaml_text, hr, {SOURCE_ALIASES_KEY: {"people": "hr"}})
     project.context[CATALOG_KEY] = ProjectCatalog(project)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
     return project, hr
 
 
@@ -584,3 +536,31 @@ catalog:
     admin_session = FakeSession(project, user="ana", groups=("admins",), admin=True)
     admin_view = DataPage(admin_session, project, admin=True, navigate=lambda _url: None)
     assert "Access: Inherited: Allow group hr (+1 more)" in _text(admin_view)
+
+
+@pytest.mark.parametrize("section", [
+    {},
+    {"hr": {"access": {"allow_groups": ["hr"]}}},
+    {"people": {"access": {"allow_users": ["alice"]}, "tables": {"salaries": {"access": {"deny_users": ["bob"]}}}}},
+    {"hr": {"tables": {"SALARIES": {"access": {"allow_groups": ["hr"]}}, "employees": {"assistant": False}}}},
+    # Malformed rules fail closed, parsed once or per row.
+    {"hr": {"access": {"allow_groups": 3}, "tables": {"salaries": {"access": "everyone"}}}},
+    {"hr": "not a mapping", "people": {"tables": ["salaries"]}},
+], ids=["empty", "source", "alias-and-table", "table-case", "malformed", "wrong-shapes"])
+def test_access_rules_parsed_once_say_what_the_raw_section_says(tmp_path, section):
+    project, hr = _make_project(tmp_path)
+    ctx, parsed = project.context, section_access(section)
+    assert section_access(parsed) is parsed and section_access(None) is None
+    for ref in ("hr", "people"):
+        assert effective_source_access(ref, ctx, section=parsed) == effective_source_access(ref, ctx, section=section)
+        for table in ("salaries", "employees", "SALARIES"):
+            assert (
+                effective_table_access(ref, hr, table, ctx, section=parsed)
+                == effective_table_access(ref, hr, table, ctx, section=section)
+            )
+    metrics = project.get("metrics")
+    for name in ("headcount", "payroll", "joined_report"):
+        assert (
+            effective_metric_access(metrics[name], ctx, section=parsed)
+            == effective_metric_access(metrics[name], ctx, section=section)
+        )

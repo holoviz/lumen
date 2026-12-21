@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 from pydantic_ai.messages import TextPart
 
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai.test_agent_backend import DESCRIBE, TABLES, Scripted
+from lumen.tests.ai._scripted import DESCRIBE, TABLES, Scripted
 
 
 @pytest.fixture(autouse=True)
@@ -37,11 +37,11 @@ def test_open_steps_shows_the_tools_that_ran(page):
 def test_answer_card_and_selection_show_markup_and_math_as_typed(page):
     import pandas as pd
 
-    from lumen.ai.answer import Answer
-    from lumen.ai.selection import Selected, ask_box
+    from lumen.notebook.answer import Answer
+    from lumen.notebook.selection import ask_box
 
     answer = Answer(question="q", value="**Bold** <b>example</b> $$x^2$$", status="success")
-    owner = Selected()
+    owner = Answer(question="r", status="success")
     box = ask_box(owner, ask=None)
     owner.selection = pd.DataFrame({"name": ["<i>row</i> $$y^2$$"]})
     # Typesets its math, so MathJax is loaded on the page

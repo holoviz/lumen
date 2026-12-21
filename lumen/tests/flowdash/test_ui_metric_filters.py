@@ -39,14 +39,6 @@ metrics:
 KPI = {"mark": "text", "encoding": {"text": {"field": "total_delay", "type": "quantitative"}}}
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_the_filter_bar_lists_and_filters_a_metric_dimension(page):
     source = DuckDBSource(uri=":memory:", tables={"flights": FLIGHTS})
     editor = FlowDash(components=COMPONENTS, notifications=False)

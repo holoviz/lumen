@@ -42,6 +42,7 @@ import yaml
 
 from panel.viewable import Viewer
 from panel_flowdash.node_actions import NodeAction, register_node_action
+from panel_flowdash.value_text import redact_secrets
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
 from sqlglot.dialects.dialect import Dialect
@@ -51,10 +52,9 @@ from ..data.relations import listed_table, written_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
-    METRICS_KEY, SECTION, MetricSet, Query, check_expression, metrics_page,
-    read_metrics, table_sql,
+    _NAME, METRICS_KEY, Query, check_expression, metrics_page, table_sql,
 )
-from .project import Project, ProjectError, parse_project
+from .project import Project, ProjectError
 from .transforms import (
     AGGREGATE_ID, COUNT_COLUMN, METHODS, SQLAggregate,
 )
@@ -74,8 +74,6 @@ DEPTH = 4
 # Rows of a result the preview shows at most.
 PREVIEW_ROWS = 5
 
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_USERINFO = re.compile(r"(\w+://)[^/\s@]+@")
 
 GENERIC = "Computed by its own SQL query; no metric was used."
 
@@ -666,69 +664,39 @@ class MetricPreview:
         return not self.problems and self.data is not None
 
 
-def scrub(text: str) -> str:
-    """``text`` without the user and password a connection URI in it may carry."""
-    return _USERINFO.sub(r"\1***@", str(text))
-
-
-def check_definition(name: str, definition: Mapping[str, Any], context: Mapping[str, Any]) -> MetricSet:
-    """
-    The metric ``name`` of ``definition`` read and checked as the
-    ``metrics:`` section reads and checks the project file's, against the
-    sources of ``context``. Raises ``ProjectError`` with every problem.
-    """
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise ProjectError([_problem(f"The metric's name {name!r} must be letters, digits and underscores.")])
-    text = yaml.safe_dump({SECTION: {name: dict(definition)}}, sort_keys=False)
-    project = parse_project(text, context=context)
-    metrics = read_metrics(project)
-    if name not in metrics:
-        # A metric over a source the app does not serve is left out with a warning.
-        warnings = "; ".join(str(w) for w in project.warnings) or f"The metric {name!r} was left out."
-        raise ProjectError([_problem(warnings)])
-    return metrics
-
-
-def _problem(message: str) -> Any:
-    from .project import Problem
-
-    return Problem(message)
-
-
 def preview_metric(name: str, definition: Mapping[str, Any], context: Mapping[str, Any],
-                   measure: str | None = None, dimensions: list[str] | None = None) -> MetricPreview:
+                   measure: str | None = None, dimensions: list[str] | None = None, *,
+                   app: Any = None) -> MetricPreview:
     """
     What the metric ``name`` of ``definition`` gives for ``measure`` (all
     measures when None) grouped by ``dimensions``, the SQL it runs and,
-    for one row, the number to compare. A problem is reported, never raised.
+    for one row, the number to compare: one query, after the checks a save
+    makes short of asking the engine to plan it (see
+    ``metrics_edit.preview_metric``). With ``app``, its session must be
+    allowed to read the metric's source and table. A problem is reported,
+    never raised.
     """
-    from .metrics import bind_sql, table_sql
-    from .nodes import fetch, lookup_source, metric_pipeline
+    from . import metrics_edit
+    from .nodes import NODE_TIMEOUT, lookup_source
 
+    if (problem := metrics_edit.name_problem(name)) is not None:
+        return MetricPreview(problems=[problem.message])
+    query = Query(measures=[measure] if measure else [], dimensions=list(dimensions or []))
+    problems, results = metrics_edit.preview_metric(
+        Project(None, {}, {}, context), name, dict(definition), limit=PREVIEW_ROWS, timeout=NODE_TIMEOUT,
+        query=query, app=app,
+    )
+    if problems:
+        return MetricPreview(problems=[p.message for p in problems])
+    result = results[0]
+    if result.error:
+        return MetricPreview(problems=[redact_secrets(result.error)])
+    dialect = _dialect(lookup_source(definition.get("source"), context))
     try:
-        metric = check_definition(name, definition, context)[name]
-    except ProjectError as exc:
-        return MetricPreview(problems=[scrub(getattr(p, "message", p)) for p in exc.problems])
-    source = lookup_source(metric.source, context)
-    if metric.form == "structured":
-        measures = [measure] if measure in metric.measures else list(metric.measures)
-        dims = [d for d in dimensions or [] if d in metric.dimensions]
-        query = Query(measures=measures, dimensions=dims)
-    else:
-        query = Query()
-    try:
-        pipeline = metric_pipeline(metric, source, query, PREVIEW_ROWS * 20)
-        data = fetch(pipeline, PREVIEW_ROWS * 20)
-        if metric.form == "structured":
-            sql = pipeline.sql_transforms[0].apply(table_sql(metric.table, _dialect(source)))
-        else:
-            sql = bind_sql(metric, metric.values({}), source.dialect)
-    except Exception as exc:
-        return MetricPreview(problems=[scrub(str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__)])
-    try:
-        sql = sqlglot.transpile(sql, read=_dialect(source), write=_dialect(source), pretty=True)[0]
+        sql = sqlglot.transpile(result.statement, read=dialect, write=dialect, pretty=True)[0]
     except sqlglot.errors.SqlglotError:
-        pass
+        sql = result.statement
+    data = result.frame
     numeric = [c for c in data.columns if pd.api.types.is_numeric_dtype(data[c])]
     column = measure if measure in data.columns else numeric[0] if len(numeric) == 1 else None
     value = _value(data[column].iloc[-1]) if column is not None and len(data) == 1 else None
@@ -744,7 +712,7 @@ def _value(value: Any) -> Any:
 def agree(current: Any, metric: Any) -> bool | None:
     """Whether two numbers agree to about six significant digits; None if either is not a number."""
     numbers = (int, float)
-    if not isinstance(current, numbers) or not isinstance(metric, numbers) or isinstance(current, bool):
+    if any(not isinstance(value, numbers) or isinstance(value, bool) for value in (current, metric)):
         return None
     scale = max(abs(current), abs(metric), 1e-12)
     return abs(current - metric) / scale < 1e-6
@@ -765,6 +733,10 @@ class _Admin:
         self._ctx = ctx
         # The person saving, so the save is attributed to them and an access: rule cannot lock them out.
         self.identity = session_identity(dict(ctx.context))
+
+    @property
+    def is_admin(self) -> bool:
+        return self._ctx.is_admin()
 
     def still_admin(self) -> bool:
         return self._ctx.is_admin()
@@ -924,6 +896,8 @@ class SaveMetricDialog(Viewer):
         self.ctx, self.draft = ctx, draft
         self.preview: MetricPreview | None = None
         self.saved: str | None = None
+        # Counts the previews and saves started, so only the latest one shows its outcome.
+        self._runs = 0
         self._name = pn.ui.TextInput.from_param(
             self.param.metric_name, label="Name", sizing_mode="stretch_width", css_classes=["lumen-save-metric-name"])
         self._description = pn.ui.TextInput.from_param(
@@ -986,11 +960,19 @@ class SaveMetricDialog(Viewer):
         return value
 
     def _stale(self):
+        # A preview still running shows the definition as it was, so it is dropped.
+        self._runs += 1
         self._save.disabled = True
         self._metric[1].object = "…"
         self._verdict.object = "Preview the changed definition before saving."
 
-    def run_preview(self) -> MetricPreview:
+    def run_preview(self) -> MetricPreview | None:
+        """
+        Preview the definition off the event loop and show it; returns the
+        preview once shown, at once outside a served session.
+        """
+        from .nodes import in_background
+
         self._message.visible = False
         if not self.ctx.is_admin():
             message = "Only an admin of the project may preview a metric."
@@ -1001,8 +983,26 @@ class SaveMetricDialog(Viewer):
         except ValueError as exc:
             self._fail(str(exc))
             return MetricPreview(problems=[str(exc)])
-        preview = self.preview = preview_metric(
-            self.metric_name, definition, self.ctx.context, self.draft.measure, self.draft.dimensions)
+        name, context, run = self.metric_name, self.ctx.context, self._runs + 1
+        app = _Admin(self.ctx)
+        self._runs = run
+        result: list[MetricPreview] = []
+        self._preview_button.loading = True
+
+        def work():
+            result.append(preview_metric(name, definition, context, self.draft.measure, self.draft.dimensions, app=app))
+
+        def done():
+            self._preview_button.loading = False
+            if run != self._runs:
+                return
+            self._show(result[0] if result else MetricPreview(problems=["The preview did not finish."]))
+
+        in_background(work, done)
+        return self.preview if result and run == self._runs else None
+
+    def _show(self, preview: MetricPreview) -> None:
+        self.preview = preview
         if not preview.ok:
             self._fail(" ".join(preview.problems))
             return preview
@@ -1017,7 +1017,6 @@ class SaveMetricDialog(Viewer):
             "Compare the rows below with the node."
         )
         self._save.disabled = False
-        return preview
 
     def _fail(self, message: str):
         self._message.param.update(object=_literal(message), severity="error", visible=True)
@@ -1025,27 +1024,55 @@ class SaveMetricDialog(Viewer):
         self._metric[1].object = "-"
         self._verdict.object = ""
 
-    def save(self) -> bool:
+    def save(self) -> bool | None:
+        """
+        Save the definition off the event loop and show the outcome; returns
+        whether it was saved once shown, at once outside a served session.
+        """
+        from .nodes import in_background
+
         try:
-            save_metric(self.ctx, self.metric_name, self._definition())
-        except PermissionError as exc:
-            self._fail(str(exc))
-            return False
-        except ProjectError as exc:
-            self._fail(" ".join(scrub(getattr(p, "message", p)) for p in exc.problems))
-            return False
+            definition = self._definition()
         except ValueError as exc:
-            self._fail(scrub(exc))
+            self._fail(redact_secrets(str(exc)))
             return False
-        self.saved = self.metric_name
+        name = self.metric_name
+        outcome: list[str | None] = []
+        self._save.loading = True
+
+        def work():
+            try:
+                save_metric(self.ctx, name, definition)
+            except PermissionError as exc:
+                outcome.append(str(exc))
+            except ProjectError as exc:
+                outcome.append(" ".join(redact_secrets(str(getattr(p, "message", p))) for p in exc.problems))
+            except ValueError as exc:
+                outcome.append(redact_secrets(str(exc)))
+            else:
+                outcome.append(None)
+
+        def done():
+            self._save.loading = False
+            if not outcome:
+                self._fail("The metric was not saved.")
+            elif outcome[0] is not None:
+                self._fail(outcome[0])
+            else:
+                self._saved(name)
+
+        in_background(work, done)
+        return (outcome[0] is None) if outcome else None
+
+    def _saved(self, name: str) -> None:
+        self.saved = name
         self._message.param.update(
-            object=_literal(f"Saved the metric {self.metric_name} to the project file."), severity="success",
+            object=_literal(f"Saved the metric {name} to the project file."), severity="success",
             visible=True)
         self._save.visible = False
         self._preview_button.visible = False
         self._close.label = "Done"
         self._point.visible = self.ctx.mode == "edit"
-        return True
 
     def point(self) -> str | None:
         if self.saved is None:
@@ -1054,7 +1081,7 @@ class SaveMetricDialog(Viewer):
         try:
             name = point_at_metric(self.ctx, self.draft, self.saved, column)
         except Exception as exc:
-            self._fail(scrub(exc))
+            self._fail(redact_secrets(str(exc)))
             return None
         self.close()
         self.ctx.notify("success", (

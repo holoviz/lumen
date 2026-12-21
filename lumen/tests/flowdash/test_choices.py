@@ -25,7 +25,7 @@ from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLGroupBy, SQLLimit
 
-from .test_host import settle
+from .util import settle
 
 TABLES = {
     "sales": (
@@ -38,7 +38,9 @@ TABLES = {
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    yield source
+    source.close()
 
 
 def dashboard(source, *sources):
@@ -251,7 +253,9 @@ def filter_dashboard(source, limit=None):
 
 @pytest.fixture
 def orders():
-    return DuckDBSource(uri=":memory:", tables={"orders": ORDERS})
+    source = DuckDBSource(uri=":memory:", tables={"orders": ORDERS})
+    yield source
+    source.close()
 
 
 async def value_choices(ops, name="filter", **kwargs):

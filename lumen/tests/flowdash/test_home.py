@@ -31,7 +31,7 @@ CODES = "SELECT * FROM (VALUES ('CA', 'California'), ('TX', 'Texas')) AS t(code,
 def context():
     energy = DuckDBSource(uri=":memory:", tables={"fleet": FLEET, "codes": CODES, "secret": "SELECT 1 AS x"})
     other = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
-    return {
+    yield {
         SOURCES_KEY: {"energy": energy, "shop": other},
         CATALOG_KEY: Catalog(
             hidden={"energy": frozenset({"secret"})},
@@ -40,6 +40,8 @@ def context():
         IDENTITY_KEY: Identity("bob"),
         ADMIN_KEY: False,
     }
+    energy.close()
+    other.close()
 
 
 def texts(questions):
@@ -181,12 +183,12 @@ def test_add_data_opens_the_data_sections_dialog_for_someone_who_may_add(tmp_pat
         def __init__(self, offered):
             self._offered = offered
 
-        def offered(self, app):
+        def offered(self, app, *, admin=None):
             return self._offered
 
     class App:
         def __init__(self, admin=False):
-            self.admin = admin
+            self.is_admin = self.admin = admin
 
         def still_admin(self):
             return self.admin

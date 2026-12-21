@@ -17,34 +17,26 @@ from lumen.flowdash import (
 from lumen.flowdash.metrics import MetricSet, ProjectMetrics
 from lumen.flowdash.project import ProjectError, load_project
 from lumen.flowdash.save_metric import (
-    ACTION_KEY, SaveMetricDialog, agree, check_definition, derive_draft,
-    describe_aggregate, describe_query, point_at_metric, preview_metric,
-    save_metric, scrub, structured_form,
+    ACTION_KEY, SaveMetricDialog, agree, derive_draft, describe_aggregate,
+    describe_query, point_at_metric, preview_metric, save_metric,
+    structured_form,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._examples import (
+    CAPACITY, INFLATED, ad_hoc_kpi, turbines_sql,
+)
 from lumen.tests.flowdash.util import read_output
-
-# Each turbine row repeats its project's capacity, so summing p_cap over the rows counts a project once per turbine.
-TURBINES = [
-    ("Alta", "CA", 3.0, 1.0), ("Alta", "CA", 3.0, 1.0), ("Alta", "CA", 3.0, 1.0),
-    ("Roscoe", "TX", 2.0, 1.0), ("Roscoe", "TX", 2.0, 1.0),
-    ("Story", "IA", 1.0, 1.0),
-]
-INFLATED, CAPACITY = 14.0, 6.0
 
 CAPACITY_SQL = (
     "SELECT SUM(p_cap) AS capacity FROM (SELECT p_name, MAX(p_cap) AS p_cap FROM turbines GROUP BY p_name) AS p"
 )
 
 
-def turbines_sql():
-    rows = ", ".join(f"('{n}', '{s}', {p}, {t})" for n, s, p, t in TURBINES)
-    return f"SELECT * FROM (VALUES {rows}) AS t(p_name, t_state, p_cap, t_cap)"
-
-
 @pytest.fixture
 def duck():
-    return DuckDBSource(uri=":memory:", tables={"turbines": turbines_sql()})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": turbines_sql()})
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -84,20 +76,6 @@ def ctx_of(ops, name=None):
 
 def output(ops, name, port):
     return read_output(ops, name, port)
-
-
-def ad_hoc_kpi(ops):
-    """A KPI showing the sum of p_cap over all turbine rows, wired as add_kpi wires one."""
-    ops.add_node(TABLE_ID, {"ref": ops.ref, "table": "turbines"}, name="turbines")
-    ops.add_node(AGGREGATE_ID, {"columns": ["p_cap"], "method": "sum"}, name="total_capacity_agg")
-    ops.connect("turbines.pipeline", "total_capacity_agg.pipeline")
-    ops.add_node(DATA_ID, {}, name="total_capacity_value")
-    ops.connect("total_capacity_agg.result", "total_capacity_value.pipeline")
-    ops.add_node("Widgets/KPI", {"label": "Total capacity", "format": ",.0f"}, name="total_capacity")
-    ops.connect("total_capacity_value.data", "total_capacity.value",
-                [{"op": "column", "column": "p_cap"}, {"op": "aggregate", "how": "last"}])
-    ops.place_tile("total_capacity", area="top")
-    return ops.instance_id("total_capacity")
 
 
 # Labels
@@ -395,11 +373,36 @@ def test_nothing_is_derived_from_a_node_without_a_query(ops):
 
 # Previewing
 
+@pytest.mark.parametrize("current, metric", [(True, 1), (1, True), (False, 0.0), ("1", 1), (1, None)])
+def test_only_two_numbers_are_compared(current, metric):
+    assert agree(current, metric) is None
+
+
 def test_the_preview_of_the_derived_metric_agrees_with_the_node(ops):
     draft = derive_draft(ctx_of(ops, ad_hoc_kpi(ops)))
     preview = preview_metric(draft.name, draft.definition, ops.editor.context, draft.measure)
     assert preview.ok and preview.value == INFLATED and agree(draft.current, preview.value)
     assert 'SUM("p_cap")' in preview.sql and "turbines" in preview.sql
+
+
+@pytest.mark.parametrize("definition", [
+    {"sql": CAPACITY_SQL},
+    {"table": "turbines", "measures": {"mw": "SUM(p_cap)"}, "dimensions": {"state": "t_state"}},
+], ids=["sql", "structured"])
+def test_the_preview_runs_one_query(ops, duck, monkeypatch, definition):
+    duck.get_schema("turbines")
+    statements = []
+    run = duck.execute_with_timeout
+
+    async def counted(sql, *args, **kwargs):
+        statements.append(sql)
+        return await run(sql, *args, **kwargs)
+
+    monkeypatch.setattr(duck, "execute_with_timeout", counted)
+    monkeypatch.setattr(duck, "execute", lambda sql, *args, **kwargs: pytest.fail(f"ran {sql}"))
+    preview = preview_metric("capacity", {"source": ops.ref, **definition}, ops.editor.context, None, ["state"])
+    assert preview.ok, preview.problems
+    assert len(statements) == 1 and "LIMIT" not in preview.sql
 
 
 def test_the_preview_of_a_corrected_metric_shows_the_right_number(ops):
@@ -418,9 +421,17 @@ def test_the_preview_reports_problems_without_raising(ops):
     assert not preview.ok
 
 
-def test_previews_hide_the_credentials_of_a_connection():
-    assert scrub("could not connect to postgresql://admin:hunter2@db/prod") == (
-        "could not connect to postgresql://***@db/prod")
+def test_previews_hide_the_credentials_of_a_connection(ops, monkeypatch):
+    from lumen.flowdash import nodes
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("could not connect to postgresql://admin:hunter2@db/prod?token=abc123")
+
+    monkeypatch.setattr(nodes, "execute", fail)
+    preview = preview_metric("capacity", {"source": ops.ref, "sql": CAPACITY_SQL}, ops.editor.context)
+    assert not preview.ok
+    assert "hunter2" not in preview.problems[0] and "abc123" not in preview.problems[0]
+    assert "postgresql://admin:***@db/prod" in preview.problems[0]
 
 
 # Saving
@@ -456,11 +467,12 @@ def test_saving_fails_closed_on_a_bad_definition_or_a_taken_name(ops, project_fi
         save_metric(ctx_of(ops), "capacity", {"source": ops.ref, "sql": "SELECT COUNT(*) AS n FROM turbines"})
 
 
-def test_check_definition_reads_the_metric_as_the_project_file_would(ops):
-    metrics = check_definition("capacity", {"source": ops.ref, "sql": CAPACITY_SQL}, ops.editor.context)
-    assert metrics["capacity"].form == "sql"
-    with pytest.raises(ProjectError, match="serves no source 'elsewhere'"):
-        check_definition("capacity", {"source": "elsewhere", "sql": CAPACITY_SQL}, ops.editor.context)
+def test_the_preview_checks_the_metric_as_the_project_file_would(ops):
+    preview = preview_metric("capacity", {"source": "elsewhere", "sql": CAPACITY_SQL}, ops.editor.context)
+    assert not preview.ok and "serves no source 'elsewhere'" in preview.problems[0]
+    preview = preview_metric("capacity", {"source": ops.ref, "table": "turbines", "measures": {"c": "SUM(p_cap)"},
+                                          "colour": "red"}, ops.editor.context)
+    assert not preview.ok and "Unknown key 'colour'" in preview.problems[0]
 
 
 # The action
@@ -568,6 +580,16 @@ def test_the_dialog_previews_saves_and_points_the_node(ops, project_file):
     assert dialog._point.visible
     assert dialog.point() == "capacity_metric"
     assert output(ops, "total_capacity", "value") == CAPACITY
+
+
+def test_the_dialog_previews_only_tables_the_session_may_read(ops, monkeypatch):
+    from lumen.flowdash import access
+
+    dialog = SaveMetricDialog(ctx_of(ops, ad_hoc_kpi(ops)), derive_draft(ctx_of(ops, "total_capacity")))
+    monkeypatch.setattr(access, "can_access_table", lambda *args, **kwargs: False)
+    dialog.definition = yaml.safe_dump({"source": ops.ref, "table": "turbines", "measures": {"c": "SUM(p_cap)"}})
+    assert not dialog.run_preview().ok
+    assert "You may not read the table 'turbines'." in dialog._message.object
 
 
 def test_the_dialog_refuses_to_save_for_someone_no_longer_admin(ops, project_file, admin):

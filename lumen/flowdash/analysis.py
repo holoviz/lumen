@@ -274,6 +274,16 @@ def missing_columns(entry: Any, columns: Sequence[str]) -> list[str]:
     return missing
 
 
+def _differs(value: Any, default: Any) -> bool:
+    """Whether ``value`` is not ``default``; a value without a plain equality, e.g. a DataFrame, differs unless it is it."""
+    if value is default:
+        return False
+    try:
+        return bool(value != default)
+    except (TypeError, ValueError):
+        return True
+
+
 def build_analysis(
     entry: Any,
     params: Mapping[str, Any] | None = None,
@@ -316,7 +326,7 @@ def build_analysis(
             if pname in given:
                 continue
             val = getattr(entry, pname)
-            if val != cls.param[pname].default:
+            if _differs(val, cls.param[pname].default):
                 try:
                     setattr(instance, pname, val)
                 except (ValueError, TypeError) as exc:

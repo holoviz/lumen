@@ -21,7 +21,7 @@ from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import load_project
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_save_metric import CAPACITY, ad_hoc_kpi, turbines_sql
+from ._examples import CAPACITY, ad_hoc_kpi, turbines_sql
 
 # A menu built after the page loaded sends its model in full with its click, which Bokeh warns about.
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known:UserWarning")
@@ -31,14 +31,6 @@ sql: |
   SELECT SUM(p_cap) AS capacity
   FROM (SELECT p_name, MAX(p_cap) AS p_cap FROM turbines GROUP BY p_name) AS p
 """
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def _serve(page, tmp_path, admin: bool):
