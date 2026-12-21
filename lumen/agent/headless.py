@@ -166,7 +166,7 @@ class AgentSession:
     Parameters
     ----------
     source
-        The Lumen source the source node is bound to. ``DocumentSession``
+        The Lumen source the source node is bound to. ``DocumentAgentSession``
         answers from documents instead.
     model
         The pydantic-ai model of every run, e.g. a ``Cassette`` to play a recording back.
@@ -203,7 +203,7 @@ class AgentSession:
                  analysis_access: Mapping[str, Any] | None = None,
                  approve: Callable[[str, dict[str, Any]], bool] | None = None):
         if source is None:
-            raise ValueError("Supply a source, or use DocumentSession for a document library.")
+            raise ValueError("Supply a source, or use DocumentAgentSession for a document library.")
         self.source = source
         self.model = Meter(streamable(model))
         self.editor = FlowDash(components=COMPONENTS)
@@ -309,7 +309,7 @@ class AgentSession:
         self.editor.dispose()
 
 
-class DocumentSession:
+class DocumentAgentSession:
     """
     The read-only document agent answering from a caller-owned library over
     the turns of one conversation, without a dashboard. Each turn runs on its
@@ -331,9 +331,6 @@ class DocumentSession:
     model_settings
         Model settings for the agent, by default ``model_settings_for`` the model of each request.
     """
-
-    source = None
-    source_node = None
 
     def __init__(self, model: Any, documents: DocumentLibrary | TextLibrary, *, allow_document_text: bool = False,
                  instructions: str = "", model_settings: dict[str, Any] | None = None):
@@ -576,13 +573,17 @@ class TurnReading:
     """The turn's error, if it failed, and why reading ``frame`` failed, if it did."""
 
 
-def read_turn(session: AgentSession, turn: TurnResult) -> TurnReading:
-    """Read what ``turn`` answered from the nodes it added or changed on ``session``'s dashboard."""
+def read_turn(session: AgentSession | DocumentAgentSession | None, turn: TurnResult) -> TurnReading:
+    """
+    Read what ``turn`` answered from the nodes it added or changed on
+    ``session``'s dashboard. A turn without nodes, such as a document turn,
+    never reads ``session``.
+    """
     sql = frame = None
     errors = [turn.error] if turn.error else []
     touched = [*turn.nodes, *turn.changed]
     if not touched:
-        # Also a DocumentSession's turns, which have no dashboard
+        # Also a DocumentAgentSession's turns, which have no dashboard.
         return TurnReading(None, [], None, None, [], errors)
     ops = session.ops
     data, charts = answer_nodes(ops, touched)
@@ -792,11 +793,12 @@ def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
     )
 
 
-def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
+def answer_parts(session: AgentSession | DocumentAgentSession | None, turn: TurnResult) -> AnswerParts:
     """
     The parts of an ``Answer`` to ``turn``: what ``read_turn`` reads, with the
     answer node's pipeline copied and its last chart's spec, so neither is tied
     to the session's dashboard; plus the turn's usage and its tool calls as steps. Call it before ``session.close()``.
+    A turn without nodes, such as a document turn, never reads ``session``.
     """
     reading = read_turn(session, turn)
     pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None

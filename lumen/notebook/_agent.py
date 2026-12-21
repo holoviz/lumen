@@ -210,12 +210,12 @@ class AgentBackend:
         question the model may not read documents for builds nothing.
         """
         from ..agent.documents import WITHHELD
-        from ..agent.headless import DocumentSession, TurnResult
+        from ..agent.headless import DocumentAgentSession, TurnResult
 
         access = self.document_access
         if not access.permits(self.model):
             return TurnResult(prompt, None, "", [], error=WITHHELD)
-        session = DocumentSession(self.model, access.library, allow_document_text=True)
+        session = DocumentAgentSession(self.model, access.library, allow_document_text=True)
         try:
             return await session.ask(prompt, previous=previous)
         finally:

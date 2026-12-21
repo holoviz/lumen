@@ -14,9 +14,7 @@ from typing import Any
 
 import yaml
 
-from panel_flowdash.agent import (
-    REFUSAL_PREFIXES, FlowDashDeps, OperationError, same_target,
-)
+from panel_flowdash.agent import REFUSAL_PREFIXES, OperationError, same_target
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolRetryError
@@ -146,13 +144,15 @@ class _Run:
         self.reviewed = False
 
 
-class TurnGuard(AbstractCapability[FlowDashDeps]):
+class TurnGuard(AbstractCapability[Any]):
     """
     Keeps a turn honest about what it did and bounded in what it spends:
 
     - the dashboard at the start of each run is kept, so ``review`` can tell
       the model what the run changed, from the dashboard, and ask it to check
-      that against each requirement of the request before it answers;
+      that against each requirement of the request before it answers; runs
+      whose deps have no dashboard (no ``ops``, as for ``DocumentDeps``) skip
+      this;
     - a call that fails the same way as an earlier call of the same tool on
       the same target is told so, and a call made again with the same
       arguments after failing ``SAME_ERROR_LIMIT`` times since the last

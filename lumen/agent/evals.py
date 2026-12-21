@@ -41,7 +41,7 @@ from .assistant import (
     MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent, model_settings_for,
 )
 from .headless import (
-    AgentSession, DocumentSession, TurnResult, answer_nodes, read_turn,
+    AgentSession, DocumentAgentSession, TurnResult, answer_nodes, read_turn,
     response_tokens, tool_calls as _tool_calls,
 )
 from .local import ollama_model
@@ -181,7 +181,7 @@ class DocumentSnapshot(Turn):
     references: list[Reference] = field(default_factory=list)
 
 
-def snapshot(session: AgentSession | DocumentSession, turn: TurnResult, turn_usage: Usage | None = None, *,
+def snapshot(session: AgentSession | DocumentAgentSession, turn: TurnResult, turn_usage: Usage | None = None, *,
              refs: list[Reference] | None = None, document_count: int = 0) -> Turn:
     """
     Read dashboard outcomes or the verified references and redacted steps of
@@ -303,7 +303,7 @@ class FlowDashSubject:
         self._pending = None
         self._read = 0
 
-    def _turn_usage(self, session: AgentSession | DocumentSession) -> Usage | None:
+    def _turn_usage(self, session: AgentSession | DocumentAgentSession) -> Usage | None:
         """
         The usage of the session's responses after the completed turns,
         normalizing and pricing each response once however often it is read.
@@ -381,7 +381,7 @@ class FlowDashSubject:
             raise ValueError('Document cases cannot seed SQL nodes.')
         docs = await library.list()
         turns = []
-        session = self._session = DocumentSession(model, library, allow_document_text=True,
+        session = self._session = DocumentAgentSession(model, library, allow_document_text=True,
                                                   instructions=self.instructions, model_settings=self.model_settings)
         try:
             for prompt in inputs.prompts:

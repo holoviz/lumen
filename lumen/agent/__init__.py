@@ -11,12 +11,12 @@ from .decisions import (
     RowDecisions, decide_rows, decision_model, pending_rows,
 )
 from .headless import (
-    AgentSession, AnswerParts, DocumentSession, TurnReading, TurnResult,
+    AgentSession, AnswerParts, DocumentAgentSession, TurnReading, TurnResult,
     TurnStep, answer_parts, read_turn,
 )
 
 __all__ = [
-    "AgentSession", "AnswerParts", "DocumentSession", "RowDecisions", "TurnReading", "TurnResult", "TurnStep", "answer_parts",
+    "AgentSession", "AnswerParts", "DocumentAgentSession", "RowDecisions", "TurnReading", "TurnResult", "TurnStep", "answer_parts",
     "authoring_toolset", "create_agent", "create_explore_agent", "data_toolset", "decide_rows", "decision_model",
     "pending_rows", "read_turn",
 ]
