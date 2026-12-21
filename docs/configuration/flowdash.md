@@ -48,13 +48,13 @@ import asyncio
 
 from contextlib import closing
 
-from lumen.agent import AgentSession
+from lumen.agent import DocumentSession
 from lumen.documents import DocumentLibrary
 
 
 async def ask():
     with DocumentLibrary.from_folder("reports") as library, closing(
-        AgentSession(None, "ollama:gpt-oss:20b", documents=library, allow_document_text=True)
+        DocumentSession("ollama:gpt-oss:20b", library, allow_document_text=True)
     ) as session:
         turn = await session.ask("What final value does the report give on page 8?")
         print(turn.error or turn.output)
@@ -65,7 +65,7 @@ async def ask():
 asyncio.run(ask())
 ```
 
-The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
+The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only, build no dashboard and do not record raw model traces.
 
 Direct search scans five pages at a time. Search ignores case, accents and ligature differences, but the citation quotes the extracted text. For two-column pages Lumen looks for a repeated gap between columns and reads down the left column first, restarting at headings that span the gap. Running headers, footers and page numbers remain on the page but don't contribute search hits when detected.
 

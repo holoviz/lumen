@@ -176,7 +176,9 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
         return self._runs[run]
 
     async def before_run(self, ctx):
-        self._runs[ctx.run_id or ""] = _Run(_doc(ctx.deps.ops))
+        # The document agent's runs have no dashboard.
+        ops = getattr(ctx.deps, "ops", None)
+        self._runs[ctx.run_id or ""] = _Run(None if ops is None else _doc(ops))
         while len(self._runs) > RUNS_REMEMBERED:
             self._runs.popitem(last=False)
 
