@@ -27,7 +27,7 @@ from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from .access import is_admin
 from .connectors import (
-    LOCATION, Connector, Field, connectors, get_connector,
+    LOCATION, Configured, Connector, Field, connectors, get_connector,
 )
 from .markup import esc
 from .uploads import (
@@ -77,10 +77,13 @@ def _names(names: t.Sequence[str]) -> str:
     return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
 
 
-def preview_html(preview: Preview | None) -> str:
+def preview_html(preview: Preview | Configured | None) -> str:
     """What adding would add: the tables and, for the first, each column's type and first values."""
     if preview is None:
         return ""
+    if isinstance(preview, Configured):
+        names = f"<div>{_names(preview.names)}</div>" if preview.names else ""
+        return f'<div class="k"><div class="muted">{esc(preview.summary)}</div>{names}</div>'
     noun = "table" if len(preview.tables) == 1 else "tables"
     parts = [f'<div class="muted">Adds the {noun} {_names(preview.tables)}.</div>']
     first = preview.previews[0] if preview.previews else None
@@ -101,13 +104,15 @@ def preview_html(preview: Preview | None) -> str:
 class AddDataDialog(Viewer):
     """
     The Add data dialog: a file, the table name it gets and, for Excel,
-    its sheet, or for an admin a source to connect; a preview; whether the
-    assistant may use it. ``on_added`` is called with the ``Upload`` or
-    ``Connection`` added.
+    its sheet, or for an admin a source to connect or a semantic layer;
+    a preview; whether the assistant may use it. ``on_added`` is called
+    with the ``Upload`` or ``Connection`` added, or the ``Configured``
+    of a semantic layer.
     """
 
     def __init__(
-        self, uploads: Uploads, app: t.Any, on_added: Callable[[Upload | Connection], t.Any] | None = None,
+        self, uploads: Uploads, app: t.Any,
+        on_added: Callable[[Upload | Connection | Configured], t.Any] | None = None,
         **params,
     ):
         super().__init__(**params)
@@ -116,7 +121,7 @@ class AddDataDialog(Viewer):
         self._on_added = on_added
         self._content: bytes | None = None
         self._filename = ""
-        self._preview: Preview | None = None
+        self._preview: Preview | Configured | None = None
         self._source: t.Any = None
         self._read_inputs: tuple | None = None
         # Bumped per preview, so the result of one superseded while it was read is dropped.
@@ -192,7 +197,7 @@ class AddDataDialog(Viewer):
                                         css_classes=["flowdash-add-data-preview"])
         self._alert = pn.ui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0)
         self._assistant = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-add-data-assistant"])
-        assistant = pn.ui.Row(
+        self._assistant_row = assistant = pn.ui.Row(
             pn.ui.Column(
                 pn.ui.Typography("The assistant can use it", variant="body1", margin=0),
                 pn.ui.Typography("Off keeps the assistant from listing, describing or querying it.", variant="caption",
@@ -248,6 +253,10 @@ class AddDataDialog(Viewer):
     def _widget(self, field: Field) -> t.Any:
         css = [f"flowdash-connect-{field.name.replace('_', '-')}"]
         label = field.label if field.required or field.options else f"{field.label} (optional)"
+        if field.sources:
+            sources = self.uploads.sql_sources()
+            return pn.ui.Select(label=label, options=sources, value=sources[0] if sources else None,
+                                sizing_mode="stretch_width", margin=0, css_classes=css)
         if field.options:
             widget = pn.ui.Select(label=label, options=dict(field.options), value=field.default,
                                  sizing_mode="stretch_width", margin=0, css_classes=css)
@@ -269,8 +278,14 @@ class AddDataDialog(Viewer):
         for field in connector.fields:
             if field.name not in widgets:
                 widgets[field.name] = self._widget(field)
+            elif field.sources:
+                sources = self.uploads.sql_sources()
+                widget = widgets[field.name]
+                widget.param.update(options=sources, value=widget.value if widget.value in sources else
+                                    (sources[0] if sources else None))
         with pn.io.hold():
             self._form[:] = [widgets[field.name] for field in connector.fields]
+            self._sync_configures()
             self._hint.object = escape_markdown(connector.hint)
             self._preview, self._source = None, None
             self._preview_pane.object = ""
@@ -282,6 +297,12 @@ class AddDataDialog(Viewer):
                 self._alert.visible = False
             self._sync_fields()
             self._sync_submit()
+
+    def _sync_configures(self):
+        """Hide the source name and the assistant switch for a connector that adds no source, e.g. dbt."""
+        source = not self.connecting or self.connector.configure is None
+        self._ref.visible = source
+        self._assistant_row.visible = source
 
     def _sync_fields(self):
         """Show only the fields that apply to the values chosen, e.g. a password or a private key."""
@@ -321,6 +342,7 @@ class AddDataDialog(Viewer):
             self._alert.visible = False
             self._sync_limits()
             self._sync_submit()
+            self._sync_configures()
             if self.connecting:
                 self._show_connector()
         if not self.connecting and self._content is not None:
@@ -331,6 +353,8 @@ class AddDataDialog(Viewer):
         self._submit.disabled = preview is None
         if preview is None:
             self._note.object = "Everyone who can open the app can read what you add in dashboards."
+        elif isinstance(preview, Configured):
+            self._note.object = escape_markdown(preview.note)
         else:
             self._note.object = (
                 f"Added as the source {escape_markdown(preview.ref)}. Everyone who can open the app can read it "
@@ -367,7 +391,11 @@ class AddDataDialog(Viewer):
                 self._show_connector()
             if picked != LOCATION.name:
                 for field in self.connector.fields:
-                    self._set(self._fields[picked][field.name], (values or {}).get(field.name, field.default))
+                    value = (values or {}).get(field.name, field.default)
+                    widget = self._fields[picked][field.name]
+                    if field.sources and value not in widget.options:
+                        continue
+                    self._set(widget, value)
                 self._sync_fields()
             self._preview_pane.object = ""
             self._alert.visible = False
@@ -484,7 +512,10 @@ class AddDataDialog(Viewer):
                     self._preview_pane.object = ""
                     self._fail(" ".join(problems))
                     return
-                work = lambda: self.uploads.read_connector(connector.name, values, name, app=self._app)
+                if connector.configure is not None:
+                    work = lambda: (self.uploads.read_configured(connector.name, values, app=self._app), None)
+                else:
+                    work = lambda: self.uploads.read_connector(connector.name, values, name, app=self._app)
             else:
                 location = (self._location.value_input or self._location.value or "").strip()
                 if not location:
@@ -533,8 +564,13 @@ class AddDataDialog(Viewer):
         """What a connection is read from: the connector, the location and the connector's fields."""
         return self.connector.name, (self._location.value_input or self._location.value or "").strip(), self.values()
 
-    def _add(self) -> Upload | Connection:
+    def _add(self) -> Upload | Connection | Configured:
         assistant = bool(self._assistant.value)
+        if self.connecting and self.connector.configure is not None:
+            unchanged = self._connect_inputs() == self._read_inputs and isinstance(self._preview, Configured)
+            return self.uploads.configure(
+                self.connector.name, self.values(), app=self._app, checked=self._preview if unchanged else None,
+            )
         if self.connecting:
             name = (self._ref.value_input or self._ref.value or "").strip() or None
             # The source read for the preview is kept only if nothing was changed since, so the
@@ -552,7 +588,7 @@ class AddDataDialog(Viewer):
             sheet=self._sheet.value or None, assistant=assistant,
         )
 
-    def submit(self) -> Upload | Connection | None:
+    def submit(self) -> Upload | Connection | Configured | None:
         """Add the chosen file or source; show why if it is refused. Reads it, so prefer ``_on_submit`` on a server."""
         if self._preview is None:
             return None
@@ -578,9 +614,12 @@ class AddDataDialog(Viewer):
             self._submit.loading = False
         self._added(added)
 
-    def _added(self, added: Upload | Connection):
+    def _added(self, added: Upload | Connection | Configured):
+        label = self.connector.label
         self.close()
-        if isinstance(added, Upload):
+        if isinstance(added, Configured):
+            message = f"Connected the {label}; its metrics show under Metrics."
+        elif isinstance(added, Upload):
             tables = ", ".join(added.tables)
             noun = "table" if len(added.tables) == 1 else "tables"
             message = f"Added the {noun} {tables} as source {added.ref}; find it in the component list."

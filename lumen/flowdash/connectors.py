@@ -23,7 +23,9 @@ taken as written.
 ``LOCATION`` is the connector of a path, URL or connection string, as
 ``lumen serve`` takes them; ``Uploads.read_location`` reads it. Snowflake
 and BigQuery have logins that do not fit a URL; PostgreSQL and S3 ask for
-their parts so the password or secret key is a field of its own. A
+their parts so the password or secret key is a field of its own. dbt
+adds no source: a connector with ``configure`` writes the project file
+instead, here the ``metrics: dbt:`` entry of a dbt Semantic Layer. A
 package adds a connector with ``register_connector``.
 """
 from __future__ import annotations
@@ -40,6 +42,7 @@ from importlib.util import find_spec
 
 if t.TYPE_CHECKING:
     from ..sources.base import Source
+    from .project import Project
 
 # The whole of a value that is a reference to an environment variable, e.g. ${FLOWDASH_CONNECTOR_SF_PASSWORD}.
 _REFERENCE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
@@ -56,6 +59,18 @@ class ConnectorError(ValueError):
 
 
 @dataclass(frozen=True)
+class Configured:
+    """
+    What adding a connector with ``configure`` gives: the ``summary`` and
+    ``names`` (e.g. of metrics) its preview shows, and the ``note`` by Add.
+    """
+
+    summary: str
+    names: tuple[str, ...]
+    note: str
+
+
+@dataclass(frozen=True)
 class Field:
     """One field of a connector's form."""
 
@@ -69,6 +84,8 @@ class Field:
     """For a choice, its options by label; the first is the default."""
     when: tuple[str, str] | None = None
     """``(field, value)``: the field is only asked for, and only used, while ``field`` has ``value``."""
+    sources: bool = False
+    """A choice of the SQL sources the app serves, which the dialog offers as its options."""
 
     @property
     def default(self) -> str:
@@ -99,6 +116,19 @@ class Connector[Input, Output]:
     """Groups of fields given all or none, e.g. an access key ID and its secret."""
     hosts: tuple[str, ...] = ()
     """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
+    group: str = "Other"
+    """The group of tiles it is offered in, e.g. "Warehouses" or "Semantic layers"."""
+    icon: str = ""
+    """The file name of its logo under ``static/connectors``; empty for the generic glyph."""
+    configure: Callable[[Project, dict[str, str], bool], None] | None = None
+    """
+    For a connector that configures the project rather than adding a
+    source, e.g. a semantic layer: writes its values, as entered, to the
+    project file (the ``bool`` says whether people sign in, for
+    ``encrypt_secret``), raising ``ConnectorError`` if it can't. Its
+    ``build`` then checks the values with the service and returns a
+    ``Configured`` saying what adding it gives.
+    """
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
@@ -565,9 +595,46 @@ S3 = register_connector(Connector(
 ))
 
 
+def _dbt(values: dict[str, str]) -> Configured:
+    from .dbt_metrics import check_connection
+
+    return check_connection(values)
+
+
+def _dbt_configure(project: Project, values: dict[str, str], signed_in: bool) -> None:
+    from .dbt_metrics import write_connection
+
+    write_connection(project, values, signed_in=signed_in)
+
+
+def _dbt_location(values: dict[str, str]) -> str:
+    from .dbt_metrics import DEFAULT_HOST
+
+    host = (values.get("host") or "").strip() or DEFAULT_HOST
+    return f"dbt://{host}/{values.get('environment_id', '')}"
+
+
+DBT = register_connector(Connector(
+    name="dbt", label="dbt Semantic Layer",
+    fields=(
+        Field("environment_id", "Environment ID", required=True, placeholder="e.g. 12345"),
+        Field("auth_token", "Service token", secret=True, required=True,
+              placeholder="A service token with Semantic Layer Only and Metadata Only permissions"),
+        Field("host", "Host", placeholder="semantic-layer.cloud.getdbt.com"),
+        Field("source", "Runs on the source", required=True, sources=True),
+        Field("metrics", "Metrics", placeholder="All metrics; or e.g. revenue, order_count"),
+    ),
+    build=_dbt, describe=_dbt_location, configure=_dbt_configure, requires=("dbtsl",), extra="dbt",
+    group="Semantic layers", icon="dbt.svg",
+    hint="Inherits the metrics of a dbt Cloud Semantic Layer, run as the SQL dbt compiles on the source picked. "
+         "The token is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
+         "environment.",
+))
+
+
 __all__ = [
-    "BIGQUERY", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "POSTGRES", "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE",
-    "Connector",
+    "BIGQUERY", "DBT", "DEFAULT_SECRET_ENV_VARS", "LOCATION", "POSTGRES", "S3", "SECRET_ENV_VARS_ENV", "SNOWFLAKE",
+    "Configured", "Connector",
     "ConnectorError", "Field", "allowed_env_vars", "check_references", "connectors", "expand_references",
     "expanded_values", "get_connector", "masked", "register_connector", "resolved_values", "reuse_secrets",
     "stored_values", "value_of",
