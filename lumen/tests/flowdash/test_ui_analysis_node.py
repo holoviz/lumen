@@ -21,15 +21,10 @@ from lumen.analysis import Analysis
 from lumen.flowdash import (
     ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, SOURCES_KEY, TABLE_ID,
 )
-from lumen.flowdash.analysis import AnalysisNode, analysis_presets
-from lumen.flowdash.choices import palette_presets
+from lumen.flowdash.analysis import AnalysisNode
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.test_analysis import Cells, LoadCells
-
-pytestmark = pytest.mark.skipif(
-    not palette_presets(analysis_presets), reason="panel-flowdash without palette_presets"
-)
+from lumen.tests.flowdash._analyses import Cells, LoadCells
 
 
 class TotalCard(Analysis):
@@ -39,14 +34,6 @@ class TotalCard(Analysis):
 
     def __call__(self, pipeline, context):
         return pn.ui.Markdown(f"Total amount: {pipeline.data['amount'].sum()}")
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def test_missing_analysis_shows_an_error_alert(page):

@@ -8,7 +8,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
 from panel_flowdash import MemoryAssetStore
@@ -84,14 +83,6 @@ metrics:
     dimensions:
       region: region
 """
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def test_dbt_metrics_appear_marked_and_readonly_in_app(page, tmp_path, monkeypatch):

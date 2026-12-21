@@ -3,9 +3,6 @@ import re
 import pytest
 
 pytest.importorskip("duckdb")
-node_actions = pytest.importorskip("panel_flowdash.node_actions")
-if not hasattr(node_actions, "NodeActionContext"):
-    pytest.skip("panel-flowdash without node action contexts", allow_module_level=True)
 
 import yaml
 
@@ -25,29 +22,21 @@ from lumen.flowdash.save_metric import (
     save_metric, scrub, structured_form,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._examples import (
+    CAPACITY, INFLATED, ad_hoc_kpi, turbines_sql,
+)
 from lumen.tests.flowdash.util import read_output
-
-# Each turbine row repeats its project's capacity, so summing p_cap over the rows counts a project once per turbine.
-TURBINES = [
-    ("Alta", "CA", 3.0, 1.0), ("Alta", "CA", 3.0, 1.0), ("Alta", "CA", 3.0, 1.0),
-    ("Roscoe", "TX", 2.0, 1.0), ("Roscoe", "TX", 2.0, 1.0),
-    ("Story", "IA", 1.0, 1.0),
-]
-INFLATED, CAPACITY = 14.0, 6.0
 
 CAPACITY_SQL = (
     "SELECT SUM(p_cap) AS capacity FROM (SELECT p_name, MAX(p_cap) AS p_cap FROM turbines GROUP BY p_name) AS p"
 )
 
 
-def turbines_sql():
-    rows = ", ".join(f"('{n}', '{s}', {p}, {t})" for n, s, p, t in TURBINES)
-    return f"SELECT * FROM (VALUES {rows}) AS t(p_name, t_state, p_cap, t_cap)"
-
-
 @pytest.fixture
 def duck():
-    return DuckDBSource(uri=":memory:", tables={"turbines": turbines_sql()})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": turbines_sql()})
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -87,20 +76,6 @@ def ctx_of(ops, name=None):
 
 def output(ops, name, port):
     return read_output(ops, name, port)
-
-
-def ad_hoc_kpi(ops):
-    """A KPI showing the sum of p_cap over all turbine rows, wired as add_kpi wires one."""
-    ops.add_node(TABLE_ID, {"ref": ops.ref, "table": "turbines"}, name="turbines")
-    ops.add_node(AGGREGATE_ID, {"columns": ["p_cap"], "method": "sum"}, name="total_capacity_agg")
-    ops.connect("turbines.pipeline", "total_capacity_agg.pipeline")
-    ops.add_node(DATA_ID, {}, name="total_capacity_value")
-    ops.connect("total_capacity_agg.result", "total_capacity_value.pipeline")
-    ops.add_node("Widgets/KPI", {"label": "Total capacity", "format": ",.0f"}, name="total_capacity")
-    ops.connect("total_capacity_value.data", "total_capacity.value",
-                [{"op": "column", "column": "p_cap"}, {"op": "aggregate", "how": "last"}])
-    ops.place_tile("total_capacity", area="top")
-    return ops.instance_id("total_capacity")
 
 
 # Labels
@@ -153,6 +128,211 @@ def test_other_queries_do_not_map_and_say_why(sql, why):
     assert shape is None and why in reason
 
 
+DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+@pytest.mark.parametrize(("sql", "why"), [
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state LIMIT 5 OFFSET 2", "limits its rows"),
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY ROLLUP (t_state)", "groups by"),
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY CUBE (t_state)", "groups by"),
+    ("SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY GROUPING SETS ((t_state), ())", "groups by"),
+])
+def test_queries_that_page_or_roll_up_do_not_map(dialect, sql, why):
+    shape, reason = structured_form(sql, dialect)
+    assert shape is None and why in reason
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state OFFSET 2",
+    "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state "
+    "QUALIFY ROW_NUMBER() OVER (ORDER BY SUM(t_cap)) = 1",
+])
+def test_queries_that_skip_or_qualify_rows_do_not_map(sql):
+    shape, reason = structured_form(sql, "snowflake")
+    assert shape is None and reason
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_structured_form_keeps_the_schema_of_its_table(dialect):
+    shape, why = structured_form("SELECT t_state, SUM(t_cap) AS mw FROM analytics.turbines GROUP BY t_state", dialect)
+    # Snowflake reads an unquoted name in upper case.
+    assert why is None and shape["table"] == ("ANALYTICS.TURBINES" if dialect == "snowflake" else "analytics.turbines")
+
+
+@pytest.mark.parametrize("tables", [["Sales", "sales"], ["sales", "Sales"]])
+@pytest.mark.parametrize(("sql", "table", "read"), [
+    ('SELECT SUM(id) AS total FROM "Sales"', "Sales", 'SELECT * FROM "Sales"'),
+    ("SELECT SUM(id) AS total FROM Sales", "sales", 'SELECT * FROM "sales"'),
+    ("SELECT SUM(id) AS total FROM sales", "sales", 'SELECT * FROM "sales"'),
+])
+def test_a_structured_form_reads_the_listed_table_of_the_same_case(tables, sql, table, read):
+    from lumen.flowdash.metrics import table_sql
+
+    shape, why = structured_form(sql, "postgres", tables)
+    assert why is None and shape["table"] == table
+    assert table_sql(shape["table"], "postgres") == read
+
+
+@pytest.mark.parametrize(("sql", "tables", "table"), [
+    ("SELECT SUM(id) AS total FROM analytics.orders", ["ANALYTICS.ORDERS"], "ANALYTICS.ORDERS"),
+    ('SELECT SUM(id) AS total FROM "analytics"."orders"', ["ANALYTICS.ORDERS", "analytics.orders"], "analytics.orders"),
+    ("SELECT SUM(id) AS total FROM ANALYTICS..ORDERS", ["ANALYTICS.ORDERS"], None),
+    ("SELECT SUM(id) AS total FROM ANALYTICS..ORDERS", None, None),
+    ("SELECT SUM(id) AS total FROM ANALYTICS.PUBLIC.ORDERS", None, "ANALYTICS.PUBLIC.ORDERS"),
+    ("SELECT SUM(id) AS total FROM ANALYTICS.PUBLIC.ORDERS", ["PUBLIC.ORDERS"], None),
+])
+def test_a_structured_form_keeps_each_qualifier_in_its_place(sql, tables, table):
+    """
+    A catalog never becomes a schema; a name that cannot be kept, or that
+    the source does not list slot for slot, leaves the query a SQL metric.
+    """
+    shape, why = structured_form(sql, "snowflake", tables)
+    if table is None:
+        assert shape is None and "same table" in why
+    else:
+        assert why is None and shape["table"] == table
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(id) AS total FROM main.sales", "SELECT SUM(id) AS total FROM memory.main.sales",
+])
+def test_a_structured_form_of_a_qualified_name_the_source_does_not_list_does_not_map(sql):
+    """A temporary ``sales`` may shadow ``main.sales`` for the bare name, so the listed ``sales`` never stands in."""
+    shape, why = structured_form(sql, "duckdb", ["sales"])
+    assert shape is None and "lists no table" in why
+
+
+def test_a_structured_form_keeps_a_snowflake_catalog_without_a_schema_as_sql():
+    shape, why = structured_form("SELECT SUM(id) AS total FROM MEMORY..ORDERS", "snowflake", ["ORDERS"])
+    assert shape is None and "same table" in why
+
+
+@pytest.mark.parametrize("sql, table", [
+    ("SELECT SUM(id) AS total FROM Sales", "Sales"), ("SELECT SUM(id) AS total FROM sales", "sales"),
+    ("SELECT SUM(id) AS total FROM ds.Sales", None),
+])
+def test_a_structured_form_keeps_the_case_of_a_bigquery_table(sql, table):
+    shape, why = structured_form(sql, "bigquery", ["Sales", "sales"])
+    if table is None:
+        assert shape is None and "lists no table" in why
+    else:
+        assert why is None and shape["table"] == table
+
+
+def test_a_structured_form_with_two_matching_listed_tables_does_not_map():
+    shape, why = structured_form("SELECT SUM(id) AS total FROM sales", "duckdb", ["Sales", "sales"])
+    assert shape is None and "same table" in why
+
+
+def test_a_structured_form_reads_the_physical_table_its_query_reads():
+    """``"west.sales"``, one name, and ``west.sales``, table ``sales`` of schema ``west``, stay apart."""
+    from lumen.flowdash.metrics import table_sql
+
+    duck = DuckDBSource(uri=":memory:")
+    duck._connection.execute("CREATE SCHEMA west")
+    duck._connection.execute("CREATE TABLE west.sales AS SELECT 11 AS id, 'a' AS kind")
+    duck._connection.execute('CREATE TABLE "west.sales" AS SELECT 22 AS id, \'a\' AS kind')
+    for sql, expected in [("SELECT kind, SUM(id) AS ids FROM west.sales GROUP BY kind", 11),
+                          ('SELECT kind, SUM(id) AS ids FROM "west.sales" GROUP BY kind', 22)]:
+        assert duck._connection.execute(sql).fetchall() == [("a", expected)]
+        shape, why = structured_form(sql, "duckdb", ["west.sales"])
+        if shape is None:
+            assert "dot" in why
+            continue
+        assert duck._connection.execute(f"SELECT SUM(id) FROM ({table_sql(shape['table'], 'duckdb')})").fetchall() == [
+            (expected,)]
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT payload.sales.id AS bucket, COUNT(*) AS n FROM sales GROUP BY payload.sales.id",
+    "SELECT payload.id AS bucket, COUNT(*) AS n FROM sales GROUP BY payload.id",
+    "SELECT payload.id AS bucket, COUNT(*) AS n FROM sales GROUP BY id",
+    "SELECT main.sales.id AS bucket, COUNT(*) AS n FROM main.sales GROUP BY main.sales.id",
+])
+def test_a_query_grouping_by_a_path_into_a_column_does_not_map(sql):
+    shape, why = structured_form(sql, "duckdb", ["sales"])
+    assert shape is None and why
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT s.kind, COUNT(*) AS n FROM sales AS s GROUP BY s.kind",
+    "SELECT sales.kind, COUNT(*) AS n FROM sales GROUP BY kind",
+])
+def test_a_query_grouping_by_a_column_of_its_table_maps(sql):
+    shape, why = structured_form(sql, "duckdb", ["sales"])
+    assert why is None and shape["dimensions"] == {"kind": "kind"}
+
+
+class TestSalesDrafts:
+    """Drafts over ``sales`` (ids 11 and 22), each row with ``payload.sales.id`` 42."""
+
+    @pytest.fixture
+    def duck(self):
+        source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales"})
+        source._connection.execute(
+            "CREATE TABLE sales AS SELECT id, {'sales': {'id': 42}} AS payload FROM (VALUES (11), (22)) t(id)"
+        )
+        return source
+
+    def draft(self, ops, sql):
+        ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
+        ops.add_node(SQL_ID, {"sql": sql}, name="query")
+        ops.connect("src.source", "query.source")
+        return derive_draft(ctx_of(ops, ops.instance_id("query")))
+
+    def preview_rows(self, ops, draft):
+        preview = preview_metric(draft.name, draft.definition, ops.editor.context)
+        assert preview.ok, preview.problems
+        return sorted(tuple(row) for row in preview.data.itertuples(index=False, name=None))
+
+    def test_a_grouped_path_is_kept_as_sql_and_previews_the_original_rows(self, ops):
+        sql = "SELECT payload.sales.id AS bucket, COUNT(*) AS n FROM sales GROUP BY payload.sales.id"
+        draft = self.draft(ops, sql)
+        assert not draft.structured and draft.definition["sql"] == sql
+        assert self.preview_rows(ops, draft) == [(42, 2)]
+
+    @pytest.mark.parametrize("shadowed", [False, True])
+    def test_an_unlisted_qualified_table_is_kept_as_sql(self, ops, duck, shadowed):
+        if shadowed:
+            duck._connection.execute("CREATE TEMPORARY TABLE sales AS SELECT 5 AS id")
+        sql = "SELECT SUM(id) AS total FROM main.sales"
+        draft = self.draft(ops, sql)
+        assert not draft.structured and draft.definition["sql"] == sql
+        assert "lists no table" in draft.notes[0]
+        assert self.preview_rows(ops, draft) == [(33,)]
+
+
+def test_a_query_renaming_its_table_columns_does_not_map():
+    shape, why = structured_form("SELECT SUM(amount) AS total FROM orders AS o(amount, region, id)", "duckdb")
+    assert shape is None and "renames the columns" in why
+
+
+@pytest.mark.parametrize("dialect, sql", [
+    *((dialect, "SELECT t_state, t_cap FROM turbines") for dialect in DIALECTS),
+    ("mysql", "SELECT `t_state`, `t_cap` FROM `turbines`"), ("bigquery", "SELECT `t_state`, `t_cap` FROM `turbines`"),
+])
+def test_an_aggregate_over_a_sql_node_is_saved_in_the_source_dialect(ops, duck, monkeypatch, dialect, sql):
+    import sqlglot
+
+    from lumen.flowdash import save_metric as save_metric_module
+
+    ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
+    ops.add_node(SQL_ID, {"sql": "SELECT t_state, t_cap FROM turbines"}, name="picked")
+    ops.connect("src.source", "picked.source")
+    ops.add_node(AGGREGATE_ID, {"columns": ["t_cap"], "method": "sum", "by": ["t_state"]}, name="per_state")
+    ops.connect("picked.pipeline", "per_state.pipeline")
+    # The canvas runs its queries on DuckDB; the draft is derived as for a source of ``dialect``.
+    monkeypatch.setattr(duck, "dialect", dialect)
+    statement = save_metric_module._statement
+    monkeypatch.setattr(save_metric_module, "_statement", lambda ctx, name: (statement(ctx, name)[0], sql))
+    draft = derive_draft(ctx_of(ops, ops.instance_id("per_state")))
+    assert not draft.structured
+    parsed = sqlglot.parse_one(draft.definition["sql"], read=dialect)
+    assert isinstance(parsed.find(sqlglot.exp.Sum).this, sqlglot.exp.Column)
+    assert [type(e) for e in parsed.find(sqlglot.exp.Group).expressions] == [sqlglot.exp.Column]
+
+
 def test_a_kpi_over_an_aggregate_derives_a_structured_metric(ops):
     draft = derive_draft(ctx_of(ops, ad_hoc_kpi(ops)))
     assert draft.name == "total_capacity"
@@ -162,6 +342,17 @@ def test_a_kpi_over_an_aggregate_derives_a_structured_metric(ops):
     assert draft.node == ops.instance_id("total_capacity_agg")
     assert draft.current == INFLATED
 
+
+@pytest.mark.parametrize("dialect, measure", [
+    ("duckdb", 'SUM("p_cap")'), ("postgres", 'SUM("p_cap")'), ("mysql", "SUM(`p_cap`)"),
+    ("bigquery", "SUM(`p_cap`)"), ("snowflake", 'SUM("p_cap")'),
+])
+def test_a_derived_measure_is_written_in_the_source_dialect(ops, duck, monkeypatch, dialect, measure):
+    kpi = ad_hoc_kpi(ops)
+    output(ops, "total_capacity_value", "data")
+    monkeypatch.setattr(duck, "dialect", dialect)
+    draft = derive_draft(ctx_of(ops, kpi))
+    assert draft.definition["measures"] == {"p_cap": measure}
 
 def test_a_sql_node_with_a_filter_derives_a_sql_metric_and_says_what_to_adjust(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
@@ -181,6 +372,11 @@ def test_nothing_is_derived_from_a_node_without_a_query(ops):
 
 
 # Previewing
+
+@pytest.mark.parametrize("current, metric", [(True, 1), (1, True), (False, 0.0), ("1", 1), (1, None)])
+def test_only_two_numbers_are_compared(current, metric):
+    assert agree(current, metric) is None
+
 
 def test_the_preview_of_the_derived_metric_agrees_with_the_node(ops):
     draft = derive_draft(ctx_of(ops, ad_hoc_kpi(ops)))
@@ -667,8 +863,6 @@ def test_deleting_a_metric_relabels_the_open_dashboards_views(ops):
     from lumen.flowdash.save_metric import _Admin, project_of
 
     editor = ops.editor
-    if not hasattr(editor, "refresh_provenance"):
-        pytest.skip("panel-flowdash without refresh_provenance")
     state_mw_metric(ops)
     ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
@@ -700,8 +894,6 @@ def test_a_metric_change_is_scheduled_on_each_sessions_document(ops, monkeypatch
     from lumen.flowdash.save_metric import _Admin, project_of
 
     editor = ops.editor
-    if not hasattr(editor, "refresh_provenance"):
-        pytest.skip("panel-flowdash without refresh_provenance")
     ran = []
     monkeypatch.setattr(editor, "refresh_provenance", lambda nodes=None: ran.append(editor))
     mine, theirs = _Doc(), _Doc()
@@ -726,8 +918,6 @@ def test_an_editor_of_no_known_session_is_refreshed_only_outside_sessions(ops, m
     from lumen.flowdash import nodes
 
     editor = ops.editor
-    if not hasattr(editor, "refresh_provenance"):
-        pytest.skip("panel-flowdash without refresh_provenance")
     ran = []
     monkeypatch.setattr(editor, "refresh_provenance", lambda nodes=None: ran.append(editor))
     monkeypatch.setattr(nodes, "_METRIC_EDITORS", type(nodes._METRIC_EDITORS)())

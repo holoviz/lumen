@@ -1,6 +1,5 @@
 """The Data section of the sidebar and where the catalog and the metrics move from the admin view, without a browser."""
 import getpass
-import sys
 
 from types import SimpleNamespace
 
@@ -8,13 +7,11 @@ import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import admin_sections
-from panel_flowdash.auth import Identity
 from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
@@ -22,13 +19,12 @@ from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
-from lumen.flowdash.data_section import (
-    SECTION_ID, DataPage, data_section, data_view,
-)
+from lumen.flowdash.data_section import SECTION_ID, DataPage, data_view
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import DOCUMENT_SESSION, PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import FakeSession as Session, make_project
 from lumen.tests.flowdash.util import (
     MARKUP, assert_shown_as_text, markdown_html,
 )
@@ -55,32 +51,6 @@ metrics:
       output: SUM(kw)
 """
 
-needs_sidebar = pytest.mark.skipif(data_section() is None, reason="panel-flowdash has no sidebar sections")
-
-
-class Session:
-    """The parts of a FlowDash app's session the Data section's pages use."""
-
-    def __init__(self, project, admin=False, user="bo", store=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = store or MemoryAssetStore()
-        self.identity = Identity(user)
-        self.notified = []
-
-    def still_admin(self):
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self):
-        return False
-
-    def notify(self, severity, message, duration=3000):
-        self.notified.append((severity, message))
-
 
 class Context:
     def __init__(self, app):
@@ -95,13 +65,10 @@ class Context:
 @pytest.fixture
 def project(tmp_path):
     source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(YAML)
-    project = load_project(path, {SOURCES_KEY: sources})
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
+    project = make_project(tmp_path, YAML, source)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    return project
+    yield project
+    source.close()
 
 
 def page(project, path="", search="", admin=False, **params):
@@ -131,7 +98,6 @@ def _serve(tmp_path, monkeypatch, **params):
 # The section and the admin view
 
 
-@needs_sidebar
 def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tmp_path, monkeypatch):
     routes = _serve(tmp_path, monkeypatch)
     with set_curdoc(Document()):
@@ -145,19 +111,6 @@ def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tm
         assert "uploads" in names
 
 
-def test_without_sidebar_sections_the_admin_view_keeps_them(tmp_path, monkeypatch):
-    # A panel-flowdash without the sidebar module, as before sidebar sections.
-    monkeypatch.setitem(sys.modules, "panel_flowdash.sidebar", None)
-    assert data_section() is None
-    routes = _serve(tmp_path, monkeypatch)
-    assert not any(path.startswith("/data") for path in routes)
-    with set_curdoc(Document()):
-        app = routes["/"]()
-        assert SECTION_ID not in [s.id for s in getattr(app, "sections", [])]
-        assert {"catalog", "metrics", "uploads"} <= set(_admin_names())
-
-
-@needs_sidebar
 @pytest.mark.parametrize("params", [{"nav_variant": "left"}, {"sections": "own"}])
 def test_the_admin_view_keeps_them_where_the_data_section_is_not_shown(tmp_path, monkeypatch, params):
     from panel_flowdash.sidebar import SidebarSection
@@ -181,7 +134,6 @@ def test_the_admin_views_old_routes_lead_to_data():
     assert redirects["catalog"] == "/data" and redirects["metrics"] == "/elsewhere"
 
 
-@needs_sidebar
 def test_the_section_opens_the_page_its_path_names(project):
     context = Context(Session(project, admin=True))
     assert data_view(context, "").page == "tables"
@@ -190,7 +142,6 @@ def test_the_section_opens_the_page_its_path_names(project):
     assert data_view(context, "nothing/here").page == "tables"
 
 
-@needs_sidebar
 def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     context = Context(Session(project, admin=True))
     first = data_view(context, "")
@@ -484,6 +435,16 @@ def test_the_metric_page_shows_the_definition_and_runs_try_it(project):
     result = metric.run()
     assert result.error is None and result.rows == [["paid", 5]]
     assert "LIMIT" in result.sql and metric._sql_card.visible
+
+
+def test_a_cleared_field_of_the_metric_page_asks_for_nothing(project):
+    metric = page(project, "metrics/paid").metric
+    assert metric.query().order_by == ["-amount"]
+    metric._order._process_events({"value_input": ""})
+    metric._inputs["since"][0]._process_events({"value_input": ""})
+    assert metric._order.value == "-amount"
+    query = metric.query()
+    assert query.order_by == [] and "since" not in query.parameters
 
 
 def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):

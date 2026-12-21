@@ -31,6 +31,7 @@ import re
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import dropwhile
 from typing import Any
 
 import pandas as pd
@@ -40,13 +41,18 @@ import sqlglot
 import yaml
 
 from panel.viewable import Viewer
+from panel_flowdash.node_actions import NodeAction, register_node_action
 from sqlglot import exp
+from sqlglot.dialects.bigquery import BigQuery
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
+from ..data.relations import listed_table, written_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
     METRICS_KEY, SECTION, MetricSet, Query, check_expression, metrics_page,
-    read_metrics,
+    read_metrics, table_sql,
 )
 from .project import Project, ProjectError, parse_project
 from .transforms import (
@@ -360,8 +366,7 @@ def _base(ctx: Any, name: str) -> tuple[str, str | None, str, list[str]]:
         ref, table = _ref_of(source, ctx.context), config.get("table")
         if ref is None or not table:
             raise ValueError("its table node reads no source the app serves")
-        sql = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True))).sql(
-            dialect=_dialect(source))
+        sql = table_sql(table, _dialect(source))
         limit = config.get("limit")
         notes = [f"The table node's limit of {limit:,} rows is left out, so the metric reads every row of "
                  f"{table}."] if isinstance(limit, int) and not isinstance(limit, bool) else []
@@ -408,11 +413,27 @@ def _filter_note(columns: list[str]) -> list[str]:
             f"out; add {'them' if many else 'it'} as dimensions to filter by."]
 
 
-def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+# Why a SELECT with each clause does not map to a structured metric; one with any clause
+# but its columns, FROM and GROUP BY does not map either.
+_UNSTRUCTURED = {
+    "with": "it uses a WITH clause", "with_": "it uses a WITH clause", "joins": "it joins tables",
+    "where": "it filters rows with WHERE", "having": "it filters groups with HAVING",
+    "qualify": "it filters rows with QUALIFY", "order": "it sorts its rows", "limit": "it limits its rows",
+    "offset": "it skips rows with OFFSET", "distinct": "it selects DISTINCT rows",
+}
+_STRUCTURED_ARGS = frozenset({"expressions", "from", "from_", "group"})
+
+
+def structured_form(
+    sql: str, dialect: str | None = None, tables: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     """
     ``sql`` as the table, measures and dimensions of a structured metric,
     or None and why it does not map: only ``SELECT <columns>, <aggregates>
-    FROM <table> GROUP BY <columns>`` does, each aggregate named.
+    FROM <table> GROUP BY <columns>`` does, each aggregate named and each
+    column one of the table's. The table is the one of ``tables``, the
+    source's, with the same catalog, schema and name; without ``tables``
+    it is the name as written, with its schema.
     """
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
@@ -420,25 +441,33 @@ def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any
         return None, "the query does not parse"
     if not isinstance(parsed, exp.Select):
         return None, "it is not one SELECT"
-    for key, why in (("with", "it uses a WITH clause"), ("joins", "it joins tables"),
-                     ("where", "it filters rows with WHERE"), ("having", "it filters groups with HAVING"),
-                     ("order", "it sorts its rows"), ("limit", "it limits its rows"),
-                     ("distinct", "it selects DISTINCT rows")):
+    for key, why in _UNSTRUCTURED.items():
         if parsed.args.get(key):
             return None, why
+    if other := next((key for key, value in parsed.args.items() if value and key not in _STRUCTURED_ARGS), None):
+        return None, f"it uses {other.rstrip('_').upper()}"
     source = parsed.args.get("from_") or parsed.args.get("from")
     if source is None or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier):
         return None, "it reads a subquery rather than a table"
+    if any(value for key, value in source.this.args.items() if key not in ("this", "db", "catalog", "alias")):
+        return None, f"it reads {source.this.sql(dialect=dialect)} rather than a plain table"
+    if (alias := source.this.args.get("alias")) is not None and alias.columns:
+        return None, "it renames the columns of its table"
+    if written_name(source.this) is None:
+        return None, "its table's name has a dot in it, which a metric's table cannot tell from a schema"
     group = parsed.args.get("group")
-    keys = {k.name for k in (group.expressions if group is not None else []) if isinstance(k, exp.Column)}
+    if group is not None and any(value for key, value in group.args.items() if key != "expressions"):
+        return None, "it groups by ROLLUP, CUBE or GROUPING SETS"
+    owner = source.this.alias_or_name.lower()
+    keys = {k.name for k in (group.expressions if group is not None else []) if _table_column(k, owner)}
     if group is not None and len(keys) != len(group.expressions):
-        return None, "it groups by an expression"
+        return None, "it groups by an expression or a path into a column"
     measures: dict[str, Any] = {}
     dimensions: dict[str, Any] = {}
     for item in parsed.expressions:
         inner = item.this if isinstance(item, exp.Alias) else item
         name = item.alias_or_name
-        if isinstance(inner, exp.Column) and inner.name in keys:
+        if _table_column(inner, owner) and inner.name in keys:
             if not _NAME.fullmatch(name):
                 return None, f"column {name!r} is not a plain name"
             dimensions[name] = inner.name if name == inner.name else {"column": inner.name}
@@ -457,7 +486,61 @@ def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any
         return None, "it computes no aggregate"
     if set(keys) - {d if isinstance(d, str) else d["column"] for d in dimensions.values()}:
         return None, "it groups by a column it does not select"
-    return {"table": source.this.name, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+    table = _metric_table(source.this, dialect, tables)
+    if table is None:
+        written = source.this.sql(dialect=dialect)
+        if tables is not None:
+            return None, f"the source lists no table that is exactly {written}, so a metric's table cannot read the same table"
+        return None, f"a metric's table cannot name {written} so that it reads the same table"
+    return {"table": table, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+
+
+def _table_column(node: exp.Expression, owner: str) -> bool:
+    """
+    Whether ``node`` names a column of the table read as ``owner``: bare,
+    or qualified by ``owner`` alone. ``payload.id`` or ``main.sales.id``
+    may be a path into a struct column, which a dimension cannot keep.
+    """
+    return (
+        isinstance(node, exp.Column) and isinstance(node.this, exp.Identifier)
+        and not node.args.get("db") and not node.args.get("catalog") and node.table.lower() in ("", owner)
+    )
+
+
+def _read_as(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
+    """
+    The catalog, schema and name ``table`` reads in ``dialect``, each slot
+    in its place and empty where left out. BigQuery's table names are case
+    sensitive, though SQLGlot folds an unqualified one as it would a CTE's,
+    so they are kept as written there.
+    """
+    table = exp.Table(**{k: table.args[k].copy() for k in ("this", "db", "catalog") if table.args.get(k)})
+    if not isinstance(Dialect.get_or_raise(dialect), BigQuery):
+        table = normalize_identifiers(table, dialect=dialect)
+    return table.catalog, table.db, table.name
+
+
+def _metric_table(table: exp.Table, dialect: str | None, tables: Sequence[str] | None) -> str | None:
+    """
+    The name a structured metric gives the table ``table`` reads, which
+    ``table_sql`` reads it by: the one of ``tables``, when given, with the
+    same catalog, schema and name in ``dialect``, slot for slot, else the
+    name as written when ``table_sql`` reads it back the same. None when
+    that cannot be told, e.g. no listed table or two match, or the schema
+    is left out between a catalog and a name, as in Snowflake's
+    ``ANALYTICS..ORDERS``. A listed ``sales`` never stands in for
+    ``main.sales``, which a temporary table of that name may shadow.
+    """
+    key = _read_as(table, dialect)
+    if tables is not None:
+        listed = [t for t in tables if _read_as(listed_table(t), dialect) == key]
+        return listed[0] if len(listed) == 1 else None
+    written = [table.catalog, table.db, table.name]
+    for parts in (written, list(key)):
+        name = ".".join(dropwhile(lambda part: not part, parts))
+        if _read_as(listed_table(name), dialect) == key:
+            return name
+    return None
 
 
 def _slug(text: str) -> str:
@@ -502,6 +585,8 @@ def derive_draft(ctx: Any) -> MetricDraft:
     see the module docstring. Raises ``ValueError`` when there is no query
     to derive one from.
     """
+    from .nodes import lookup_source
+
     found = query_node(ctx)
     if found is None:
         raise ValueError("Its numbers do not come from a Lumen SQL or aggregate node.")
@@ -519,7 +604,7 @@ def derive_draft(ctx: Any) -> MetricDraft:
         ref = _ref_of(root, ctx.context)
         if ref is None:
             raise ValueError("Its SQL node reads no source the app serves.")
-        shape, why = structured_form(statement, _dialect(root))
+        shape, why = structured_form(statement, _dialect(root), root.get_tables())
         if shape is not None:
             definition, structured = {"source": ref, **shape}, True
             dimensions = list(shape.get("dimensions", {}))
@@ -538,9 +623,11 @@ def derive_draft(ctx: Any) -> MetricDraft:
             raise ValueError(f"Its aggregate node cannot be saved as a metric: {exc}.") from None
         method, by, columns = config.get("method") or "sum", list(config.get("by") or []), list(config.get("columns") or [])
         dimensions = by
+        # Written in the source's dialect, which the metric is read in.
+        dialect = _dialect(lookup_source(ref, ctx.context))
         if table is not None:
             measures = {
-                c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql()
+                c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql(dialect)
                 for c in columns or [COUNT_COLUMN]
             }
             definition = {"source": ref, "table": table, "measures": measures}
@@ -548,7 +635,8 @@ def derive_draft(ctx: Any) -> MetricDraft:
                 definition["dimensions"] = {d: d for d in by}
             structured = True
         else:
-            definition = {"source": ref, "sql": SQLAggregate(by=by, columns=columns, method=method).apply(sql)}
+            aggregate = SQLAggregate(by=by, columns=columns, method=method, read=dialect, write=dialect)
+            definition = {"source": ref, "sql": aggregate.apply(sql)}
             notes.append("It aggregates the result of a SQL node, so it is kept as a SQL metric over that query.")
     filtered = [node, *([upstream] if upstream else [])]
     notes += _filter_note(_filtered_by(ctx, filtered))
@@ -656,7 +744,7 @@ def _value(value: Any) -> Any:
 def agree(current: Any, metric: Any) -> bool | None:
     """Whether two numbers agree to about six significant digits; None if either is not a number."""
     numbers = (int, float)
-    if not isinstance(current, numbers) or not isinstance(metric, numbers) or isinstance(current, bool):
+    if any(not isinstance(value, numbers) or isinstance(value, bool) for value in (current, metric)):
         return None
     scale = max(abs(current), abs(metric), 1e-12)
     return abs(current - metric) / scale < 1e-6
@@ -1018,15 +1106,6 @@ def open_save_dialog(ctx: Any) -> SaveMetricDialog | None:
 
 def register_action() -> None:
     """Offer "Save as metric…" in FlowDash's node menus, to admins only, in edit mode."""
-    try:
-        from panel_flowdash.node_actions import (
-            NodeAction, NodeActionContext, register_node_action,
-        )
-    except ImportError:
-        # A panel-flowdash without node actions offers no menu entry.
-        return
-    if not hasattr(NodeActionContext, "replace_node"):
-        return
     register_node_action(NodeAction(
         ACTION_KEY, "Save as metric…", run=open_save_dialog, applies=can_save_from, icon="functions",
         admin_only=True,

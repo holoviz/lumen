@@ -10,6 +10,8 @@ import re
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -18,20 +20,28 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from ..ai.evals.harness import (
-    MAX_ANSWER_LENGTH, MAX_ROWS, MAX_TOOL_RESULT_LENGTH, OPENROUTER_ENDPOINT,
-    Inputs, Output, Turn, TurnArtifacts, Usage, cold_surcharge,
-    register_subject, request_cost, total_usage,
+from ..data.catalog import DocumentChunk
+from ..documents import DocumentLibrary
+from ..documents.evals import (
+    PDF, Reference, fixture_library, references,
 )
-from ..ai.tool_trace import ToolCall
+from ..documents.text import TextLibrary
+from ..evals.cases import Inputs
+from ..evals.pricing import Usage, aggregate, total_usage
+from ..evals.results import (
+    MAX_ANSWER_LENGTH, MAX_ROWS, MAX_TOOL_RESULT_LENGTH, Output, Turn,
+    TurnArtifacts,
+)
+from ..evals.subjects import register_subject
 from ..sources.duckdb import DuckDBSource
+from ..usage import ToolCall
 from ..util import as_pandas
 from . import _graph
 from .assistant import (
     MODEL_SETTINGS, OTHER_MODEL_SETTINGS, create_agent, model_settings_for,
 )
 from .headless import (
-    AgentSession, TurnResult, answer_nodes, read_turn,
+    AgentSession, TurnResult, answer_nodes, read_turn, response_tokens,
     tool_calls as _tool_calls,
 )
 from .local import ollama_model
@@ -42,6 +52,8 @@ SEEDED_QUERY = "result"
 TRACES_ENV = "LUMEN_AGENT_TRACES"
 
 PROVIDERS = ("openai", "openrouter", "ollama")
+
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
 
 
 def split_model(model: str, provider: str | None = None) -> tuple[str, str]:
@@ -92,34 +104,20 @@ def build_model(model: str, *, provider: str = "openai", api_key: str | None = N
 
 def usage(responses: list[ModelResponse], first: bool = False) -> Usage | None:
     """
-    Tokens and cost of ``responses``, priced like the Lumen subject's calls;
-    ``first`` if they start the case, whose first request ``cold_cost_usd``
-    prices uncached.
+    Tokens and cost of ``responses``, one request record each as the app
+    records them, priced by the eval pricing policy; ``first`` if they start
+    the case, whose first request ``cold_cost_usd`` prices uncached.
     """
-    if not responses:
-        return None
-    costs = [request_cost(r.model_name or "", r.usage.input_tokens, r.usage.output_tokens,
-                          r.usage.cache_read_tokens, r.usage.cache_write_tokens) for r in responses]
-    cost = sum(costs) if all(c is not None for c in costs) else None
-    head = responses[0]
-    surcharge = cold_surcharge(head.model_name or "", head.usage.cache_read_tokens) if first else 0
-    return Usage(sum(r.usage.input_tokens for r in responses), sum(r.usage.output_tokens for r in responses),
-                 sum(r.usage.cache_read_tokens for r in responses), cost, len(responses),
-                 cost + surcharge if cost is not None and surcharge is not None else None,
-                 sum(r.usage.cache_write_tokens for r in responses))
-
-
-def _total(turns: list[Turn]) -> Usage | None:
-    return total_usage([turn.usage for turn in turns])
+    return aggregate([response_tokens(response) for response in responses], first)
 
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None) -> list[ToolCall]:
-    """Each tool call of ``messages`` as the Lumen subject records them, see ``headless.tool_calls``."""
+    """Each tool call of ``messages`` with its result cut to ``MAX_TOOL_RESULT_LENGTH``, see ``headless.tool_calls``."""
     return _tool_calls(messages, returned, limit=MAX_TOOL_RESULT_LENGTH)
 
 
 def chart_summary(specs: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, dict[str, Any]]]]:
-    """Marks and encodings of Vega-Lite specs, in the shape the Lumen subject reports them."""
+    """Marks and encodings of the layers of Vega-Lite specs, as ``Turn.chart_marks`` and ``Turn.chart_encodings``."""
     marks, encodings = [], []
     for spec in specs:
         for layer in spec.get("layer", [spec]) if isinstance(spec, dict) else []:
@@ -137,7 +135,7 @@ def chart_summary(specs: list[dict[str, Any]]) -> tuple[list[str], list[dict[str
 
 
 def result_rows(frame: Any) -> tuple[list[str], list[list[Any]], int]:
-    """Columns, the first rows and the row count of a result, normalized as the Lumen subject does."""
+    """Columns, the first ``MAX_ROWS`` rows as JSON values and the row count of a result."""
     frame = as_pandas(frame)
     return (list(frame.columns.map(str)), json.loads(frame.head(MAX_ROWS).to_json(orient="values", date_format="iso")),
             len(frame))
@@ -178,8 +176,27 @@ def final_rows(ops: Any, answers: list[str | None]) -> list[list[list[Any]] | No
     return rows
 
 
-def snapshot(session: AgentSession, turn: TurnResult, first: bool = False) -> Turn:
-    """Read a ``Turn`` off the dashboard, from the nodes the turn added or changed; ``first`` if it is the case's first."""
+@dataclass
+class DocumentSnapshot(Turn):
+    references: list[Reference] = field(default_factory=list)
+
+
+def snapshot(session: AgentSession, turn: TurnResult, turn_usage: Usage | None = None, *,
+             refs: list[Reference] | None = None, document_count: int = 0) -> Turn:
+    """
+    Read dashboard outcomes or the verified references and redacted steps of
+    a document turn; ``turn_usage`` is the turn's ``usage`` of its responses.
+    """
+    answer = turn.output[:MAX_ANSWER_LENGTH] if turn.output is not None else None
+    if refs is not None:
+        calls = tool_calls(turn.responses, turn.tool_results)
+        listed = any(call.name == 'list_documents' and call.result == 'ok' for call in calls)
+        return DocumentSnapshot(
+            prompt=turn.prompt, status='error' if turn.error else 'success', answer=answer,
+            actors=[], task_statuses=[], sql=None, columns=None, rows=None, row_count=None, view_types=[],
+            usage=turn_usage, tool_calls=calls, references=refs,
+            listing=f'{document_count} documents' if listed else None, document_summary=answer if refs else None,
+        )
     reading = read_turn(session, turn)
     columns = rows = row_count = None
     if reading.frame is not None:
@@ -187,11 +204,10 @@ def snapshot(session: AgentSession, turn: TurnResult, first: bool = False) -> Tu
     marks, encodings = chart_summary(reading.specs)
     calls = tool_calls(turn.messages, turn.tool_results)
     listing = next((call.result for call in reversed(calls) if call.name == "list_tables"), None)
-    answer = turn.output[:MAX_ANSWER_LENGTH] if turn.output is not None else None
     return Turn(
         prompt=turn.prompt, status="error" if turn.error else "success", answer=answer,
         actors=[], task_statuses=[], sql=reading.sql, columns=columns, rows=rows, row_count=row_count,
-        view_types=[], usage=usage(turn.responses, first), listing=listing, chart_marks=marks,
+        view_types=[], usage=turn_usage, listing=listing, chart_marks=marks,
         chart_encodings=encodings, tool_calls=calls, task_errors=reading.errors,
     )
 
@@ -255,7 +271,9 @@ class FlowDashSubject:
     the stamp of runs without them, since it may not depend on
     ``build_model``; the harness combines it with the suite instructions.
     ``metrics`` gives the metrics of a case's fixture, e.g. from its
-    project file, or None for none.
+    project file, or None for none. Nonempty document fixtures use a private
+    read-only session with an offline FunctionModel (including replay). They
+    never bind the SQL source, record traces or return raw artifacts.
     """
 
     name: ClassVar[str]
@@ -272,13 +290,47 @@ class FlowDashSubject:
         self.traces = Path(traces) if traces else None
         self.instructions = ""
         self._built = None
+        self._start_case()
+
+    def _start_case(self) -> None:
+        """Forget the previous case's session and usage, before anything of the next case can fail."""
+        self._session = None
+        self._usage = None
+        self._start_turn()
+        self._accounted = 0
+
+    def _start_turn(self) -> None:
+        self._pending = None
+        self._read = 0
+
+    def _turn_usage(self, session: AgentSession) -> Usage | None:
+        """
+        The usage of the session's responses after the completed turns,
+        normalizing and pricing each response once however often it is read.
+        """
+        new = session.model.responses[self._accounted + self._read:]
+        if new:
+            first = self._usage is None and self._pending is None
+            self._pending = total_usage([self._pending, usage(new, first=first)])
+            self._read += len(new)
+        return self._pending
+
+    def _account(self, turn_usage: Usage | None) -> None:
+        """Add a turn's usage to the case's and mark the session's responses so far as counted."""
+        self._usage = total_usage([self._usage, turn_usage])
+        self._accounted += self._read
+        self._start_turn()
 
     def partial_usage(self) -> Usage | None:
-        """The usage of the case running now, or of the one that just ended, e.g. by a timeout or an error."""
-        session = getattr(self, "_session", None)
-        if session is not None:
-            return usage(session.model.responses, first=True)
-        return getattr(self, "_last_usage", None)
+        """
+        The usage of the case running now, or of the one that just ended, e.g.
+        by a timeout or an error: the completed turns' usage plus the requests
+        of the turn the case stopped in, which no snapshot counted.
+        """
+        session = self._session
+        if session is None:
+            return self._usage
+        return total_usage([self._usage, self._turn_usage(session)])
 
     @property
     def settings(self) -> dict[str, Any]:
@@ -314,13 +366,59 @@ class FlowDashSubject:
     def fingerprint(self) -> str | None:
         return agent_fingerprint()
 
+    @property
+    def supports_documents(self) -> bool:
+        """Whether ``run`` takes document fixtures, which it only runs on an offline ``FunctionModel`` or cassette."""
+        model = self._built if self._built is not None else self.model
+        return isinstance(model, FunctionModel) or (model is None and self.cassette is not None)
+
+    async def run_documents(self, inputs: Inputs, model: FunctionModel, library: DocumentLibrary | TextLibrary) -> Output:
+        """Run independent cases against a caller-owned fixture library."""
+        self._start_case()
+        if not isinstance(model, FunctionModel):
+            raise ValueError('Document evals require an offline FunctionModel or cassette.')
+        if inputs.query:
+            raise ValueError('Document cases cannot seed SQL nodes.')
+        docs = await library.list()
+        turns = []
+        session = self._session = AgentSession(None, model, documents=library, allow_document_text=True,
+                                               instructions=self.instructions, model_settings=self.model_settings)
+        try:
+            graph = session.graph()
+            for prompt in inputs.prompts:
+                # A document turn starts by clearing the session's responses.
+                self._accounted = 0
+                result = await session.ask(prompt)
+                if session.graph() != graph or result.nodes or result.changed:
+                    raise ValueError('Document agent changed the dashboard.')
+                refs = await references(library, docs, result.citations)
+                turn_usage = self._turn_usage(session)
+                turn = snapshot(session, result, turn_usage, refs=refs, document_count=len(docs))
+                self._account(turn_usage)
+                turns.append(turn)
+                if result.error:
+                    break
+        finally:
+            self._account(self._turn_usage(session))
+            self._session = None
+            session.close()
+        return Output(turns, self._usage)
+
     async def run(self, inputs: Inputs, model: Any, source: Any, documents: list[Any] | None = None) -> Output:
+        self._start_case()
+        if documents:
+            if all(isinstance(d, DocumentChunk) for d in documents):
+                with closing(TextLibrary((d.filename, d.text) for d in documents)) as library:
+                    return await self.run_documents(inputs, model, library)
+            if not all(isinstance(d, PDF) for d in documents):
+                raise TypeError('Supply either text chunks or PDF fixtures.')
+            async with fixture_library(documents) as library:
+                return await self.run_documents(inputs, model, library)
         trace = None
         if self.traces is not None:
             first = re.sub(r"\W+", "-", inputs.prompts[0].lower()).strip("-")[:40] if inputs.prompts else "case"
             digest = hashlib.sha1(json.dumps([inputs.fixture, inputs.prompts, inputs.query]).encode()).hexdigest()[:8]
             trace = self.traces / f"{first}-{digest}.jsonl"
-        self._session = self._last_usage = None
         metrics = self.metrics(inputs) if self.metrics is not None else None
         session = self._session = AgentSession(source, model, instructions=self.instructions, trace=trace,
                                                model_settings=self.model_settings, metrics=metrics)
@@ -331,7 +429,9 @@ class FlowDashSubject:
                 session.add_sql(SEEDED_QUERY, inputs.query)
             for prompt in inputs.prompts:
                 result = await session.ask(prompt)
-                turn = snapshot(session, result, first=not turns)
+                turn_usage = self._turn_usage(session)
+                turn = snapshot(session, result, turn_usage)
+                self._account(turn_usage)
                 answer, _ = answer_nodes(session.ops, [*result.nodes, *result.changed])
                 turn.reads = reads(session.ops, answer, answers)
                 answers.append(answer)
@@ -344,7 +444,7 @@ class FlowDashSubject:
                     break
             final = final_rows(session.ops, answers)
         finally:
-            session.close()
+            self._account(self._turn_usage(session))
             self._session = None
-            self._last_usage = usage(session.model.responses, first=True)
-        return Output(turns, _total(turns), artifacts, final_rows=final)
+            session.close()
+        return Output(turns, self._usage, artifacts, final_rows=final)

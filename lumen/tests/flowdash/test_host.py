@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import AssetStore, FlowDash
+from panel_flowdash import AssetStore, CheckWarning, FlowDash
 from panel_flowdash.agent import (
     DashboardOps, OperationError, dashboard_to_yaml,
 )
@@ -54,12 +54,6 @@ def query_dashboard(editor):
     ops.add_node(SQL_ID, {"sql": QUERY, "table": "by_category"}, name="by_category")
     ops.connect("data.source", "by_category.source")
     return ops
-
-
-async def settle(seconds=0.5):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
 
 
 async def ran(panel, timeout=10):
@@ -238,8 +232,7 @@ def test_add_node_then_connect_runs_the_check_on_the_node(source):
 
     result = ops.connect("data.source", "q.source")
 
-    if hasattr(ops, "last_check"):
-        assert any("price" in problem for problem in result)
+    assert any("price" in problem for problem in result)
     assert "price" in failure(ops, "q", "data")
     assert any("price" in issue.message for issue in ops.validate())
 
@@ -266,12 +259,7 @@ async def test_a_probe_that_times_out_is_a_warning(source, monkeypatch):
 
     monkeypatch.setattr(source, "execute_with_timeout", slow)
     result = await check_sql_config({"sql": BROKEN}, {"source": source})
-    try:
-        from panel_flowdash import CheckWarning
-    except ImportError:
-        assert result is None
-    else:
-        assert isinstance(result, CheckWarning) and "Could not verify the query" in result
+    assert isinstance(result, CheckWarning) and "Could not verify the query" in result
 
 
 async def test_probes_run_one_at_a_time_per_source(source, monkeypatch):

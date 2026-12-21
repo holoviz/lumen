@@ -2,14 +2,18 @@
 
 import asyncio
 import re
+import sqlite3
 import unicodedata
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from .chunking import WORD, SectionAnchor, fold
+from .chunking import (
+    WORD, SectionAnchor, fold, table_windows,
+)
 from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
+from .text import TextEvidence, TextLibrary
 
 if TYPE_CHECKING:
     from .index import PassageIndex
@@ -44,6 +48,14 @@ def cuts_number(page: Page, anchor: Anchor) -> bool:
     return _trim(_number_cuts(page.text), anchor.start, anchor.end) != (anchor.start, anchor.end)
 
 
+def exact_extract(quote: str, value: str) -> bool:
+    """An extract may not cut the sign, exponent or digits off a number."""
+    if not value.strip() or value not in quote:
+        return False
+    cuts = _number_cuts(quote)
+    return any(_trim(cuts, *match.span()) == match.span() for match in re.finditer(re.escape(value), quote))
+
+
 def _visible(page: Page, start: int, end: int):
     quote = page.text[start:end]
     if quote.strip() and any(page.quads[start:end]):
@@ -67,23 +79,33 @@ def passages(page: Page, start: int = 0):
             offset = right
 
 
+def _phrase_pattern(phrase):
+    # Match a cell or line break without shortening the offsets into the source.
+    return r'(?: |\r\n)'.join(map(re.escape, phrase.split(' ')))
+
+
 def _matches(page: Page, query: str):
     cuts = _number_cuts(page.text)
-    end = 0
-    for match in re.finditer(re.escape(query), page.text, re.IGNORECASE):
-        if match.end() <= end:
-            continue
-        left, right = match.span()
-        start, end = _trim(cuts, max(0, left - 256), min(len(page.text), right + 256))
-        if start > left or end < right:
-            # Keep the entire matched number, even when it extends beyond the context window.
-            start = cuts[left][0] if left in cuts else left
-            end = cuts[right][1] if right in cuts else right
-            if start > 0 and start in cuts:
-                # Include the number preceding a matched range separator.
-                start = cuts[start - 1][0] if start - 1 in cuts else start - 1
-        if end - start <= 1024:
-            yield from _visible(page, start, end)
+    phrase = fold(query)
+    if not phrase:
+        return
+    pattern = re.compile(_phrase_pattern(phrase))
+    for a, b in page.search_ranges():
+        end = a
+        text = page.text[a:b]
+        literal = fold(text)
+        matches = (m.span() for m in pattern.finditer(literal))
+        for left, right in _original_ranges(text, a, matches, cuts):
+            if right <= end:
+                continue
+            start, end = _trim(cuts, max(a, left - 256), min(b, right + 256))
+            if start > left or end < right:
+                start, end = left, right
+                if start > a and start in cuts:
+                    # Include the number preceding a matched range separator.
+                    start = cuts[start - 1][0] if start - 1 in cuts else start - 1
+            if end - start <= 1024:
+                yield from _visible(page, start, end)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,15 +119,20 @@ class SearchResult:
     status: Literal['ok', 'not_found', 'partial', 'index_unavailable']
     hits: tuple[Anchor | SectionAnchor, ...] = ()
     offsets: tuple[tuple[tuple[int, int], ...], ...] = ()
+    not_indexed: bool = False
 
 
 def _ranges(text, start, phrase, terms, cuts):
     literal = fold(text)
     prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
     suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
-    matches = [m.span() for m in re.finditer(prefix + re.escape(phrase) + suffix, literal)]
+    matches = [m.span() for m in re.finditer(prefix + _phrase_pattern(phrase) + suffix, literal)]
     if not matches:
         matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
+    return _original_ranges(text, start, matches, cuts)
+
+
+def _original_ranges(text, start, matches, cuts):
     # One glyph can produce several searchable characters (e.g. the ffi ligature).
     original = range(start, start + len(text)) if text.isascii() else [
         start + i for i, char in enumerate(text) for _ in fold(char)
@@ -126,6 +153,7 @@ def _ranges(text, start, phrase, terms, cuts):
 
 def _candidates(rows, read, sources, phrase, terms):
     """Yield match ranges in rank order, then None if the source limit cut the ranking short."""
+    groups = {}
     for row in rows:
         key = row['build'], row['locator']
         if key not in sources:
@@ -133,10 +161,17 @@ def _candidates(rows, read, sources, phrase, terms):
                 yield None
                 return
             source = read(row)
-            sources[key] = source, _number_cuts(source.text)
-        source, cuts = sources[key]
+            sources[key] = source, _number_cuts(source.text), {}
+            groups[key] = dict(table_windows(source)) if isinstance(source, Page) else {}
+        source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
-        matches = _ranges(source.text[a:b], a, phrase, terms, cuts)
+        if group := groups[key].get((a, b)):
+            # A header boosts the row group but cannot stand in for a matched cell.
+            for ref in group.refs:
+                for left, right in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts):
+                    yield row, key, left, right
+            continue
+        matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
         for left, right in matches or ((a, a + 1),):
             yield row, key, left, right
 
@@ -169,11 +204,18 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         row, key, left, right = candidate
         if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
             continue
-        source, cuts = sources[key]
+        source, cuts, _ = sources[key]
         text = source.text
         size = min(budget, 1024, right - left + 512)
-        start = max(0, left - (size - (right - left)) // 2)
-        end = min(len(text), start + size)
+        lo, hi = 0, len(text)
+        if isinstance(source, Page) and (source.layout or source.tables):
+            bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)
+            if bounds is None:
+                partial = True
+                continue
+            lo, hi = bounds
+        start = max(lo, left - (size - (right - left)) // 2)
+        end = min(hi, start + size)
         start, end = _trim(cuts, start, end)
         if start > left or end < right:
             partial = True
@@ -200,14 +242,15 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
 
     hits, offsets = [], []
     for key, start, end, row in spans:
-        source, cuts = sources[key]
+        source, cuts, ranges = sources[key]
         quote = source.text[start:end]
         if isinstance(source, Page):
             hit = source.resolve(quote, start=start)
         else:
             hit = SectionAnchor(row['document_id'], row['version'], row['extraction_id'], source.locator, start, end, quote)
         hits.append(hit)
-        offsets.append(_ranges(quote, start, phrase, terms, cuts))
+        matches = ranges.get((start, end))
+        offsets.append(matches if matches is not None else _ranges(quote, start, phrase, terms, cuts))
     status = 'partial' if partial else 'ok' if hits else 'not_found'
     return SearchResult(status, tuple(hits), tuple(offsets))
 
@@ -235,6 +278,102 @@ class IndexedLibrary(DocumentLibrary):
 
 
 @dataclass
+class CellSearch:
+    status: str = 'incomplete'
+    hits: list[Anchor | TextEvidence] = field(default_factory=list)
+
+
+async def _lookup(library, key, topic, exact):
+    try:
+        if isinstance(library, IndexedLibrary):
+            result = await library.search(topic, (key,))
+            if result.not_indexed:
+                return CellSearch('not_indexed')
+            if result.status == 'index_unavailable':
+                return CellSearch('failed')
+            hits = result.hits
+            partial = result.status == 'partial'
+        else:
+            search = Search(topic, (key,))
+            hits = await search.scan(library)
+            partial = bool(search.errors)
+    except (DocumentError, sqlite3.Error, OSError):
+        return CellSearch('failed')
+    if any(not isinstance(hit, (Anchor, TextEvidence)) or hit.document_id != key for hit in hits):
+        return CellSearch('failed')
+    # The index also ranks individual terms and heading matches. Those alone
+    # cannot support a literal, or prove that it is absent from a long file.
+    matches = [hit for hit in hits if (
+        topic in hit.quote if exact else fold(topic) in fold(hit.quote).replace('\r\n', ' ')
+    )]
+    if partial or (hits and not matches):
+        return CellSearch('incomplete', matches[:3])
+    return CellSearch('ok' if matches else 'absent', matches[:3])
+
+
+async def comparison_hits(library, documents, topics, *, exact=(), timeout=30):
+    """Give every report its own ranking. Scan direct PDFs once for all topics.
+
+    Limit individual reads, not whole files: the fifth file shouldn't have
+    to wait for a long scan to finish. Cancellation stops the async tasks,
+    but an index search already running in a worker thread may finish later.
+    """
+    slots = asyncio.Semaphore(4)
+    results = {key: [CellSearch() for _ in topics] for key in documents}
+    versions = {}
+
+    async def lookup(key, column, topic):
+        async with slots:
+            results[key][column] = await _lookup(library, key, topic, topic in exact)
+
+    async def scan(key, cells):
+        number = 1
+        incomplete = False
+        while True:
+            try:
+                async with slots:
+                    page = await library.read(key, number)
+            except (DocumentError, sqlite3.Error, OSError):
+                results[key] = [CellSearch('failed') for _ in topics]
+                return
+            if page.document_id != key or versions.setdefault(key, page.version) != page.version:
+                raise DocumentError('comparison_changed', 'PDF changed during comparison.')
+            incomplete |= page.status == 'needs_ocr'
+            for topic, cell in zip(topics, cells, strict=True):
+                if len(cell.hits) == 3:
+                    continue
+                for hit in _matches(page, topic):
+                    if topic in exact and topic not in hit.quote:
+                        continue
+                    cell.hits.append(hit)
+                    if len(cell.hits) == 3:
+                        break
+            if number == page.page_count or all(len(cell.hits) == 3 for cell in cells):
+                break
+            number += 1
+            await asyncio.sleep(0)
+        for cell in cells:
+            cell.status = 'incomplete' if incomplete else 'ok' if cell.hits else 'absent'
+
+    # Schedule the first topic for every report before the second topic.
+    try:
+        async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:
+            if isinstance(library, (IndexedLibrary, TextLibrary)):
+                for column, topic in enumerate(topics):
+                    for key in documents:
+                        group.create_task(lookup(key, column, topic))
+            else:
+                for key, cells in results.items():
+                    group.create_task(scan(key, cells))
+    except* DocumentError as errors:
+        raise errors.exceptions[0] from None
+    except* TimeoutError:
+        # Unfinished cells stay incomplete, never an assertion of absence.
+        pass
+    return results, versions
+
+
+@dataclass
 class Search:
     """Read at most five pages per call, distinguishing a partial scan from a miss."""
 
@@ -250,10 +389,12 @@ class Search:
     def more(self):
         return self.index < len(self.documents)
 
-    async def scan(self, library: DocumentLibrary) -> list[Anchor]:
+    async def scan(self, library: DocumentLibrary | TextLibrary) -> list[Anchor | TextEvidence]:
+        if not self.more:
+            return []
+        if isinstance(library, TextLibrary):
+            return library.scan(self, _MAX_HITS)
         if isinstance(library, IndexedLibrary):
-            if not self.more:
-                return []
             try:
                 result = await library.search(self.query, self.documents)
             except DocumentError as exc:

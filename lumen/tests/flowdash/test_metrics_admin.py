@@ -2,7 +2,6 @@
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import using_app
@@ -79,7 +78,9 @@ class Admin:
 def source(tmp_path):
     data = tmp_path / "turbines.csv"
     data.write_text("p_name,t_state,p_year,p_cap,t_cap\n" + "".join(f"{n},{s},{y},{p},{c}\n" for n, s, y, p, c in ROWS))
-    return DuckDBSource(uri=":memory:", tables={"turbines": f"SELECT * FROM read_csv_auto('{data}')"})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": f"SELECT * FROM read_csv_auto('{data}')"})
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -322,15 +323,12 @@ def test_only_a_lumen_app_shows_the_metrics_admin_and_key_numbers(tmp_path, monk
     from panel_flowdash.admin.wizard import DataStep, wizard_steps
     from panel_flowdash.app import FlowDashApp
 
-    from lumen.flowdash.data_section import data_section
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap,t_cap\nAlta,CA,2010,6.0,3000\n")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db")
     with set_curdoc(Document()):
         lumen_app = routes["/"]()
-        # With sidebar sections the metrics are in the Data section rather than the admin view.
-        assert ("metrics" in [s.name for s in admin_sections()]) == (data_section() is None)
+        assert "metrics" not in [s.name for s in admin_sections()]
         steps = wizard_steps(lumen_app.settings_project(), lumen_app)
         assert isinstance(steps[1], KeyNumbersStep)
         assert not any(isinstance(step, DataStep) for step in steps)
@@ -461,6 +459,80 @@ def test_reads_do_not_wait_on_a_slow_retry(project, monkeypatch):
         retrying.join(10)
 
 
+def test_a_read_during_the_first_load_waits_for_its_metrics(project, monkeypatch):
+    import threading
+
+    from lumen.flowdash import metrics as module
+
+    metrics = ProjectMetrics(project)
+    loading, release = threading.Event(), threading.Event()
+    read = module.read_metrics
+
+    def slow_read(project):
+        loading.set()
+        release.wait(10)
+        return read(project)
+
+    monkeypatch.setattr(module, "read_metrics", slow_read)
+    first, second = [], []
+    loader = threading.Thread(target=lambda: first.append(list(metrics.snapshot())))
+    loader.start()
+    assert loading.wait(10)
+    reader = threading.Thread(target=lambda: second.append(list(metrics.snapshot())))
+    reader.start()
+    reader.join(0.2)
+    assert reader.is_alive()
+    release.set()
+    loader.join(10)
+    reader.join(10)
+    assert first == second == [["fleet"]]
+
+
+_EDIT_ELSEWHERE = """
+import sys
+from lumen.flowdash.project import load_project
+
+def add(section):
+    print("locked", flush=True)
+    sys.stdin.readline()
+    return {**section, "elsewhere": section["fleet"]}
+
+load_project(sys.argv[1], lazy=True).update("metrics", add)
+"""
+
+
+def test_an_edit_another_process_makes_meanwhile_is_kept(project):
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    from pathlib import Path
+
+    import lumen
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(lumen.__file__).parents[1]), *sys.path])}
+    other = subprocess.Popen(
+        [sys.executable, "-c", _EDIT_ELSEWHERE, project.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, env=env,
+    )
+    try:
+        assert other.stdout.readline().strip() == "locked"
+        saved = []
+        saving = threading.Thread(target=lambda: saved.append(save_metric(project, "capacity", CAPACITY, app=Admin())))
+        saving.start()
+        saving.join(0.5)
+        assert saving.is_alive()
+        other.stdin.write("\n")
+        other.stdin.flush()
+        assert other.wait(30) == 0
+        saving.join(30)
+    finally:
+        other.kill()
+    assert saved == [[]]
+    assert list(raw_section(project)) == ["fleet", "elsewhere", "capacity"]
+
+
 def test_a_metric_deleted_while_the_metrics_are_read_does_not_break_the_reading(project):
     from lumen.flowdash.nodes import host_metrics
 
@@ -497,6 +569,14 @@ def _settings(project, *dashboards):
     with using_app(Admin(store=store)):
         view = MetricsSettings(project)
     return view, lambda name: _set_text(view._editor._name, name)
+
+
+def test_a_duplicate_saves_under_its_copy_name(project):
+    view, _ = _settings(project)
+    view.duplicate("fleet")
+    assert view._editor.metric_name == "fleet_copy"
+    assert view.save()
+    assert list(raw_section(project)) == ["fleet", "fleet_copy"]
 
 
 def test_renaming_a_metric_dashboards_use_asks_first(project):

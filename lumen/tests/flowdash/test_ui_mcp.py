@@ -12,9 +12,6 @@ import yaml
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.sidebar")
-pytest.importorskip("panel_flowdash.mcp")
-pytest.importorskip("panel_flowdash.admin.mcp")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
@@ -23,14 +20,6 @@ from lumen.flowdash.app import build_routes
 from lumen.flowdash.project import PROJECT_FILE
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def _path(page):

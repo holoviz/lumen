@@ -4,9 +4,8 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-config_choices = pytest.importorskip("panel_flowdash.config_choices")
 
-from panel_flowdash import FlowDash
+from panel_flowdash import FlowDash, config_choices
 from panel_flowdash.agent import DashboardOps, OperationError
 
 from lumen.flowdash import (
@@ -23,14 +22,16 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import data_queries
 
 ROWS = [("A", "north", 10), ("B", "south", 20), ("A", "south", 5), ("C", "north", 1)]
 SALES = pd.DataFrame(ROWS, columns=["category", "region", "amount"])
 VALUES = ", ".join(f"('{c}', '{r}', {a})" for c, r, a in ROWS)
+TABLES = {"sales": f"SELECT * FROM (VALUES {VALUES}) AS t(category, region, amount)"}
 
 
-def duckdb_source(tmp_path):
-    return DuckDBSource(uri=":memory:", tables={"sales": f"SELECT * FROM (VALUES {VALUES}) AS t(category, region, amount)"})
+def duckdb_source(tmp_path=None):
+    return DuckDBSource(uri=":memory:", tables=TABLES.copy())
 
 
 def sqlite_source(tmp_path):
@@ -51,6 +52,8 @@ SOURCES = [duckdb_source, sqlite_source, memory_source]
 
 @pytest.fixture(params=SOURCES, ids=["duckdb", "sqlite", "memory"])
 def any_source(request, tmp_path):
+    if request.param is duckdb_source:
+        return request.getfixturevalue("source")
     if request.param is sqlite_source:
         pytest.importorskip("sqlalchemy")
     return request.param(tmp_path)
@@ -86,9 +89,6 @@ def result(ops):
 def rows(ops):
     return [tuple(row) for row in ops.node_output("rows.data").values.tolist()]
 
-
-def data_queries(executed):
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def test_aggregate_groups_and_aggregates(any_source):
@@ -127,8 +127,7 @@ def test_derived_column_is_added_or_replaces_one(any_source):
     assert pipeline_column_types(result(ops)) == {"category": "string", "region": "string", "amount": "string"}
 
 
-def test_a_chain_of_steps_runs_as_one_query(executed, tmp_path):
-    source = duckdb_source(tmp_path)
+def test_a_chain_of_steps_runs_as_one_query(executed, source):
     ops = chain(
         source,
         (DERIVE_ID, {"column": "cents", "expression": '"amount" * 100'}),
@@ -153,8 +152,8 @@ def test_steps_on_a_source_without_sql_run_on_the_fetched_rows(tmp_path):
     assert 'GROUP BY "region"' in pipeline_sql(pipeline)
 
 
-def test_a_filter_after_a_top_n_filters_the_rows_kept(tmp_path):
-    ops = chain(duckdb_source(tmp_path), (SORT_ID, {"by": ["amount"], "descending": True, "limit": 2}), data=False)
+def test_a_filter_after_a_top_n_filters_the_rows_kept(source):
+    ops = chain(source, (SORT_ID, {"by": ["amount"], "descending": True, "limit": 2}), data=False)
     ops.add_node(DATA_ID, {}, name="rows")
     ops.add_node("Widgets/Select", {"default_options": ["A", "B"]}, name="pick")
     ops.add_node(FILTER_ID, {"field": "category"}, name="by_category")
@@ -182,8 +181,19 @@ def test_a_step_after_a_filter_node_reads_the_filtered_rows(make_source, tmp_pat
     assert fetch(ops.node_output("total.result"))["amount"].tolist() == [15]
 
 
-def test_a_step_on_a_sql_node_result_is_pushed_into_its_query(executed, tmp_path):
-    source = duckdb_source(tmp_path)
+def test_a_filter_keeps_the_table_limit_on_the_aggregate_result(source):
+    ops = chain(source, data=False)
+    ops.set_config("sales", {"limit": 1})
+    ops.add_node(FILTER_ID, {"field": "category"}, name="filtered")
+    ops.set_inputs("filtered", {"value": ["A", "B"]})
+    ops.connect("sales.pipeline", "filtered.pipeline")
+    ops.add_node(AGGREGATE_ID, {"by": ["category"], "columns": ["amount"], "method": "sum"}, name="total")
+    ops.connect("filtered.filtered", "total.pipeline")
+    result = fetch(ops.node_output("total.result"))
+    assert result.values.tolist() == [["A", 15]]
+
+
+def test_a_step_on_a_sql_node_result_is_pushed_into_its_query(executed, source):
     editor = FlowDash(components=COMPONENTS)
     bind_source(editor, source)
     ops = DashboardOps(editor)
@@ -197,9 +207,9 @@ def test_a_step_on_a_sql_node_result_is_pushed_into_its_query(executed, tmp_path
     assert len(data_queries(executed)) == 1
 
 
-def test_output_schema_is_known_without_fetching(executed, tmp_path):
+def test_output_schema_is_known_without_fetching(executed, source):
     ops = chain(
-        duckdb_source(tmp_path),
+        source,
         (DERIVE_ID, {"column": "ratio", "expression": '"amount" / 3'}),
         (AGGREGATE_ID, {"by": ["category"], "columns": ["amount", "ratio"], "method": "count"}),
         data=False,
@@ -230,8 +240,8 @@ def test_output_schema_is_known_without_fetching(executed, tmp_path):
     (DERIVE_ID, {"column": "x", "expression": "COUNT(*) OVER ()"}, "not a value"),
     (DERIVE_ID, {"column": "x", "expression": 'sales."amount" * 2'}, "without a table"),
 ])
-def test_checks_refuse_configs_before_they_apply(tmp_path, component, config, error):
-    ops = chain(duckdb_source(tmp_path), (component, {}))
+def test_checks_refuse_configs_before_they_apply(source, component, config, error):
+    ops = chain(source, (component, {}))
     with pytest.raises(OperationError, match=error):
         ops.set_config("step0", config)
 
@@ -262,27 +272,27 @@ def test_expression_type_falls_back_to_unknown():
     assert expression_type("no_such_function(amount)", schema, "duckdb") == {}
 
 
-async def test_columns_are_offered_from_the_input_schema(tmp_path):
-    ops = chain(duckdb_source(tmp_path), (DERIVE_ID, {"column": "double", "expression": "amount * 2"}), (AGGREGATE_ID, {}))
+async def test_columns_are_offered_from_the_input_schema(source):
+    ops = chain(source, (DERIVE_ID, {"column": "double", "expression": "amount * 2"}), (AGGREGATE_ID, {}))
     choices = await config_choices.node_choices(ops.editor, ops.instance_id("step1"))
     assert choices["by"].values() == ["category", "region", "amount", "double"]
     assert choices["columns"].values() == ["category", "region", "amount", "double"]
 
 
-def test_incomplete_config_waits_without_an_error(tmp_path):
-    ops = chain(duckdb_source(tmp_path), (AGGREGATE_ID, {"method": "sum"}))
+def test_incomplete_config_waits_without_an_error(source):
+    ops = chain(source, (AGGREGATE_ID, {"method": "sum"}))
     assert ops.node_output("step0.result") is None
 
 
-def test_card_preview_shows_the_transformed_rows(tmp_path):
-    ops = chain(duckdb_source(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"]}))
+def test_card_preview_shows_the_transformed_rows(source):
+    ops = chain(source, (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"]}))
     node = ops.editor.node_component(ops.instance_id("step0"))
     preview = node.__flowdash_preview__("result")
     assert preview.values.tolist() == [["north", 11], ["south", 25]]
 
 
-def test_a_view_charts_a_transformed_pipeline(tmp_path):
-    ops = chain(duckdb_source(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"]}))
+def test_a_view_charts_a_transformed_pipeline(source):
+    ops = chain(source, (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"]}))
     spec = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
     ops.connect("step0.result", "chart.pipeline")
@@ -332,14 +342,14 @@ def test_unrecorded_check_names_the_transform_reading_a_missing_column():
     assert [(p.node, p.message) for p in problems] == [("step0", "Table 'sales' has no column 'price'.")]
 
 
-def test_transform_output_is_a_lumen_pipeline(tmp_path):
-    ops = chain(duckdb_source(tmp_path), (SELECT_ID, {"columns": ["category"]}))
+def test_transform_output_is_a_lumen_pipeline(source):
+    ops = chain(source, (SELECT_ID, {"columns": ["category"]}))
     assert isinstance(result(ops), Pipeline)
 
 
-def test_aggregate_sums_columns_of_unknown_type(tmp_path):
+def test_aggregate_sums_columns_of_unknown_type(source):
     ops = chain(
-        duckdb_source(tmp_path),
+        source,
         (DERIVE_ID, {"column": "Amount x2", "expression": '"amount" * 2'}),
         (DERIVE_ID, {"column": "opaque", "expression": "no_such_function(amount)"}),
         data=False,
@@ -362,7 +372,7 @@ def test_aggregate_puts_null_groups_last_on_every_engine(make, tmp_path, monkeyp
     with_null = SALES.astype({"region": object})
     with_null.loc[0, "region"] = None
     monkeypatch.setitem(globals(), "SALES", with_null)
-    monkeypatch.setitem(globals(), "VALUES", VALUES.replace("'north', 10", "NULL, 10"))
+    monkeypatch.setitem(TABLES, "sales", TABLES["sales"].replace("'north', 10", "NULL, 10"))
     ops = chain(make(tmp_path), (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"], "method": "count"}))
     assert [r[0] for r in rows(ops)][:2] == ["north", "south"]
     assert pd.isna(rows(ops)[-1][0])

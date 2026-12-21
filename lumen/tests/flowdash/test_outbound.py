@@ -71,7 +71,7 @@ def csv_file(tmp_path):
 
 
 @pytest.fixture
-def postgres(monkeypatch):
+def postgres(monkeypatch, request):
     """PostgreSQL connections, made into DuckDB databases, recording each URL they are made with."""
     urls = []
 
@@ -79,7 +79,9 @@ def postgres(monkeypatch):
         urls.append(url)
         if SECRET not in url:
             raise RuntimeError(f"authentication failed, the server expected another secret than in {url}")
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+        request.addfinalizer(db.close)
+        return db
 
     real = connectors_module._importable
     monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))

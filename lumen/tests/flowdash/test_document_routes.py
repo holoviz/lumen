@@ -2,10 +2,8 @@
 
 import argparse
 import asyncio
-import json
 import os
 import threading
-import time
 
 from io import BytesIO
 from pathlib import Path
@@ -25,34 +23,26 @@ from panel.command import Serve
 from panel.io.application import build_applications
 from panel.io.document import set_curdoc
 from panel.io.server import _match_subpath_routes_last
-from panel.util import base64url_encode
 from tornado.httputil import HTTPHeaders, HTTPServerRequest, RequestStartLine
 from tornado.simple_httpclient import HTTPStreamClosedError
 from tornado.testing import AsyncHTTPTestCase, gen_test
-from tornado.web import create_signed_value
+
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
 
 from lumen.command.serve import LumenServe
+from lumen.documents.jobs import PDFTables
 from lumen.documents.policy import Access, Policy
 from lumen.flowdash import documents_routes
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE, DOCUMENT_SESSION
-from lumen.tests.flowdash.test_serve import parse
+from lumen.tests.flowdash._documents import _login
+from lumen.tests.flowdash._serve import parse
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX")
 _PREFIX = "/team/reports"
 _PDF = b"%PDF-1.7\n" + bytes(range(256)) * 8192 + b"%%EOF"
-
-
-def _login(user, secret, age=0):
-    info = {"login": user, "email": f"{user}@example.org", "email_verified": True, "exp": int(time.time()) + 3600}
-    values = {"user": user, "id_token": base64url_encode(json.dumps(info))}
-    issued = time.time() - age
-    cookies = [
-        f"{key}={create_signed_value(secret, key, value, clock=lambda: issued).decode()}"
-        for key, value in values.items()
-    ]
-    return "; ".join(cookies)
 
 
 @pytest.mark.skipif(not hasattr(panel_flowdash, "RequestIdentityResolver"), reason="Needs FlowDash's HTTP identity adapter")
@@ -231,6 +221,13 @@ class TestDocumentRoutes(AsyncHTTPTestCase):
         assert self.request_pdf("bytes=0-4", Origin=self.get_url("")).body == b"%PDF-"
         assert self.fetch(self.url.removeprefix(_PREFIX)).code == 404
         assert self.fetch(self.url, method="POST", body="").code == 405
+
+    def test_table_publication_serves_the_original_pdf(self):
+        profile = PDFTables(launcher=self.service._config.launcher).profile
+        publication = self.publish(_PDF, profile)
+        url = self.handle.content_url(publication.document_id, publication.version)
+        assert url == self.url.replace(self.current.version, publication.version)
+        assert self.request_pdf(url=url).body == _PDF
 
     def test_refuse_non_pdf_and_other_parser_profiles(self):
         for data, profile in [(b"not a PDF", None), (_PDF, "other")]:

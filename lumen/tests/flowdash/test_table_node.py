@@ -45,7 +45,9 @@ SOURCE_THEN_TABLE = {
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    yield source
+    source.close()
 
 
 def editor(sources, **context):
@@ -130,8 +132,6 @@ def test_a_saved_source_then_table_dashboard_loads_unchanged(source):
 
 def test_the_dashboard_refresh_reads_a_ref_source_again(source):
     ops = editor({"shop": source})
-    if "refresh" not in ops.editor.param:
-        pytest.skip("panel-flowdash without a dashboard refresh")
     ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
     before = ops.node_output("sales.pipeline")
     cleared = []

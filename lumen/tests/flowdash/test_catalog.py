@@ -3,7 +3,6 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash.admin import using_app
 from panel_flowdash.project import Problem
@@ -21,6 +20,7 @@ from lumen.flowdash.project import PROJECT_FILE, ProjectError, load_project
 from lumen.flowdash.results import derive
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import Admin
 from lumen.tests.flowdash.util import (
     MARKUP, assert_shown_as_text, markdown_html,
 )
@@ -42,17 +42,11 @@ catalog:
 """
 
 
-class Admin:
-    def __init__(self, admin=True):
-        self.admin = admin
-
-    def still_admin(self):
-        return self.admin
-
-
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
+    source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
+    yield source
+    source.close()
 
 
 @pytest.fixture

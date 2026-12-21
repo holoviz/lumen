@@ -11,7 +11,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
@@ -21,14 +20,6 @@ from lumen.flowdash.project import PROJECT_FILE
 
 # Panel warns of a model it already sent, which the test's warning filters would turn into an error.
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 @pytest.fixture

@@ -10,6 +10,7 @@ from lumen.flowdash.chart_design import (
 )
 from lumen.flowdash.defaults import TOP_CATEGORIES
 from lumen.flowdash.views import register_chart_hooks
+from lumen.tests.flowdash._examples import EFFECTS
 
 
 def drawn(spec, rows):
@@ -26,12 +27,6 @@ def bar(x, y, **extra):
 
 
 STATE_BAR = bar({"field": "state", "type": "nominal", "sort": "-y"}, {"field": "capacity_mw", "type": "quantitative"})
-
-
-EFFECTS = pd.DataFrame({
-    "gene": [f"G{i:02d}" for i in range(25) for _ in range(2)],
-    "effect": [-float(i) - offset for i in range(25) for offset in (0.0, 0.5)],
-})
 
 
 @pytest.mark.parametrize("aggregate", ["mean", "median", "min", "max"])

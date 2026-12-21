@@ -10,7 +10,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.agent.step_text")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
@@ -72,14 +71,6 @@ async def _stream(messages, info):
             yield part.content
         else:
             yield {i: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args))}
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 @pytest.fixture

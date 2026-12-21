@@ -36,8 +36,10 @@ from lumen.flowdash.app import (
     Project, build_project_routes, build_routes, data_path, resolve_sources,
     source_aliases, source_refs,
 )
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.flowdash.uploads import UPLOADS_KEY, Uploads, stored_name
+from lumen.sources.base import FileSource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._serve import parse
 from lumen.tests.flowdash.util import read_output
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -47,19 +49,29 @@ def output(ops, name, port):
     return read_output(ops, name, port)
 
 
+@pytest.fixture(autouse=True)
+def close_sources(monkeypatch):
+    """Close the DuckDB sources a test makes: each keeps ~90 threads until closed, which starves later tests."""
+    made = []
+    init = DuckDBSource.__init__
+
+    def tracked(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(DuckDBSource, "__init__", tracked)
+    yield
+    monkeypatch.undo()
+    for source in made:
+        source.close()
+
+
 @pytest.fixture
 def csv(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "sales.csv"
     path.write_text("category,amount\nA,10\nB,20\nA,5\n")
     return path
-
-
-def parse(*argv):
-    parser = argparse.ArgumentParser()
-    sub = parser.add_subparsers()
-    LumenServe(sub.add_parser("serve"))
-    return parser.parse_args(["serve", *argv])
 
 
 def assistant(app):
@@ -130,10 +142,14 @@ def test_project_directories_keep_data_and_state_separate(tmp_path, monkeypatch)
             assert set(source.get_tables()) == {"sales", "sales_csv"}
             source.cache_dir = "cache"
             assert source.get("sales")["region"].tolist() == [name]
+            assert source.root == directory
+            assert not (directory / "cache").exists()
+            files = FileSource(tables={"sales": "sales.csv"}, cache_dir="cache", use_dask=False)
+            assert files.get("sales")["region"].tolist() == [name]
             assert any((directory / "cache").iterdir())
             uploads = project.context[UPLOADS_KEY]
             upload = uploads.add(b"x\n1\n", "extra.csv", app=app)
-            assert (directory / "uploads" / upload.id / "extra.csv").is_file()
+            assert (directory / "uploads" / upload.id / stored_name(upload)).is_file()
 
     for directory, doc in sessions.items():
         with set_curdoc(doc):
@@ -703,7 +719,9 @@ def test_document_setup_failure_closes_folder(monkeypatch):
 
 
 def test_document_source_key_keeps_each_title_and_quote_on_one_line():
-    citation = SimpleNamespace(title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.")
+    citation = SimpleNamespace(
+        title="Results\n    [final].pdf", page=8, quote="  Net growth\r\n\r\n    was *28* percent.", ocr_confidence=None,
+    )
     answer = documents._answer("Growth [1]", SimpleNamespace(citations=[citation]))
     assert answer.split("\n\n") == [
         r"Growth \[1\]", "**Sources**", r"\[1\] Results \[final\]\.pdf, page 8", r"“Net growth was \*28\* percent\.”",
@@ -762,13 +780,8 @@ def _tool_names(toolset) -> set[str]:
 
 def test_agent_toolsets_reach_lumens_assistant_and_explore_agent(csv):
     pytest.importorskip("pydantic_ai")
-    import panel_flowdash.agent
-
+    from panel_flowdash.agent import AgentTools
     from pydantic_ai import FunctionToolset
-
-    AgentTools = getattr(panel_flowdash.agent, "AgentTools", None)
-    if AgentTools is None:
-        pytest.skip("panel-flowdash without agent toolsets")
 
     def count_cells() -> str:
         """Count the cells."""
@@ -1631,6 +1644,12 @@ def test_the_app_takes_the_project_files_title_then_the_servers_then_lumen(csv, 
     assert app.title == title
 
 
+def test_a_host_can_override_the_default_title(csv):
+    app = build_routes([str(csv)], db_path=csv.parent / "dash.db", default_title="Fleet")["/"]()
+
+    assert served_title(app) == "Fleet"
+
+
 def test_a_title_given_in_code_wins_over_the_project_files_and_the_servers(csv):
     project = csv.parent / "flowdash.yaml"
     project.write_text("theme:\n  title: Flights\n")
@@ -1759,7 +1778,7 @@ assert not loaded, f"Unexpectedly imported: {{loaded}}"
 assert callable(app.agent_report_context)
 app.editor.dispose()
 """
-    subprocess.run([sys.executable, "-c", code], check=True)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 def test_lazy_report_context_loads_on_first_call(csv):

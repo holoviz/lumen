@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Literal, get_args,
+    TYPE_CHECKING, Any, ClassVar, Literal,
 )
 
 import narwhals as nw
@@ -777,12 +777,13 @@ class Pipeline(Viewer, Component):
                     unapplied += dropped
             if index == until:
                 return sql, unapplied
-            sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, dropped = Q.apply_prefilter_predicates(
-                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                    sql, transform, pending, dialect, col_types, output_names
                 )
                 unapplied += dropped
+            else:
+                sql = transform.apply(sql)
         if until is not None:
             return None, unapplied
 
@@ -862,10 +863,8 @@ class Pipeline(Viewer, Component):
 
     def predicate_ops(self) -> set[str]:
         """Only SQL pipelines can evaluate a lasso without loading the input rows."""
-        from panel_flowdash.queryable import PredicateOp
-
         ops = {"eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "range", "contains", "is_null", "is_not_null"}
-        if "within" in get_args(PredicateOp) and self._is_lean_sql():
+        if self._is_lean_sql():
             ops.add("within")
         return ops
 
@@ -1144,11 +1143,12 @@ class Pipeline(Viewer, Component):
                     sql, _ = P.push_predicates_into_sql(
                         sql, before, dialect=dialect, column_types=col_types,
                     )
-            sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, _ = Q.apply_prefilter_predicates(
-                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                    sql, transform, pending, dialect, col_types, output_names
                 )
+            else:
+                sql = transform.apply(sql)
         remaining: list[SQLPredicate] = []
         if pending:
             groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)

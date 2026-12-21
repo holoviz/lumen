@@ -167,6 +167,10 @@ pytest-timeout = "*"
 [feature.test-core.tasks]
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
 
+[feature.test.tasks]
+eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'
+benchmark-documents = 'python -m tests.evals.benchmark_documents 10000 && python -m tests.evals.benchmark_documents 100000'
+
 [feature.test.dependencies]
 datashader = "*"
 fastparquet = "*"
@@ -179,14 +183,20 @@ toolz = "*"
 [feature.test.pypi-dependencies]
 pypdfium2 = ">=5"
 pypdf = ">=6.8"
+pdfplumber = ">=0.11.7,<0.12"
 
 [feature.test-ui.dependencies]
+nodejs = ">=22"
 playwright = "*"
 pytest-playwright = "*"
 
+[feature.test-ui.pypi-dependencies]
+# Exercise PDF ranges and highlights in Chromium before the first panel-pdf release.
+panel-pdf = { git = "https://github.com/panel-extensions/panel-pdf", rev = "3629699d0189a1c0f78dadd0c917bf37de953c1c" }
+
 [feature.test-ui.tasks]
 _install-ui = 'playwright install chromium'
-test-ui = { cmd = 'pytest lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
+test-ui = { cmd = 'pytest --ui lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
 
 # =============================================
 # =================== DOCS ====================

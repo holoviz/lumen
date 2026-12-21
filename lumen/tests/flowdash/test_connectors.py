@@ -6,7 +6,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash.auth import Identity
 
 from lumen.data.sql_names import check_names
 from lumen.data.stats import (
@@ -29,33 +28,13 @@ from lumen.flowdash.uploads import (
 )
 from lumen.sources.base import BaseSQLSource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import Admin
 
 PASSWORD = "hunter2-very-secret"
 
 
-class Admin:
-    identity = Identity("ana")
-
-    def __init__(self, admin=True):
-        self.admin = admin
-
-    def still_admin(self):
-        return self.admin
-
-
 @pytest.fixture
-def secret_key(monkeypatch):
-    from panel_flowdash.secret_store import (
-        KEY_ENV, encryption_available, fernet_key,
-    )
-
-    if not encryption_available():
-        pytest.skip("needs cryptography")
-    monkeypatch.setenv(KEY_ENV, fernet_key())
-
-
-@pytest.fixture
-def warehouse(monkeypatch):
+def warehouse(monkeypatch, request):
     """A connector, like Snowflake's, whose source is a small DuckDB database, recording the values it is built with."""
     built = []
 
@@ -63,7 +42,9 @@ def warehouse(monkeypatch):
         built.append(dict(values))
         if values.get("password") != PASSWORD:
             raise RuntimeError(f"Login failed for {values.get('user')} with password {values.get('password')}")
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        request.addfinalizer(db.close)
+        return db
 
     connector = Connector(
         name="warehouse", label="Warehouse",
@@ -692,13 +673,15 @@ def test_closing_the_dialog_from_the_browser_forgets_the_secrets_typed(project):
 
 
 @pytest.fixture
-def sqlalchemy_source(monkeypatch):
+def sqlalchemy_source(monkeypatch, request):
     """The URLs and parameters PostgreSQL builds its SQLAlchemySource with, given a psycopg2 driver."""
     built = []
 
     def source(url, **params):
         built.append({"url": url, **params})
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+        request.addfinalizer(db.close)
+        return db
 
     real = connectors_module._importable
     monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))
@@ -746,6 +729,11 @@ def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret():
     assert S3.describe({"paths": "s3://a/x.parquet s3://a/y.parquet"}) == "s3://a/x.parquet and 1 more"
     with pytest.raises(ConnectorError, match="Parquet or CSV"):
         S3.build({"paths": "s3://bucket/data.json"})
+
+
+def test_s3_files_of_one_name_are_numbered_in_turn():
+    source = S3.build({"paths": "s3://a/orders.parquet s3://b/orders.parquet s3://c/orders.parquet"})
+    assert list(source.tables) == ["orders", "orders_2", "orders_3"]
 
 
 def test_s3_wants_the_access_key_id_and_its_secret_together():

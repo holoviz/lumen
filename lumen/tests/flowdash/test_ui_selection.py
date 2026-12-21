@@ -10,7 +10,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.selection")
 
 from panel.tests.util import serve_component, wait_until
 from panel_flowdash import FlowDash
@@ -22,16 +21,9 @@ from lumen.flowdash import (
     VIEW_ID, bind_source,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import data_queries
 
 N = 2000
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
 
 ROWS = pd.DataFrame({
     "category": np.random.default_rng(0).choice(list("ABCDEF"), N),
@@ -60,9 +52,6 @@ SCATTER = {
     },
 }
 
-
-def data_queries(executed):
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def open_dashboard(page, spec, *, linked=False):
@@ -190,7 +179,6 @@ def test_brushing_a_chart_filters_the_dashboard_in_the_source_query(page, execut
 
 
 def test_linked_selection_changes_the_kpi_and_table_without_replacing_the_chart(page):
-    pytest.importorskip("panel_flowdash.selection_queries")
     ops, box = open_dashboard(page, SCATTER, linked=True)
     chart, table = node(ops, "chart"), node(ops, "rows")
     pane = chart._pane

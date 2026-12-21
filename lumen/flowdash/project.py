@@ -21,15 +21,36 @@ from typing import TYPE_CHECKING, Any
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import (
     KEY, PROJECT_FILE, Problem, Project, ProjectError, ProjectSection, Section,
-    SectionError, load_project, parse_project, register_section, sections,
+    SectionError, register_section,
 )
 
 if TYPE_CHECKING:
+    from panel_flowdash.project import load_project, parse_project, sections
+
+    from ..documents.connectors.upload import UploadPolicy
     from ..documents.isolation import PodmanLauncher
 
 DOCUMENT_SECTIONS = frozenset({"documents", "general", "permissions", "theme", "users"})
 DOCUMENT_SERVICE = "lumen.document_service"
 DOCUMENT_SESSION = "lumen.document_session"
+
+
+def register_sections() -> None:
+    # The section modules themselves import the project types above.
+    from . import (  # noqa: F401
+        analysis, catalog, decisions, metrics, uploads,
+    )
+
+
+def __getattr__(name: str):
+    if name in ("load_project", "parse_project", "sections"):
+        from panel_flowdash import project
+
+        register_sections()
+        value = getattr(project, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True, repr=False)
@@ -42,11 +63,14 @@ class DocumentSettings:
     access: Permission
     collections: dict[str, Permission]
     documents: dict[str, Permission]
-    uploads: bool
+    uploads: UploadPolicy | None
     models: frozenset[str]
+    retention_days: int = 30
 
 
 def load_document_project(project: Project) -> None:
+    from panel_flowdash.project import sections
+
     # load_all only warns for unknown sections. Older hosts without the
     # users loader must not silently ignore sign-in restrictions.
     supported = DOCUMENT_SECTIONS.intersection(sections())
@@ -59,6 +83,7 @@ def load_document_project(project: Project) -> None:
 def load_documents(section: Section) -> DocumentSettings:
     """Validate operator settings without opening storage or starting workers."""
     from ..documents import DocumentError
+    from ..documents.connectors.upload import MAX_FILE, UploadPolicy
     from ..documents.isolation import PodmanLauncher
     from ..documents.worker import Limits
     # access imports the project loader to register resource sections.
@@ -104,7 +129,7 @@ def load_documents(section: Section) -> DocumentSettings:
 
     data = mapping(section.value, (), {
         "project_id", "storage", "image", "limits", "roots", "schedule", "access",
-        "collections", "documents", "uploads", "assistant_models",
+        "collections", "documents", "uploads", "assistant_models", "retention_days",
     })
     if not name(data.get("project_id")):
         invalid(("project_id",))
@@ -134,9 +159,26 @@ def load_documents(section: Section) -> DocumentSettings:
     access = permission(data.get("access"), ("access",))
     if not (access.allow_users or access.allow_groups):
         raise SectionError("Documents require an explicit allowlist.", ("access",))
-    uploads = data.get("uploads", False)
-    if type(uploads) is not bool:
-        invalid(("uploads",))
+    uploads = None
+    setting = data.get("uploads", False)
+    if setting is True:
+        uploads = UploadPolicy()
+    elif setting is not False:
+        options = mapping(setting, ("uploads",), UploadPolicy.__dataclass_fields__)
+        if not options:
+            invalid(("uploads",))
+        groups = options.get("groups", [])
+        if "groups" in options and (not isinstance(groups, list) or not groups or not all(name(g) for g in groups)):
+            invalid(("uploads", "groups"))
+        for key in ("max_bytes", "quota_bytes"):
+            if key in options and (type(options[key]) is not int or options[key] <= 0):
+                invalid(("uploads", key))
+        if options.get("max_bytes", MAX_FILE) > MAX_FILE:
+            invalid(("uploads", "max_bytes"))
+        uploads = UploadPolicy(**{**options, "groups": frozenset(groups)})
+    retention = data.get("retention_days", 30)
+    if type(retention) is not int or not 0 <= retention <= 36500:
+        invalid(("retention_days",))
     models = data.get("assistant_models", [])
     if not isinstance(models, list) or not all(isinstance(m, str) and m.strip() and m.strip() == m for m in models):
         invalid(("assistant_models",))
@@ -144,7 +186,7 @@ def load_documents(section: Section) -> DocumentSettings:
         data["project_id"], storage, launcher, roots, schedule, access,
         {k: permission(v, ("collections", k)) for k, v in by_id("collections").items()},
         {k: permission(v, ("documents", k)) for k, v in by_id("documents").items()},
-        uploads, frozenset(models),
+        uploads, frozenset(models), retention,
     )
 
 

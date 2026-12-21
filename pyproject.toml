@@ -75,6 +75,7 @@ HoloViz = "https://holoviz.org/"
 
 [project.optional-dependencies]
 docs = ['pypdfium2>=5', 'pypdf>=6.8']
+docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',
@@ -131,6 +132,7 @@ addopts = [
     "--doctest-ignore-import-errors",
 ]
 markers = [
+    "ui: FlowDash browser tests (require --ui)",
     "xdist_group: mark tests to run in the same xdist worker group",
 ]
 asyncio_mode = "auto"

@@ -15,9 +15,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import (
-    AgentSession, _graph, assistant, authoring,
-)
+from lumen.agent import AgentSession, _graph, assistant
 from lumen.agent.assistant import (
     INSTRUCTIONS, MAX_TOKENS, MODEL_SETTINGS, OTHER_MODEL_SETTINGS,
     REASONING_MAX_TOKENS, create_agent, model_settings_for,
@@ -37,6 +35,9 @@ from lumen.flowdash import (
 from lumen.flowdash.catalog import CATALOG_KEY, Catalog
 from lumen.flowdash.home import chip_id
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.agent._helpers import (
+    BAR, BY_REGION, TABLES, script,
+)
 
 try:
     from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401
@@ -45,40 +46,6 @@ except ImportError:
     # conda-forge's instructor pins openai<3.0 (pixi.toml's `ai` feature), but
     # pydantic-ai's openai/openrouter models need openai>=3.26.
     PYDANTIC_AI_OPENAI_AVAILABLE = False
-
-TABLES = {
-    "customers": "SELECT * FROM (VALUES (1, 'Ada', 'east'), (2, 'Bo', 'west'), (3, 'Cy', 'east')) AS t(customer_id, customer, region)",
-    "orders": "SELECT * FROM (VALUES (101, 1, 30, 'paid'), (102, 1, 20, 'paid'), (103, 2, 40, 'cancelled')) AS t(order_id, customer_id, amount, status)",
-}
-BY_REGION = (
-    "SELECT c.region, SUM(o.amount) AS total FROM orders o JOIN customers c "
-    "ON o.customer_id = c.customer_id WHERE o.status = 'paid' GROUP BY c.region"
-)
-BAR = {"mark": "bar", "title": "Total by region", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "total", "type": "quantitative"}}}
-
-
-@pytest.fixture
-def session():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
-
-
-def script(*responses):
-    """A model answering each request with the next response, recording the requests it got."""
-    requests = []
-
-    def respond(messages, info):
-        requests.append(messages[-1])
-        return ModelResponse(parts=list(responses[len(requests) - 1]))
-
-    return FunctionModel(respond, model_name="scripted"), requests
-
 
 def test_source_node_name():
     assert source_node_name(DuckDBSource(uri=":memory:", tables=TABLES)) == "data"
@@ -797,7 +764,7 @@ async def test_dashboard_tool_presets():
         session.close()
     assert {"connect", "disconnect", "place_tile", "set_config", "remove_node"} <= set(seen[0])
     assert "replace_dashboard" not in seen[0]
-    assert ("arrange_tiles" in seen[0]) == assistant.HAS_ARRANGE_TILES
+    assert "arrange_tiles" in seen[0]
 
 
 @pytest.mark.parametrize("tools", ["data", "layout", ["set_config", "place_tile"]], ids=["data", "layout", "placing"])
@@ -820,7 +787,7 @@ async def test_layout_agent_is_told_how_to_lay_out_tiles(session, tools):
         assert "Show a headline number with add_kpi" in report.instructions
     offered = {tool.name for tool in dashboard.function_tools}
     assert ("## Laying out the dashboard" in dashboard.instructions) == ("place_tile" in offered) == (tools != "data")
-    assert ("arrange_tiles" in dashboard.instructions) == ("arrange_tiles" in offered) == (tools == "layout" and assistant.HAS_ARRANGE_TILES)
+    assert ("arrange_tiles" in dashboard.instructions) == ("arrange_tiles" in offered) == (tools == "layout")
 
 
 async def test_list_tables_summarizes_placed_charts(ctx, session):
@@ -1003,8 +970,10 @@ ROW_COUNTS = "SELECT 'customers' AS \"table\", COUNT(*) AS n FROM customers UNIO
 def empty(session):
     """A dashboard without source nodes whose app provides ``data`` and ``energy``, as ``lumen serve`` does."""
     session.ops.remove_node("data")
-    bind_source(session.editor, DuckDBSource(uri=":memory:", tables=PLANTS), "energy")
-    return session
+    energy = DuckDBSource(uri=":memory:", tables=PLANTS)
+    bind_source(session.editor, energy, "energy")
+    yield session
+    energy.close()
 
 
 async def test_tools_read_the_apps_sources_without_source_nodes(ctx, empty):
@@ -1163,7 +1132,6 @@ async def test_add_text_places_a_heading_and_a_markdown_intro_with_their_text(ct
     assert "- title (heading; text): 'Paid orders'" in text
 
 
-@pytest.mark.skipif(not authoring.PLACES_BESIDE, reason="needs a FlowDash whose place_tile takes before and after")
 async def test_add_text_places_a_title_at_the_top_and_text_where_asked(ctx, session):
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
     add_chart(ctx, "paid_by_region", "paid_chart", BAR)
@@ -1197,7 +1165,6 @@ def _saved_rows(session, widths=False):
     ]
 
 
-@pytest.mark.skipif(not authoring.PLACES_BESIDE, reason="needs a FlowDash whose place_tile takes before and after")
 @pytest.mark.parametrize("arrange", [False, True])
 @pytest.mark.parametrize("when", ["before", "between", "after"])
 async def test_a_title_stays_at_the_top_through_the_request(ctx, session, arrange, when):
@@ -1216,7 +1183,6 @@ async def test_a_title_stays_at_the_top_through_the_request(ctx, session, arrang
     assert _saved_rows(session, widths=True) == [["title 100%"], ["one 50%", "two 50%"], ["three 50%", "four 50%"]]
 
 
-@pytest.mark.skipif(not authoring.PLACES_BESIDE, reason="needs a FlowDash whose place_tile takes before and after")
 @pytest.mark.parametrize("arrange", [False, True])
 async def test_a_title_added_in_parallel_with_its_charts_stays_at_the_top(arrange):
     calls = [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="s")]
@@ -1234,7 +1200,6 @@ async def test_a_title_added_in_parallel_with_its_charts_stays_at_the_top(arrang
         session.close()
 
 
-@pytest.mark.skipif(not authoring.PLACES_BESIDE, reason="needs a FlowDash whose place_tile takes before and after")
 @pytest.mark.parametrize("arrange", [False, True])
 async def test_text_beside_a_shown_tile_stays_there_and_beside_a_hidden_one_is_refused(ctx, session, arrange):
     session.deps.start_request("Build it")
@@ -1252,7 +1217,6 @@ async def test_text_beside_a_shown_tile_stays_there_and_beside_a_hidden_one_is_r
     assert order == ["one", "note", "section", "two"]
 
 
-@pytest.mark.skipif(not authoring.PLACES_BESIDE, reason="needs a FlowDash whose place_tile takes before and after")
 @pytest.mark.parametrize("title_first", [True, False])
 async def test_a_title_leads_charts_placed_in_the_same_turn(title_first):
     title = [ToolCallPart("add_text", {"kind": "heading", "name": "title", "text": "Paid orders", "size": "Title"},
@@ -1407,9 +1371,11 @@ POINTS = {
 
 @pytest.fixture
 def turbines():
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TURBINES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    source = DuckDBSource(uri=":memory:", tables=TURBINES)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     yield session
     session.close()
+    source.close()
 
 
 async def test_add_map_places_a_checked_map_and_previews_it(turbines):
@@ -1526,11 +1492,10 @@ async def test_add_map_on_a_table_of_an_apps_source_says_to_place_a_sql_node(tur
 @pytest.fixture
 def explored(empty):
     """Operations on the exploration of ``empty``, as FlowDash's Explore view answers on it."""
-    flowdash_agent = pytest.importorskip("panel_flowdash.agent")
-    if not hasattr(flowdash_agent, "ExplorationOps"):
-        pytest.skip("panel-flowdash without ExplorationOps")
+    from panel_flowdash.agent import ExplorationOps
+
     empty.editor.new_dashboard("Plants")
-    ops = flowdash_agent.ExplorationOps(empty.ops)
+    ops = ExplorationOps(empty.ops)
     yield ops
     ops.dispose()
 

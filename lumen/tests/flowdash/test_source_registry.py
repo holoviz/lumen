@@ -5,7 +5,6 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.sources")
 
 from panel_flowdash import AssetItem, FlowDash, MemoryAssetStore
 from panel_flowdash.auth import Identity
@@ -18,7 +17,7 @@ from lumen.flowdash.connectors import SNOWFLAKE
 from lumen.flowdash.contracts import SOURCE_ID
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.source_registry import (
-    _FD_LISTS_LOCKED, SourceRegistry, attach_source_registry, schema,
+    SourceRegistry, attach_source_registry, lineage_reads, schema,
 )
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
@@ -40,15 +39,9 @@ class App:
 
 
 @pytest.fixture
-def secret_key(monkeypatch):
-    from panel_flowdash.secret_store import (
-        KEY_ENV, encryption_available, fernet_key,
-    )
-
-    if not encryption_available():
-        pytest.skip("needs cryptography")
-    monkeypatch.setenv(KEY_ENV, fernet_key())
+def secret_key(secret_key, monkeypatch):
     monkeypatch.setattr("panel_flowdash.secret_store._keyring", lambda: (None, ()))
+    return secret_key
 
 
 @pytest.fixture
@@ -69,7 +62,7 @@ def csv_file(tmp_path):
 
 
 @pytest.fixture
-def postgres(monkeypatch):
+def postgres(monkeypatch, request):
     """PostgreSQL with a driver, whose SQLAlchemySource is a DuckDB database that checks the password."""
     built = []
 
@@ -77,7 +70,9 @@ def postgres(monkeypatch):
         built.append({"url": url, **params})
         if PASSWORD not in url:
             raise RuntimeError(f"password authentication failed for {url}")
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        request.addfinalizer(db.close)
+        return db
 
     real = connectors_module._importable
     monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))
@@ -106,6 +101,19 @@ def test_each_connector_is_a_kind_whose_form_is_its_fields(uploads):
     assert fields["account"].required and fields["account"].description == "e.g. myorg-myaccount"
 
 
+def test_connections_may_reference_the_connector_environment_variables(uploads, monkeypatch):
+    from panel_flowdash.sources import reference_problems
+
+    from lumen.flowdash.connectors import SECRET_ENV_VARS_ENV, get_connector
+
+    registry = SourceRegistry(uploads, App())
+    postgres = schema(get_connector("postgres"))
+    assert reference_problems(postgres, {"password": "${FLOWDASH_CONNECTOR_PG_PASSWORD}"}, registry.allowed_env) == []
+    assert reference_problems(postgres, {"password": "${HOME}"}, registry.allowed_env)
+    monkeypatch.setenv(SECRET_ENV_VARS_ENV, "WAREHOUSE_*")
+    assert registry.allowed_env == ("WAREHOUSE_*",)
+
+
 # ---------------------------------------------------------------------------
 # A file, read by DuckDB
 
@@ -124,6 +132,22 @@ def test_a_file_is_tested_connected_listed_and_kept(uploads, csv_file, tmp_path)
     restored = Uploads(tmp_path / "uploads", {}, project=uploads.project)
     restored.restore()
     assert "turbines" in restored.sources
+
+
+def test_a_source_whose_credentials_cannot_be_read_fails_the_test(uploads, csv_file, monkeypatch):
+    from lumen.flowdash import source_registry
+    from lumen.flowdash.uploads import UploadError
+
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+
+    def unreadable(connection):
+        raise UploadError("Its credentials can't be read, so it is not connected.")
+
+    monkeypatch.setattr(source_registry, "resolved_location", unreadable)
+    shown = uploads.connection("turbines").shown
+    check = registry.test(_request("location", "turbines", {"location": shown}, replaces="turbines"))
+    assert not check.ok and "credentials can't be read" in check.message
 
 
 def test_a_connected_source_reaches_every_open_session(uploads, csv_file):
@@ -262,10 +286,6 @@ def test_listing_sources_never_queries_them_and_keeps_what_a_check_found(uploads
 # ---------------------------------------------------------------------------
 # Sources served without an admin connecting them
 
-needs_locks = pytest.mark.skipif(not _FD_LISTS_LOCKED, reason="needs a panel-flowdash that lists locked sources")
-
-
-@needs_locks
 def test_a_source_given_in_code_is_listed_locked_and_checked(uploads, csv_file, monkeypatch):
     uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
     registry = SourceRegistry(uploads, App())
@@ -287,7 +307,6 @@ def test_a_source_given_in_code_is_listed_locked_and_checked(uploads, csv_file, 
     assert len(calls) == 1
 
 
-@needs_locks
 def test_a_failed_check_of_a_source_given_in_code_shows_no_credential(uploads, monkeypatch):
     uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
     registry = SourceRegistry(uploads, App())
@@ -303,7 +322,6 @@ def test_a_failed_check_of_a_source_given_in_code_shows_no_credential(uploads, m
     assert "hunter2" not in served.message and served.message in check.message
 
 
-@needs_locks
 def test_the_location_of_a_source_given_in_code_shows_no_credential(uploads):
     source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
     uploads.sources["warehouse"] = source
@@ -312,15 +330,6 @@ def test_the_location_of_a_source_given_in_code_shows_no_credential(uploads):
     assert served.location.startswith("md:analytics") and "SECRET123" not in served.location
 
 
-def test_an_older_panel_flowdash_lists_only_the_connected_sources(uploads, csv_file, monkeypatch):
-    monkeypatch.setattr("lumen.flowdash.source_registry._FD_LISTS_LOCKED", False)
-    uploads.sources["warehouse"] = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
-    registry = SourceRegistry(uploads, App())
-    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
-    assert [source.name for source in registry.sources()] == ["turbines"]
-
-
-@needs_locks
 def test_an_upload_is_listed_locked_as_defined_in_data(uploads):
     uploads.add(b"region,revenue\nNorth,1\n", "sales.csv", app=App())
     (source,) = SourceRegistry(uploads, App()).sources()
@@ -328,7 +337,6 @@ def test_an_upload_is_listed_locked_as_defined_in_data(uploads):
     assert (source.defined_in, source.added_by, source.tables) == ("Data", "ana", ("sales",))
 
 
-@needs_locks
 def test_a_served_lumen_app_lists_the_sources_it_was_given(tmp_path, monkeypatch, csv_file):
     from lumen.flowdash.app import build_routes
 
@@ -360,8 +368,6 @@ def test_used_by_names_the_dashboards_reading_the_source(uploads):
 
 def test_lineage_reads_the_ref_of_each_lumen_node(uploads):
     from panel_flowdash.lineage import DataRead
-
-    from lumen.flowdash.source_registry import lineage_reads
 
     store = MemoryAssetStore()
     dashboard = store.create_asset("ana", "Sales overview")
@@ -402,7 +408,4 @@ def test_a_served_lumen_app_offers_its_sources_in_admin(tmp_path, monkeypatch, c
     app = routes["/"]()
     assert isinstance(app.source_registry, SourceRegistry)
     assert app.source_registry.uploads is app.editor.context[UPLOADS_KEY]
-    if "lineage_reads" in type(app).param:
-        from lumen.flowdash.source_registry import lineage_reads
-
-        assert app.lineage_reads is lineage_reads
+    assert app.lineage_reads is lineage_reads

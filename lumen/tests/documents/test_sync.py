@@ -14,24 +14,14 @@ from lumen.documents.connectors.base import (
 )
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
-from lumen.documents.jobs import HOSTED_PROFILE, JobQueue, TransientError
+from lumen.documents.jobs import HOSTED_PROFILE, TransientError
 from lumen.documents.models import Version
 from lumen.documents.policy import Access, Policy
-from lumen.documents.store import SQLiteStore
 from lumen.documents.strategy import ReadPolicy
 from lumen.documents.sync import SyncJob
-from lumen.tests.documents.test_index import page
+from lumen.tests.documents._helpers import Folder, page
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
-
-
-@pytest.fixture
-def queue(tmp_path):
-    store = SQLiteStore(tmp_path / 'state', 'project', lambda *_: Access('Ada', write=True))
-    with store.transaction() as db:
-        if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='fts5'").fetchone():
-            pytest.skip('SQLite lacks FTS5')
-    return JobQueue(store)
 
 
 @pytest.fixture
@@ -322,10 +312,10 @@ async def test_scan_needs_ocr_counts_as_partial(job, folder):
     assert (await job.run()).partial
 
 
-async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
+async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue, monkeypatch):
     pytest.importorskip('pypdfium2')
     pytest.importorskip('pypdf')
-    from lumen.tests.documents.test_pdf import line, make_pdf
+    from lumen.tests.documents.pdfs import line, make_pdf
 
     root = tmp_path / 'reports'
     root.mkdir()
@@ -336,7 +326,10 @@ async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue):
     collection = queue.store.create_collection(Policy(assistant=True))
     connector = LocalConnector(root)
     job = SyncJob(queue, collection, connector, trusted=True, page_size=1)
+    batch = AsyncMock(wraps=worker.read_pages)
+    monkeypatch.setattr(worker, 'read_pages', batch)
     assert (await job.run()).discovered == 1
+    assert batch.await_args.args[-1] == [1, 2]
     before, = job.index.search('ocean').hits
     assert before.page == 2
     path.rename(root / 'second.pdf')
@@ -471,7 +464,38 @@ async def test_reject_invalid_settings(job, queue, folder):
             SyncJob(queue, job.collection, folder, trusted=True)
 
 
-@pytest.mark.parametrize('metadata', [dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1)])
+@pytest.mark.parametrize(('original', 'current', 'replaced'), [
+    (dict(content_hash='a'), dict(content_hash='a', changed_at=2), False),
+    (dict(content_hash='a'), dict(content_hash='b'), True),
+    (dict(content_hash='a'), dict(changed_at=2), False),
+    (dict(changed_at=1), dict(changed_at=1), False),
+    (dict(changed_at=1), dict(changed_at=2), True),
+    ({}, {}, False),
+])
+async def test_sync_compares_provider_content_not_validators(job, folder, original, current, replaced):
+    folder.put('a', b'original')
+    folder.items['a'] = replace(folder.items['a'], **original)
+    assert (await job.run()).ready == 1
+    old, = job.store.list()
+    job.store.delete(old.document_id)
+    folder.put('a', b'modified' if replaced else b'original', 'v2')
+    folder.items['a'] = replace(folder.items['a'], **current)
+    progress = await job.run()
+    assert progress.state == 'complete'
+    if replaced:
+        assert progress.ready == 1
+        new, = job.store.list()
+        assert new.document_id != old.document_id
+    else:
+        assert progress.discovered == 0
+        assert not job.store.list()
+        assert folder.downloads == ['a']
+
+
+@pytest.mark.parametrize('metadata', [
+    dict(external_id=1), dict(validator=1), dict(validator=' '), dict(label=1), dict(mime=1),
+    dict(content_hash=1), dict(content_hash=' '), dict(changed_at='unknown'), dict(changed_at=float('inf')), dict(changed_at=float('nan')),
+])
 def test_invalid_provider_metadata(metadata):
     item = RemoteItem('a', 'a', 1, 'application/pdf', 'v1')
     with pytest.raises(ValueError):
@@ -555,47 +579,3 @@ async def test_local_denial_and_restoration(tmp_path, job, queue):
         path.chmod(0o600)
         assert (await sync.run()).ready == 1
         assert sync.index.search('glacier').hits
-
-
-class Folder:
-    source_id = 'mount'
-
-    def __init__(self):
-        self.files = {}
-        self.items = {}
-        self.downloads = []
-        self.cursors = []
-        self.denied = set()
-        self.failures = {}
-        self.block = None
-        self.started = asyncio.Event()
-        self.resume = asyncio.Event()
-
-    def put(self, key, data, validator='v1'):
-        self.files[key] = data
-        self.items[key] = RemoteItem(key, f'{key}.pdf', len(data), 'application/pdf', validator)
-
-    async def list_page(self, cursor, limit):
-        self.cursors.append(cursor)
-        start = int(cursor or 0)
-        batch = tuple(self.items.values())[start:start + limit]
-        if start + limit < len(self.items):
-            return Listing(batch, str(start + limit))
-        return Listing(batch, complete=True)
-
-    async def stat(self, item):
-        if item.external_id in self.denied:
-            raise PermissionError('provider detail')
-        return self.items[item.external_id]
-
-    async def stream(self, item, max_bytes):
-        key = item.external_id
-        self.downloads.append(key)
-        if key == self.block:
-            self.started.set()
-            await self.resume.wait()
-        if key in self.failures:
-            raise self.failures.pop(key)
-        data = self.files[key]
-        yield data[:1]
-        yield data[1:]

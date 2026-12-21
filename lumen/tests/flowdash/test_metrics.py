@@ -5,6 +5,7 @@ import re
 import sqlite3
 
 import pytest
+import sqlglot
 
 pytest.importorskip("duckdb")
 
@@ -23,7 +24,8 @@ from lumen.flowdash import (
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.choices import metric_presets
 from lumen.flowdash.metrics import (
-    MetricError, Query, aggregate, bind_sql, default_limit, read_metrics,
+    MetricCheckError, MetricError, Query, aggregate, bind_sql, check_metric,
+    default_limit, prepare, read_metrics, table_sql,
 )
 from lumen.flowdash.nodes import (
     column_values, globally_filtered, metric_dimensions, pipeline_queryable,
@@ -76,9 +78,12 @@ def values_sql():
     return f"SELECT * FROM (VALUES {rows}) AS t(p_name, t_state, p_year, online, t_cap)"
 
 
+TABLES = {"turbines": values_sql()}
+
+
 @pytest.fixture
-def duck():
-    return DuckDBSource(uri=":memory:", tables={"turbines": values_sql()})
+def duck(source):
+    return source
 
 
 @pytest.fixture
@@ -358,6 +363,267 @@ def test_a_sql_metric_filter_coerces_values_to_the_column_type_without_schema_qu
     assert executed == []
 
 
+ORDERS_PROJECT = """\
+metrics:
+  share:
+    description: Orders and all orders.
+    source: data
+    sql: SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders
+  peers:
+    description: Orders with the amount of order 0.
+    source: data
+    sql: |
+      SELECT o.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = o.amount) AS total
+      FROM orders o WHERE o.id = 0
+  arms:
+    description: Orders by amount.
+    source: data
+    sql: |
+      SELECT count(*) AS n, 0 AS total FROM orders WHERE amount = 0
+      UNION ALL SELECT count(*), 1 FROM orders WHERE amount = 1
+  pairs:
+    description: Orders joined to themselves.
+    source: data
+    sql: SELECT count(*) AS n FROM orders a JOIN orders b ON a.id = b.id
+  quoted:
+    description: Orders under a quoted alias.
+    source: data
+    sql: SELECT "O".id FROM orders AS "O" WHERE "O".id < 3 ORDER BY "O".id
+"""
+
+
+@pytest.fixture
+def orders():
+    """1000 orders, the first 200 in the west."""
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM orders"})
+    source._connection.execute(
+        "CREATE TABLE orders AS SELECT i::INTEGER AS id, CASE WHEN i < 200 THEN 'west' ELSE 'east' END AS region, "
+        "(i % 7)::INTEGER AS amount FROM range(1000) t(i)"
+    )
+    return source
+
+
+@pytest.fixture
+def west(tmp_path):
+    """A SQLite source listing ``west.sales`` from an attached database and ``orders`` from its own."""
+    from sqlalchemy import create_engine, event
+
+    main, attached = tmp_path / "main.db", tmp_path / "west.db"
+    with sqlite3.connect(attached) as conn:
+        conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
+    with sqlite3.connect(main) as conn:
+        conn.execute("CREATE TABLE orders AS SELECT 22 AS id, 'a' AS kind")
+    engine = create_engine(f"sqlite:///{main}")
+    event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
+    return SQLAlchemySource(url=f"sqlite:///{main}", engine=engine)
+
+
+@pytest.mark.parametrize("name, expected", [
+    ("share", [(200, 1000)]), ("peers", [(0, 143)]), ("arms", [(29, 0), (29, 1)]),
+])
+def test_a_sql_metric_filter_keeps_the_totals_its_query_reads_elsewhere(orders, name, expected):
+    pipeline = metric_pipeline(metrics_for(orders, ORDERS_PROJECT)[name], orders, Query())
+    assert sorted(run(filtered_pipeline(pipeline, "region", "west"))) == expected
+
+
+@pytest.mark.parametrize("sql", ["SELECT s.id FROM west.sales AS s", "SELECT id FROM WEST.SALES"])
+def test_a_sql_metric_filter_keeps_the_schema_of_the_table(west, sql):
+    text = f"metrics:\n  west_ids:\n    description: Sales in the west.\n    source: data\n    sql: {sql}\n"
+    pipeline = metric_pipeline(metrics_for(west, text)["west_ids"], west, Query())
+    filtered = filtered_pipeline(pipeline, "kind", "a")
+    assert list(filtered.sql_transforms[0].predicates) == ["west.sales"]
+    assert run(filtered) == [(11,)]
+    rows = filtered.sql_transforms[0].input_rows("kind", pipeline.source.get_sql_expr(pipeline.table))
+    assert pipeline.source.execute(rows)["id"].tolist() == [11]
+
+
+def test_a_sql_metric_filter_on_a_table_read_twice_is_refused(orders):
+    pipeline = metric_pipeline(metrics_for(orders, ORDERS_PROJECT)["pairs"], orders, Query())
+    with pytest.raises(ValueError, match="more than one table the query reads has 'region'"):
+        filtered_pipeline(pipeline, "region", "west")
+
+
+def test_a_sql_metric_filter_keeps_a_quoted_alias(orders):
+    pipeline = metric_pipeline(metrics_for(orders, ORDERS_PROJECT)["quoted"], orders, Query())
+    filtered = filtered_pipeline(pipeline, "region", "west")
+    assert run(filtered) == [(0,), (1,), (2,)]
+    assert 'AS "O"' in pipeline_sql(filtered)
+
+
+def sql_metric(source, sql):
+    text = f"metrics:\n  m:\n    description: A query.\n    source: data\n    sql: \"{sql}\"\n"
+    return metric_pipeline(metrics_for(source, text)["m"], source, Query())
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) AS n FROM orders UNION ALL SELECT count(*) AS n FROM orders TABLESAMPLE SYSTEM (100 PERCENT)",
+    "SELECT count(*) AS n FROM orders UNION ALL SELECT count(*) AS n FROM (SELECT * FROM orders) AS o",
+    "SELECT count(*) AS n FROM (SELECT * REPLACE ('west' AS region) FROM orders) AS o",
+    "SELECT count(*) AS n FROM (SELECT * FROM orders WHERE amount = 0) AS o",
+], ids=["sampled_arm", "derived_arm", "replace_star", "user_where"])
+def test_a_sql_metric_filter_it_cannot_apply_to_every_row_is_refused(orders, sql):
+    pipeline = sql_metric(orders, sql)
+    with pytest.raises(ValueError, match="region"):
+        run(filtered_pipeline(pipeline, "region", "west"))
+
+
+def test_repeated_sql_metric_filters_narrow_one_subquery_of_the_table(orders):
+    pipeline = sql_metric(orders, "SELECT count(*) AS n, (SELECT count(*) FROM orders) AS total FROM orders")
+    filtered = filtered_pipeline(filtered_pipeline(pipeline, "region", "west"), "amount", 0)
+    assert run(filtered) == [(29, 1000)]
+    assert pipeline_sql(filtered).count("SELECT * FROM") == 1
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT main.orders.id FROM main.orders WHERE main.orders.id < 3 ORDER BY 1",
+    "SELECT main.orders.id FROM orders WHERE main.orders.id < 3 ORDER BY 1",
+    "SELECT main.orders.id AS n, (SELECT count(*) FROM orders i WHERE i.amount = main.orders.amount) AS total "
+    "FROM main.orders WHERE main.orders.id = 0",
+    "SELECT main.orders.id AS n, (SELECT count(*) FROM (SELECT 0 AS id, {'id': 0} AS orders) AS d "
+    "WHERE d.id = main.orders.id) AS total FROM main.orders WHERE main.orders.id < 3",
+], ids=["qualified", "default_schema", "correlated", "struct_in_derived_table"])
+def test_a_sql_metric_filter_on_a_table_a_column_names_with_its_schema_is_refused(orders, sql):
+    """Wrapped under its bare name, the table no longer binds the column, and stripped it may bind elsewhere."""
+    with pytest.raises(ValueError, match="region"):
+        run(filtered_pipeline(sql_metric(orders, sql), "region", "west"))
+
+
+@pytest.mark.parametrize("struct", ["payload", "main"])
+def test_a_sql_metric_filter_on_a_table_a_struct_path_names_is_refused(struct):
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM orders"})
+    source._connection.execute(
+        "CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'west', {'orders': {'id': 42}}), "
+        f"(2, 'east', {{'orders': {{'id': 99}}}})) t(id, region, {struct})"
+    )
+    pipeline = sql_metric(source, f"SELECT SUM({struct}.orders.id) AS n FROM orders")
+    with pytest.raises(ValueError, match="region"):
+        run(filtered_pipeline(pipeline, "region", "west"))
+
+
+@pytest.mark.parametrize("struct", [True, False], ids=["colliding_struct", "no_struct"])
+def test_a_sql_metric_filter_on_a_query_reading_a_path_of_the_table_name_is_refused(struct):
+    """``main.sales.payload.id`` reads table ``main.sales``, but a struct ``main`` once the table is wrapped."""
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales"})
+    extra = ", {'sales': {'payload': {'id': 11}}} AS main" if struct else ""
+    source._connection.execute(
+        f"CREATE TABLE sales AS SELECT id, kind, {{'id': id}} AS payload{extra} "
+        "FROM (VALUES (22, 'a'), (11, 'b')) t(id, kind)"
+    )
+    pipeline = sql_metric(source, "WITH sales AS (SELECT count(*) AS total FROM main.sales) "
+                                  "SELECT main.sales.payload.id AS n, (SELECT total FROM sales) AS total FROM main.sales")
+    assert sorted(run(pipeline)) == [(11, 2), (22, 2)]
+    with pytest.raises(ValueError, match="kind"):
+        run(filtered_pipeline(pipeline, "kind", "a"))
+
+
+def test_a_sql_metric_filter_refuses_a_column_it_cannot_bind(orders):
+    sql = "SELECT main.orders.id FROM main.orders UNION ALL SELECT main.orders.id FROM main.orders ORDER BY main.orders.id"
+    with pytest.raises(ValueError, match="region"):
+        run(filtered_pipeline(sql_metric(orders, sql), "region", "west"))
+
+
+@pytest.fixture
+def sales(tmp_path):
+    """A SQLite source listing ``sales`` (ids 22, 23) and ``west.sales`` (ids 11, 12) of an attached database."""
+    from sqlalchemy import create_engine, event
+
+    main, attached = tmp_path / "main.db", tmp_path / "west.db"
+    with sqlite3.connect(attached) as conn:
+        conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
+    with sqlite3.connect(main) as conn:
+        conn.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind UNION ALL SELECT 23, 'b'")
+    engine = create_engine(f"sqlite:///{main}")
+    event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
+    source = SQLAlchemySource(url=f"sqlite:///{main}", engine=engine)
+    assert sorted(source.get_tables()) == ["sales", "west.sales"]
+    return source
+
+
+def test_a_metric_on_a_schema_table_named_like_a_listed_table_is_refused(sales):
+    """``check_query`` refuses ``west.sales`` next to a listed ``sales``; the transform below keeps them apart."""
+    text = "metrics:\n  m:\n    description: West.\n    source: data\n    sql: SELECT id FROM west.sales\n"
+    assert parse_project(text, PROJECT_FILE, {SOURCES_KEY: {"data": sales}}).warnings
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("SELECT id FROM west.sales", [11]), ("SELECT s.id FROM West.Sales AS s", [11]),
+    ("SELECT id FROM sales", [22]), ("SELECT id FROM main.sales", [22]),
+    ("SELECT w.id FROM west.sales AS w WHERE w.id + (SELECT count(*) FROM sales) = 13", [11]),
+])
+def test_the_metric_prefilter_keeps_a_schema_table_apart_from_a_listed_table_of_its_name(sales, sql, expected):
+    from lumen.flowdash.metrics import MetricPreFilter
+    from lumen.flowdash.nodes import _read_tables
+    from lumen.pipeline import Pipeline
+
+    tables = _read_tables(sql, sales)
+    assert len(tables) == 1
+    query = sales.create_sql_expr_source({"q": sql})
+    pipeline = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="sqlite")])
+    filtered = filtered_pipeline(pipeline, "kind", "a")
+    assert list(filtered.sql_transforms[0].predicates) == list(tables)
+    assert run(filtered) == [(id_,) for id_ in expected]
+
+
+@pytest.mark.parametrize("outer, inner, expected", [
+    ("main", "west", 22), ("west", "main", 11),
+])
+def test_the_metric_prefilter_refuses_a_correlated_column_a_nearer_table_would_capture(outer, inner, expected):
+    """Stripped to ``sales.id``, the outer column would compare the inner table's ids with themselves."""
+    from lumen.flowdash.metrics import MetricPreFilter
+    from lumen.pipeline import Pipeline
+
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT * FROM sales", "west.sales": "SELECT * FROM west.sales"})
+    source._connection.execute("CREATE SCHEMA west")
+    source._connection.execute("CREATE TABLE west.sales AS SELECT 11 AS id, 'a' AS kind")
+    source._connection.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind")
+    sql = (f"SELECT {outer}.sales.id AS n, (SELECT count(*) FROM {inner}.sales "
+           f"WHERE {inner}.sales.id = {outer}.sales.id) AS total FROM {outer}.sales")
+    tables = {"sales": ["id", "kind"], "west.sales": ["id", "kind"]}
+    query = source.create_sql_expr_source({"q": sql}, materialize=False)
+    pipeline = Pipeline(source=query, table="q", sql_transforms=[MetricPreFilter(tables=tables, write="duckdb")])
+    assert run(pipeline) == [(expected, 0)]
+    with pytest.raises(ValueError, match="kind"):
+        run(filtered_pipeline(pipeline, "kind", "a"))
+
+
+DIALECTS = ["duckdb", "postgres", "mysql", "bigquery", "snowflake"]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_column_dimension_groups_by_its_column_in_every_dialect(duck, dialect):
+    capacity = metrics_for(duck)["capacity"]
+    query, values = prepare(capacity, Query(["turbines"], ["state"]))
+    sql = aggregate(capacity, query, values, dialect).apply(table_sql("turbines", dialect))
+    group = sqlglot.parse_one(sql, read=dialect).find(sqlglot.exp.Group)
+    assert [(type(e).__name__, e.name) for e in group.expressions] == [("Column", "t_state")]
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_a_column_dimension_naming_no_column_is_refused_in_every_dialect(duck, dialect, monkeypatch):
+    capacity = read_metrics(parse_project(PROJECT.replace("column: t_state", "column: t_stat"), PROJECT_FILE))["capacity"]
+    duck.get_schema("turbines")
+    monkeypatch.setattr(duck, "dialect", dialect)
+    with pytest.raises(MetricCheckError, match="Unknown column 't_stat' in dimension 'state'"):
+        check_metric(capacity, duck)
+
+
+@pytest.mark.parametrize("dialect", DIALECTS)
+def test_table_sql_keeps_the_schema_of_a_qualified_table(dialect):
+    table = sqlglot.parse_one(table_sql("analytics.orders", dialect), read=dialect).find(sqlglot.exp.Table)
+    assert (table.db, table.name) == ("analytics", "orders")
+
+
+@pytest.mark.parametrize("dialect, sql", [
+    ("mysql", "SELECT `p_name`, SUM(`t_cap`) AS capacity_kw FROM `turbines` GROUP BY `p_name`"),
+    ("bigquery", "SELECT `p_name`, SUM(`t_cap`) AS capacity_kw FROM `turbines` GROUP BY `p_name`"),
+])
+def test_a_sql_metric_is_read_in_its_source_dialect(duck, monkeypatch, dialect, sql):
+    monkeypatch.setattr(duck, "dialect", dialect)
+    text = f"metrics:\n  top:\n    description: Projects.\n    source: data\n    sql: {sql}\n"
+    project = parse_project(text, PROJECT_FILE, {SOURCES_KEY: {"data": duck}})
+    assert not [w for w in project.warnings if "does not parse" in str(w)]
+
+
 def test_a_metric_reads_the_rows_holding_a_column_its_result_lacks(duck):
     capacity = metrics_for(duck)["capacity"]
     by_state = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["state"]))
@@ -600,6 +866,14 @@ def test_default_limit_reads_fetch_first_and_top(duck, sql, dialect, expected):
     assert default_limit(metric, Query(), dialect) == expected
 
 
+def test_metric_provenance_counts_the_largest_fetch_after_a_preview(dashboard):
+    dashboard.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
+    top = instance(dashboard, "top")
+    assert len(fetch(top.result(), 1)) == 1
+    assert len(fetch(top.result())) == 2
+    assert top.__flowdash_provenance__()["label"] == "Metric: top_projects, first 2 rows"
+
+
 def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "top_projects"}, name="top")
@@ -715,10 +989,11 @@ def test_a_sql_node_joins_two_nodes_of_one_metric(dashboard):
     assert sorted(instance(ops, "joined")._input.get_tables()) == ["a", "b", "turbines"]
 
 
-def test_a_metric_result_named_like_a_table_of_its_source_is_renamed(duck):
-    metric = dataclasses.replace(metrics_for(duck)["top_projects"], name="turbines")
+@pytest.mark.parametrize("name", ["turbines", "Turbines"])
+def test_a_metric_result_named_like_a_table_of_its_source_is_renamed(duck, name):
+    metric = dataclasses.replace(metrics_for(duck)["top_projects"], name=name)
     pipeline = metric_pipeline(metric, duck, Query())
-    assert result_table(pipeline) == "turbines_result"
+    assert pipeline.table == result_table(pipeline) == f"{name}_result"
     assert result_source(pipeline).execute("SELECT COUNT(*) AS n FROM turbines_result")["n"].tolist() == [2]
 
 
@@ -1185,7 +1460,7 @@ def test_check_metric_probes_every_grain_of_a_time_dimension_in_one_statement(du
         capacity,
         dimensions={
             **capacity.dimensions,
-            "online": dataclasses.replace(capacity.dimensions["online"], expr="CAST(online AS VARCHAR)"),
+            "online": dataclasses.replace(capacity.dimensions["online"], expr="CAST(online AS VARCHAR)", column=None),
         },
     )
     with pytest.raises(ValueError, match="refused its query"):

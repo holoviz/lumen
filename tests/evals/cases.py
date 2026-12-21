@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING
 
 from pydantic_evals import Case, Dataset
 
-from lumen.ai.evals.bird import BirdExecution, database_path, execute_read_only
-from lumen.ai.evals.harness import (
-    CheckResult, Expected, Inputs, Output,
-)
 from lumen.data.catalog import DocumentChunk
+from lumen.evals.bird import BirdExecution, database_path, execute_read_only
+from lumen.evals.cases import Expected, Inputs
+from lumen.evals.results import Output
+from lumen.evals.scoring import CheckResult
 from lumen.sources.duckdb import DuckDBSource
 
 if TYPE_CHECKING:
@@ -243,11 +243,10 @@ DATASET = Dataset[Inputs, Output, Expected](name="lumen_ai_behavior_v3", cases=[
         "Change the result to keep only the east region.", "Now add the number of paid orders as order_count."
     ], fixture="commerce", query=PAID_BY_REGION),
          metadata=Expected(turn_rows=[[["east", 65]], [["east", 65, 3]]])),
-    Case(name="document_list", inputs=Inputs(["List the available documents."], fixture="documents", agents=("DocumentListAgent",)),
-         metadata=Expected(actors=["DocumentListAgent"], listing_contains="2 documents")),
-    Case(name="document_summary", inputs=Inputs(["Summarize the return window in returns.md."], fixture="documents",
-                                                agents=("DocumentSummarizerAgent",)),
-         metadata=Expected(actors=["DocumentSummarizerAgent"], view_type="DocumentEditor", document_contains=["30 days"])),
+    Case(name="document_list", inputs=Inputs(["List the available documents."], fixture="documents"),
+         metadata=Expected(listing_contains="2 documents", document_contains=["returns", "shipping"])),
+    Case(name="document_summary", inputs=Inputs(["Summarize the return window in returns.md."], fixture="documents"),
+         metadata=Expected(document_contains=["30 days"])),
     Case(name="validation_incomplete", inputs=Inputs(["Report paid totals by region and explain the west result."],
                                                     fixture="commerce", agents=("ValidationAgent",), seed_chat="East has a paid total of 65."),
          metadata=Expected(actors=["ValidationAgent"], validation_correct=False)),

@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 from pydantic_ai.messages import TextPart
 
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai.test_agent_backend import DESCRIBE, TABLES, Scripted
+from lumen.tests.ai._scripted import DESCRIBE, TABLES, Scripted
 
 
 @pytest.fixture(autouse=True)
@@ -32,3 +32,25 @@ def test_open_steps_shows_the_tools_that_ran(page):
     expect(step).to_be_visible()
     expect(step).to_have_text(re.compile(r"describe_table · success · \d+\.\d{2} s"))
     assert not [m.text for m in messages if m.type == "error" and "favicon" not in m.text]
+
+
+def test_answer_card_and_selection_show_markup_and_math_as_typed(page):
+    import pandas as pd
+
+    from lumen.ai.answer import Answer
+    from lumen.ai.selection import Selected, ask_box
+
+    answer = Answer(question="q", value="**Bold** <b>example</b> $$x^2$$", status="success")
+    owner = Selected()
+    box = ask_box(owner, ask=None)
+    owner.selection = pd.DataFrame({"name": ["<i>row</i> $$y^2$$"]})
+    # Typesets its math, so MathJax is loaded on the page
+    control = pn.ui.Markdown("$$z^2$$")
+    serve_component(page, pn.ui.Column(answer.__panel__(), box, control))
+
+    expect(page.locator("mjx-container")).to_have_count(1)
+    expect(page.get_by_text("<b>example</b> $$x^2$$")).to_be_visible()
+    expect(page.locator("strong", has_text="Bold")).to_be_visible()
+    expect(page.get_by_text("name: <i>row</i> $$y^2$$")).to_be_visible()
+    expect(page.locator("b", has_text="example")).to_have_count(0)
+    expect(page.locator("i", has_text="row")).to_have_count(0)

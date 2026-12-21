@@ -1,8 +1,10 @@
 import asyncio
 import hashlib
 import os
+import sys
 
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -18,52 +20,10 @@ pytest.importorskip('pypdfium2')
 pypdf = pytest.importorskip('pypdf')
 
 from pypdf.generic import (
-    DecodedStreamObject, DictionaryObject, FloatObject, NameObject,
-    NumberObject, RectangleObject,
+    FloatObject, NameObject, NumberObject, RectangleObject,
 )
 
-
-def make_pdf(*contents, password=None, unicode_a=None):
-    writer = pypdf.PdfWriter()
-    font = DictionaryObject({
-        NameObject('/Type'): NameObject('/Font'),
-        NameObject('/Subtype'): NameObject('/Type1'),
-        NameObject('/BaseFont'): NameObject('/Helvetica'),
-        NameObject('/Encoding'): NameObject('/WinAnsiEncoding'),
-    })
-    if unicode_a:
-        cmap = DecodedStreamObject()
-        cmap.set_data(
-            b'begincmap 1 begincodespacerange <00> <FF> endcodespacerange '
-            b'2 beginbfchar <41> <' + unicode_a + b'> <42> <0042> endbfchar endcmap'
-        )
-        font[NameObject('/ToUnicode')] = writer._add_object(cmap)
-    for number, content in enumerate(contents, 1):
-        page = writer.add_blank_page(600, 800)
-        page[NameObject('/Resources')] = DictionaryObject({
-            NameObject('/Font'): DictionaryObject({NameObject('/F'): font}),
-        })
-        if number == 8:
-            page.mediabox = RectangleObject([-50, -20, 550, 780])
-            page.cropbox = RectangleObject([10, 30, 500, 720])
-            page[NameObject('/UserUnit')] = FloatObject(2.5)
-            page.rotate(90)
-        stream = DecodedStreamObject()
-        stream.set_data(content)
-        page.replace_contents(stream)
-    if password is not None:
-        writer.encrypt(password)
-    return _serialize(writer)
-
-
-def _serialize(writer):
-    output = BytesIO()
-    writer.write(output)
-    return output.getvalue()
-
-
-def line(text):
-    return f'BT /F 12 Tf 80 500 Td ({text}) Tj ET'.encode('cp1252')
+from lumen.tests.documents.pdfs import _serialize, line, make_pdf
 
 
 @pytest.fixture
@@ -368,10 +328,9 @@ def test_page_read_checks_the_pixel_limit():
 
 def test_helper_reports_memory_over_its_cap():
     import subprocess
-    import sys
 
     result = subprocess.run(
-        [sys.executable, '-I', pdf.__file__, '1', str(pdf.MAX_PIXELS), str(1024**2), '10'],
+        [sys.executable, '-I', pdf.__file__, 'page', '1', str(pdf.MAX_PIXELS), str(1024**2), '10'],
         input=make_pdf(line('x')), capture_output=True, timeout=60, check=False,
     )
     assert result.stdout == b'{"error":"memory_limit"}'
@@ -409,3 +368,34 @@ async def test_parser_slots_bound_helpers_across_sessions(monkeypatch):
         pass
     with pytest.raises(ValueError):
         worker.ParserSlots(0)
+
+
+def _linux_peak_memory(monkeypatch, status):
+    # A helper spawned by a server over the memory limit inherits its ru_maxrss.
+    def fake_open(path, mode='r'):
+        assert path == '/proc/self/status'
+        if isinstance(status, Exception):
+            raise status
+        return BytesIO(status)
+
+    monkeypatch.setattr(pdf, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(pdf, 'open', fake_open, raising=False)
+    inherited = Mock()
+    inherited.getrusage.return_value.ru_maxrss = 4 * 1024**2
+    return pdf.peak_memory(inherited)
+
+
+def test_peak_memory_reads_vmhwm_on_linux(monkeypatch):
+    status = b'Name:\tpython\nVmPeak:\t 9999999 kB\nVmHWM:\t   51200 kB\nVmRSS:\t 40000 kB\n'
+    assert _linux_peak_memory(monkeypatch, status) == 51200 * 1024
+
+
+@pytest.mark.parametrize('status', [
+    FileNotFoundError('/proc/self/status'),
+    PermissionError('/proc/self/status'),
+    b'Name:\tpython\nVmRSS:\t 40000 kB\n',
+    b'VmHWM:\n',
+    b'VmHWM:\t lots kB\n',
+], ids=['missing', 'unreadable', 'no-vmhwm', 'empty-vmhwm', 'malformed-vmhwm'])
+def test_peak_memory_falls_back_to_getrusage_in_bytes(monkeypatch, status):
+    assert _linux_peak_memory(monkeypatch, status) == 4 * 1024**3

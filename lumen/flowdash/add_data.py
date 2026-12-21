@@ -18,7 +18,7 @@ import types
 import typing as t
 
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import panel as pn
 
@@ -420,7 +420,8 @@ class AddDataDialog(Viewer):
         A file the session may not upload is refused before anything reads it.
         """
         self._picked += 1
-        filename = Path(filename).name
+        # Browsers send a bare name, but drop any directory part, / or \, the same on every OS.
+        filename = PureWindowsPath(filename).name
         refusal = self.uploads.refusal(filename, len(content), self._app)
         if refusal is not None:
             self._run += 1
@@ -592,10 +593,6 @@ class AddDataDialog(Viewer):
 
     def __panel__(self):
         return self._dialog
-
-
-# The dialog of #2427 that uploads a file, by the name it had.
-UploadDialog = AddDataDialog
 
 
 def _icon_only(editing: bool) -> list[str]:

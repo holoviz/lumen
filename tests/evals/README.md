@@ -4,8 +4,44 @@ The evaluation suites run Lumen's agents against live models and score the answe
 for development: the unit tests in this directory run offline as part of `pixi run test-unit`,
 while the suites themselves call a model and need an API key.
 
-The harness lives in `lumen.ai.evals` and needs the `evals` extra (`pip install "lumen[evals]"`);
-the `evals` and `test-*` pixi environments include it.
+The harness lives in `lumen.evals`. Its cases, results, pricing and subject registry need only
+Lumen; scoring and the runner need the `evals` extra (`pip install "lumen[evals]"`), and BIRD
+also needs SQLAlchemy (`pip install "lumen[evals,sql]"`). The `evals` and `test-*` pixi
+environments include both.
+
+## Offline FlowDash document checks
+
+```bash
+pixi run -e test-314 eval-documents
+pixi run -e test-314 benchmark-documents  # optional, outside CI
+```
+
+On Linux and macOS the first command generates small PDFs, extracts them with the PDF worker
+and runs 31 labelled questions against direct search and SQLite FTS5. Each run has a new
+private store. A reader can see the field notes, lab notes and notice, but not a fourth PDF
+that shares search terms with them. No papers, model weights or API key are needed.
+
+The 20 exact and identifier queries must reach recall@5 of 0.90 and MRR@10 of 0.80 on each
+path. A hit must cover the labelled span on the right page of the right file. Missing ranks
+score zero, including ranks beyond the eight spans FTS5 returns. Coverage is the fraction of
+searches completed without errors. The six paraphrases have their own scores and no lexical
+threshold. The suite also reports exact page text and glyph placement, checks the cited
+answers and requires abstention on five negatives. A `FunctionModel` asks for the labelled
+search terms and cites the first hit. This tests retrieval and citation handling, not a
+model's ability to choose a query or interpret prose.
+
+`FlowDashSubject.run` accepts a nonempty list of `lumen.documents.evals.PDF` fixtures or
+`DocumentChunk` objects. Chunks are searchable text sections with no page or highlight.
+Document cases require an offline `FunctionModel` or replay cassette instead of a live model.
+They ignore the SQL source and disable trace and artifact recording. The report still includes
+questions and final answers, so use synthetic data. Omitting documents or passing an empty
+list keeps the dashboard session.
+
+The benchmark builds 10,000 and 100,000 single-window sections in separate processes.
+It times 100 searches for station IDs, then repeats the queries while another thread appends
+5,000 sections in five publications. The output includes build and append times, median and
+p95 search latency, and peak process RSS including imports. It measures the index, not PDF
+parsing or a hosted deployment.
 
 ## Running the local suite
 
@@ -23,17 +59,23 @@ To go through OpenRouter, set `OPENROUTER_API_KEY` and pass `--provider openrout
 OpenRouter model id, e.g. `--model openai/gpt-4.1-mini`. OpenRouter defaults to the Chat
 Completions API; pass `--api responses` to use its Responses API instead.
 
+A live run leaves out the document cases (`document_list`, `document_summary`), since FlowDash
+answers document questions only on an offline `FunctionModel` or cassette; `--case` with one of
+them is refused. Run them offline with `pixi run -e test-314 pytest tests/evals/test_documents.py`.
+
 The command exits with status 1 when any case fails or errors. `python -m tests.evals --help`
 lists every option.
 
 ## Other subjects and outcome scoring
 
-By default the suites evaluate Lumen's `ExplorerUI`. `--subject` selects another registered
-subject, or any class implementing the subject protocol given as `package.module:Class`.
-`--scoring outcome` scores only the result (status, answer, SQL, rows, charts, errors) and keeps
-Lumen-specific architecture checks such as actors and tool calls as diagnostics, which is how to
-compare a subject that does not share Lumen's agents. The unit tests ship an offline subject with
-canned answers:
+By default the suites evaluate the FlowDash agent (`--subject flowdash`). `--subject` selects
+another registered subject, or any class implementing the subject protocol given as
+`package.module:Class`. `--scoring outcome` scores only the result (status, answer, SQL, rows,
+charts, errors) and keeps architecture checks such as actors and tool calls as diagnostics for
+subjects that report them; a subject that does not, like FlowDash, is always scored on outcomes.
+Every model request is priced from the fixed table in `lumen.evals.pricing`, not from the
+provider's price list, so costs stay comparable between runs; a model missing from it has no cost.
+The unit tests ship an offline subject with canned answers:
 
 ```bash
 pixi run -e evals python -m tests.evals --subject tests.evals.test_harness:FakeSubject --scoring outcome

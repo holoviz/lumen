@@ -1,11 +1,12 @@
 """
 Which relations a parsed SQL query reads, following SQL's scoping of
-CTEs; shared by the access checks, the sampling that classifies a result
-and the review of a query before it runs.
+CTEs; shared by the access checks, the sampling that classifies a result,
+the review of a query before it runs and the filters pushed into the
+tables a query reads.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 
 from sqlglot import exp
 
@@ -93,3 +94,179 @@ def listed_reads(
                 if name not in names:
                     names.append(name)
     return found
+
+
+def outermost_selects(parsed: exp.Expression) -> list[exp.Select]:
+    """
+    The SELECTs whose rows are the result of ``parsed``: the query itself,
+    each branch of a UNION, and the left side of an EXCEPT or INTERSECT,
+    where a filter narrows the result as it would on its own. A subquery,
+    a CTE and the right side of EXCEPT are never among them.
+    """
+    if isinstance(parsed, exp.Select):
+        return [parsed]
+    if isinstance(parsed, exp.Union):
+        return [*outermost_selects(parsed.this), *outermost_selects(parsed.expression)]
+    if isinstance(parsed, (exp.Except, exp.Intersect)):
+        return outermost_selects(parsed.this)
+    if isinstance(parsed, exp.Subquery):
+        return outermost_selects(parsed.this)
+    return []
+
+
+# The parts of a table reference a filtered subquery of it keeps; one with anything else
+# (a sample, a pivot, a time travel clause) is never rewritten.
+_WRAPPABLE_ARGS = frozenset({"this", "db", "catalog", "alias"})
+
+
+def listed_table(name: str) -> exp.Table:
+    """
+    A reference to the table a source lists as ``name``, its dotted parts
+    as catalog, schema and name, as a SQL source reads it: ``analytics.orders``
+    is table ``orders`` of schema ``analytics``. Each part is quoted.
+    """
+    parts = name.split(".")
+    if len(parts) > 3 or not all(parts):
+        return exp.Table(this=exp.Identifier(this=name, quoted=True))
+    return exp.table_(*reversed(parts), quoted=True)
+
+
+def written_name(table: exp.Table) -> str | None:
+    """
+    The name ``table`` is written with, qualifiers included and lowercased,
+    e.g. ``west.sales``; None when a part has a dot in it, as the quoted
+    ``"west.sales"`` does, which a dotted name cannot tell from table
+    ``sales`` of schema ``west``.
+    """
+    parts = [part.name for part in table.parts]
+    if any("." in part for part in parts):
+        return None
+    return ".".join(parts).lower()
+
+
+def listed_name(table: exp.Table, by_name: Mapping[str, str]) -> str | None:
+    """
+    The listed table ``table`` reads, of ``by_name``, the listed tables by
+    their lowercased names: the one listed by the whole name it is written
+    with, or by its bare name when it is qualified at most with the default
+    ``main`` schema and ``memory`` catalog, as ``check_query`` accepts it.
+    ``west.sales`` never reads a table listed as ``sales``, and a name with
+    a dot in one of its parts reads none (see ``written_name``).
+    """
+    if (written := written_name(table)) is None:
+        return None
+    if (name := by_name.get(written)) is not None:
+        return name
+    if table.db.lower() in ("", "main") and table.catalog.lower() in ("", "memory"):
+        return by_name.get(table.name.lower())
+    return None
+
+
+def _plain_table(table: exp.Table) -> bool:
+    """Whether ``table`` is a plain name, with an alias at most, which a filtered subquery of it can stand in for."""
+    return not any(value for key, value in table.args.items() if key not in _WRAPPABLE_ARGS)
+
+
+def _sources(select: exp.Select) -> list[exp.Expression]:
+    return [
+        source.this for source in [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
+        if source is not None
+    ]
+
+
+class OuterRelations:
+    """
+    The references to the tables of ``tables``, each listed with its
+    columns, in the FROM and JOINs of each of ``parsed``'s
+    ``outermost_selects``, with the table as listed (see ``listed_name``),
+    found once per query. A name a CTE binds in its scope and a subquery
+    are not among them, so a filter never changes a total the query reads
+    in a subquery, a CTE or the right side of an EXCEPT.
+
+    A filter only narrows a reference ``supported`` accepts, which wrapping
+    in a filtered subquery under the same name leaves every column of the
+    query bound as before: no column is rewritten, so one naming it from a
+    correlated subquery reads the same, filtered, row.
+    """
+
+    def __init__(self, parsed: exp.Expression, tables: Mapping[str, Collection[str]]):
+        self._by_name = {table.lower(): table for table in tables}
+        self.tables = tables
+        self.arms: list[list[tuple[str, exp.Table]]] = []
+        for select in outermost_selects(parsed):
+            arm = []
+            for node in _sources(select):
+                if (
+                    isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier)
+                    and (node.db or cte_binding(node) is None)
+                    and (name := listed_name(node, self._by_name)) is not None
+                ):
+                    arm.append((name, node))
+            self.arms.append(arm)
+        # A column of three parts or more, e.g. ``main.orders.id`` or ``payload.orders.id``, may
+        # name a table by its schema or be a path into a struct column; which one the engine reads
+        # depends on the names in scope, and so may change once a table is wrapped.
+        self._paths = any(
+            column.args.get("db") or column.args.get("catalog") for column in parsed.find_all(exp.Column)
+        )
+
+    def supported(self, table: exp.Table) -> bool:
+        """
+        Whether a filtered subquery of ``table`` can stand in for it: it is
+        a plain name, with an alias at most, and every column in the query
+        is bare or qualified once, as ``id`` and ``o.id`` are. The subquery
+        is named by the table's bare name or alias, so ``main.orders.id``
+        would no longer bind to it, and could bind to a struct column
+        ``main`` instead; no query with such a column is rewritten.
+        """
+        return _plain_table(table) and not self._paths
+
+    def references(self, tables: Collection[str] | None = None) -> list[tuple[str, exp.Table]]:
+        """The references to ``tables``, else to any table, which a filter can narrow (see ``supported``)."""
+        return [
+            (name, table) for arm in self.arms for name, table in arm
+            if self.supported(table) and (tables is None or name in tables)
+        ]
+
+    def owners(self, column: str) -> list[tuple[str, exp.Table]] | None:
+        """
+        The references a filter on ``column`` narrows, one in each outermost
+        SELECT. Empty unless each of them reads exactly one table with
+        ``column`` and a filter can narrow it (see ``supported``), since a
+        SELECT left unfiltered, e.g. a UNION arm reading a sample, keeps
+        rows the filter drops. None when one reads two, e.g. a table joined
+        to itself, since which of them the filter means is ambiguous.
+        """
+        owners, complete = [], True
+        for arm in self.arms:
+            found = [(name, table) for name, table in arm if column in self.tables[name]]
+            if len(found) > 1:
+                return None
+            if found and self.supported(found[0][1]):
+                owners.append(found[0])
+            else:
+                complete = False
+        return owners if complete else []
+
+    def wrap(self, table: exp.Table, where: exp.Expression | None) -> None:
+        """Replaces ``table``, one of ``references``, in its query with ``filtered_relation(table, where)``."""
+        table.replace(filtered_relation(table, where))
+
+
+def filtered_relation(table: exp.Table, where: exp.Expression | None) -> exp.Subquery:
+    """
+    ``table`` as a subquery of the rows of the same table that ``where``
+    keeps, under ``table``'s alias, or its name where it has none, written
+    as it was, so the query around it reads it as before.
+    """
+    inner = table.copy()
+    alias = inner.args.get("alias")
+    inner.set("alias", None)
+    if alias is None:
+        alias = exp.TableAlias(this=table.this.copy())
+    query = exp.select("*").from_(inner)
+    if where is not None:
+        query = query.where(where)
+    subquery = exp.Subquery(this=query)
+    subquery.set("alias", alias)
+    return subquery

@@ -9,7 +9,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component, wait_until
 from panel_flowdash import AssetItem, AssetStore
@@ -41,14 +40,6 @@ metrics:
     dimensions:
       state: t_state
 """
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, dashboards=()):

@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 
 import pytest
 
@@ -13,9 +12,7 @@ from lumen.agent.authoring import (
     add_chart, add_metric, add_sql, add_table, add_text,
 )
 from lumen.agent.data import list_tables
-from lumen.agent.report import (
-    HAS_REPORT_HOOKS, MAX_CONTEXT, REPORT_INSTRUCTIONS, report_context,
-)
+from lumen.agent.report import MAX_CONTEXT, REPORT_INSTRUCTIONS, report_context
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
@@ -43,22 +40,15 @@ metrics:
       status: status
 """
 
-needs_hooks = pytest.mark.skipif(not HAS_REPORT_HOOKS, reason="panel-flowdash without report hooks")
-
 
 @pytest.fixture
-def session():
+def session(source):
     model = FunctionModel(lambda m, i: ModelResponse([TextPart("")]))
     sess = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES), model, metrics=read_metrics(parse_project(METRICS_YAML, {})),
+        source, model, metrics=read_metrics(parse_project(METRICS_YAML, {})),
     )
     yield sess
     sess.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 async def test_add_metric_waits_for_the_metric_node_to_settle_before_reading_it(ctx, session, monkeypatch):
@@ -167,7 +157,6 @@ async def test_report_context_is_bounded(ctx, session):
     assert text.endswith("more.")
 
 
-@needs_hooks
 async def test_view_hint_points_report_text_at_the_sql_node(ctx, session):
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
     add_chart(ctx, "paid_by_region", "paid_chart", BAR)
@@ -180,7 +169,6 @@ async def test_view_hint_points_report_text_at_the_sql_node(ctx, session):
         session.ops.edit_report([{"op": "insert", "block": {"text": "Top: {{ paid_chart.data }}"}}])
 
 
-@needs_hooks
 async def test_get_report_appends_lumens_context(ctx, session):
     await add_sql(ctx, "data", "paid_by_region", BY_REGION)
     add_chart(ctx, "paid_by_region", "paid_chart", BAR)
@@ -191,7 +179,7 @@ async def test_get_report_appends_lumens_context(ctx, session):
     assert "- paid_chart (chart): bar x=region, y=total" in catalogue
 
 
-def test_layout_agent_gets_lumens_report_wording_with_report_hooks(monkeypatch):
+def test_only_agents_with_report_tools_get_report_instructions(monkeypatch):
     given = []
     monkeypatch.setattr(
         assistant, "create_flowdash_agent",
@@ -199,12 +187,10 @@ def test_layout_agent_gets_lumens_report_wording_with_report_hooks(monkeypatch):
     )
     assistant.create_agent("test")
     assistant.create_agent("test", dashboard_tools="layout")
-    monkeypatch.setattr(assistant, "HAS_REPORT_HOOKS", False)
-    assistant.create_agent("test", dashboard_tools="layout")
-    data, layout, old = given
-    assert REPORT_INSTRUCTIONS not in data and REPORT_INSTRUCTIONS not in old
-    has_report = "edit_report" in (assistant.FLOWDASH_LAYOUT_TOOLS or ())
-    assert (REPORT_INSTRUCTIONS in layout) == (HAS_REPORT_HOOKS and has_report)
+    assistant.create_agent("test", dashboard_tools=["set_config", "place_tile"])
+    data, layout, custom = given
+    assert REPORT_INSTRUCTIONS in layout
+    assert REPORT_INSTRUCTIONS not in data and REPORT_INSTRUCTIONS not in custom
 
 
 def test_layout_agent_gets_run_pending_wording(monkeypatch):
@@ -213,26 +199,18 @@ def test_layout_agent_gets_run_pending_wording(monkeypatch):
         assistant, "create_flowdash_agent",
         lambda *args, **kwargs: given.append(kwargs["instructions"]) or assistant.Agent("test"),
     )
-    has_run_pending = assistant.HAS_RUN_PENDING
     assistant.create_agent("test")
     assistant.create_explore_agent("test")
     assistant.create_agent("test", dashboard_tools="layout")
     assistant.create_agent("test", dashboard_tools=None)
-    monkeypatch.setattr(assistant, "HAS_RUN_PENDING", False)
-    assistant.create_agent("test", dashboard_tools="layout")
-    data, explore, layout, full, old = given
+    assistant.create_agent("test", dashboard_tools=["edit_report"])
+    data, explore, layout, full, custom = given
     wording = assistant.RUN_PENDING_INSTRUCTIONS
     assert "add_sql" in wording and "add_chart" in wording
-    assert wording not in data and wording not in explore and wording not in old
-    has_pending = "run_pending" in (assistant.FLOWDASH_LAYOUT_TOOLS or ())
-    assert (wording in layout) == (has_run_pending and has_pending)
-    assert (wording in full) == has_run_pending
+    assert wording not in data and wording not in explore and wording not in custom
+    assert wording in layout and wording in full
 
 
-@pytest.mark.skipif(
-    not assistant.HAS_RUN_PENDING or "run_pending" not in assistant.DASHBOARD_TOOLS["layout"],
-    reason="panel-flowdash layout tools do not include run_pending",
-)
 async def test_layout_agent_answers_pending_report_question_with_lumen_tools():
     from panel_flowdash.report import turn_outputs
     from pydantic_ai.messages import ToolCallPart

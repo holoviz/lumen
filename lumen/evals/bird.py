@@ -1,4 +1,10 @@
-"""Opt-in execution-accuracy evaluation on BIRD Mini-Dev SQLite databases."""
+"""
+Opt-in execution-accuracy evaluation on BIRD Mini-Dev SQLite databases.
+
+Scoring needs pydantic-evals and the BIRD sources SQLAlchemy:
+``pip install "lumen[evals,sql]"``.
+"""
+from __future__ import annotations
 
 import json
 import multiprocessing
@@ -7,15 +13,23 @@ import time
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 import httpx
 
-from pydantic_evals.evaluators import Evaluator, EvaluatorContext
+from . import MISSING_EXTRA
 
-from lumen.sources.sqlalchemy import SQLAlchemySource
+try:
+    from pydantic_evals.evaluators import Evaluator, EvaluatorContext
+except ImportError as exc:
+    raise ImportError(MISSING_EXTRA) from exc
 
-from .harness import Expected, Inputs, Output
+from .cases import Expected, Inputs
+from .results import Output
+
+if TYPE_CHECKING:
+    from ..sources.sqlalchemy import SQLAlchemySource
 
 
 def download_questions(path: Path, url: str) -> None:
@@ -100,6 +114,9 @@ def execute_read_only(path: Path, sql: str, timeout: float = 30) -> set[tuple]:
 
 
 def bird_source(path: Path) -> SQLAlchemySource:
+    """A read-only SQLAlchemy source of a BIRD database; needs ``lumen[sql]``."""
+    from ..sources.sqlalchemy import SQLAlchemySource
+
     uri = f"file:{quote(str(path.resolve()))}?mode=ro&uri=true"
     with sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro", uri=True) as connection:
         tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]

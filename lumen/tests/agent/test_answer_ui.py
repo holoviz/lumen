@@ -4,20 +4,15 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.agent.step_text")
 
 from panel_agents.context import _scope
 from panel_agents.state import ToolCallState
 from panel_flowdash import AssetModel
-from panel_flowdash.agent.step_text import (
-    StepText, describe, notice_for, summary_parts,
-)
+from panel_flowdash.agent.step_text import describe, notice_for, summary_parts
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, data as agent_data
+from lumen.agent import data as agent_data
 from lumen.agent.authoring import add_sql
 from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
@@ -68,21 +63,9 @@ async def retried(coro):
 
 
 @pytest.fixture
-def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
-
-
-@pytest.fixture
-def session(source):
-    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(session):
     session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="Orders", kind="chat")
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
+    return session
 
 
 def scope(session, *ids):
@@ -153,8 +136,6 @@ def test_each_lumen_tool_has_its_own_words(tool, args, title):
 
 @pytest.mark.parametrize(("tool", "args", "title"), _TOOL_WORDS)
 def test_a_lumen_step_that_failed_says_what_it_could_not_do(tool, args, title):
-    if "failed" not in StepText.__dataclass_fields__:
-        pytest.skip("panel-flowdash words a failed step from its gerund")
     failed = describe(call(tool, args, status="failed")).failed
     first, verb, *_ = failed.split()
     assert first == "Couldn't" and verb == verb.lower() and not verb.endswith("ing"), failed
@@ -166,8 +147,6 @@ def test_a_lumen_step_that_failed_says_what_it_could_not_do(tool, args, title):
     ("add_text", {"kind": "heading", "name": "h", "text": "Orders"}, "Couldn't write a heading"),
 ])
 def test_a_failed_step_names_what_it_could_not_do(tool, args, failed):
-    if "failed" not in StepText.__dataclass_fields__:
-        pytest.skip("panel-flowdash words a failed step from its gerund")
     assert describe(call(tool, args, status="failed")).failed == failed
 
 
@@ -356,6 +335,14 @@ def test_a_column_described_differently_in_two_tables_gets_no_label(session, sou
     assert column_label(session.editor.context, "customer_id") is None
     source.describe("customers", columns={"customer_id": "Buyer"})
     assert column_label(session.editor.context, "customer_id") == "Buyer"
+
+
+def test_a_column_description_set_replaces_the_one_in_the_sources_metadata(session, source):
+    source.metadata = {"orders": {"columns": {"amount": "Gross revenue", "status": "Order status"}}}
+    source.describe("orders", columns={"amount": "Net revenue"})
+    context = session.editor.context
+    assert column_label(context, "amount") == "Net revenue"
+    assert column_label(context, "status") == "Order status"
 
 
 def test_columns_take_no_label_from_tables_the_person_may_not_read(session, source, salaries_denied):

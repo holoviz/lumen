@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from lumen.documents import DocumentError, DocumentLibrary, worker
+from lumen.documents.extractors.pdf import _extract
 from lumen.documents.jobs import JobQueue
 from lumen.documents.policy import Access, Policy
 from lumen.documents.progress import Failure
@@ -90,13 +91,12 @@ def test_parser_encryption_errors(monkeypatch, cause):
     import pypdf
     import pypdfium2 as pdfium
 
-    monkeypatch.setattr(sys, 'stdin', Mock(buffer=BytesIO(data)))
     if cause == 'dependency':
         monkeypatch.setattr(pypdf, 'PdfReader', Mock(side_effect=pypdf.errors.DependencyError))
     else:
         code = pdfium.raw.FPDF_ERR_PASSWORD if cause == 'password' else pdfium.raw.FPDF_ERR_SECURITY
         monkeypatch.setattr(pdfium, 'PdfDocument', Mock(side_effect=pdfium.PdfiumError('encrypted', code)))
-    assert worker._validate_pdf(500, 40_000_000) == {'error': 'encrypted'}
+    assert _extract(data, None) == {'error': 'encrypted'}
 
 
 async def test_read_respects_larger_store_byte_limit(tmp_path):
@@ -127,7 +127,11 @@ async def test_revocation_during_validation_prevents_publication(queue, monkeypa
     access = queue.store._access
 
     async def revoke(*args):
-        queue.store._access = lambda *_: None
+        # Withdraw the collection, not the queue owner's write access: a queue whose owner
+        # lost write access refuses to claim at all (test_jobs covers that).
+        queue.store._access = lambda project, collection, document: None if collection else access(
+            project, collection, document,
+        )
         return b'{"pages":1}'
 
     monkeypatch.setattr(DocumentLibrary, 'parser_profile', lambda: 'test')

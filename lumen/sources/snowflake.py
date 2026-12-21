@@ -33,7 +33,7 @@ except ImportError as e:
 
 from ..transforms.sql import SQLFilter
 from ..util import to_backend
-from .base import BaseSQLSource, cached, cached_schema
+from .base import BaseSQLSource, cached
 
 # PEM certificates have the pattern:
 #   -----BEGIN PKEY-----  # renamed private... to pkey to prevent ruff from flagging
@@ -116,11 +116,15 @@ class SnowflakeSource(BaseSQLSource):
 
     dialect = 'snowflake'
 
+    _cache_by_params = True
+
     cancels_queries: ClassVar[bool] = True
 
     def __init__(self, **params):
         conn = params.pop('conn', None)
         super().__init__(**params)
+        if conn is not None:
+            self._cache_by_params = False
         conn_kwargs = self.conn_kwargs.copy()
         if self.account is not None:
             conn_kwargs['account'] = self.account
@@ -415,38 +419,15 @@ class SnowflakeSource(BaseSQLSource):
             # Restore the original timeout
             self._cursor.execute("ALTER SESSION UNSET STATEMENT_TIMEOUT_IN_SECONDS")
 
-    @cached_schema
-    def get_schema(self, table: str | None = None, limit: int | None = None, shuffle: bool = False) -> dict:
-        """Returns JSON schema describing the tables returned by the Source.
-
-        Parameters
-        ----------
-        table : str | None
-            The name of the table to return the schema for. If None
-            returns schema for all available tables.
-        limit : int | None
-            Limits the number of rows considered for the schema calculation
-        shuffle : bool
-            Whether to shuffle the rows when sampling
-
-        Returns
-        -------
-        dict
-            JSON schema(s) for one or all the tables.
-        """
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
         try:
             with self._timeout_context(self.schema_timeout_seconds):
-                return super().get_schema(table, limit, shuffle)
+                return super()._load_schema(table, limit, shuffle)
         except snowflake.connector.errors.ProgrammingError as e:
-            if "exceeded" in str(e) and "timeout" in str(e).lower():
-                self.param.warning(f"Schema retrieval timed out: {e}")
-            else:
-                # Re-raise if it's not a timeout error
+            if "exceeded" not in str(e) or "timeout" not in str(e).lower():
                 raise
-            if table is None:
-                return {t: {} for t in self.get_tables()}
-            else:
-                return {}
+            self.param.warning(f"Schema retrieval timed out: {e}")
+            return {}
 
     def _get_table_metadata(self, tables: list[str]) -> dict[str, Any]:
         """

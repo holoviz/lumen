@@ -25,8 +25,7 @@ from lumen.flowdash import audit
 from lumen.flowdash.connectors import SECRET_ENV_VARS_ENV, Connector, Field
 from lumen.flowdash.document_connections import DocumentConnections
 from lumen.flowdash.redact import redact_spec
-from lumen.tests.documents.test_index import page
-from lumen.tests.documents.test_sync import Folder
+from lumen.tests.documents._helpers import Folder, page
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 ORIGIN = 'https://files.example.org'
@@ -157,6 +156,7 @@ async def test_restart_round_trip_only_opaque_handles_leave_the_worker(setup, in
     source = service.bind(setup.collection, ref)
     page = await source.list_page(None, 1)
     item, = page.items
+    assert item.content_hash and CANARY not in item.content_hash
     connection, = setup.provider.call_args.args
     assert connection.location == LOCATION
     assert connection.credentials() == {'token': CANARY}
@@ -374,7 +374,8 @@ class Provider:
         if cursor:
             assert cursor == 'cursor-' + CANARY
             return Listing((), complete=True)
-        item = RemoteItem('id-' + CANARY, 'Report.pdf', 4, 'application/pdf', 'etag-' + CANARY, locator=LOCATION['endpoint'])
+        item = RemoteItem('id-' + CANARY, 'Report.pdf', 4, 'application/pdf', 'etag-' + CANARY,
+                          locator=LOCATION['endpoint'], content_hash='hash-' + CANARY)
         return Listing((item,), 'cursor-' + CANARY)
 
     async def stat(self, item):

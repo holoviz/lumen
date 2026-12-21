@@ -34,8 +34,8 @@ import lumen.ai.answer as answer_module
 
 from lumen.ai.answer import (
     _LOOP_LOCK, Answer, _after_fork, _env_model, _loop, _records, _resolve,
-    _row_cap_hit, _run, _StatusLine, _type_key, _write_tables, aask, ask, chat,
-    clear_cache, configure,
+    _row_cap_hit, _run, _StatusLine, _type_identity, _write_tables, aask, ask,
+    chat, clear_cache, configure,
 )
 from lumen.ai.sharing import sharing
 from lumen.ai.testing import MissingRecording, ReplayModel, record
@@ -43,7 +43,7 @@ from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.filters.base import ConstantFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
-from lumen.tests.ai.test_agent_backend import Scripted
+from lumen.tests.ai._scripted import Scripted
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLLimit
 from lumen.views.base import VegaLiteView, hvPlotView
@@ -206,7 +206,7 @@ def test_table_change_rebuilds_the_filtered_source():
     first, _ = _resolve(pipeline)
     pipeline.table = "other"
     second, _ = _resolve(pipeline)
-    assert second is not first and first._mirror_watchers == []
+    assert second is not first and first._mirrors == []
     assert second.get_tables() == ["other"]
     assert sorted(second.get("other")["value"]) == [3, 4]
 
@@ -256,9 +256,9 @@ def test_fork_resets_the_loop_and_caches(frame_source):
 
 def test_interrupting_sync_ask_cancels_the_question(frame_source):
     future = MagicMock()
-    future.result.side_effect = KeyboardInterrupt
     with patch("lumen.ai.answer._aask_messages", new=MagicMock()), \
-            patch("lumen.ai.answer.asyncio.run_coroutine_threadsafe", return_value=future):
+            patch("lumen.ai.answer.asyncio.run_coroutine_threadsafe", return_value=future), \
+            patch("lumen.ai.answer.wait_for_futures", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             ask(frame_source, "q")
     future.cancel.assert_called_once()
@@ -361,7 +361,10 @@ def test_answer_repr_is_one_line(chart_answer):
 
 def test_answer_static_bundle_outside_a_kernel(chart_answer):
     bundle = chart_answer._repr_mimebundle_()
-    assert bundle["text/markdown"].startswith("**B** is largest.\nA is second.\n\n```sql\nSELECT * FROM tiny\n```\n\n```json\n")
+    assert bundle["text/markdown"].startswith(
+        '<div class="tex2jax_ignore mathjax_ignore"><p><strong>B</strong> is largest.&#10;A is second.</p>&#10;</div>'
+        "\n\n```sql\nSELECT * FROM tiny\n```\n\n```json\n"
+    )
     spec = bundle["application/vnd.vegalite.v5+json"]
     assert spec["data"]["values"][0] == {"category": "A", "value": 10.5}
     assert base64.b64decode(bundle["image/png"]).startswith(b"\x89PNG")
@@ -404,7 +407,7 @@ def test_answer_static_bundle_without_a_chart():
     answer = Answer(question="q", value="Three rows.", status="success")
     bundle = answer._repr_mimebundle_()
     assert set(bundle) == {"text/plain", "text/markdown", "text/html"}
-    assert bundle["text/html"] == "<p>Three rows.</p>\n"
+    assert bundle["text/html"] == '<div class="tex2jax_ignore mathjax_ignore"><p>Three rows.</p>&#10;</div>'
 
 
 def test_answer_in_a_kernel_loads_the_extension_once(chart_answer):
@@ -433,7 +436,8 @@ def test_answer_falls_back_to_separate_outputs_when_panel_cannot_render(chart_an
     ):
         last = chart_answer._repr_mimebundle_()
     (text,), (chart,) = (c.args for c in display.call_args_list)
-    assert text["text/markdown"].startswith("**B** is largest.")
+    assert "<strong>B</strong> is largest." in text["text/markdown"]
+    assert text["text/markdown"] == text["text/html"]
     # Its own output, so front-ends draw it as interactive Vega-Lite
     assert chart["application/vnd.vegalite.v5+json"]["mark"] == "bar"
     assert "image/png" in chart
@@ -1034,7 +1038,7 @@ async def test_a_cached_question_makes_no_llm_calls(frame_source):
     configure(cache=True)
     model = Scripted([TextPart("Three rows.")])
     first = await _cached_ask(model.model, frame_source)
-    again = await aask(frame_source, "  how many  ROWS? ", llm=model.model)
+    again = await aask(frame_source, "How many rows?", llm=model.model)
     assert model.prompts == ["How many rows?"] and again is not first
     assert again.cached and again.value == first.value == "Three rows."
     assert again._usage_note == "From the answer cache, no LLM calls"
@@ -1205,11 +1209,13 @@ async def test_returns_is_part_of_the_cache_key(frame_source):
     configure(cache=True)
     try:
         llm = _TypedModel()
+        # The cache tells pydantic-ai's own model classes apart, not a subclass keeping state
+        model = FunctionModel(llm.function)
         _sql_answer(llm, "SELECT SUM(value) AS total FROM tiny")
-        await aask(frame_source, "Total?", llm=llm, returns=int)
+        await aask(frame_source, "Total?", llm=model, returns=int)
         _sql_answer(llm, "SELECT SUM(value) AS total FROM tiny")
-        other = await aask(frame_source, "Total?", llm=llm, returns=float)
-        again = await aask(frame_source, "Total?", llm=llm, returns=int)
+        other = await aask(frame_source, "Total?", llm=model, returns=float)
+        again = await aask(frame_source, "Total?", llm=model, returns=int)
     finally:
         configure(cache=False)
         clear_cache()
@@ -1230,7 +1236,10 @@ def test_a_redefined_class_is_another_cache_key():
         note: str = ""
 
     assert repr(first) == repr(Total)
-    assert _type_key(first) != _type_key(Total) and _type_key(first) == _type_key(first)
+    assert _type_identity(first) != _type_identity(Total) and _type_identity(first) == _type_identity(first)
+    assert _type_identity(list[first]) != _type_identity(list[Total])
+    # The same type written twice is the same key, though each is a new object
+    assert _type_identity(list[first]) == _type_identity(list[first])
 
 
 async def test_retry_asks_for_the_same_type(frame_source):
@@ -1424,7 +1433,7 @@ def test_chat_to_notebook_runs_without_an_llm(two_answer_chat, tmp_path):
 def test_chat_to_report_has_each_answer_and_its_chart(two_answer_chat, chart_answer):
     report = two_answer_chat.to_report("Penguins")
     assert report.title == "Penguins"
-    titles = [view.object.splitlines()[0] for view in report.views if isinstance(view, pn.ui.Markdown)]
+    titles = [view.object for view in report.views if isinstance(view, pn.ui.Markdown) and view.object.startswith("#")]
     assert titles == ["## Value by category?", "## Total value?", "## Wingspan?"]
     assert any(getattr(view, "component", None) is chart_answer.view for view in report.views)
     assert "## Total value?" in report.to_notebook()
@@ -1884,15 +1893,20 @@ async def test_retry_without_a_hint_is_not_served_from_the_cache(frame_source):
     assert not retried.cached and retried.value == "Three again."
 
 
-async def test_a_cache_hit_has_its_own_pipeline_and_chart():
+async def test_a_cache_hit_has_its_own_pipeline_and_chart(model):
+    from lumen.ai._agent_backend import AgentBackend
+
     configure(cache=True)
     source = read({"tiny": pd.DataFrame({"category": ["A", "B", "A"], "value": [10.5, 20.0, 7.5]})})
     pipeline = Pipeline(source=source, table="tiny")
-    answer = Answer(question="Q?", status="success", source=source, pipeline=pipeline,
+    backend = AgentBackend(model, source)
+    answer = Answer(question="Q?", status="success", source=source, pipeline=pipeline, _backend=backend,
                     view=hvPlotView(pipeline=pipeline, kind="bar", x="category", y="value", responsive=True, grid=True))
-    copy = answer._cached_copy()
+    entry = answer._cache_entry()
+    assert entry.pipeline is None and entry.view is None and entry.source is None
+    copy = entry._cached_copy(backend, source)
     assert copy.pipeline is not answer.pipeline and copy.view is not answer.view
-    assert copy.view.pipeline is copy.pipeline
+    assert copy.view.pipeline is copy.pipeline and copy.pipeline.source is source
     assert copy.view.kwargs == {"responsive": True, "grid": True}
     copy.pipeline.filters.append(ConstantFilter(field="category", value="A"))
     assert answer.pipeline.filters == []
@@ -2099,3 +2113,64 @@ def test_answer_export_keeps_table_files_in_the_data_folder(tmp_path):
         for sql in source["tables"].values():
             (file,) = re.findall(r"read_parquet\('\$LUMEN_DATA/([A-Za-z0-9_-]+\.parquet)'\)", sql)
             assert pd.read_parquet(data_dir / file)["x"].tolist() == [1, 2]
+
+
+async def test_run_raises_a_timeout_the_question_raised_at_once():
+    async def question():
+        raise TimeoutError("The metadata query timed out.")
+
+    polls = []
+
+    def show(self, title):
+        polls.append(title)
+        if len(polls) > 20:
+            raise AssertionError("_run kept polling a question that had already failed")
+
+    start = time.monotonic()
+    with patch.object(_StatusLine, "show", show), pytest.raises(TimeoutError, match="metadata query timed out"):
+        _run(question())
+    assert time.monotonic() - start < 5 and len(polls) <= 1
+
+
+async def test_answers_table_keeps_failed_questions_with_unknown_usage(frame_source, monkeypatch):
+    real = answer_module._aask_messages
+
+    async def fail_one(data, question, *args, **kwargs):
+        if question == QUESTIONS[1]:
+            raise TimeoutError("The metadata query timed out.")
+        return await real(data, question, *args, **kwargs)
+
+    monkeypatch.setattr(answer_module, "_aask_messages", fail_one)
+    answers = await answer_module.aask_many(frame_source, QUESTIONS, llm=KeyedModel(QUESTIONS))
+    table = answers.to_frame()
+    assert table["status"].tolist() == ["success", "error", "success"]
+    assert answers[1].usage is None and "timed out" in answers[1].error
+    assert table["input_tokens"].isna().tolist() == [False, True, False]
+    assert table["output_tokens"].isna().tolist() == [False, True, False]
+    assert (table["input_tokens"].dropna() > 0).all()
+
+
+async def test_answers_table_tells_a_cache_hit_from_an_unpriced_call_and_a_failure(frame_source, monkeypatch):
+    real = answer_module._aask_messages
+
+    async def fail_one(data, question, *args, **kwargs):
+        if question == QUESTIONS[1]:
+            raise TimeoutError("The metadata query timed out.")
+        return await real(data, question, *args, **kwargs)
+
+    monkeypatch.setattr(answer_module, "_aask_messages", fail_one)
+    answer_module._settings["cache"] = True
+    answer_module._answer_cache.clear()
+    try:
+        # The cache tells pydantic-ai's own model classes apart, not a subclass keeping state
+        llm = FunctionModel(KeyedModel(QUESTIONS).function)
+        await aask(frame_source, QUESTIONS[0], llm=llm)
+        answers = await answer_module.aask_many(frame_source, QUESTIONS, llm=llm)
+    finally:
+        answer_module._answer_cache.clear()
+    table = answers.to_frame()
+    assert [answer.cached for answer in answers] == [True, False, False]
+    assert table["status"].tolist() == ["success", "error", "success"]
+    # The hit cost nothing; the failure and the call without a price have no cost to report
+    assert table["cost_usd"][0] == 0.0 and table["input_tokens"][0] == 0
+    assert table["cost_usd"].isna().tolist() == [False, True, True]

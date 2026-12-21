@@ -9,11 +9,11 @@ import time
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import panel as pn
+import param
 import pytest
 import yaml
 
@@ -24,62 +24,32 @@ from panel_flowdash.audit import AUDIT_FILE
 from panel_flowdash.auth import Identity
 from tornado.ioloop import IOLoop
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.command.serve import LumenServe
 from lumen.documents import DocumentError
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
-from lumen.documents.policy import Access, Policy
+from lumen.documents.policy import Policy
 from lumen.documents.sync import SyncJob
 from lumen.flowdash.access import IDENTITY_KEY
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents import PAGE_SIZE, Folder, ProjectDocuments
 from lumen.flowdash.documents_ui import DocumentsView, _bytes
 from lumen.flowdash.project import (
-    DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError, load_project,
-    parse_project,
+    DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError, parse_project,
 )
 from lumen.flowdash.redact import redact_spec
-from lumen.tests.documents.test_index import page, publish as publish_pages
-from lumen.tests.flowdash.test_serve import parse
+from lumen.tests.documents._helpers import page, publish as publish_pages
+from lumen.tests.flowdash._documents import (  # noqa: F401 (pytest fixtures)
+    CANARY, app, document_project, document_service, document_spec, publish,
+)
+from lumen.tests.flowdash._serve import parse
 
 posix = pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX")
-CANARY = "privatecanary"
-
-
-def app(user="alice", admin=True, groups=()):
-    return SimpleNamespace(
-        identity=Identity(user, oauth_user=user, groups=frozenset(groups)),
-        still_admin=lambda: admin,
-    )
-
-
-@pytest.fixture
-def spec(tmp_path):
-    root = tmp_path / CANARY
-    root.mkdir()
-    return {
-        "general": {"admins": ["auth:alice"]},
-        "documents": {
-            "project_id": "reports", "storage": str(tmp_path / "private"), "image": "a" * 64,
-            "roots": {"annual": str(root)}, "limits": {"pages": 10},
-            "access": {"allow_users": ["alice"], "allow_groups": ["staff"], "deny_users": ["eve"]},
-            "assistant_models": ["approved"],
-        },
-    }
-
-
-@pytest.fixture
-def project(tmp_path, spec):
-    path = tmp_path / "flowdash.yaml"
-    path.write_text(yaml.safe_dump(spec))
-    return load_project(path)
-
-
-@pytest.fixture
-def service(project):
-    return ProjectDocuments(project)
 
 
 @pytest.fixture
@@ -102,21 +72,13 @@ def signed_in(project, service, tmp_path, monkeypatch):
             session = routes["/"]()
         sessions.append(session)
         # A bare Bokeh document has no server session to start the periodic access check.
-        if hasattr(session, "_access_gate"):
-            session._access_watched = True
+        session._access_watched = True
         return doc, session
 
     yield open_session
     for session in sessions:
         session.editor.dispose()
         session.store.close()
-
-
-def publish(service, collection, title):
-    store = service._store.with_access(lambda *_: Access("alice", write=True))
-    return store.publish(
-        store.prepare(collection, title), BytesIO(b"test"), title=title, parser_profile=service._config.launcher.profile,
-    ).document_id
 
 
 @pytest.mark.parametrize("lazy", [False, True])
@@ -148,6 +110,7 @@ def test_never_fall_back_to_an_ordinary_project(tmp_path, monkeypatch, caplog, s
     assert CANARY not in caplog.text + str(error.value)
 
 
+@posix
 def test_registration_does_not_open_storage(spec, tmp_path):
     config = parse_project(yaml.safe_dump(spec)).get("documents")
     assert config.launcher.limits.pages == 10
@@ -191,8 +154,7 @@ def test_two_routes_attach_separate_handles_after_access(project, tmp_path, monk
     monkeypatch.setattr("panel.config.authorize_callback", None)
     with patch.object(host.FlowDashApp, "build_routes", wraps=host.FlowDashApp.build_routes) as build:
         routes, loaded = build_project_routes(project=project, url_prefix="/reports")
-    if hasattr(host.FlowDashApp, "_access_gate"):
-        assert build.call_args.kwargs["url_prefix"] == "/reports"
+    assert build.call_args.kwargs["url_prefix"] == "/reports"
     service = loaded.context[DOCUMENT_SERVICE]
     _, again = build_project_routes(project=project, url_prefix="/reports")
     assert again.context[DOCUMENT_SERVICE] is service
@@ -229,7 +191,8 @@ def test_missing_or_denied_identity_never_gets_a_handle(service, identity):
 
 @posix
 def test_invited_access_uses_the_handle_not_the_current_document(signed_in, service, project):
-    users = pytest.importorskip("panel_flowdash.users")
+    from panel_flowdash import users
+
     project.set("users", {"access": "invited"})
     project.set("permissions", {"people": {"bob": {"groups": ["staff"]}}})
     alice_doc, alice = signed_in("alice")
@@ -248,8 +211,6 @@ def test_invited_access_uses_the_handle_not_the_current_document(signed_in, serv
 @posix
 @pytest.mark.parametrize("condition", ["_access_ended", "_admin_by_token", "shared_password", "unverified"])
 def test_sign_in_must_remain_valid(signed_in, service, condition, monkeypatch):
-    if condition == "unverified":
-        pytest.importorskip("panel_flowdash.users")
     _, alice = signed_in("alice")
     handle = service.session(alice)
     if condition == "shared_password":
@@ -429,6 +390,30 @@ async def test_refused_sync_does_not_create_or_audit_a_job(service, scheduled, p
 
 
 @posix
+async def test_manual_ocr_requires_active_service_and_audits_only_publication(service, project, monkeypatch):
+    owner = service.session(app())
+    item = SimpleNamespace(key="report", version="v1")
+    monkeypatch.setattr(PodmanLauncher, "check", AsyncMock())
+    await service.start()
+    try:
+        with patch("lumen.flowdash.documents.run_ocr") as run, patch("lumen.flowdash.documents.record_document") as audit:
+            with pytest.raises(DocumentError):
+                await asyncio.to_thread(asyncio.run, owner.recognize(item, "eng", None))
+            with patch.object(service, "_closing", True), pytest.raises(DocumentError):
+                await owner.recognize(item, "eng", None)
+            run.assert_not_awaited()
+            run.side_effect = DocumentError("timeout", "Timed out")
+            with pytest.raises(DocumentError, match="Timed out"):
+                await owner.recognize(item, "eng", None)
+            audit.assert_not_called()
+            run.side_effect = None
+            await owner.recognize(item, "eng", None)
+            audit.assert_called_once_with(project, "ocr", item.key)
+    finally:
+        await service.close()
+
+
+@posix
 def test_recent_completion_does_not_delay_interrupted_sync(service, scheduled):
     service.session(app()).progress(scheduled)
     for state in ("complete", "discovering", "indexing", "paused"):
@@ -458,7 +443,6 @@ async def test_progress_and_controls_recheck_current_access(service, scheduled, 
 
 @posix
 async def test_invited_admin_can_sync_without_a_current_document(service, scheduled, project, signed_in, monkeypatch):
-    pytest.importorskip("panel_flowdash.users")
     project.set("users", {"access": "invited"})
     doc, alice = signed_in("alice")
 
@@ -763,6 +747,37 @@ async def test_library_page_follows_the_published_version(service):
         assert view.detail.text.object == "Replacement"
     finally:
         view.stop()
+
+
+@posix
+@pytest.mark.parametrize("change", ["none", "policy", "version", "denied"])
+def test_data_rechecks_the_publication_on_a_viewer_error(service, change):
+    class Reader(pn.ui.Str):
+        page = param.Integer(default=1)
+
+        def on_load_error(self, callback):
+            self.report_error = callback
+
+    owner = service.session(app())
+    key = owner.create_collection()
+    index = PassageIndex(owner._store)
+    doc = publish_pages(index, key, "First|Second").document_id
+    snapshot = owner.library(selected=doc)
+    view = DocumentsView(owner, None)
+    view.detail.update(snapshot.selected, snapshot.page, ("/content", Reader, None))
+    reader = view.detail.preview.layout[-1]
+    if change == "policy":
+        owner.set_policy(key, Policy(assistant=True))
+    elif change == "version":
+        publish_pages(index, key, "Replacement")
+    reader.report_error(403 if change == "denied" else None)
+    assert reader.object is None
+    if change == "none":
+        assert view.detail.text.object == "First"
+        assert not view.message.object
+    else:
+        assert view.detail.item is None
+        assert "Documents unavailable" in view.message.object
 
 
 @posix

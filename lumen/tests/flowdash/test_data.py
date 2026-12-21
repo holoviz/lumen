@@ -19,6 +19,7 @@ from lumen.flowdash.data import (
 )
 from lumen.flowdash.uploads import UPLOADS_KEY, UploadError, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import Admin
 
 TABLES = {
     "orders": "SELECT * FROM (VALUES (1, 30), (2, 20)) AS t(order_id, amount)",
@@ -30,7 +31,9 @@ TABLES = {
 def context():
     shop = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
     fleet = DuckDBSource(uri=":memory:", tables={"turbines": "SELECT 1 AS t_cap"}, name="fleet")
-    return {SOURCES_KEY: {"shop": shop, "fleet": fleet}, SOURCE_ALIASES_KEY: {"data": "shop"}}
+    yield {SOURCES_KEY: {"shop": shop, "fleet": fleet}, SOURCE_ALIASES_KEY: {"data": "shop"}}
+    shop.close()
+    fleet.close()
 
 
 def _dashboard(store, title, items, edges=(), owner="ana", permission=None):
@@ -248,16 +251,6 @@ def test_a_dashboards_metric_node_says_why_its_metric_does_not_run(context, tmp_
 # Previews, the assistant switch on upload, and connected sources
 
 
-class Admin:
-    identity = Identity("ana")
-
-    def __init__(self, admin=True):
-        self.admin = admin
-
-    def still_admin(self):
-        return self.admin
-
-
 def _project(tmp_path, context):
     from lumen.flowdash.project import PROJECT_FILE, load_project
 
@@ -318,32 +311,19 @@ def test_an_admin_connects_a_source_that_comes_back_after_a_restart(context, tmp
 # ---------------------------------------------------------------------------
 # A connected source's credentials
 
-pytest.importorskip("panel_flowdash.secret_store")
-
 SECRET_URL = "postgresql://ana:hunter2@db.example.com/fleet"
 
 
 @pytest.fixture
-def secret_key(monkeypatch):
-    from panel_flowdash.secret_store import (
-        KEY_ENV, encryption_available, fernet_key,
-    )
-
-    if not encryption_available():
-        pytest.skip("needs cryptography")
-    key = fernet_key()
-    monkeypatch.setenv(KEY_ENV, key)
-    return key
-
-
-@pytest.fixture
-def opened(monkeypatch):
+def opened(monkeypatch, request):
     """Connecting reads any location into a small DuckDB source, keeping the locations it was given."""
     seen = []
 
     def fake_open(self, location, ref):
         seen.append(location)
-        return DuckDBSource(uri=":memory:", tables={"readings": "SELECT 1 AS kw"}, name=ref)
+        db = DuckDBSource(uri=":memory:", tables={"readings": "SELECT 1 AS kw"}, name=ref)
+        request.addfinalizer(db.close)
+        return db
 
     monkeypatch.setattr(Uploads, "_open", fake_open)
     return seen

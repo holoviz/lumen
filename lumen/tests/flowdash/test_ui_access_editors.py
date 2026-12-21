@@ -9,31 +9,21 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 
-from lumen.flowdash import (
-    CATALOG_KEY, METRICS_KEY, SOURCES_KEY, ProjectCatalog,
-)
-from lumen.flowdash.access_editor import permission_editor_supported
+from lumen.flowdash import CATALOG_KEY, METRICS_KEY, ProjectCatalog
 from lumen.flowdash.catalog import raw_section as raw_catalog
 from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.metrics_edit import raw_section as raw_metrics
-from lumen.flowdash.project import PROJECT_FILE, load_project
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import (
+    AccessSession as _Session, make_project,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
-
-needs_permission_editor = pytest.mark.skipif(
-    not permission_editor_supported(),
-    reason="requires panel_flowdash.admin.permission_editor (panel-extensions/panel-flowdash#312)",
-)
 
 PROJECT_YAML = """\
 general:
@@ -60,44 +50,6 @@ metrics:
 """
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
-class _Session:
-    def __init__(self, project, *, admin: bool = True, user: str = "ana", groups: tuple[str, ...] = ()):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = Identity(user=user, groups=frozenset(groups))
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def _authorize_admin(self, *, fresh: bool = False) -> bool:
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self):
-        return False
-
-    def _known_users(self):
-        return ["alice", "ana", "bob"]
-
-    def _known_groups(self):
-        return ["admins", "finance", "hr"]
-
-    def notify(self, severity, message, duration=3000):
-        pass
-
-
 def _make_project(tmp_path, yaml_text: str = PROJECT_YAML):
     source = DuckDBSource(
         uri=":memory:",
@@ -107,17 +59,12 @@ def _make_project(tmp_path, yaml_text: str = PROJECT_YAML):
         },
         name="shop",
     )
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(yaml_text, encoding="utf-8")
-    project = load_project(path, {SOURCES_KEY: sources})
+    project = make_project(tmp_path, yaml_text, source)
     project.context[CATALOG_KEY] = ProjectCatalog(project)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
     return project
 
 
-@needs_permission_editor
 def test_admin_edits_source_table_and_metric_access_rules(page, tmp_path):
     project = _make_project(tmp_path)
     session = _Session(project, admin=True, user="ana", groups=("admins",))

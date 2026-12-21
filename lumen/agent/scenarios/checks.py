@@ -27,11 +27,11 @@ import yaml
 
 from panel_flowdash.transforms import apply_transform, parse_transform
 
-from ...ai.tool_trace import ToolCall
 from ...flowdash import (
     DECKGL_ID, FILTER_ID, METRIC_ID, SQL_ID, TABLE_VIEW_ID, VIEW_ID,
 )
 from ...flowdash.chart_design import bars_drawn
+from ...usage import ToolCall
 
 KPI_ID = "Widgets/KPI"
 HEADING_ID, MARKDOWN_ID = "Text/Heading", "Text/Markdown"
