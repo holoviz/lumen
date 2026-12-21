@@ -7,6 +7,7 @@ import shutil
 import string
 import sys
 import threading
+import time
 import weakref
 
 from contextlib import contextmanager, nullcontext
@@ -158,6 +159,97 @@ def _table_body(sql_expr: str) -> str | None:
     if TABLE_FUNCTION.match(stripped):
         return f"SELECT * FROM {stripped}"
     return None
+
+
+class _Watch:
+    """The deadline of one statement and the cursor running it."""
+
+    __slots__ = ('cursor', 'deadline', 'fired')
+
+    def __init__(self, deadline: float | None):
+        self.deadline, self.cursor, self.fired = deadline, None, False
+
+
+class _Watchdog:
+    """
+    One daemon thread interrupting the DuckDB cursors whose deadline has
+    passed. DuckDB drops an interrupt that arrives before the statement
+    starts, so a cursor is interrupted again every ``REPEAT`` seconds until
+    its statement returns.
+    """
+
+    REPEAT = 0.05
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._watches: set[_Watch] = set()
+        self._thread: threading.Thread | None = None
+
+    @contextmanager
+    def track(self, cursor, watch: _Watch):
+        """
+        Interrupt ``cursor`` once ``watch`` expires while the block runs, and
+        raise QueryTimeoutError from the error the interrupted statement raises.
+        """
+        if watch.deadline is None:
+            yield
+            return
+        with self._cond:
+            watch.cursor = cursor
+            self._watches.add(watch)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name='lumen-duckdb-interrupt', daemon=True)
+                self._thread.start()
+            self._cond.notify()
+        try:
+            if time.monotonic() >= watch.deadline:
+                watch.fired = True
+                raise QueryTimeoutError("The query did not start before its deadline.")
+            yield
+        except duckdb.Error as e:
+            if watch.fired:
+                raise QueryTimeoutError("The query was interrupted at its deadline.") from e
+            raise
+        finally:
+            with self._cond:
+                self._watches.discard(watch)
+                watch.cursor = None
+
+    def expire(self, watch: _Watch) -> None:
+        """Interrupt ``watch``'s statement now, or stop it from starting."""
+        with self._cond:
+            watch.deadline = time.monotonic()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                for watch in self._watches:
+                    if watch.deadline <= now:
+                        watch.fired = True
+                        watch.deadline = now + self.REPEAT
+                        try:
+                            watch.cursor.interrupt()
+                        except Exception:
+                            pass
+                due = min((watch.deadline for watch in self._watches), default=float('inf'))
+                self._cond.wait(None if due == float('inf') else max(due - time.monotonic(), 0))
+
+
+_WATCHDOG = _Watchdog()
+
+
+@contextmanager
+def interrupt_at(cursor, deadline: float | None):
+    """
+    Interrupt the statement ``cursor`` runs in the block once
+    ``time.monotonic()`` passes ``deadline``, raising QueryTimeoutError,
+    also when the deadline has passed before the block starts. A cursor per
+    statement, so the interrupt stops only this one.
+    """
+    with _WATCHDOG.track(cursor, _Watch(deadline)):
+        yield
 
 
 class DuckDBSource(BaseSQLSource):
@@ -577,40 +669,57 @@ class DuckDBSource(BaseSQLSource):
         # DuckDB resolves identifiers case-insensitively.
         return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
+    def _run_until(self, sql_query: str, watch: _Watch, fetch: bool = False):
+        with self._statement(sql_query) as (cursor, sql), _WATCHDOG.track(cursor, watch):
+            if fetch:
+                return self._fetch_df(cursor, sql, date_as_object=True, backend=self.dataframe_backend)
+            return self._fetch_df(cursor, sql)
+
+    def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False):
+        """
+        Run the query in this thread on a cursor of its own, interrupted
+        after ``timeout`` seconds, unless a subclass or the instance
+        customises ``execute_with_timeout``, which then runs instead.
+        """
+        customised = type(self).execute_with_timeout is not DuckDBSource.execute_with_timeout
+        if customised or 'execute_with_timeout' in vars(self):
+            return super().execute_with_deadline(sql_query, timeout, fetch)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            return self._run_until(sql_query, _Watch(deadline), fetch)
+        except QueryTimeoutError as e:
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
+
+    @staticmethod
+    async def _stop(work: asyncio.Future, watch: _Watch) -> None:
+        """
+        Interrupt the statement ``work`` runs, or keep it from starting, and
+        wait up to a second for a running one to return and close its cursor.
+        """
+        _WATCHDOG.expire(watch)
+        if watch.cursor is not None:
+            await asyncio.wait([work], timeout=1)
+
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
-        sql_query, snapshots = self._resolve(sql_query)
-        cursor = self._connection.cursor()
-        for name, table in snapshots:
-            cursor.register(name, table)
-        timed_out = threading.Event()
-
-        def run():
-            with cursor:
-                if timed_out.is_set():
-                    return None
-                if fetch:
-                    return self._fetch_df(cursor, sql_query, date_as_object=True, backend=self.dataframe_backend)
-                return self._fetch_df(cursor, sql_query)
-
-        work = asyncio.ensure_future(asyncio.to_thread(run))
+        watch = _Watch(None if timeout is None else time.monotonic() + timeout)
+        if timeout is None:
+            # Cancelling still interrupts the statement
+            watch.deadline = float('inf')
+        work = asyncio.ensure_future(asyncio.to_thread(self._run_until, sql_query, watch, fetch))
         # The interrupted statement's error is expected, so asyncio should not report it as never retrieved
         work.add_done_callback(lambda done: done.cancelled() or done.exception())
         try:
-            return await asyncio.wait_for(asyncio.shield(work), timeout)
-        except (TimeoutError, asyncio.CancelledError) as e:
-            # DuckDB drops an interrupt sent just before the statement starts, so it is sent again
-            # until the worker closes the cursor, for up to a second.
-            timed_out.set()
-            for _ in range(20):
-                try:
-                    cursor.interrupt()
-                except duckdb.ConnectionException:
-                    break
-                finished, _ = await asyncio.wait([work], timeout=0.05)
-                if finished:
-                    break
-            if isinstance(e, asyncio.CancelledError):
-                raise
+            # The deadline counts from now, so time spent waiting for a worker thread counts too
+            done, _ = await asyncio.wait([work], timeout=timeout)
+        except asyncio.CancelledError:
+            await self._stop(work, watch)
+            raise
+        if not done:
+            await self._stop(work, watch)
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.")
+        try:
+            return work.result()
+        except QueryTimeoutError as e:
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
 
     def _ingest_table(self, name: str, df: pd.DataFrame):

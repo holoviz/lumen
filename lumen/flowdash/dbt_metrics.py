@@ -42,7 +42,6 @@ import threading
 import time
 
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -52,6 +51,7 @@ import sqlglot
 from sqlglot import exp
 
 from ..sources.base import BaseSQLSource
+from ..util import run_sync
 from .metrics import (
     _NAME, DBT_KEY, DBT_ORIGIN, GRAINS, Dimension, Measure, Metric,
     MetricFailure, check_expression, expression_columns,
@@ -242,12 +242,7 @@ def _make_client(config: DbtConfig) -> Any:
 
 def _run_async(coro: Any) -> Any:
     """Run ``coro`` synchronously, even when called from inside a running event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    return run_sync(coro)
 
 
 async def _call_maybe_async(func: Any, *args: Any, **kwargs: Any) -> Any:

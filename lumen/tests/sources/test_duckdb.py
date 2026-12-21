@@ -1,7 +1,10 @@
+import asyncio
 import datetime as dt
 import json
 import os
 import tempfile
+import threading
+import time
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -2426,3 +2429,52 @@ def test_derived_table_named_in_another_case_is_read_by_any_spelling(materialize
     assert derived.execute("SELECT COUNT(*) AS n FROM big_orders")["n"].tolist() == [2]
     assert derived.execute('SELECT COUNT(*) AS n FROM "BIG_ORDERS"')["n"].tolist() == [2]
     assert _views_on(source) == ["orders"]
+
+
+SLOW_DUCKDB_QUERY = "SELECT COUNT(*) AS n FROM range(100000000) a, range(100000000) b"
+
+
+@pytest.mark.parametrize("timeout", [0, 0.05])
+def test_execute_with_deadline_interrupts_in_the_calling_thread(timeout):
+    source = DuckDBSource(uri=":memory:")
+    started = threading.active_count()
+    begin = time.monotonic()
+    with pytest.raises(QueryTimeoutError, match=f"{timeout} seconds"):
+        source.execute_with_deadline(SLOW_DUCKDB_QUERY, timeout)
+    assert time.monotonic() - begin < 1
+    # One interrupt thread for the process at most, none per query
+    for _ in range(5):
+        with pytest.raises(QueryTimeoutError):
+            source.execute_with_deadline(SLOW_DUCKDB_QUERY, 0.01)
+    assert threading.active_count() <= started + 1
+    assert source.execute_with_deadline("SELECT 1 AS n", 1)["n"].tolist() == [1]
+
+
+def test_execute_with_deadline_leaves_concurrent_queries_running():
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT * FROM range(1000) AS r(i)"})
+    barrier = Barrier(4)
+
+    def run(i):
+        barrier.wait()
+        if i == 0:
+            with pytest.raises(QueryTimeoutError):
+                source.execute_with_deadline(SLOW_DUCKDB_QUERY, 0.05)
+            return None
+        time.sleep(0.02)
+        return source.execute_with_deadline("SELECT COUNT(*) AS n FROM t, range(2000)", 30)["n"].tolist()
+
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(run, range(4)))[1:] == [[2000000]] * 3
+
+
+async def test_cancelling_execute_with_timeout_interrupts_the_query():
+    source = DuckDBSource(uri=":memory:")
+    task = asyncio.ensure_future(source.execute_with_timeout(SLOW_DUCKDB_QUERY, None))
+    await asyncio.sleep(0.1)
+    begin = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The worker returns soon after, freeing its thread and cursor
+    assert (await source.execute_with_timeout("SELECT 1 AS n", 1))["n"].tolist() == [1]
+    assert time.monotonic() - begin < 1

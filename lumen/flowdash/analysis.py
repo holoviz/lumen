@@ -25,7 +25,6 @@ xarray ``Dataset``, passed on as it is) and its ``view`` output and tile body
 
 from __future__ import annotations
 
-import asyncio
 import importlib
 import importlib.util
 import inspect
@@ -38,9 +37,7 @@ import typing
 import weakref
 
 from collections.abc import Mapping, Sequence
-from concurrent.futures import (
-    ThreadPoolExecutor, TimeoutError as FutureTimeout,
-)
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -57,7 +54,9 @@ from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
 from ..sources.base import InMemorySource
-from ..util import as_pandas, get_dataframe_schema, is_narwhals
+from ..util import (
+    as_pandas, get_dataframe_schema, is_narwhals, run_sync,
+)
 from .access import (
     authorized_analyses, can_access_analysis, parse_access, parse_access_spec,
 )
@@ -338,14 +337,10 @@ def build_analysis(
 
 def _run_coroutine_sync(coro: Any, timeout: float = ANALYSIS_TIMEOUT) -> Any:
     """Run ``coro`` to completion from synchronous code without blocking an active loop."""
-    pool = ThreadPoolExecutor(1)
-    future = pool.submit(asyncio.run, coro)
     try:
-        return future.result(timeout)
+        return run_sync(coro, timeout)
     except FutureTimeout:
         raise TimeoutError(f"Analysis did not finish within {timeout} seconds.") from None
-    finally:
-        pool.shutdown(wait=False)
 
 
 async def check_analysis_applies(entry: Any, pipeline: Pipeline) -> bool:
