@@ -1682,6 +1682,9 @@ def _fix_comma_number_formats(spec: Any) -> None:
             _fix_comma_number_formats(item)
     elif isinstance(spec, dict):
         for key, value in spec.items():
+            # Inline rows contain user data, not Vega-Lite formatting directives.
+            if key in ("data", "datasets"):
+                continue
             if key in ("format", "numberFormat") and value == ",":
                 spec[key] = ",~r"
             else:

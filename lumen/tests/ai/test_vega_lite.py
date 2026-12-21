@@ -448,3 +448,16 @@ def test_a_shared_text_channel_stays_with_the_label_layer():
     rect, text = merged["layer"]
     assert rect["encoding"] == {"color": {"field": "v"}}
     assert "encoding" not in text or "color" not in text["encoding"]
+
+
+def test_comma_format_does_not_rewrite_inline_records():
+    spec = {
+        "mark": "point",
+        "data": {"values": [{"format": ",", "value": 2}]},
+        "datasets": {"other": [{"numberFormat": ","}]},
+        "encoding": {"x": {"field": "value", "type": "quantitative", "axis": {"format": ","}}},
+    }
+    normalize_vegalite_spec(spec)
+    assert spec["data"]["values"][0]["format"] == ","
+    assert spec["datasets"]["other"][0]["numberFormat"] == ","
+    assert spec["encoding"]["x"]["axis"]["format"] == ",~r"
