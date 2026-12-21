@@ -60,8 +60,7 @@ class CopyControls(Viewer):
             args={"code_editor": weakref.proxy(editor)},
             code="navigator.clipboard.writeText(code_editor.code);",
         )
-        if isinstance(callback, Callback):
-            weakref.finalize(editor, _drop_callback, weakref.ref(copy_icon), callback)
+        weakref.finalize(editor, _drop_callback, weakref.ref(copy_icon), callback)
         self._row = Row(copy_icon, **self.layout_kwargs)
 
     def __panel__(self):

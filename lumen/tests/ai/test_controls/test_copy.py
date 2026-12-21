@@ -1,4 +1,5 @@
 """Tests for copy controls."""
+import gc
 import sys
 import weakref
 
@@ -17,7 +18,7 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from lumen.ai.controls.copy import CopyControls
+from lumen.ai.controls.copy import CopyControls, _drop_callback
 from lumen.tests.threads import collect, referrer_chains
 
 
@@ -456,7 +457,19 @@ def _button_outlives_editor():
 @pytest.mark.parametrize("setup", [_mocked_js_on_click, _button_freed_first, _button_outlives_editor])
 def test_editor_finalizer_never_raises(setup, monkeypatch):
     unraisable = []
-    monkeypatch.setattr(sys, "unraisablehook", lambda u: unraisable.append(repr(u.exc_value)))
+
+    def hook(u):
+        # Only record errors raised by our finalizer, and never keep the
+        # traceback, whose frames would hold the editor alive.
+        tb = u.exc_traceback
+        while tb is not None:
+            if tb.tb_frame.f_code is _drop_callback.__code__:
+                unraisable.append(repr(u.exc_value))
+                break
+            tb = tb.tb_next
+
+    gc.collect()
+    monkeypatch.setattr(sys, "unraisablehook", hook)
     editor_ref, owner, button = setup()
     del owner
     assert collect(until=lambda: editor_ref() is None)
