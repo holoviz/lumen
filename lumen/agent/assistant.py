@@ -599,8 +599,8 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     text = base_instructions + (f"\n{instructions}" if instructions else "")
     editing = [name for toolset in own[1:] for name in toolset.tools]
     calls = FlowDashToolCalls([*data.tools, *editing], editing=editing)
-    guard = TurnGuard()
     review = REVIEW_TURNS if review is None else review
+    guard = TurnGuard(review=review)
     # Capabilities given here wrap the tools outside CheckedConfig, so e.g. a refusal comes before a test run.
     # The guard wraps the others, so it sees the refusals FlowDashToolCalls makes of permission errors.
     capabilities = [

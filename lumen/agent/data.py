@@ -928,6 +928,14 @@ UNREADABLE_DASHBOARD = ("Data sharing withholds this dashboard: its YAML could n
 
 #: The first line of the open dashboard's YAML, which a stored one lacks
 _REVISION = "# revision:"
+# How FlowDash's tools return a dashboard people wrote that is not the open one, e.g. a stored
+# one read by id: between markers with a nonce, which no line of the YAML can end.
+_FENCED = re.compile(
+    r"(?P<intro>[^\n]* is between <data-(?P<nonce>[0-9a-f]+)> and </data-(?P=nonce)>\.[^\n]*\n)"
+    r"<data-(?P=nonce)>\n(?P<body>.*)\n</data-(?P=nonce)>",
+    re.DOTALL,
+)
+_FENCE_MARKER = re.compile(r"<(?=\s*/?\s*data-)", re.IGNORECASE)
 
 
 def withhold_dashboard_text(ops, text: Any) -> Any:
@@ -937,9 +945,10 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
     open dashboard's revision line is checked against the open dashboard;
     the YAML of a stored one, whose nodes may share the open one's names
     but not what they read, keeps no config data sharing could withhold
-    and no column listing. A status message passes unchanged; anything
-    else FlowDash would not read as a dashboard, e.g. one whose nodes or
-    edges are not mappings, is withheld whole.
+    and no column listing, also between the markers FlowDash fences one
+    with. A status message passes unchanged; anything else FlowDash would
+    not read as a dashboard, e.g. one whose nodes or edges are not
+    mappings, is withheld whole.
     """
     if document_project(ops.editor.context):
         return UNREADABLE_DASHBOARD
@@ -947,7 +956,16 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
         return text
     if _DASHBOARD_STATUS.fullmatch(text.strip()):
         return text
-    verified = text.startswith(_REVISION)
+    if (fenced := _FENCED.fullmatch(text)) is not None:
+        body = _withhold_text(ops, fenced["body"], verified=False)
+        if body == UNREADABLE_DASHBOARD:
+            return body
+        nonce = fenced["nonce"]
+        return f"{fenced['intro']}<data-{nonce}>\n{_FENCE_MARKER.sub(r'<\\', body.rstrip())}\n</data-{nonce}>"
+    return _withhold_text(ops, text, verified=text.startswith(_REVISION))
+
+
+def _withhold_text(ops, text: str, verified: bool) -> str:
     lines = text.splitlines(keepends=True)
     head = list(takewhile(lambda line: line.startswith("#"), lines))
     tail_start = len(lines)
@@ -1042,8 +1060,9 @@ def earlier_results(ops) -> str | None:
     """
     if document_project(ops.editor.context):
         return None
-    names = [n["name"] for n in reversed(ops.nodes()) if n["component"] in (SQL_ID, METRIC_ID)][:NODES_SHOWN]
-    lines = [line for name in names if (line := _result_line(ops, name)) is not None]
+    with _graph.one_read(ops):
+        names = [n for n in reversed(_graph.nodes(ops)) if _graph.component_of(ops, n) in (SQL_ID, METRIC_ID)]
+        lines = [line for name in names[:NODES_SHOWN] if (line := _result_line(ops, name)) is not None]
     if not lines:
         return None
     return "Earlier results you can query by table name (pass the node as add_sql's source):\n" + "\n".join(lines)
@@ -1290,12 +1309,13 @@ def placed_nodes(ops) -> str | None:
     if document_project(ops.editor.context):
         return None
     limit = NODES_SHOWN
-    names = [n for n in reversed(_graph.nodes(ops)) if listed(_graph.component_of(ops, n))]
-    lines = [_node_line(ops, name, NODE_SQL_CHARS) for name in names[:limit]]
-    if len(names) > limit:
-        lines.append(f"- and {len(names) - limit} more; list_tables(node=...) shows one in full.")
-    if lines and (results := earlier_results(ops)):
-        lines += ["", results]
+    with _graph.one_read(ops):
+        names = [n for n in reversed(_graph.nodes(ops)) if listed(_graph.component_of(ops, n))]
+        lines = [_node_line(ops, name, NODE_SQL_CHARS) for name in names[:limit]]
+        if len(names) > limit:
+            lines.append(f"- and {len(names) - limit} more; list_tables(node=...) shows one in full.")
+        if lines and (results := earlier_results(ops)):
+            lines += ["", results]
     return "\n".join(lines) or None
 
 
@@ -1411,10 +1431,14 @@ def lineage_refusal(ops, node: str) -> str | None:
     leaves out, e.g. a SQL node a person placed before the table was kept
     from the assistant.
     """
-    context, scope = ops.editor.context, scope_of(ops)
+    context = ops.editor.context
     if document_project(context):
         return DENIED
-    edges = _graph._edges(ops)
+    with _graph.one_read(ops):
+        return _lineage_refusal(ops, node, context, scope_of(ops))
+
+
+def _lineage_refusal(ops, node: str, context, scope) -> str | None:
     seen: set[str] = set()
     todo = [node]
     while todo:
@@ -1422,7 +1446,7 @@ def lineage_refusal(ops, node: str) -> str | None:
         if name in seen or name not in _graph.nodes(ops):
             continue
         seen.add(name)
-        todo += [edge["from"].split(".")[0] for edge in edges if edge["to"].split(".")[0] == name]
+        todo += [edge["from"].split(".")[0] for edge in _graph.snapshot(ops).incoming(name)]
         component, config = _graph.component_of(ops, name), _graph.config_of(ops, name)
         if component == SQL_ID and config.get("sql"):
             try:
@@ -1457,9 +1481,10 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
     """
     ops = ctx.deps.ops
     if node is not None:
-        if node not in _graph.nodes(ops):
-            raise ModelRetry(f"No node {node!r} on the dashboard.")
-        return _node_line(ops, node, None) or f"{node!r} is not a SQL, view, table, filter or data node."
+        with _graph.one_read(ops):
+            if node not in _graph.nodes(ops):
+                raise ModelRetry(f"No node {node!r} on the dashboard.")
+            return _node_line(ops, node, None) or f"{node!r} is not a SQL, view, table, filter or data node."
     text = ""
     if metrics := metrics_listing(ops):
         text += ("Metrics, the app's agreed definitions; place one with add_metric. Column dimensions "

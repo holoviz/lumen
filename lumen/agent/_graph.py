@@ -1,17 +1,17 @@
 """Reading nodes, their config, live outputs and wiring through ``DashboardOps``."""
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import re
 import weakref
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import Any
 
-import yaml
-
 from panel_flowdash.agent import (
-    DashboardOps, OperationError, OutputUnavailable,
+    DashboardOps, DashboardSnapshot, OperationError, OutputUnavailable,
 )
 from panel_flowdash.editor import MAX_NAME_LENGTH
 
@@ -113,12 +113,68 @@ def analyses(ops: DashboardOps) -> dict[str, Any]:
     return allowed
 
 
+# The read of the dashboard shared by the helpers below within one ``one_read`` block, and its operations.
+_READ: contextvars.ContextVar[tuple[DashboardOps, list[DashboardSnapshot]] | None] = contextvars.ContextVar(
+    "lumen_dashboard_read", default=None,
+)
+
+
+@contextlib.contextmanager
+def one_read(ops: DashboardOps) -> Iterator[None]:
+    """
+    Read ``ops``'s dashboard at most once for the helpers below called in
+    the block, e.g. for a listing that looks up the component, inputs and
+    wiring of every node. Use it only around synchronous code that makes no
+    edit: the read is not updated, so an edit or ``await`` in the block
+    would leave the helpers reading the dashboard as it was. Outside such a
+    block each helper reads the dashboard itself.
+    """
+    current = _READ.get()
+    if current is not None and current[0] is ops:
+        yield
+        return
+    token = _READ.set((ops, []))
+    try:
+        yield
+    finally:
+        _READ.reset(token)
+
+
+def snapshot(ops: DashboardOps) -> DashboardSnapshot:
+    """
+    The dashboard's nodes and wiring, read once per ``one_read`` block.
+    Like ``ops.get_dashboard()`` it needs an open dashboard and raises
+    ``PermissionError`` when the dashboard hides its definition.
+    """
+    if not ops.has_open_dashboard:
+        ops.get_dashboard()  # raises the operations' error naming the tools that open one
+    current = _READ.get()
+    if current is None or current[0] is not ops:
+        return ops.snapshot()
+    if not current[1]:
+        current[1].append(ops.snapshot())
+    return current[1][0]
+
+
+def _scoped(ops: DashboardOps) -> DashboardSnapshot | None:
+    """The ``one_read`` block's read of ``ops``'s dashboard, None outside one or without an open dashboard."""
+    current = _READ.get()
+    if current is None or current[0] is not ops or not ops.has_open_dashboard:
+        return None
+    return snapshot(ops)
+
+
 def nodes(ops: DashboardOps, component: str | None = None) -> list[str]:
     """Names of the nodes in the order they were placed, optionally of one component."""
-    return [node["name"] for node in ops.nodes(component)]
+    read = _scoped(ops)
+    return [node["name"] for node in (read.nodes(component) if read is not None else ops.nodes(component))]
 
 
 def component_of(ops: DashboardOps, name: str) -> str:
+    if (read := _scoped(ops)) is not None:
+        if (component := read.component(name)) is None:
+            raise StopIteration(name)
+        return component
     return next(node["component"] for node in ops.nodes() if node["name"] == name)
 
 
@@ -196,12 +252,17 @@ def provenance(ops: DashboardOps, name: str) -> Any:
 
 def inputs_of(ops: DashboardOps, name: str) -> dict[str, Any]:
     """The literal values set on a node's unconnected inputs."""
-    node = (yaml.safe_load(ops.get_dashboard()).get("nodes") or {}).get(name) or {}
-    return dict(node.get("inputs") or {})
+    return snapshot(ops).inputs(name)
 
 
-def _edges(ops: DashboardOps) -> list[dict[str, str]]:
-    return yaml.safe_load(ops.get_dashboard()).get("edges") or []
+def _incoming(ops: DashboardOps, name: str) -> list[dict[str, str]]:
+    """The edges into node ``name``, as the YAML writes them, in connection order."""
+    return snapshot(ops).incoming(name)
+
+
+def _outgoing(ops: DashboardOps, name: str) -> list[dict[str, str]]:
+    """The edges out of node ``name``, as the YAML writes them, in connection order."""
+    return snapshot(ops).outgoing(name)
 
 
 #: The inputs a node reads its rows from, as opposed to e.g. a filter's value or a SQL node's parameters
@@ -216,7 +277,7 @@ def upstream(ops: DashboardOps, name: str) -> str | None:
     with such an input that nothing feeds has none; one without such an
     input has the node feeding its first connected input.
     """
-    edges = [edge for edge in _edges(ops) if edge["to"].split(".")[0] == name]
+    edges = _incoming(ops, name)
     try:
         spec = ops.editor.component_specs.get(component_of(ops, name))
     except Exception:
@@ -242,10 +303,9 @@ def input_status(ops: DashboardOps, name: str) -> str | None:
     state = ops.editor.graph.get_state(ops.instance_id(name))
     if spec is None or state is None:
         return None
-    dashboard = yaml.safe_load(ops.get_dashboard())
-    node = (dashboard.get("nodes") or {}).get(name) or {}
-    literals = {spec.resolve_name(key) for key in node.get("inputs") or {}}
-    edges = dashboard.get("edges") or []
+    read = snapshot(ops)
+    literals = {spec.resolve_name(key) for key in read.inputs(name)}
+    edges = read.incoming(name)
     # FlowDash's views take an optional input, drawing an empty state without one.
     viewed = {"data"} if view_kind(component_of(ops, name)) else set()
     for port in spec.inputs:
@@ -263,12 +323,12 @@ def input_status(ops: DashboardOps, name: str) -> str | None:
 
 def feeding(ops: DashboardOps, target: str) -> str | None:
     """The output port, as ``node.port``, connected to the input port ``target`` (``node.port``)."""
-    return next((edge["from"] for edge in _edges(ops) if edge["to"] == target), None)
+    return next(iter(feeding_all(ops, target)), None)
 
 
 def feeding_all(ops: DashboardOps, target: str) -> list[str]:
     """Every output port, as ``node.port``, connected to the input port ``target``, in connection order."""
-    return [edge["from"] for edge in _edges(ops) if edge["to"] == target]
+    return [edge["from"] for edge in _incoming(ops, target.split(".", maxsplit=1)[0]) if edge["to"] == target]
 
 
 def _resolved(ops: DashboardOps, output: str) -> str:
@@ -284,7 +344,8 @@ def _resolved(ops: DashboardOps, output: str) -> str:
 def reading(ops: DashboardOps, output: str) -> list[str]:
     """The nodes whose inputs read the output port ``output`` (``node.port``)."""
     output = _resolved(ops, output)
-    return list(dict.fromkeys(edge["to"].split(".")[0] for edge in _edges(ops) if edge["from"] == output))
+    edges = _outgoing(ops, output.split(".")[0])
+    return list(dict.fromkeys(edge["to"].split(".")[0] for edge in edges if edge["from"] == output))
 
 
 def source_of(ops: DashboardOps, ref: str) -> Any:

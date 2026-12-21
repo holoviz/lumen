@@ -1818,10 +1818,10 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     texts = [opened, by_id, await _dashboard_read(ctx, "open_dashboard", args={"dashboard_id": dashboard_id})]
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
-        turns = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("#") else text)["turns"]
+        turns = _dashboard(text)["turns"]
         assert turns and all(turn["summary"] == "<withheld by data sharing>" for turn in turns), text
     # Nothing tells what a stored dashboard's nodes read, so even a readable column and its values are withheld
-    unverified = yaml.safe_load(by_id)
+    unverified = _dashboard(by_id)
     assert "-1000" not in by_id, by_id
     assert all(entry["column"] == "<withheld by data sharing>" for entry in unverified["filters"]), by_id
     assert all(entry.get("value", "<withheld by data sharing>") == "<withheld by data sharing>"
@@ -1836,9 +1836,38 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     assert filters[2] == {"column": column, "widget": "range", "value": value}
 
 
+def _dashboard(text):
+    """The dashboard a tool returned: the open one after its revision line, another between FlowDash's markers."""
+    if (fenced := data_module._FENCED.fullmatch(text)) is not None:
+        text = fenced["body"]
+    return yaml.safe_load(text.split("\n", 1)[1] if text.startswith("# revision:") else text)
+
+
 def _summaries(text):
-    doc = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("# revision:") else text)
+    doc = _dashboard(text)
     return doc, [turn.get("summary") for turn in doc.get("turns") or []]
+
+
+@pytest.mark.parametrize("head", ["", "# revision: 0123456789ab\n"])
+async def test_a_fenced_dashboard_is_withheld_as_a_stored_one_and_stays_fenced(ctx, monkeypatch, head):
+    from panel_flowdash.agent.tools import _fenced
+
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "rows", "SELECT employer, score FROM people")
+    add_table(ctx, "rows", "rows_table")
+    ops.add_filter("employer", value=["Xylograph Ltd"])
+    stored = ops.get_dashboard().split("\n", 1)[1]
+    fenced = _fenced("The dashboard", head + stored)
+    withheld = data_module.withhold_dashboard_text(ops, fenced)
+    match, given = data_module._FENCED.fullmatch(withheld), data_module._FENCED.fullmatch(fenced)
+    assert match is not None and (match["intro"], match["nonce"]) == (given["intro"], given["nonce"])
+    # A revision line inside the markers does not make it the open dashboard
+    assert match["body"] == head + data_module.withhold_dashboard_text(ops, stored).rstrip()
+    assert "Xylograph" not in withheld and "Xylograph" in fenced
 
 
 async def test_a_dashboard_without_nodes_withholds_its_step_summaries_and_filters(ctx, monkeypatch):
