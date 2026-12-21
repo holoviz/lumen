@@ -2691,6 +2691,23 @@ async def test_asking_does_not_apply_a_pending_change_to_an_auto_update_false_pi
     assert pipeline.data.equals(shown)
 
 
+async def test_applying_a_pending_change_on_an_auto_update_false_pipeline_starts_a_new_session():
+    from lumen.filters.base import ConstantFilter
+
+    region = ConstantFilter(field="region", value="north")
+    pipeline = Pipeline(
+        source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders", filters=[region], auto_update=False,
+    )
+    model = Scripted(DESCRIBE, *total_turn("Fifteen-A", "a"), DESCRIBE, *total_turn("Twenty-B", "b"))
+    conversation = chat(pipeline, llm=model.model)
+    region.value = "south"
+    first = await conversation.aask("Q1")
+    pipeline.param.trigger("update")
+    second = await conversation.aask("Q2")
+    assert second._context.conversation is not first._context.conversation
+    assert "Fifteen-A" not in model.requests[-1]
+
+
 @pytest.mark.parametrize("wrap", ["plain", "fallback", "instrumented"])
 def test_a_document_follow_up_refuses_only_when_permission_was_given_to_another_model(wrap, library):
     from pydantic_ai.models.fallback import FallbackModel

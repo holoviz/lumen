@@ -1085,6 +1085,10 @@ def _data_backend(
     answers keep llm as given, so their follow-ups resolve it again.
     """
     state = _data_state(data if isinstance(data, Source | Pipeline) else source)
+    if isinstance(data, Pipeline) and source is not data.source:
+        # The copy holds the rows last shown, which move without the settings moving (Apply on an
+        # auto_update=False pipeline, a refresh), so its revision is part of what the session is bound to
+        state = (state, source._revision())
     _refresh_catalog(source)
     return AgentBackend(
         _answer_model(llm), source, visible_slugs, max_rows=_settings["max_rows"], requested=llm, data_state=state,
