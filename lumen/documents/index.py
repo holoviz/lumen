@@ -480,10 +480,13 @@ class PassageIndex:
             if not db.execute('SELECT 1 FROM scope LIMIT 1').fetchone():
                 # Never touch the shared postings without a readable document: their cost reveals other text.
                 return SearchResult('partial' if self._syncing(db, documents) else 'not_found')
-            partial = len(words) > len(terms) or bool(db.execute('''
-                SELECT 1 FROM scope LEFT JOIN passage_builds USING (extraction_id)
+            missing = db.execute('''
+                SELECT build FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1
-            ''').fetchone()) or self._syncing(db, documents)
+            ''').fetchone()
+            if documents and len(documents) == 1 and missing and missing['build'] is None:
+                return SearchResult('partial', not_indexed=True)
+            partial = len(words) > len(terms) or bool(missing) or self._syncing(db, documents)
             result = ranked_passages(
                 _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
             )

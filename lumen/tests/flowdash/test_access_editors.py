@@ -6,7 +6,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity, Permission
 
 from lumen.flowdash import (
@@ -34,6 +33,9 @@ from lumen.flowdash.metrics_edit import (
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import (
+    AccessSession as FakeSession, make_project,
+)
 
 HR_TABLES = {
     "employees": "SELECT * FROM (VALUES (1, 'Ada', 'eng'), (2, 'Bo', 'sales')) AS t(id, name, dept)",
@@ -90,61 +92,11 @@ metrics:
 """
 
 
-class FakeSession:
-    def __init__(
-        self,
-        project,
-        *,
-        user: str = "ana",
-        groups: tuple[str, ...] = ("admins",),
-        admin: bool = True,
-        oauth_user: str | None = None,
-        system_user: str | None = None,
-        identity: Identity | None = ...,
-    ):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = (
-            Identity(user=user, oauth_user=oauth_user, system_user=system_user, groups=frozenset(groups))
-            if identity is ...
-            else identity
-        )
-        self.notified: list[tuple[str, str]] = []
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def _authorize_admin(self, *, fresh: bool = False) -> bool:
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self):
-        return False
-
-    def _known_users(self):
-        return ["alice", "ana", "bob"]
-
-    def _known_groups(self):
-        return ["admins", "finance", "hr"]
-
-    def notify(self, severity, message, duration=3000):
-        self.notified.append((severity, message))
-
-
 def _make_project(tmp_path, yaml_text: str = BASE_YAML):
     hr = DuckDBSource(uri=":memory:", tables=HR_TABLES, name="hr")
-    sources = {"hr": hr}
-    context = {SOURCES_KEY: sources, SOURCE_ALIASES_KEY: {"people": "hr"}}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(yaml_text, encoding="utf-8")
-    project = load_project(path, context)
+    project = make_project(tmp_path, yaml_text, hr, {SOURCE_ALIASES_KEY: {"people": "hr"}})
     project.context[CATALOG_KEY] = ProjectCatalog(project)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
     return project, hr
 
 

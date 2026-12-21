@@ -73,14 +73,6 @@ async def _stream(messages, info):
             yield {i: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args))}
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 @pytest.fixture
 def scripted(monkeypatch):
     model = FunctionModel(_respond, stream_function=_stream, model_name="scripted")

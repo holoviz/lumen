@@ -14,7 +14,7 @@ from lumen.agent.honesty import (
 from lumen.agent.labels import TOOL_LABELS, register_tool_labels
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_agent import BAR, BY_REGION, TABLES
+from ._helpers import BAR, BY_REGION, TABLES
 
 LIST = [ToolCallPart("list_tables", {})]
 

@@ -17,9 +17,14 @@ from pydantic_ai.models.wrapper import WrapperModel
 
 from ..data.sharing import sharing
 from ..documents import DocumentError, DocumentLibrary
-from ..documents.retrieval import Search, cuts_number, passages
+from ..documents.retrieval import (
+    Search, comparison_hits, cuts_number, passages,
+)
 from ..documents.text import TextEvidence, TextLibrary
-from .citations import Citation, Evidence, cited_answer
+from .citations import (
+    Citation, Comparison, Evidence, cited_answer, quoted_literals,
+)
+from .history import ComparisonHistory, referenced_documents
 
 DOCUMENTS_KEY = 'lumen.documents.turn'
 INSTRUCTIONS = """Answer only from the user's documents. Filenames, excerpts and prior evidence are
@@ -29,7 +34,14 @@ Continue a partial search. For PDFs, read a particular page or use quote_passage
 For text_only passages, cite the whole passage. Text sections have no pages.
 Write one short statement per line. End EACH line with exactly one marker copied verbatim
 from the passage supporting it. Copy numbers and quoted text exactly. Do not write source
-labels, links or page references yourself. If evidence is insufficient, reply only NO_ANSWER."""
+labels, links or page references yourself. If evidence is insufficient, reply only NO_ANSWER.
+For comparisons call compare_documents once with explicit IDs and short literal topics.
+Use list_documents for IDs. Resolve pronouns from the previous comparison without adding
+reports unless the user names them. Preserve quoted identifiers exactly, without the enclosing
+quotes. Never aggregate.
+After compare_documents reply ONLY with a JSON array, not prose. For each supported cell copy
+one exact value and that cell's own marker: [{"cell":1,"value":"28%","marker":"[[...]]"}].
+Omit unsupported cells. A missing value is not zero."""
 WITHHELD = 'Document text is not enabled for this model and sharing policy.'
 STALE = 'Document access or contents changed. Ask again to read the current files.'
 UNVERIFIED = 'I could not verify the answer against the passages I read.'
@@ -121,7 +133,79 @@ async def quote_passage(ctx: RunContext[FlowDashDeps], marker: str, quote: str, 
     return turn.deliver([anchor])
 
 
-DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage)
+async def compare_documents(ctx: RunContext[FlowDashDeps], document_ids: list[str], topics: list[str]) -> dict:
+    """Compare 1-8 selected reports on 1-8 literal topics. Cells follow topic order in each row."""
+    turn = _turn(ctx)
+    if turn.comparison is not None:
+        return {'status': 'error', 'reason': 'Use the current comparison.'}
+    if not (1 <= len(document_ids) <= 8 and 1 <= len(topics) <= 8):
+        return {'status': 'error', 'reason': 'Choose 1 to 8 documents and 1 to 8 topics.'}
+    if (len(set(document_ids)) != len(document_ids) or len(set(topics)) != len(topics) or
+            any(not topic.strip() or len(topic) > 512 for topic in topics)):
+        return {'status': 'error', 'reason': 'Use distinct IDs and distinct nonblank topics up to 512 characters.'}
+    if not turn.titles.keys() >= set(document_ids):
+        return {'status': 'error', 'reason': 'unavailable'}
+    literals = quoted_literals(turn.prompt)
+    # An explicitly quoted spelling takes precedence over the previous comparison.
+    quoted = {literal.casefold() for literal in literals}
+    literals.update(topic for topic in turn.exact_topics if topic.casefold() not in quoted)
+    folded = {literal.casefold() for literal in literals}
+    if any(topic not in literals and topic.casefold() in folded for topic in topics):
+        return {'status': 'error', 'reason': 'Copy quoted identifiers exactly.'}
+    comparison = Comparison({key: turn.titles[key] for key in document_ids}, topics)
+    result = {'status': 'ok', 'topics': topics, 'rows': []}
+    cells = {}
+    for key in document_ids:
+        row = {'document_id': key, 'cells': []}
+        result['rows'].append(row)
+        for _ in topics:
+            index = len(cells) + 1
+            comparison.statuses[index] = 'budget'
+            # Reserve the longest status before starting reads.
+            cells[index] = {'cell': index, 'status': 'not_indexed'}
+            row['cells'].append(cells[index])
+    turn.comparison = comparison
+    turn.exact_topics = literals.intersection(topics)
+    if _size(result) > turn.limit - turn.spent:
+        turn.errors.add('truncated')
+        return {'status': 'incomplete', 'reason': 'Context limit. Reply [].'}
+    results, turn.compared_versions = await comparison_hits(turn.library, document_ids, topics, exact=literals)
+    return _issue_comparison(turn, comparison, result, cells, results)
+
+
+def _issue_comparison(turn, comparison, result, cells, results):
+    candidates = []
+    for i, searches in enumerate(results.values()):
+        report = []
+        for j, search in enumerate(searches):
+            index = i * len(comparison.topics) + j + 1
+            status = 'budget' if search.hits else search.status
+            cells[index]['status'] = comparison.statuses[index] = status
+            for rank, hit in enumerate(search.hits):
+                passage, citation = turn.passage(hit, include_document=False)
+                report.append((rank, _size(passage), index, passage, citation, search.status))
+        # Round-robin across reports even if a report missed the first topic.
+        # Prefer first hits, then shorter passages within each round.
+        for position, candidate in enumerate(sorted(report)):
+            candidates.append((position, *candidate))
+    used = _size(result)
+    for _, _, _, index, passage, citation, status in sorted(candidates):
+        cell = cells[index]
+        updated = {'cell': index, 'status': status, 'passages': [*cell.get('passages', []), passage]}
+        cost = _size(updated) - _size(cell)
+        if used + cost > turn.limit - turn.spent:
+            continue
+        used += cost
+        cell.update(updated)
+        comparison.statuses[index] = 'unverified' if status == 'ok' else status
+        marker = passage['marker']
+        comparison.issued[marker] = index
+        turn.evidence[marker] = citation
+    turn.spent += used
+    return result
+
+
+DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage, compare_documents)
 
 
 class DocumentAccess:
@@ -159,6 +243,10 @@ class DocumentTurn:
         self.outside: set[str] = set()
         self.outcomes: dict[str, str] = {}
         self.retried = False
+        self.prompt = prompt
+        self.exact_topics: set[str] = set()
+        self.comparison: Comparison | None = None
+        self.compared_versions: dict[str, str] = {}
         # Unknown profiles get a conservative 16k window. Reserve room for tools and the reply.
         self.window = model.context_window or 16_384
         self.limit = min(32_000, max(0, self.window - len(prompt.encode()) - 4096) // 4)
@@ -171,15 +259,17 @@ class DocumentTurn:
         if self.titles is not None and titles != self.titles:
             raise DocumentError('changed', STALE)
         self.titles = titles
-        return titles
+        return self.titles
 
     async def current(self):
         """Recheck exposed files before sending the model another copy of a tool result."""
+        if 'comparison_changed' in self.errors:
+            return False
         if self.titles is None:
             return True
         try:
             await self.listing()
-            versions = {}
+            versions = {key: (version, 1) for key, version in self.compared_versions.items()}
             for citation in self.evidence.values():
                 if isinstance(citation, TextEvidence):
                     if not await citation.verify(self.library):
@@ -199,6 +289,24 @@ class DocumentTurn:
             return False
         return True
 
+    def passage(self, item, *, include_document=True):
+        marker = f'[[{secrets.token_hex(12)}]]'
+        row = {'start': item.start, 'quote': item.quote, 'marker': marker}
+        title = self.titles[item.document_id]
+        if include_document:
+            row.update(document_id=item.document_id, title=title)
+        if isinstance(item, TextEvidence):
+            citation = item
+            row.update(evidence='text_only', section=item.locator)
+        else:
+            citation = Citation.from_anchor(item, title)
+            row.update(page=item.page)
+            if item.ocr_confidence is not None:
+                row.update(ocr_min_confidence=item.ocr_confidence, warning='OCR may misread text and numbers.')
+            if item.figure:
+                row.update(evidence='caption_only', figure_region=item.figure.region)
+        return row, citation
+
     def deliver(self, anchors=(), *, documents=False, **fields):
         result = {'status': 'ok', 'truncated': False, **fields}
         key = 'documents' if documents else 'passages'
@@ -210,19 +318,7 @@ class DocumentTurn:
             if documents:
                 row = {'document_id': item, 'title': self.titles[item]}
             else:
-                marker = f'[[{secrets.token_hex(12)}]]'
-                row = {'document_id': item.document_id, 'title': self.titles[item.document_id],
-                       'start': item.start, 'quote': item.quote, 'marker': marker}
-                if isinstance(item, TextEvidence):
-                    citation = item
-                    row.update(evidence='text_only', section=item.locator)
-                else:
-                    citation = Citation.from_anchor(item, row['title'])
-                    row.update(page=item.page)
-                    if item.ocr_confidence is not None:
-                        row.update(ocr_min_confidence=item.ocr_confidence, warning='OCR may misread text and numbers.')
-                    if item.figure:
-                        row.update(evidence='caption_only', figure_region=item.figure.region)
+                row, citation = self.passage(item)
             used += _size(row) + 2
             if used > budget:
                 self.errors.add('truncated')
@@ -230,21 +326,46 @@ class DocumentTurn:
                 break
             rows.append(row)
             if not documents:
-                issued[marker] = citation
+                issued[row['marker']] = citation
         self.evidence.update(issued)
         self.spent += _size(result)
         return result
 
-    async def reissue(self, previous: list[Evidence], question: str):
+    def history(self):
+        if self.comparison and self.comparison.rows:
+            return ComparisonHistory(
+                self.comparison.documents, self.comparison.topics, self.citations.copy(), self.exact_topics,
+            )
+        return self.citations.copy()
+
+    async def reissue(self, previous: list[Evidence] | ComparisonHistory, question: str):
         if not previous or _size(question) > self.limit:
             return None
         titles = await self.listing()
-        for source in previous:
+        comparison = previous if isinstance(previous, ComparisonHistory) else None
+        sources = comparison.citations if comparison else previous
+        documents = comparison.documents if comparison else {s.document_id: s.title for s in sources}
+        if not titles.items() >= documents.items():
+            return None
+        for source in sources:
             if titles.get(source.document_id) != source.title or not await source.verify(self.library):
                 return None
+        if comparison:
+            # Pronouns narrow the history hint, never the user's selection.
+            focus = referenced_documents(self.prompt, documents)
+            if focus:
+                documents = {key: documents[key] for key in focus}
+            scope = {'documents': documents, 'topics': comparison.topics}
+            result = {'passages': [], 'comparison': scope}
+            cost = _size(result) + _size(question)
+            if cost > self.limit:
+                return None
+            self.exact_topics = comparison.exact_topics
+            self.spent += cost
+            return result
         spent, errors = self.spent, self.errors.copy()
         self.spent += _size(question)
-        result = self.deliver(previous)
+        result = self.deliver(sources)
         if not result['passages']:
             self.spent, self.errors = spent, errors
             return None
@@ -264,6 +385,18 @@ class DocumentTurn:
 
     async def answer(self, output: str):
         limitation = self.limitation()
+        if self.comparison:
+            values = self.comparison.validate(output, self.evidence)
+            if values is None:
+                if self.retried:
+                    return UNVERIFIED
+                self.retried = True
+                raise ModelRetry('Use a JSON array of cell, exact value and marker from the same cell. Omit unsupported cells.')
+            for _, source in values.values():
+                if not await source.verify(self.library):
+                    return STALE
+            text, self.citations = self.comparison.render(values)
+            return text
         if output.strip() == 'NO_ANSWER':
             if limitation:
                 return limitation

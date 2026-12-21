@@ -37,7 +37,7 @@ def reader(query):
         assert CANARY not in repr(messages) or query == CANARY
         assert 'Private.pdf' not in repr(messages) and '99 meters' not in repr(messages)
         assert {tool.name for tool in info.function_tools} == {
-            'list_documents', 'search_documents', 'read_passage', 'quote_passage',
+            'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
         }
         part = messages[-1].parts[-1]
         if isinstance(part, ToolReturnPart):
