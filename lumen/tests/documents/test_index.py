@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 import sqlite3
+import zlib
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -12,12 +14,12 @@ import pytest
 
 from lumen.documents import DocumentError, DocumentLibrary, index
 from lumen.documents.chunking import Section
-from lumen.documents.coords import PageGeometry, quad
+from lumen.documents.coords import quad
 from lumen.documents.index import PassageIndex
-from lumen.documents.models import Page
 from lumen.documents.policy import Access, Policy
 from lumen.documents.retrieval import IndexedLibrary, Search, cuts_number
 from lumen.documents.store import SQLiteStore
+from lumen.tests.documents._helpers import page, pages, publish
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 
@@ -40,26 +42,6 @@ def passages(store):
     return result
 
 
-def page(version, text, number=1, count=1):
-    geometry = PageGeometry((-5, 0, 800, 900), (0, 0, 790, 820), 90, 2.5)
-    glyphs = tuple(None if c.isspace() else quad((i, 1, i + 1, 2)) for i, c in enumerate(text))
-    return Page(version.document_id, version.version, version.extraction_id, number, count, geometry,
-                'ok' if text else 'empty', text, glyphs)
-
-
-def pages(stream, version):
-    texts = stream.read().decode().split('|')
-    for number, text in enumerate(texts, 1):
-        yield page(version, text, number, len(texts))
-
-
-def publish(passages, collection, text, key='file', *, extract=pages, **kwargs):
-    return passages.publish(
-        passages.store.prepare(collection, key), BytesIO(text.encode()), title='Report',
-        parser_profile='pdf-1', extract=extract, **kwargs,
-    )
-
-
 def test_replace_and_delete_exclude_stale_postings_before_cleanup(passages, store, collection):
     first = publish(passages, collection, 'alpha|beta')
     assert passages.search('beta').hits[0].page == 2
@@ -68,6 +50,10 @@ def test_replace_and_delete_exclude_stale_postings_before_cleanup(passages, stor
     assert passages.search('beta').status == 'not_found'
     assert passages.search('gamma').hits[0].version == second.version
     assert passages.search('alpha').hits[0].extraction_id == second.extraction_id
+    with store.transaction() as db:
+        # Replacing a version removes its text at once, as deleting does.
+        assert not db.execute("SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'beta'").fetchone()
+        assert [r[0] for r in db.execute('SELECT extraction_id FROM passage_builds')] == [second.extraction_id]
     store.cleanup()
     with store.transaction() as db:
         assert db.execute('SELECT count(*) FROM passage_sources').fetchone()[0] == 2
@@ -396,13 +382,12 @@ def test_read_rejects_boolean_page(passages, collection):
     assert exc.value.code == 'invalid_page'
 
 
-async def test_indexed_pdf_search_rejects_section_hits(passages, collection):
+async def test_indexed_search_preserves_section_hits(passages, collection):
     version = publish(passages, collection, 'slides', extract=lambda *_: [Section('slide:1', 'alpha')])
     with IndexedLibrary(passages) as library:
         search = Search('alpha', (version.document_id,))
-        with pytest.raises(DocumentError) as exc:
-            await search.scan(library)
-        assert exc.value.code == 'unsupported'
+        hit, = await search.scan(library)
+        assert hit.locator == 'slide:1' and hit.quote == 'alpha'
         assert not search.more
 
 
@@ -410,7 +395,10 @@ async def test_empty_partial_ocr_and_promotion(passages, store, collection):
     assert passages.search('alpha').status == 'not_found'
     first = store.publish(store.prepare(collection, 'file'), BytesIO(b'alpha'), title='Report', parser_profile='pdf-1')
     assert passages.search('alpha').status == 'partial'
+    pending = passages.search('alpha', (first.document_id,))
+    assert pending.status == 'partial' and pending.not_indexed and not pending.hits
     passages.add(first, [page(first, 'alpha')])
+    assert not passages.search('alpha', (first.document_id,)).not_indexed
     assert passages.search('alpha').status == 'ok'
     assert passages.search('missing').status == 'not_found'
     publish(passages, collection, 'image', key='scan', extract=lambda _, v: [replace(page(v, ''), status='needs_ocr')])
@@ -433,7 +421,9 @@ async def test_missing_fts5_does_not_break_direct_reads(store, collection, monke
     assert passages.search('alpha').status == 'index_unavailable'
     with pytest.raises(DocumentError, match='FTS5'):
         publish(passages, collection, 'alpha')
-    from lumen.tests.documents.test_pdf import line, make_pdf
+    pytest.importorskip('pypdfium2')
+    pytest.importorskip('pypdf')
+    from lumen.tests.documents.pdfs import line, make_pdf
 
     version = store.publish(store.prepare(collection, 'file'), BytesIO(make_pdf(line('alpha'))),
                             title='Report', parser_profile=DocumentLibrary.parser_profile())
@@ -444,3 +434,99 @@ async def test_missing_fts5_does_not_break_direct_reads(store, collection, monke
         assert not search.more and not search.matched
     with DocumentLibrary(store) as library:
         assert (await library.read(version.document_id)).text == 'alpha'
+
+
+def test_search_without_a_readable_document_never_ranks_shared_postings(passages, store, collection, monkeypatch):
+    publish(passages, collection, 'needle')
+    bob = PassageIndex(store.with_access(lambda *args: None))
+    monkeypatch.setattr(index, '_rank', Mock(side_effect=AssertionError('ranked without scope')))
+    assert bob.search('needle').status == 'not_found'
+    assert passages.search('needle', ()).status == 'not_found'
+
+
+def test_delete_removes_searchable_text_before_retention_ends(passages, store, collection):
+    deleted = publish(passages, collection, 'alpha|gamma')
+    kept = publish(passages, collection, 'beta', 'kept')
+    store.delete(deleted.document_id)
+    with store.transaction() as db:
+        assert db.execute('PRAGMA secure_delete').fetchone()[0] == 1
+        assert not db.execute("SELECT 1 FROM passage_fts WHERE passage_fts MATCH 'gamma'").fetchone()
+        assert [r[0] for r in db.execute('SELECT extraction_id FROM passage_builds')] == [kept.extraction_id]
+        # The blob stays for the retention period.
+        assert db.execute('SELECT count(*) FROM versions').fetchone()[0] == 2
+    assert passages.search('beta').hits[0].document_id == kept.document_id
+
+
+def test_glyphs_are_stored_compactly_and_decoded_on_access(passages, store, collection):
+    text = 'needle ' * 5000
+    version = publish(passages, collection, text)
+    with store.transaction() as db:
+        stored = db.execute('SELECT glyphs FROM passage_sources').fetchone()[0]
+    assert isinstance(stored, bytes)
+    assert len(stored) * 4 < len(json.dumps(page(version, text).quads, separators=(',', ':')))
+    result = passages.read(version.document_id)
+    assert isinstance(result.quads, index.Glyphs) and result.quads._values is None
+    assert result == page(version, text)
+    assert result.quads[6] is None and result.quads[-2] == quad((len(text) - 2, 1, len(text) - 1, 2))
+    assert result.quads[:2] == page(version, text).quads[:2]
+    hit = passages.search('needle').hits[0]
+    assert hit.quads == tuple(q for q in page(version, text).quads[hit.start:hit.end] if q)
+
+
+@pytest.mark.parametrize('data', [b'G1', b'G1\x01\x00\x00\x00not zlib', b'G1\x01\x00\x00\x00' + zlib.compress(b'odd')])
+def test_corrupt_glyph_data_is_reported_as_corrupt(data):
+    with pytest.raises(DocumentError) as error:
+        index.Glyphs(data)[0]
+    assert error.value.code == 'corrupt'
+
+
+def test_glyphs_compare_like_a_tuple():
+    quads = (quad((0, 1, 1, 2)), None)
+    glyphs = index.Glyphs(index.Glyphs.pack(quads))
+    assert glyphs == quads and hash(glyphs) == hash(quads)
+    assert glyphs != list(quads)
+
+
+def test_json_glyphs_from_an_earlier_index_still_read(passages, store, collection):
+    version = publish(passages, collection, 'a b')
+    with store.transaction(write=True) as db:
+        db.execute('UPDATE passage_sources SET glyphs = ?', ('[[[0,2],[1,2],[1,1],[0,1]],null,[[2,2],[3,2],[3,1],[2,1]]]',))
+    assert passages.read(version.document_id) == page(version, 'a b')
+
+
+def test_document_text_beyond_the_index_limit_is_refused(store, collection):
+    limited = PassageIndex(store, max_chars=12)
+    if not limited.available:
+        pytest.skip('SQLite lacks FTS5')
+    publish(limited, collection, 'alpha|beta', 'small')
+    with pytest.raises(DocumentError) as error:
+        publish(limited, collection, 'alpha|beta|gamma', 'large')
+    assert error.value.code == 'output_limit'
+    assert [d.title for d in store.list()] == ['Report']
+    with pytest.raises(ValueError):
+        PassageIndex(store, max_chars=0)
+
+
+def test_search_loads_a_bounded_number_of_pages(passages, collection, monkeypatch):
+    from lumen.documents import retrieval
+
+    publish(passages, collection, '|'.join(['needle'] * 12))
+    reads = []
+    read = index._read
+    monkeypatch.setattr(index, '_read', lambda *args: reads.append(args[2]) or read(*args))
+    monkeypatch.setattr(retrieval, '_MAX_SOURCES', 3)
+    result = passages.search('needle')
+    assert len(reads) == 3 and len(result.hits) == 3 and result.status == 'partial'
+
+
+def test_titles_drop_characters_that_hide_or_reorder_text(passages, store, collection):
+    passages.publish(
+        store.prepare(collection, 'file'), BytesIO(b'alpha'), title='invoice\u202etxt.exe\U000e0041',
+        parser_profile='pdf-1', extract=pages,
+    )
+    assert [d.title for d in store.list()] == ['invoicetxt.exe']
+    with pytest.raises(ValueError):
+        passages.publish(
+            store.prepare(collection, 'other'), BytesIO(b'beta'), title='\u2066\u2069',
+            parser_profile='pdf-1', extract=pages,
+        )

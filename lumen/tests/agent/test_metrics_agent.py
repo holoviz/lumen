@@ -6,6 +6,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from panel_flowdash.agent import ExplorationOps, FlowDashDeps
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
@@ -49,17 +50,12 @@ metrics:
 
 
 @pytest.fixture
-def session():
+def session(source):
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES),
+    session = AgentSession(source,
                            FunctionModel(lambda m, i: ModelResponse([TextPart("")])), metrics=metrics)
     yield session
     session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 async def test_list_tables_lists_the_metrics(ctx):
@@ -246,13 +242,10 @@ async def test_a_metric_turn_gives_answer_parts_with_its_rows():
 
 
 async def test_add_metric_in_explore_refuses_to_change_a_dashboard_metric_node(session):
-    flowdash_agent = pytest.importorskip("panel_flowdash.agent")
-    if not hasattr(flowdash_agent, "ExplorationOps"):
-        pytest.skip("panel-flowdash without ExplorationOps")
     session.editor.new_dashboard("Capacity")
     await add_metric(SimpleNamespace(deps=session.deps), "capacity", "by_state", ["capacity_mw"], ["state"])
-    explored = flowdash_agent.ExplorationOps(session.ops)
-    ctx = SimpleNamespace(deps=flowdash_agent.FlowDashDeps(explored))
+    explored = ExplorationOps(session.ops)
+    ctx = SimpleNamespace(deps=FlowDashDeps(explored))
     try:
         with pytest.raises(PermissionError, match="^'by_state' is a node of the dashboard.*under another name"):
             await add_metric(ctx, "capacity", "by_state", ["turbines"], ["state"])
@@ -270,12 +263,9 @@ async def test_add_metric_in_explore_changes_and_reports_the_copy_of_an_earlier_
 
     from panel_flowdash import agent_edits
 
-    flowdash_agent = pytest.importorskip("panel_flowdash.agent")
-    if not hasattr(flowdash_agent, "ExplorationOps"):
-        pytest.skip("panel-flowdash without ExplorationOps")
     session.editor.new_dashboard("Capacity")
-    explored = flowdash_agent.ExplorationOps(session.ops)
-    ctx = SimpleNamespace(deps=flowdash_agent.FlowDashDeps(explored))
+    explored = ExplorationOps(session.ops)
+    ctx = SimpleNamespace(deps=FlowDashDeps(explored))
     run = {"id": "first"}
     monkeypatch.setattr(panel_agents, "current_run_id", lambda: run["id"])
     try:

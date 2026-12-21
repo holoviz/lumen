@@ -39,12 +39,12 @@ answer.value, answer.sql, answer.data, answer.chart
 
 Things to remember when writing code with Lumen:
 
-- `ask` needs an LLM: pass `llm=`, set a provider key such as `OPENAI_API_KEY`, or call `lumen.ai.configure(llm=...)`. `lumen.ai.llm.Kilo()` serves free models with no account. Without any of these, `ask` raises "No LLM provider found".
+- `ask` needs an LLM: pass `llm=`, set a provider key such as `OPENAI_API_KEY`, or call `lumen.notebook.configure(llm=...)`. `lumen.ai.llm.Kilo()` serves free models with no account. Without any of these, `ask` raises "No LLM provider found".
 - `pip install lumen` covers OpenAI, OpenAI-compatible providers (Ollama, Groq, OpenRouter, Kilo) and the coding CLIs. Anthropic, Google and Mistral need `lumen[ai-anthropic]`, `lumen[ai-google]` or `lumen[ai-mistralai]`; xarray, NetCDF and Zarr data need `lumen[xarray]`; maps want `lumen[geo]`.
 - `lumen.read` takes paths, URLs, DataFrames, pyarrow Tables, xarray Datasets, GeoDataFrames and DuckDB connections. A dict names the tables and puts them in one source, so a question can join them; a ready-made Source cannot go in the dict.
 - Check `answer.status` before using the result: "success", "error" (`answer.error` says why) or "unanswerable" (`answer.why` says what is missing).
-- Queries run locally; prompts get schema and sample values. `lumen.ai.configure(share="schema")` or `"none"` sends less, and `mask_pii=True` withholds personal-data columns.
-- An answer holds at most 1,000,000 rows; `answer.truncated_at` says when it was cut, and `lumen.ai.configure(max_rows=...)` changes the cap.
+- Queries run locally; prompts get schema and sample values. `lumen.notebook.configure(share="schema")` or `"none"` sends less, and `mask_pii=True` withholds personal-data columns.
+- An answer holds at most 1,000,000 rows; `answer.truncated_at` says when it was cut, and `lumen.notebook.configure(max_rows=...)` changes the cap.
 - In code that already runs an event loop, use `await source.aask(...)`. Follow-ups that build on earlier answers use `chat = source.chat()` and `chat.ask(...)`.
 - `answer.code` is Lumen code that rebuilds the answer with no LLM.
 - `lumen serve data.csv` (or `lumen serve flowdash.yaml data.csv`) opens the data in a FlowDash app; `lumen-ai serve data.csv` opens the Lumen 1.x AI explorer.
@@ -77,25 +77,19 @@ SECTIONS = {
             "Data sources", "what lumen.read and the app take: files, URLs, DataFrames, xarray, databases, remote Parquet and Zarr",
         ),
     },
-    ("Chat app and dashboards", "The browser app built on the same agents."): {
-        "getting_started/launching_lumen.md": ("Launching Lumen", "lumen-ai serve from the command line or Python"),
-        "getting_started/using_lumen_ai.md": ("Using Lumen AI", "asking, refining and exporting in the chat app"),
-        "configuration/cli.md": ("Command line", "every lumen-ai serve option"),
-        "configuration/ui.md": ("UI", "configuring the chat app"),
-        "getting_started/building_lumen_apps.md": ("Building apps", "embedding Lumen in Panel apps"),
+    ("App and dashboards", "The FlowDash app that lumen serve opens."): {
+        "configuration/flowdash.md": (
+            "The FlowDash app", "lumen serve, sources, metrics, nodes, documents and embedding the app in your own",
+        ),
+        "configuration/cli.md": ("Command line", "every lumen-ai serve option, and lumen serve --documents"),
     },
-    ("Customize and extend", "Add agents, tools, analyses and context for a domain."): {
+    ("Customize and extend", "Add analyses and packaged components."): {
         "extending.md": ("Extending Lumen", "where custom components plug in"),
-        "configuration/agents.md": ("Agents", "built-in agents and writing your own"),
-        "configuration/tools.md": ("Tools", "giving agents functions, documents and context"),
         "configuration/analyses.md": ("Analyses", "custom deterministic analyses the LLM can call"),
-        "configuration/coordinators.md": ("Coordinators", "how a question is planned across agents"),
-        "configuration/context.md": ("Context", "what agents share between steps"),
-        "configuration/prompts.md": ("Prompts", "overriding agent prompts"),
     },
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),
-        "examples/tutorials/index.md": ("Tutorials", "end-to-end example apps"),
+        "examples/index.md": ("Examples", "example projects and what they show"),
         "contributing.md": ("Contributing", "repository setup and workflow for changing Lumen itself"),
     },
 }
@@ -154,9 +148,9 @@ def api_list() -> str:
     """The notebook API, one line per function, method or attribute, from its docstrings."""
     # Deferred: the build-llms step reads this module without needing Lumen importable
     import lumen
-    import lumen.ai
+    import lumen.notebook
 
-    from lumen.ai.answer import Answer, Chat
+    from lumen.notebook import Answer, Chat
     from lumen.pipeline import Pipeline
     from lumen.sources import Source
 
@@ -168,10 +162,10 @@ def api_list() -> str:
     lines = ["# HoloViz Lumen: notebook API", "", "Each public function, method and attribute, from its docstring.", ""]
     groups = {
         "lumen": (lumen, ["read"]),
-        "lumen.ai": (lumen.ai, ["ask", "aask", "ask_many", "aask_many", "chat", "configure", "clear_cache"]),
+        "lumen.notebook": (lumen.notebook, ["ask", "aask", "ask_many", "aask_many", "chat", "configure", "clear_cache"]),
         "Source": (Source, ["ask", "aask", "ask_many", "chat", "describe", "overview"]),
         "Pipeline": (Pipeline, ["ask", "aask", "ask_many"]),
-        "Chat": (Chat, ["ask", "aask", "to_html", "to_notebook", "to_report"]),
+        "Chat": (Chat, ["ask", "aask", "to_html", "to_notebook"]),
     }
     for owner, (obj, names) in groups.items():
         lines += [f"## {owner}", ""] + [entry(owner, name, inspect.getattr_static(obj, name)) for name in names] + [""]

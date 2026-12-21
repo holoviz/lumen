@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import os
 import re
 
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -20,7 +23,7 @@ except ImportError as e:
 
 from ..transforms.base import Filter
 from ..transforms.sql import NO_BOOLEAN_LITERALS, SQLFilter
-from .base import BaseSQLSource, cached, cached_schema
+from .base import BaseSQLSource, cached
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
@@ -34,6 +37,9 @@ MISSING_TABLE_PATTERNS = {
     "mysql": re.compile(r"Table\s+'(?:[^'.]+\.)?([^'.]+)'\s+doesn't exist"),
 }
 
+
+# Seconds a statement may run, set while execute_with_timeout runs one
+_STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar('_STATEMENT_TIMEOUT', default=None)
 
 # What ``text()`` reads as a bind parameter, e.g. ``:name``, but not ``::cast``.
 _BIND_PARAM = re.compile(r"(?<![:\w\\]):(\w+)(?!:)")
@@ -157,6 +163,13 @@ class SQLAlchemySource(BaseSQLSource):
             raise ValueError(
                 "Either 'url' or 'drivername' must be provided to create a connection."
             )
+
+        if engine is None:
+            database = self._url.database
+            if self._url.get_backend_name() not in ('sqlite', 'duckdb'):
+                self._cache_by_params = True
+            elif database and not database.startswith((':memory:', 'file:')):
+                self._cache_scope = os.path.abspath(database)
 
         # Detect if driver is async
         self._driver_is_async = self._is_async_driver(self._url.drivername)
@@ -322,6 +335,8 @@ class SQLAlchemySource(BaseSQLSource):
 
         # Use context manager to ensure connection is closed
         with self._connection as connection:
+            if limit := self._statement_timeout_sql():
+                connection.exec_driver_sql(limit)
             result = connection.execute(_text(sql_query, params), params, *args, **kwargs)
             df = pd.DataFrame(result.fetchall(), columns=result.keys())
             return self._cast_to_supported_dtypes(df)
@@ -362,6 +377,8 @@ class SQLAlchemySource(BaseSQLSource):
         sql_query, params = self._convert_params(sql_query, params)
 
         async with self._engine.connect() as connection:
+            if limit := self._statement_timeout_sql():
+                await connection.exec_driver_sql(limit)
             result = await connection.execute(_text(sql_query, params), params, *args, **kwargs)
             rows = result.fetchall()
             df = pd.DataFrame(rows, columns=result.keys())
@@ -373,7 +390,24 @@ class SQLAlchemySource(BaseSQLSource):
         if self._thread_bound:
             # Running inline is the only way to reach the data, so the timeout cannot apply.
             return self.fetch(sql_query) if fetch else self.execute(sql_query)
-        return await super().execute_with_timeout(sql_query, timeout, fetch)
+        # The worker thread inherits the context, so the engine stops the statement too where it can
+        token = _STATEMENT_TIMEOUT.set(timeout)
+        try:
+            return await super().execute_with_timeout(sql_query, timeout, fetch)
+        finally:
+            _STATEMENT_TIMEOUT.reset(token)
+
+    def _statement_timeout_sql(self) -> str | None:
+        """
+        The statement that makes the engine stop this transaction's query
+        after the timeout execute_with_timeout gives it, on dialects that
+        support a transaction-scoped timeout; None elsewhere.
+        """
+        timeout = _STATEMENT_TIMEOUT.get()
+        if timeout is None or self.dialect != 'postgresql':
+            return None
+        # SET LOCAL ends with the transaction, so a pooled connection does not keep it
+        return f"SET LOCAL statement_timeout = {max(1, math.ceil(timeout * 1000))}"
 
     def get_tables(self) -> list[str]:
         """Return the list of available tables."""
@@ -460,37 +494,12 @@ class SQLAlchemySource(BaseSQLSource):
         params = self.table_params.get(table, None)
         return await self.execute_async(sql_expr, params)
 
-    @cached_schema
-    def get_schema(
-        self, table: str | None = None, limit: int | None = None, shuffle: bool = False
-    ) -> dict[str, dict[str, Any]] | dict[str, Any]:
-        """
-        Returns JSON schema describing the tables returned by the Source.
-
-        Parameters
-        ----------
-        table : str | None
-            The name of the table to return the schema for. If None
-            returns schema for all available tables.
-        limit : int | None
-            Limits the number of rows considered for the schema calculation
-        shuffle : bool
-            Whether to shuffle rows when sampling
-
-        Returns
-        -------
-        dict
-            JSON schema(s) for one or all the tables.
-        """
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
         try:
-            return super().get_schema(table, limit, shuffle)
+            return super()._load_schema(table, limit, shuffle)
         except Exception as e:
-            # Handle timeout or other errors gracefully
             self.param.warning(f"Schema retrieval failed: {e}")
-            if table is None:
-                return {t: {} for t in self.get_tables()}
-            else:
-                return {}
+            return {}
 
     def _get_table_metadata(self, tables: list[str]) -> dict[str, Any]:
         """

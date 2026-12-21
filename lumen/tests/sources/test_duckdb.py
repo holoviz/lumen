@@ -3,9 +3,12 @@ import json
 import os
 import tempfile
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -162,7 +165,133 @@ def test_duckdb_get_schema_with_limit(duckdb_source):
     source = duckdb_source.get_schema('test_sql', limit=1)
     source["C"]["enum"].sort()
     assert source == expected_sql
-    assert list(duckdb_source._schema_cache.keys()) == ['test_sql']
+    assert not duckdb_source._schema_cache
+
+
+@pytest.mark.parametrize('sample_first', [True, False])
+@pytest.mark.parametrize('shuffle', [True, False])
+def test_sample_and_full_schema_are_independent(duckdb_file_source, sample_first, shuffle):
+    source = duckdb_file_source
+    if not sample_first:
+        full = source.get_schema('test')
+    sample = source.get_schema('test', limit=2, shuffle=shuffle)
+    if sample_first:
+        full = source.get_schema('test')
+
+    assert sample['__len__'] == full['__len__'] == 3
+    assert len(sample['name']['enum']) == 2
+    assert full['id']['inclusiveMaximum'] == 3
+    assert set(full['name']['enum']) == {'Alice', 'Bob', 'Charlie'}
+    assert source.get_schema('test') is full
+
+
+def test_shuffle_alone_bypasses_schema_cache(duckdb_file_source):
+    source = duckdb_file_source
+    source.get_schema(shuffle=True)
+    assert not source._schema_cache
+    full = source.get_schema('test')
+    assert source.get_schema(shuffle=True)['test'] is not full
+    assert source.get_schema('test') is full
+
+
+def test_only_full_schema_round_trips_on_disk(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path / 'cache')
+    source.get_schema('test', limit=1)
+    assert not list((tmp_path / 'cache').glob('*.json'))
+    full = source.get_schema('test')
+    source._schema_cache.clear()
+    assert len(source.get_schema('test', limit=2)['name']['enum']) == 2
+    assert not source._schema_cache
+    with patch.object(source, 'execute', side_effect=AssertionError('unexpected query')):
+        assert source.get_schema('test') == full
+    assert source._schema_cache['test'] == full
+
+
+def test_disk_schema_preserves_scalar_types_and_datetime_bounds(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path / 'cache')
+    schema = {
+        '__len__': np.int64(2),
+        'value': {'inclusiveMinimum': np.float32(0.5)},
+        'active': {'enum': [np.bool_(True), np.bool_(False)]},
+        'date': {
+            'format': 'datetime',
+            'inclusiveMinimum': pd.Timestamp('2026-01-01'),
+            'inclusiveMaximum': pd.Timestamp('2026-01-02'),
+        },
+    }
+    source._set_schema_cache({'test': schema})
+    source._schema_cache.clear()
+    restored = source.get_schema('test')
+    assert restored == schema
+    assert restored['active']['enum'][0] is True
+
+
+def test_ignore_disk_schema_that_may_have_been_sampled(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path / 'cache')
+    path = tmp_path / 'cache' / f'{source.name}_{source._get_source_hash()}.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps({'test': {'id': {'inclusiveMaximum': 1}}}))
+    assert source.get_schema('test')['id']['inclusiveMaximum'] == 3
+
+
+@pytest.mark.parametrize('disk', [False, True])
+def test_warm_schema_and_metadata_skip_source_hash(duckdb_file_source, tmp_path, disk):
+    source = duckdb_file_source
+    if disk:
+        source.cache_dir = str(tmp_path / 'cache')
+    source.get_schema('test')
+    source.get_metadata('test')
+    with patch.object(source, '_get_source_hash', wraps=source._get_source_hash) as source_hash:
+        source.get_schema('test')
+        source.get_metadata('test')
+        source_hash.assert_not_called()
+
+
+@pytest.mark.parametrize(('getter', 'loader'), [
+    ('get_schema', '_get_schema_stats'), ('get_metadata', '_get_table_metadata'),
+])
+def test_concurrent_cold_tables_preserve_both_entries(tmp_path, getter, loader):
+    tables = {'a': 'SELECT 1 AS x', 'b': 'SELECT 2 AS y'}
+    source = DuckDBSource(uri=str(tmp_path / 'data.db'), read_only=False, tables=tables, cache_dir=str(tmp_path))
+    load = getattr(source, loader)
+    get = getattr(source, getter)
+    barrier = Barrier(2, timeout=10)
+
+    def synchronized_load(*args, **kwargs):
+        barrier.wait()
+        return load(*args, **kwargs)
+
+    try:
+        with patch.object(source, loader, synchronized_load), ThreadPoolExecutor(2) as pool:
+            entries = dict(zip(tables, pool.map(get, tables), strict=True))
+        with patch.object(source, 'execute', side_effect=AssertionError('unexpected query')):
+            assert get() == entries
+            source._schema_cache.clear()
+            source._metadata_cache.clear()
+            assert get() == entries
+    finally:
+        source.close()
+
+
+@pytest.mark.parametrize(('getter', 'loader'), [
+    ('get_schema', '_load_schema'), ('get_metadata', '_get_table_metadata'),
+])
+def test_clear_cache_during_load_discards_in_flight_result(duckdb_file_source, getter, loader):
+    source = duckdb_file_source
+    load = getattr(source, loader)
+
+    def clear_before_return(*args, **kwargs):
+        result = load(*args, **kwargs)
+        source.clear_cache()
+        return result
+
+    with patch.object(source, loader, clear_before_return):
+        assert getattr(source, getter)('test')
+    assert not source._schema_cache
+    assert not source._metadata_cache
 
 
 def test_duckdb_get_schema_with_none(duckdb_source):
@@ -251,6 +380,48 @@ def test_duckdb_transforms_cache(duckdb_source, source_tables):
 
     cache_key = duckdb_source._get_key('test_sql', sql_transforms=transforms)
     assert cache_key in duckdb_source._cache
+
+
+@pytest.mark.parametrize('query', [{}, {'id': (0, 1)}])
+def test_in_memory_databases_never_share_rows(tmp_path, query):
+    for value in (0, 1):
+        source = DuckDBSource(name='same', uri=':memory:', tables=['t'], cache_dir=str(tmp_path))
+        try:
+            source.execute(f'CREATE TABLE t AS SELECT {value} AS id')
+            assert source.get('t', **query)['id'].tolist() == [value]
+        finally:
+            source.close()
+
+
+@pytest.mark.parametrize('uri', ['md:warehouse', 's3://bucket/data.db'])
+def test_remote_database_cache_is_independent_of_cwd(uri, tmp_path, monkeypatch):
+    with patch('lumen.sources.duckdb.duckdb.connect'):
+        params = dict(uri=uri, tables=['t'], root=tmp_path, cache_dir='cache')
+        first = DuckDBSource(**params)
+        first._set_cache(pd.DataFrame({'id': [1]}), 't')
+        monkeypatch.chdir(tmp_path)
+        second = DuckDBSource(**params)
+        with patch.object(second, 'fetch', side_effect=AssertionError('unexpected fetch')):
+            assert second.get('t')['id'].tolist() == [1]
+
+
+def test_persistent_row_cache_includes_bindings(duckdb_file_source, tmp_path):
+    params = dict(
+        uri=duckdb_file_source.uri, tables=['test'], cache_dir=str(tmp_path),
+        sql_expr='SELECT * FROM {table} WHERE id = ?',
+    )
+    for value in (1, 2):
+        source = DuckDBSource(**params, table_params={'test': [value]})
+        try:
+            assert source.get('test')['id'].tolist() == [value]
+        finally:
+            source.close()
+    reopened = DuckDBSource(**params, table_params={'test': [1]})
+    try:
+        with patch.object(reopened, 'fetch', side_effect=AssertionError('unexpected fetch')):
+            assert reopened.get('test')['id'].tolist() == [1]
+    finally:
+        reopened.close()
 
 
 def test_duckdb_clear_cache(duckdb_source):
@@ -377,6 +548,13 @@ def test_joined_source_get_schema_merges_sql_tables():
             {'source': 'rhs', 'table': 'rhs', 'index': 'id'},
         ]},
     )
+    with (
+        patch.object(lhs, 'get_schema', wraps=lhs.get_schema) as left,
+        patch.object(rhs, 'get_schema', wraps=rhs.get_schema) as right,
+    ):
+        source.get_schema('joined', limit=2, shuffle=True)
+        left.assert_called_once_with('lhs', limit=2, shuffle=True)
+        right.assert_called_once_with('rhs', limit=2, shuffle=True)
     schema = source.get_schema('joined')
     assert schema == {
         'id': {'type': 'integer', 'inclusiveMinimum': 1, 'inclusiveMaximum': 4},
@@ -2016,11 +2194,36 @@ def test_describe_wins_over_a_description_the_database_has(described_source):
         assert described_source.get_metadata("orders")["description"] == "Mine"
 
 
-def test_describe_keeps_the_data_cache(described_source):
-    described_source.get("orders")
-    cached = dict(described_source._cache)
-    described_source.describe("orders", "One row per order")
-    assert described_source._cache == cached and described_source.descriptions["orders"]["description"] == "One row per order"
+@pytest.mark.parametrize('disk', [False, True])
+def test_describe_keeps_the_data_cache(duckdb_file_source, tmp_path, disk):
+    source = duckdb_file_source
+    if disk:
+        source.cache_dir = str(tmp_path)
+    with patch.object(source, 'fetch', wraps=source.fetch) as fetch:
+        rows = source.get('test', name='Alice')
+        schema = source.get_schema('test')
+        source.describe('test', 'Customers')
+        if disk:
+            source._cache.clear()
+            source._schema_cache.clear()
+        pd.testing.assert_frame_equal(source.get('test', name='Alice'), rows)
+        fetch.assert_called_once()
+        with patch.object(source, '_get_schema_stats', side_effect=AssertionError('unexpected schema load')):
+            assert source.get_schema('test') == schema
+    assert source.get_metadata('test')['description'] == 'Customers'
+
+
+def test_annotation_assignment_replaces_disk_metadata(duckdb_file_source, tmp_path):
+    source = duckdb_file_source
+    source.cache_dir = str(tmp_path)
+    source.get_metadata('test')
+    source.descriptions = {'test': {'description': 'Customers'}}
+    assert source.get_metadata('test')['description'] == 'Customers'
+    assert len(list(tmp_path.glob('*_metadata.json'))) == 1
+
+    source.param.update(descriptions={}, metadata={'test': {'description': 'Contacts'}})
+    assert source.get_metadata('test')['description'] == 'Contacts'
+    assert len(list(tmp_path.glob('*_metadata.json'))) == 1
 
 
 def test_describe_survives_a_round_trip_through_the_spec(described_source):
@@ -2049,3 +2252,51 @@ def test_sources_sharing_a_connection_create_its_views_once(caplog):
     own = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS amount"})
     assert source.create_sql_expr_source({})._views is source._views
     assert own._views is not source._views
+
+
+def test_duckdb_source_lock_down_confines_queries_to_its_directories(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "own").mkdir()
+    (tmp_path / "own" / "sales.csv").write_text("region,revenue\nNorth,1\n")
+    (tmp_path / "private.csv").write_text("secret\nyes\n")
+    source = DuckDBSource(uri=":memory:", tables={"sales": "own/sales.csv"})
+    source.lock_down(["own"])
+    derived = source.create_sql_expr_source({"north": "SELECT * FROM sales WHERE region = 'North'"})
+
+    assert source.get("sales")["revenue"].tolist() == [1]
+    assert derived.get("north")["region"].tolist() == ["North"]
+    for sql in (
+        "SELECT * FROM read_csv('private.csv')",
+        f"SELECT * FROM read_csv('{tmp_path / 'private.csv'}')",
+        "SELECT * FROM read_csv('own/../private.csv')",
+        f"ATTACH '{tmp_path / 'other.db'}'",
+        "LOAD httpfs",
+        "SET allowed_directories = ['/']",
+    ):
+        with pytest.raises((duckdb.PermissionException, duckdb.InvalidInputException)):
+            derived.execute(sql)
+
+
+def test_duckdb_source_lock_down_keeps_the_temp_directory_closed(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "own").mkdir()
+    (tmp_path / ".tmp").mkdir()
+    (tmp_path / ".tmp" / "secret.csv").write_text("secret\nyes\n")
+    source = DuckDBSource(uri=":memory:", tables={"x": "SELECT 1 AS a"})
+    source.lock_down(["own"])
+    for sql in ("SELECT * FROM read_csv('.tmp/secret.csv')", "COPY (SELECT 1 AS x) TO '.tmp/out.csv'"):
+        with pytest.raises(duckdb.PermissionException):
+            source.execute(sql)
+    assert not (tmp_path / ".tmp" / "out.csv").exists()
+
+
+@pytest.mark.parametrize("directories", ["own", b"own", Path("own")])
+def test_duckdb_source_lock_down_refuses_a_single_path(directories):
+    with pytest.raises(TypeError, match="list of directories"):
+        DuckDBSource(uri=":memory:").lock_down(directories)
+
+
+@pytest.mark.parametrize("directory", ["", "  "])
+def test_duckdb_source_lock_down_refuses_an_empty_path(directory):
+    with pytest.raises(ValueError, match="empty directory"):
+        DuckDBSource(uri=":memory:").lock_down([directory])

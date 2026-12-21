@@ -27,8 +27,10 @@ joins, filters or window functions. Anything unknown means compiled SQL.
 
 Results are cached per configuration for ``CACHE_TTL`` seconds, so saving a
 local metric does not refetch from dbt; ``ProjectMetrics`` refetches once
-the cache has expired, which is how upstream dbt changes show up. A fetch
-gives up after ``TIMEOUT`` seconds.
+the cache has expired, which is how upstream dbt changes show up. A metric
+that failed to convert is kept as a failure for ``FAILURE_TTL`` seconds, and
+then only it is converted again: one failing metric does not make every
+load ask dbt for all of them. A fetch gives up after ``TIMEOUT`` seconds.
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ from sqlglot import exp
 from ..sources.base import BaseSQLSource
 from .metrics import (
     _NAME, DBT_KEY, DBT_ORIGIN, GRAINS, Dimension, Measure, Metric,
-    MetricFailure, check_expression, expression_columns,
+    MetricFailure, check_expression, expression_columns, table_columns,
 )
 from .project import Section
 
@@ -68,9 +70,51 @@ DBT_CLIENT_KEY = "lumen.dbt_client"
 
 DEFAULT_HOST = "semantic-layer.cloud.getdbt.com"
 
+# The hosts of dbt Cloud's Semantic Layer; another, e.g. a single-tenant
+# deployment's, is one the server's operator allows in FLOWDASH_CONNECTOR_ALLOWED_HOSTS.
+DBT_HOSTS: tuple[str, ...] = ("getdbt.com", "*.getdbt.com", "dbt.com", "*.dbt.com")
+
+# The environment variables an auth_token may reference besides those connections may.
+DBT_TOKEN_ENV_VARS: tuple[str, ...] = ("DBT_*",)
+
+
+def host_problem(host: str) -> str | None:
+    """Why the dbt Semantic Layer may not be reached at ``host``, or None."""
+    import fnmatch
+
+    from .outbound import (
+        ALLOWED_HOSTS_ENV, OutboundError, host_name, operator_allows,
+    )
+
+    try:
+        name = host_name(host)
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in DBT_HOSTS) or operator_allows(name):
+            return None
+    except OutboundError as exc:
+        return f"dbt `host`: {exc}"
+    return (
+        f"dbt `host` {host!r} is not a dbt Cloud host (*.getdbt.com or *.dbt.com); the server's operator "
+        f"allows others in {ALLOWED_HOSTS_ENV}."
+    )
+
+
+def token_problem(auth_token: Any) -> str | None:
+    """Why ``auth_token`` names an environment variable it may not read, or None."""
+    from .connectors import ConnectorError, check_references
+
+    if not isinstance(auth_token, str):
+        return None
+    try:
+        check_references(auth_token, also=DBT_TOKEN_ENV_VARS)
+    except ConnectorError as exc:
+        return f"dbt `auth_token`: {exc}"
+    return None
+
 # Seconds a fetch (listing and compiling every metric) may take, and a successful one is reused.
 TIMEOUT = 30.0
 CACHE_TTL = 300.0
+# Seconds a metric that failed to convert is reported from the cache before dbt is asked for it again.
+FAILURE_TTL = 60.0
 
 _COMPILE_CONCURRENCY = 8
 
@@ -105,9 +149,18 @@ class DbtConfig:
     def table_map(self) -> dict[str, str]:
         return dict(self.tables)
 
-    def cache_key(self) -> str:
+    def cache_key(self, source: Any = None) -> str:
+        """
+        The key of a fetch for this configuration converted against
+        ``source``: whether a SQL source is attached and its dialect decide
+        which metrics convert, so a fetch made before the source was there
+        is not reused once it is.
+        """
+        sql_source = isinstance(source, BaseSQLSource)
+        dialect = source.dialect if sql_source else None
         return json.dumps(
-            [self.source, self.environment_id, self.host, self.auth_token, self.tables, self.metrics],
+            [self.source, self.environment_id, self.host, self.auth_token, self.tables, self.metrics,
+             sql_source, dialect],
             sort_keys=True, default=str,
         )
 
@@ -134,10 +187,14 @@ def read_dbt_config(reader: _Reader, spec: Any) -> DbtConfig | None:
     if "host" in spec and not host:
         reader.fail((*path, "host"), "dbt `host` must be a non-empty hostname.")
     host = host or DEFAULT_HOST
+    if (problem := host_problem(host)) is not None:
+        reader.fail((*path, "host"), problem)
 
     auth_token = spec.get("auth_token")
     if (secret_problem := check_secret(auth_token, "auth_token")) is not None:
         reader.fail((*path, "auth_token"), secret_problem)
+    elif (problem := token_problem(auth_token)) is not None:
+        reader.fail((*path, "auth_token"), problem)
 
     tables: dict[str, str] = {}
     if "tables" in spec and spec["tables"] is not None:
@@ -178,6 +235,8 @@ def _make_client(config: DbtConfig) -> Any:
     """
     from panel_flowdash.secret_store import SecretError, resolve_secret
 
+    if (problem := host_problem(config.host) or token_problem(config.auth_token)) is not None:
+        raise ValueError(problem)
     token: str | None = None
     if config.auth_token is not None:
         try:
@@ -232,12 +291,13 @@ def _declares_filter(obj: Any) -> bool:
     return any(getattr(obj, name, None) for name in ("filter", "type_params", "offset_window", "offset_to_grain"))
 
 
-def _clean_query(sql: Any, what: str) -> str:
+def _clean_query(sql: Any, what: str, dialect: str | None) -> str:
+    """``sql`` from dbt's compile_sql, without a trailing semicolon, checked to be one query in the source's ``dialect``."""
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError(f"dbt compile_sql returned no SQL for {what}.")
     cleaned = sql.strip().rstrip(";").strip()
     try:
-        parsed = sqlglot.parse_one(cleaned)
+        parsed = sqlglot.parse_one(cleaned, read=dialect)
     except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"dbt compile_sql returned unparseable SQL for {what}: {exc}") from None
     if not isinstance(parsed, exp.Query):
@@ -334,8 +394,13 @@ def _dimension(
 class _Converter:
     """Converts the dbt metrics of one fetch, compiling SQL through ``client`` a few calls at a time."""
 
-    def __init__(self, client: Any, config: DbtConfig, source_tables: set[str] | None, schema_loader: Any, dialect: str | None):
+    def __init__(
+        self, client: Any, config: DbtConfig, source_tables: set[str] | None, schema_loader: Any,
+        dialect: str | None, known: Mapping[str, Metric] | None = None,
+    ):
         self.client = client
+        # Metrics converted by an earlier fetch that has not expired, reused as they are.
+        self.known = dict(known or {})
         self.config = config
         self.source_tables = source_tables
         self.schema_loader = schema_loader
@@ -351,7 +416,7 @@ class _Converter:
             kwargs["group_by"] = group_by
         async with self._limit:
             sql = await _call_maybe_async(compile_fn, **kwargs)
-        return _clean_query(sql, f"metric {name!r}")
+        return _clean_query(sql, f"metric {name!r}", self.dialect)
 
     async def convert(self, dbt_metric: Any) -> Metric:
         name = _text(dbt_metric, "name")
@@ -374,7 +439,7 @@ class _Converter:
                 or (self.source_tables is not None and table not in self.source_tables)
                 or not _scans_only(sql, table, self.dialect)):
             return None
-        columns = self.schema_loader(table) if self.schema_loader is not None else None
+        columns = await asyncio.to_thread(self.schema_loader, table) if self.schema_loader is not None else None
         if not columns:
             return None
         measure_sql = _measure_sql(measures[0], columns, self.dialect)
@@ -430,6 +495,10 @@ class _Converter:
         with session:
             return await self._convert_all()
 
+    async def _convert_once(self, dbt_metric: Any) -> Metric:
+        known = self.known.get(_text(dbt_metric, "name"))
+        return known if known is not None else await self.convert(dbt_metric)
+
     async def _convert_all(self) -> tuple[dict[str, Metric], dict[str, MetricFailure]]:
         from panel_flowdash.value_text import redact_secrets
 
@@ -439,7 +508,7 @@ class _Converter:
             m for m in raw_metrics
             if _NAME.fullmatch(_text(m, "name")) and (allow is None or _text(m, "name") in allow)
         ]
-        results = await asyncio.gather(*(self.convert(m) for m in selected), return_exceptions=True)
+        results = await asyncio.gather(*(self._convert_once(m) for m in selected), return_exceptions=True)
         converted: dict[str, Metric] = {}
         failures: dict[str, MetricFailure] = {}
         for dbt_metric, result in zip(selected, results, strict=True):
@@ -457,7 +526,20 @@ class _Converter:
         return converted, failures
 
 
-_cache: dict[str, tuple[float, dict[str, Metric]]] = {}
+@dataclass
+class _Fetch:
+    """A fetch for one configuration: when it was made, when its failures were last retried, and what it gave."""
+
+    at: float
+    retried: float
+    metrics: dict[str, Metric]
+    failures: dict[str, MetricFailure]
+
+    def fresh(self, now: float) -> bool:
+        return now - self.at < CACHE_TTL and not (self.failures and now - self.retried >= FAILURE_TTL)
+
+
+_cache: dict[str, _Fetch] = {}
 _cache_lock = threading.Lock()
 
 
@@ -467,13 +549,27 @@ def clear_dbt_cache() -> None:
         _cache.clear()
 
 
-def cached_dbt_metrics(config: DbtConfig) -> dict[str, Metric] | None:
-    """The metrics of the last successful fetch for ``config`` if it has not expired, without asking dbt."""
+def _config_source(config: DbtConfig, context: Mapping[str, Any]) -> Any:
+    from .nodes import SOURCES_KEY, lookup_source
+
+    return lookup_source(config.source, context) if SOURCES_KEY in context else None
+
+
+def cached_dbt_metrics(config: DbtConfig, context: Mapping[str, Any]) -> dict[str, Metric] | None:
+    """
+    The metrics of the last fetch for ``config`` against the source it
+    names in ``context`` if it has not expired, without asking dbt.
+    """
+    entry = _cached(config.cache_key(_config_source(config, context)))
+    return entry.metrics if entry is not None and entry.fresh(time.monotonic()) else None
+
+
+def _cached(key: str) -> _Fetch | None:
     with _cache_lock:
-        entry = _cache.get(config.cache_key())
-    if entry is None or time.monotonic() - entry[0] >= CACHE_TTL:
+        entry = _cache.get(key)
+    if entry is None or time.monotonic() - entry.at >= CACHE_TTL:
         return None
-    return entry[1]
+    return entry
 
 
 def load_dbt_metrics(
@@ -483,7 +579,8 @@ def load_dbt_metrics(
     """
     Fetch metrics from the dbt Semantic Layer configured by ``config`` and
     convert them into FlowDash ``Metric`` objects, reusing a fetch less than
-    ``CACHE_TTL`` seconds old.
+    ``CACHE_TTL`` seconds old; its failed metrics are asked for again after
+    ``FAILURE_TTL`` seconds, reusing the metrics it converted.
 
     Returns ``(metrics, failures, error)``. Connection-level errors are caught,
     redacted, reported via ``section.warn`` and returned in ``error`` so local
@@ -491,13 +588,16 @@ def load_dbt_metrics(
     """
     from panel_flowdash.value_text import redact_secrets
 
-    from .nodes import SOURCES_KEY, lookup_source
-
-    if (cached := cached_dbt_metrics(config)) is not None:
-        return dict(cached), {}, None
-
     context = section.context or {}
-    source = lookup_source(config.source, context) if SOURCES_KEY in context else None
+    source = _config_source(config, context)
+    key = config.cache_key(source)
+    report = section.warn
+    now = time.monotonic()
+    cached = _cached(key)
+    if cached is not None and cached.fresh(now):
+        for name, failure in cached.failures.items():
+            report((DBT_KEY,), f"dbt metric {name!r} is left out: {failure.message}")
+        return dict(cached.metrics), dict(cached.failures), None
     source_tables: set[str] | None = None
     dialect: str | None = None
     schema_cache: dict[str, Mapping[str, Any] | None] = {}
@@ -514,20 +614,20 @@ def load_dbt_metrics(
             return None
         if table not in schema_cache:
             try:
-                raw_schema = source.get_schema(table)
-                schema_cache[table] = {k: v for k, v in raw_schema.items() if k != "__len__"}
+                schema_cache[table] = table_columns(source, table)
             except Exception:
                 schema_cache[table] = None
         return schema_cache[table]
 
-    report = section.warn
     client_entry = context.get(DBT_CLIENT_KEY)
     try:
         if client_entry is not None:
             client = client_entry(config) if callable(client_entry) else client_entry
         else:
             client = _make_client(config)
-        converter = _Converter(client, config, source_tables, schema_loader, dialect)
+        converter = _Converter(
+            client, config, source_tables, schema_loader, dialect, cached.metrics if cached is not None else None,
+        )
         metrics, failures = _run_async(asyncio.wait_for(converter.run(), TIMEOUT))
     except ImportError as exc:
         msg = redact_secrets(f"Could not connect to the dbt Semantic Layer: install `dbtsl` (`pip install dbt-sl-sdk`). ({exc})")
@@ -542,9 +642,12 @@ def load_dbt_metrics(
         report((DBT_KEY,), msg)
         return {}, {}, msg
 
-    if not failures:
+    # A source that could not list its tables converts fewer metrics: that fetch is not kept for later.
+    if source_tables is not None or not isinstance(source, BaseSQLSource):
         with _cache_lock:
-            _cache[config.cache_key()] = (time.monotonic(), dict(metrics))
+            _cache[key] = _Fetch(
+                cached.at if cached is not None else now, time.monotonic(), dict(metrics), dict(failures),
+            )
     for name, failure in failures.items():
         report((DBT_KEY,), f"dbt metric {name!r} is left out: {failure.message}")
     return metrics, failures, None

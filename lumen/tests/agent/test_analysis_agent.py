@@ -20,6 +20,7 @@ from lumen.flowdash import ANALYSIS_ID
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._analyses import RankByName
 
 TABLES = {
     "sales": ("SELECT * FROM (VALUES ('A', 10), ('A', 20), ('B', 30)) AS t(category, amount)"),
@@ -89,9 +90,9 @@ class HighVolumeOnly(Analysis):
 
 
 @pytest.fixture
-def session():
+def session(source):
     sess = AgentSession(
-        DuckDBSource(uri=":memory:", tables=TABLES),
+        source,
         FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
         analyses=[NormalizeAmount, TopCategories, ExecutiveCard, InternalOnly, HighVolumeOnly],
     )
@@ -99,11 +100,6 @@ def session():
     sess.add_sql("note_rows", "SELECT note FROM notes")
     yield sess
     sess.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
 
 
 async def test_list_tables_and_dashboard_state_list_only_llm_callable_analyses(ctx, session):
@@ -278,16 +274,14 @@ async def test_add_analysis_in_explore_copies_earlier_answer_and_protects_dashbo
     import panel_agents
 
     from panel_flowdash import agent_edits
+    from panel_flowdash.agent import ExplorationOps, FlowDashDeps
 
-    flowdash_agent = pytest.importorskip("panel_flowdash.agent")
-    if not hasattr(flowdash_agent, "ExplorationOps"):
-        pytest.skip("panel-flowdash without ExplorationOps")
     session.editor.new_dashboard("Sales")
     session.ops.add_node("Lumen/source", {"ref": session.source_node}, name=session.source_node)
     session.add_sql("sales_rows", "SELECT category, amount FROM sales")
     await add_analysis(SimpleNamespace(deps=session.deps), "sales_rows", "NormalizeAmount", "dash_norm", {"scale": 10.0})
-    explored = flowdash_agent.ExplorationOps(session.ops)
-    ctx = SimpleNamespace(deps=flowdash_agent.FlowDashDeps(explored))
+    explored = ExplorationOps(session.ops)
+    ctx = SimpleNamespace(deps=FlowDashDeps(explored))
     run = {"id": "r1"}
     monkeypatch.setattr(panel_agents, "current_run_id", lambda: run["id"])
     try:
@@ -306,17 +300,6 @@ async def test_add_analysis_in_explore_copies_earlier_answer_and_protects_dashbo
         assert explored.node_config("mine_2")["params"] == {"scale": 50.0}
     finally:
         explored.dispose()
-
-
-class RankByName(Analysis):
-    """Sort rows by a column named in a String field parameter."""
-
-    column = param.String(default="amount")
-
-    _field_params = ["column"]
-
-    def __call__(self, pipeline, context):
-        return pipeline.data.sort_values(self.column).reset_index(drop=True)
 
 
 class Broken(Analysis):

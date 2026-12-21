@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -17,8 +18,9 @@ from lumen.documents import (
     DocumentError, DocumentLibrary, isolation, worker,
 )
 from lumen.documents.connectors.local import LocalFolder
+from lumen.documents.extractors import ocr
 from lumen.documents.isolation import PodmanLauncher
-from lumen.documents.jobs import JobQueue
+from lumen.documents.jobs import JobQueue, PDFTables
 from lumen.documents.policy import Access, Policy
 from lumen.documents.progress import Failure
 from lumen.documents.store import SQLiteStore
@@ -50,6 +52,62 @@ def test_refuse_invalid_page_result(fields):
     with pytest.raises(DocumentError) as error:
         worker._decode(json.dumps(_PAGE | fields).encode(), 'doc', 'version', 'extraction', 1)
     assert error.value.code == 'corrupt'
+
+
+@pytest.mark.parametrize(('text', 'start', 'end'), [
+    ('a\nb\rc', 2, 3), ('a\nb', 2, 3), ('a\rb', 0, 1), ('a\r\nb', 0, 4), ('\nb', 1, 2),
+])
+def test_layout_span_must_cover_one_complete_line(text, start, end):
+    payload = _PAGE | dict(text=text, boxes=[[0, 0, 1, 1]] * len(text), layout=[[start, end, 'header', None]])
+    with pytest.raises(DocumentError) as error:
+        worker._decode(json.dumps(payload).encode(), 'doc', 'version', 'extraction', 1)
+    assert error.value.code == 'corrupt'
+
+
+@pytest.mark.parametrize(('missing', 'expected'), [
+    ('pdfplumber', b'missing_extra'), ('pdf_tables.py', b'missing_extra'),
+    ('text.py', b'missing_text'), ('markdown_it', b'missing_text'), ('lxml', b'missing_text'),
+    (None, b'lumen-podman-v1:text'),
+])
+def test_probe_checks_helpers_and_dependencies(monkeypatch, missing, expected):
+    def load(path):
+        if path == f'/opt/parser/{missing}':
+            raise FileNotFoundError
+        if path == '/opt/parser/text.py':
+            runpy.run_path(str(Path(isolation.__file__).parent / 'extractors' / 'text.py'))
+
+    if missing in ('lxml', 'markdown_it'):
+        monkeypatch.setitem(sys.modules, missing, None)
+    monkeypatch.setattr(isolation, '_check_profile', Mock())
+    monkeypatch.setattr(isolation, 'os', Mock())
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    for module in ('pypdf', 'pypdfium2', 'pdfplumber'):
+        monkeypatch.setitem(sys.modules, module, None if module == missing else Mock())
+    monkeypatch.setattr(isolation, 'runpy', Mock(run_path=load))
+    output = BytesIO()
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(
+        argv=['parser', '1024', '60', '42', 'check', 'tables'],
+        stdin=SimpleNamespace(buffer=BytesIO(isolation._PROBE)), stdout=SimpleNamespace(buffer=output),
+    ))
+    isolation._inside()
+    assert output.getvalue() == expected
+
+
+@pytest.mark.parametrize(('helper', 'args'), [
+    ('pdf.py', ['validate', '500', '40000000', '536870912']), ('pdf.py', ['page', '1']),
+    ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
+    ('pdf_tables.py', ['tables', '1', '536870912', '60']),
+    ('text.py', ['text', 'markdown', '536870912', '60']),
+])
+def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
+    monkeypatch.setattr(isolation, '_check_profile', Mock())
+    monkeypatch.setattr(isolation, 'os', Mock())
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(argv=['parser', '1024', '60', '42', *args]))
+    monkeypatch.setattr(isolation, 'runpy', Mock())
+    isolation._inside()
+    assert isolation.sys.argv == [f'/opt/parser/{helper}', *args]
+    isolation.runpy.run_path.assert_called_once_with(f'/opt/parser/{helper}', run_name='__main__')
 
 
 def test_refuse_excess_page_elements_before_decoding(monkeypatch):
@@ -115,8 +173,10 @@ def test_inside_checks_effective_profile(tmp_path, monkeypatch, fault):
         argv=['parser', '1024', '60', '42', 'check'], stdin=stdin, stdout=stdout, exit=sys.exit,
     ))
     if fault is None:
+        monkeypatch.setattr(isolation, 'runpy', Mock())
         isolation._inside()
-        assert stdout.buffer.getvalue() == isolation._PROBE
+        isolation.runpy.run_path.assert_called_once_with('/opt/parser/text.py')
+        assert stdout.buffer.getvalue() == b'lumen-podman-v1:text'
     else:
         with pytest.raises(SystemExit) as error:
             isolation._inside()
@@ -153,7 +213,7 @@ elif args[0] == "start":
     if create[-1] == "check":
         if Path("incomplete").exists():
             sys.exit(125)
-        sys.stdout.buffer.write(data + (b" " * 1024 if Path("oversize").exists() else b""))
+        sys.stdout.buffer.write(data + b":text" + (b" " * 1024 if Path("oversize").exists() else b""))
     else:
         assert data == b"pdf"
         if Path("exit").exists():
@@ -232,7 +292,7 @@ async def test_startup_refuses_incomplete_profile_before_claim(sandbox, tmp_path
 
 async def test_hosted_worker_rejects_trust_override_and_stale_profile(sandbox):
     runner = DocumentWorker(Mock(), launcher=sandbox)
-    for trusted, profile in [(True, sandbox.profile), (False, 'local')]:
+    for trusted, profile in [(True, sandbox.profile), (False, 'local'), (False, PDFTables(launcher=sandbox).profile)]:
         with pytest.raises(DocumentError, match='hosted'):
             await runner.enqueue(None, BytesIO(), title='Test', trusted=trusted, profile=profile)
     runner.queue.enqueue.assert_not_called()
@@ -250,7 +310,36 @@ async def test_invalid_page_never_starts_container(sandbox, tmp_path, number):
     with pytest.raises(DocumentError) as error:
         await sandbox.read_page(b'pdf', 'doc', 'version', 'extraction', number)
     assert error.value.code == 'invalid_page'
+    with pytest.raises(DocumentError) as error:
+        await sandbox.detect_tables(b'pdf', [number])
+    assert error.value.code == 'invalid_page'
     assert not (tmp_path / 'commands').exists()
+
+
+@pytest.mark.parametrize('reply', [b'lumen-podman-v1', b'missing_text'])
+async def test_old_or_incomplete_image_needs_text_reader(sandbox, monkeypatch, reply):
+    monkeypatch.setattr(PodmanLauncher, '_run', AsyncMock(return_value=reply))
+    with pytest.raises(DocumentError, match='Rebuild the parser image with the text reader') as error:
+        await sandbox.check()
+    assert error.value.code == 'missing_extra'
+
+
+async def test_table_probe_reports_missing_extra_before_parsing(sandbox, monkeypatch):
+    check = AsyncMock(return_value=b'missing_extra')
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match='docs-tables') as error:
+        await sandbox.check(tables=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables')
+
+
+async def test_table_detector_runs_in_the_pinned_image(sandbox, tmp_path):
+    payload = b'{"method":"ruled","grids":[]}\n' * 2
+    (tmp_path / 'reply').write_bytes(payload)
+    assert await sandbox.detect_tables(b'pdf', [1, 3]) == payload
+    create, start, remove = commands(tmp_path)
+    assert create[-4:] == ['tables', '[1, 3]', '536870912', '60']
+    assert create[1] == f'--name={start[-1]}' and start[-1] == remove[-1]
 
 
 @pytest.mark.parametrize(('status', 'code'), [(125, 'containment_required'), (1, 'parser_failed')])
@@ -341,10 +430,12 @@ async def test_profile_alone_cannot_publish(sandbox, tmp_path):
     queue = JobQueue(store)
     queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile=sandbox.profile)
     lease = queue.claim()
-    with pytest.raises(DocumentError, match='sandbox'):
+    with pytest.raises(DocumentError) as trusted:
         queue.complete(lease)
-    with pytest.raises(DocumentError, match='sandbox'):
+    assert trusted.value.code == Failure.CONTAINMENT
+    with pytest.raises(DocumentError) as other_image:
         queue._complete(lease, contained_profile=replace(sandbox, image='b' * 64).profile)
+    assert other_image.value.code == Failure.CONTAINMENT
     queue.cancel(lease.id)
     (tmp_path / 'reply').write_bytes(b'{"pages":1,"other":0}')
     job = queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile=sandbox.profile)
@@ -395,6 +486,14 @@ def podman():
     if sys.platform != 'linux' or not shutil.which('podman') or not os.getenv('LUMEN_TEST_PARSER_IMAGE'):
         pytest.skip('Requires the installed rootless Linux parser profile (see FlowDash configuration)')
     return PodmanLauncher(os.environ['LUMEN_TEST_PARSER_IMAGE'], Path(shutil.which('podman')))
+
+
+@pytest.mark.skipif(not os.getenv('LUMEN_TEST_TESSERACT'), reason='Requires English Tesseract in the parser image')
+async def test_linux_ocr(podman, english_scan):
+    page = await podman.read_page(english_scan, 'doc', 'version', 'extraction', 1)
+    assert page.status == 'needs_ocr'
+    result = await ocr.recognize(english_scan, page, 'eng', podman)
+    assert result.resolve('Glacier').ocr_confidence > 0
 
 
 async def test_linux_profile(podman, tmp_path):

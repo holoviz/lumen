@@ -7,10 +7,12 @@ import stat
 import threading
 import weakref
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import uuid4, uuid5
 
+from ..extractors.base import mime_type
 from ..models import Document, DocumentError
 from .base import Listing, RemoteItem
 
@@ -105,7 +107,7 @@ def _remote(parts, info):
     if hasattr(info, 'st_birthtime_ns'):
         key += f':{info.st_birthtime_ns}'
     validator = f'{key}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}'
-    return RemoteItem(key, parts[-1], info.st_size, 'application/pdf', validator,
+    return RemoteItem(key, parts[-1], info.st_size, mime_type(parts[-1]), validator,
                       locator=os.fsencode('/'.join(parts)).hex())
 
 
@@ -170,14 +172,21 @@ class LocalConnector:
     successful scan. Reopening also catches a changed root after a restart.
     """
 
-    def __init__(self, root):
+    def __init__(self, root, *, subfolder='', globs=()):
         self._root = Path(root).absolute()
+        self._globs = globs
+        if subfolder and any(p in ('', '.', '..') for p in subfolder.split('/')):
+            raise ValueError('Specify a relative subfolder.')
+        self._parts = subfolder.split('/') if subfolder else ()
         fd = _open_root(root)
         try:
             info = os.fstat(fd)
         finally:
             os.close(fd)
-        self.source_id = f'local:{info.st_dev}:{info.st_ino}'
+        self.root_id = self.source_id = f'local:{info.st_dev}:{info.st_ino}'
+        if self._parts:
+            with self._open() as folder:
+                self.source_id = f'{self.root_id}:{os.fstat(folder).st_ino}'
         self._lock = threading.Lock()
         self._pages = None
         self._cursor = None
@@ -194,9 +203,17 @@ class LocalConnector:
         fd = _open_root(self._root)
         try:
             info = os.fstat(fd)
-            if self.source_id != f'local:{info.st_dev}:{info.st_ino}':
+            if self.root_id != f'local:{info.st_dev}:{info.st_ino}':
                 raise DocumentError('unavailable', 'The approved mount changed.')
-            yield fd
+            with ExitStack() as stack:
+                folder = fd
+                for part in self._parts:
+                    folder = stack.enter_context(_directory(folder, part))
+                    if os.fstat(folder).st_dev != info.st_dev:
+                        raise DocumentError('unavailable', 'Configure nested mounts separately.')
+                if self.source_id != self.root_id and self.source_id != f'{self.root_id}:{os.fstat(folder).st_ino}':
+                    raise DocumentError('unavailable', 'The selected folder changed.')
+                yield folder
         finally:
             os.close(fd)
 
@@ -205,7 +222,7 @@ class LocalConnector:
             pass
 
     @staticmethod
-    def _discover(directory, cursor, limit):
+    def _discover(directory, cursor, limit, globs=()):
         # Own a separate descriptor across pages without retaining the connector.
         with _directory(directory, '.') as root:
             device = os.fstat(root).st_dev
@@ -214,7 +231,9 @@ class LocalConnector:
             for parts, info in _walk(root, ordered=True):
                 if info.st_dev != device:
                     raise DocumentError('unavailable', 'Configure nested mounts separately.')
-                if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and parts[-1].lower().endswith('.pdf')):
+                if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and mime_type(parts[-1])):
+                    continue
+                if globs and not any(fnmatchcase(parts[-1], pattern) for pattern in globs):
                     continue
                 if len(batch) == limit:
                     yield Listing(tuple(batch), digest.hexdigest())
@@ -224,7 +243,7 @@ class LocalConnector:
                 if cursor is None:
                     batch.append(item)
                 elif digest.hexdigest() == cursor:
-                    # Replay the exact PDF prefix, independent of the old page size.
+                    # Replay the exact file prefix, independent of the old page size.
                     cursor = None
             if cursor is not None:
                 raise DocumentError('changed', 'Folder changed since the checkpoint.')
@@ -243,7 +262,7 @@ class LocalConnector:
         with self._lock, self._open() as root:
             if self._pages is None or cursor is None or cursor != self._cursor or limit != self._limit:
                 self._reset()
-                self._pages = self._discover(root, cursor, limit)
+                self._pages = self._discover(root, cursor, limit, self._globs)
                 self._close = weakref.finalize(self, self._pages.close)
                 self._limit = limit
             try:
@@ -259,12 +278,23 @@ class LocalConnector:
     async def list_page(self, cursor: str | None, limit: int) -> Listing:
         return await asyncio.to_thread(self._page, cursor, limit)
 
+    def content_fingerprint(self, external_id, max_bytes) -> tuple[str, str]:
+        """Find the live file by ID even if it moved since discovery."""
+        with self._open() as root, closing(self._discover(root, None, 256, self._globs)) as pages:
+            for page in pages:
+                for item in page.items:
+                    if item.external_id == external_id:
+                        if item.size > max_bytes:
+                            raise DocumentError('limit', 'PDF exceeds the transfer limit.')
+                        return hashlib.sha256(self._read(item, True)).hexdigest(), item.validator
+        raise DocumentError('unavailable', 'Unknown or unavailable document.')
+
     def _read(self, item, download):
         try:
             parts = os.fsdecode(bytes.fromhex(item.locator)).split('/')
         except ValueError as exc:
             raise DocumentError('unavailable', 'Invalid folder item.') from exc
-        if any(part in ('', '.', '..') or '\x00' in part for part in parts) or not parts[-1].lower().endswith('.pdf'):
+        if any(part in ('', '.', '..') or '\x00' in part for part in parts) or not mime_type(parts[-1]):
             raise DocumentError('unavailable', 'Invalid folder item.')
         with self._open() as root, ExitStack() as stack:
             directory = root

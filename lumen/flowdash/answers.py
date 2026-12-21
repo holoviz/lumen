@@ -2,6 +2,7 @@
 What Lumen gives the answers of FlowDash's chats: headers in words for the
 columns of an answer's table, from the catalog's column descriptions, and
 the navigation the notices under an answer use to open a table in Data.
+The citation inspector rechecks access before showing a verified passage.
 
 Lumen has no SQL editor of its own in FlowDash, so a card's SQL tab offers
 Copy SQL only (``ExploreFeed.open_sql`` stays unset).
@@ -10,10 +11,29 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 import time
 import typing as t
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from functools import partial
+
+import panel as pn
+import param
+
+# panel.ui.Tooltip doesn't send hover or focus requests to Python.
+from panel.custom import Children, JSComponent
+from panel.util import edit_readonly
+from panel_agents.security import untrusted_markdown
+
+from ..documents import DocumentError
+from ..documents.index import PassageIndex
+from ..documents.models import Page
+from ..documents.text import TextEvidence
+from .doc_viewer_pane import (
+    SourcePreview, _chip_text, plain_text, selected_anchor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +44,24 @@ LABEL_CHARS = 40
 LABELS_TTL = 1.0
 
 _SENTENCE_END = re.compile(r"(?<=[^\s.])\.(\s|$)")
+
+
+# cited_answer permits no brackets in the claim. It alone appends this
+# terminal number; never scan a draft or an arbitrary Markdown pane for it.
+_NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
+
+
+def _passage(citation, document):
+    if isinstance(citation, TextEvidence):
+        return f"{document.title}\n{document.collection_label} · {citation.location}"
+    method = "PDF text"
+    if citation.ocr_confidence is not None:
+        method = f"OCR · lowest word confidence {citation.ocr_confidence:.0f}/100. Check the original."
+    elif citation.cell:
+        method = "Table cell"
+    elif citation.figure:
+        method = "Figure"
+    return f"{document.title}\n{document.collection_label} · Page {citation.page} · {method}"
 
 
 def _label_from(entry: t.Any) -> str | None:
@@ -47,21 +85,29 @@ def _label_from(entry: t.Any) -> str | None:
 
 def _column_entries(source: t.Any, skip: t.Collection[str] = ()) -> t.Iterator[tuple[str, t.Any]]:
     """
-    Each described column of ``source`` with its catalog entry, set
-    descriptions before the source's metadata, leaving out the tables in
-    ``skip``.
+    Each described column of ``source`` with its catalog entry, leaving out
+    the tables in ``skip``. A column the set descriptions describe is not
+    given again from the source's metadata: an admin's entry replaces the
+    source's whole entry, not field by field as ``Source._apply_descriptions``
+    merges them, as a ``label`` kept from the metadata would win over the
+    admin's new description.
     """
     skipped = {str(table).lower() for table in skip}
+    seen: set[tuple[str, str]] = set()
     for attr in ("descriptions", "metadata"):
         tables = getattr(source, attr, None) or {}
         if not isinstance(tables, Mapping):
             continue
         for name, table in tables.items():
-            if str(name).lower() in skipped:
+            if (table_key := str(name).lower()) in skipped:
                 continue
             columns = table.get("columns") if isinstance(table, Mapping) else None
-            if isinstance(columns, Mapping):
-                yield from columns.items()
+            if not isinstance(columns, Mapping):
+                continue
+            for column, entry in columns.items():
+                if (key := (table_key, str(column))) not in seen:
+                    seen.add(key)
+                    yield column, entry
 
 
 def column_labels(context: Mapping[str, t.Any] | None, identity: t.Any = None) -> dict[str, str]:
@@ -127,3 +173,357 @@ def attach_answers(app: t.Any) -> None:
     feed = getattr(editor, "explore_feed", None)
     if feed is not None and callable(navigate := getattr(app, "navigate", None)):
         feed.page_actions.setdefault("navigate", navigate)
+
+
+class CitationBadge(JSComponent):
+    """The browser can request only the citation bound to this button."""
+
+    number = param.Integer(bounds=(1, None), default=1, doc="""One-based citation number.""")
+
+    _esm = """
+    export function render({model, el}) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = model.number
+      button.ariaLabel = `Inspect source ${model.number}`
+      button.style.cssText = `border:1px solid currentColor;border-radius:999px;cursor:pointer;
+        background:transparent;color:var(--mui-palette-primary-main,#1976d2);font:bold 13px system-ui;
+        min-width:28px;height:28px;padding:0 4px`
+      const tip = document.createElement('div')
+      tip.popover = 'manual'
+      tip.id = 'passage'
+      tip.role = 'tooltip'
+      tip.style.cssText = `position:fixed;inset:auto;margin:0;padding:12px;border:1px solid #8886;
+        border-radius:12px;box-shadow:0 4px 18px #0002;white-space:pre-wrap;overflow-wrap:anywhere;
+        font:14px/1.5 system-ui;max-width:min(360px,calc(100vw - 52px));max-height:40vh;overflow:auto`
+      el.append(button, tip)
+      let request = 0
+      function hide() {
+        request++
+        if (tip.hidePopover && tip.matches(':popover-open')) tip.hidePopover()
+        tip.textContent = ''
+        button.removeAttribute('aria-describedby')
+      }
+      function preview() {
+        if (!tip.showPopover) return
+        hide()
+        model.send_event('preview', new CustomEvent('preview', {detail: request}))
+      }
+      model.on('msg:custom', data => {
+        if (data.request !== request || !button.isConnected) return
+        tip.textContent = data.text
+        tip.showPopover()
+        const box = button.getBoundingClientRect()
+        tip.style.left = `${Math.max(8, Math.min(box.left, innerWidth-tip.offsetWidth-8))}px`
+        tip.style.top = `${box.top > tip.offsetHeight+12 ? box.top-tip.offsetHeight-8 : box.bottom+8}px`
+        button.setAttribute('aria-describedby', tip.id)
+      })
+      button.onpointerenter = e => { if (e.pointerType === 'mouse') preview() }
+      button.onfocus = preview
+      button.onpointerleave = button.onblur = hide
+      button.onkeydown = e => { if (e.key === 'Escape') hide() }
+      button.onclick = () => { hide(); model.send_event('inspect', new CustomEvent('inspect')) }
+      model.on('remove', hide)
+    }
+    """
+
+
+@dataclass(frozen=True, repr=False)
+class PassageMention:
+    """The chip itself is the handle. No locator or passage enters editable text."""
+
+    chat_id: str
+    model_id: str
+    revision: int
+    citation: t.Any
+    viewport: dict
+    chip: pn.ui.Chip
+
+
+class ComparisonTable(JSComponent):
+    """Render a snapshot of one answer. Build a new table if rows or headings change."""
+
+    badges = Children(doc="""Citation controls in row order.""")
+
+    headings = param.List(doc="""Literal topic labels.""")
+
+    rows = param.List(doc="""Report titles and verified text or status for each topic.""")
+
+    _esm = """
+    export function render({model, el}) {
+      const badges = model.get_child('badges')
+      const style = document.createElement('style')
+      style.textContent = `
+        .reports {max-width:100%; overflow-x:auto; container-type:inline-size}
+        table {width:100%; border-spacing:0; color:inherit; font:inherit}
+        th,td {text-align:left; vertical-align:top; padding:.75rem; min-width:8rem;
+          border-bottom:1px solid var(--mui-palette-divider,#8885); overflow-wrap:anywhere}
+        th {font-weight:600; background:var(--mui-palette-background-paper,Canvas)}
+        th:first-child {position:sticky; left:0; z-index:1; min-width:6rem; max-width:12rem}
+        td div {display:flex; align-items:center; gap:.5rem}
+        td span {white-space:pre-wrap; font-variant-numeric:tabular-nums}
+        .missing {font-style:italic; color:var(--mui-palette-text-secondary,inherit)}
+        @container (max-width:32rem) {
+          th,td {padding:.5rem; min-width:7rem}
+          th:first-child {min-width:5rem; max-width:6rem}
+        }
+      `
+      const region = document.createElement('div')
+      region.className = 'reports'
+      region.role = 'region'
+      region.ariaLabel = 'Compare reports'
+      region.tabIndex = 0
+      const table = document.createElement('table')
+      table.ariaLabel = 'Document comparison'
+      const header = (row, label, scope) => {
+        const th = document.createElement('th')
+        th.scope = scope
+        th.textContent = label
+        row.append(th)
+      }
+      const head = table.createTHead().insertRow()
+      for (const label of ['Report', ...model.headings]) header(head, label, 'col')
+      const body = table.createTBody()
+      for (const [title, cells] of model.rows) {
+        const row = body.insertRow()
+        header(row, title, 'row')
+        for (const [value, number] of cells) {
+          const box = document.createElement('div')
+          const text = document.createElement('span')
+          text.textContent = value
+          box.append(text)
+          if (number) box.append(badges[number - 1])
+          else text.className = 'missing'
+          row.insertCell().append(box)
+        }
+      }
+      region.append(table)
+      el.append(style, region)
+    }
+    """
+
+
+class CitationAnswer:
+    """One verified private turn. No file handles or browser-provided locators."""
+
+    def __init__(self, selection, citations):
+        self.selection = selection
+        self.citations = tuple(citations)
+        self.feed = selection.chat.app.editor.explore_feed
+        chat = self.feed.chat if selection.run.surface == "explore" else selection.chat.app.agent_session.drawer.chat
+        self.composer = chat.feed.active_widget
+        self.choice = pn.ui.Column(sizing_mode='stretch_width', visible=False)
+        choose = self._selected if selection.run.surface == 'explore' and selection.chat.attachments else None
+        self.preview = SourcePreview(self._pdf_failed, self._page_changed, text_selected=choose)
+        self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
+        self.dialog = None
+        self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
+        self.closed = False
+
+    def _badge(self, number):
+        badge = CitationBadge(number=number, width=32, height=28, margin=0, align="center")
+        badge.on_event("preview", partial(self._preview, number, badge))
+        badge.on_event("inspect", partial(self.open, number))
+        return badge
+
+    def _lines(self, output, escape):
+        for line in output.splitlines():
+            match = _NUMBERED.fullmatch(line)
+            if not match or int(match[2]) > len(self.citations):
+                self.view.append(untrusted_markdown(escape(line), sizing_mode="stretch_width"))
+                continue
+            number = int(match[2])
+            badge = self._badge(number)
+            self.view.append(pn.ui.FlexBox(
+                untrusted_markdown(escape(match[1].rstrip() + match[3]), margin=0, align="center"), badge,
+                sx={"alignItems": "center", "gap": 0.5}, sizing_mode="stretch_width",
+            ))
+
+    def render(self, output, escape, comparison=None):
+        if comparison:
+            self.view.append(ComparisonTable(
+                headings=comparison.topics,
+                rows=[
+                    [title, [[cell.text, cell.number] for cell in row]]
+                    for title, row in zip(comparison.documents.values(), comparison.rows, strict=True)
+                ],
+                badges=[self._badge(i) for i in range(1, len(self.citations) + 1)],
+                sizing_mode="stretch_width", min_width=0, margin=0,
+            ))
+        else:
+            self._lines(output, escape)
+        mention = self.selection.mention
+        if mention and mention.citation not in self.citations:
+            self.citations += (mention.citation,)
+        if not self.citations:
+            return
+        sources = pn.ui.Column(sizing_mode="stretch_width")
+        for number, citation in enumerate(self.citations, 1):
+            location = citation.location if isinstance(citation, TextEvidence) else f"page {citation.page}"
+            button = pn.ui.Button(
+                label=f"[{number}] {citation.title}, {location}", variant="text", margin=0,
+                sx={"justifyContent": "flex-start", "overflowWrap": "anywhere", "textTransform": "none"},
+            )
+            button.on_click(partial(self.open, number))
+            sources.append(button)
+        if mention:
+            number = self.citations.index(mention.citation) + 1
+            back = pn.ui.Button(label='Return to selected passage', icon='format_quote', size='small', variant='text')
+            back.on_click(partial(self.open, number))
+            self.view.append(back)
+        self.view.append(pn.ui.Accordion(
+            ("Sources", sources), active=[], title_variant="subtitle2", elevation=0, sizing_mode="stretch_width",
+        ))
+
+    def _authorize(self, number):
+        selection = self.selection
+        if self.closed or selection.chat._views.get(selection.run.surface) is not selection:
+            return None
+        citation = self.citations[number - 1]
+        for doc in selection.current_files():
+            if (doc.document_id, doc.title, doc.version) != (citation.document_id, citation.title, citation.version):
+                continue
+            try:
+                selection.chat.session._store.resolve(
+                    doc.document_id, version=doc.version, extraction_id=citation.extraction_id, assistant=True,
+                )
+            except (DocumentError, sqlite3.Error):
+                break
+            return citation, doc
+        self.unavailable()
+        return None
+
+    def _page_changed(self, page):
+        if self.choice.visible:
+            self.choice[:] = [plain_text('Select a passage on this page.')]
+
+    def _selected(self, number, reader, detail):
+        from ..agent.citations import Citation
+
+        if not (source := self._authorize(number)):
+            return
+        self.choice.visible = True
+        self.choice[:] = [plain_text('Select a short, distinct line again on the current page.')]
+        if (not isinstance(detail, dict) or detail.get('page') != reader.page or
+                not 1 <= reader.page <= 2**31 - 1):
+            return
+        citation, doc = source
+        try:
+            page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
+        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
+            return
+        if (not isinstance(page, Page) or page.version != doc.version or page.extraction_id != citation.extraction_id
+                or not (anchor := selected_anchor(page, detail))):
+            return
+        selected = Citation.from_anchor(anchor, doc.title)
+        ask = pn.ui.Button(label='Ask about selection', icon='format_quote', size='small', variant='outlined')
+        self.choice[:] = [plain_text(f'Page {page.page} · “{selected.quote}”'), ask]
+
+        def confirm(event):
+            if (ask not in self.choice.objects or self.preview._reader is not reader or
+                    reader.page != selected.page or not self._authorize(number)):
+                return
+            short = _chip_text(selected.quote, 32)
+            chip = pn.ui.Chip(label=f'p. {selected.page} · {short}', description='Remove selected passage',
+                              icon='close', size='small', margin=0, color='primary')
+            viewport = dict(zoom=reader.zoom, rotation=reader.rotation)
+            run = self.selection.run
+            mention = PassageMention(run.chat_id, run.model_id, doc.revision, selected, viewport, chip)
+            if self.selection.chat.attachments.confirm(self.selection, mention):
+                self.choice[:] = [plain_text('Passage added. Type your question in the chat.')]
+            else:
+                self.choice[:] = [plain_text('Select the passage again in the current chat.')]
+
+        ask.on_click(confirm)
+
+    def _pdf_failed(self, number, denied):
+        if not self._authorize(number):
+            return
+        if denied:
+            self.unavailable()
+        else:
+            self.preview.fallback()
+
+    def _preview(self, number, badge, event):
+        request = event.data.get("detail")
+        if type(request) is int and (source := self._authorize(number)):
+            badge._send_msg({"request": request, "text": f"{_passage(*source)}\n\n{source[0].quote}"})
+
+    def open(self, number, event):
+        if not (source := self._authorize(number)):
+            return
+        citation, doc = source
+        try:
+            if isinstance(citation, TextEvidence):
+                pdf = page = None
+            else:
+                pdf = self.selection.chat.session.viewer_source(doc.document_id, doc.version)
+                page = citation.page
+        except (DocumentError, sqlite3.Error):
+            return self.unavailable()
+        actions = pn.ui.FlexBox(sizing_mode="stretch_width", sx={"alignItems": "center"})
+        if len(self.citations) > 1:
+            for delta, label in ((-1, "Previous source"), (1, "Next source")):
+                enabled = 1 <= number + delta <= len(self.citations)
+                button = pn.ui.Button(label=label, size="small", disabled=not enabled)
+                if enabled:
+                    button.on_click(partial(self.open, number + delta))
+                actions.append(button)
+        data = pn.ui.Button(label="Open in Data", size="small", variant="outlined")
+        data.on_click(partial(self._data, number))
+        actions.append(data)
+        self.choice.clear()
+        self.choice.visible = False
+        mention = self.selection.mention
+        viewport = mention.viewport if mention and mention.citation == citation else None
+        self.preview.show(citation.quote, pdf, page, citation, number, viewport)
+        choice = [self.choice] if pdf and self.preview._text_selected else []
+        self.body[:] = [plain_text(_passage(citation, doc)), actions, *choice, self.preview.layout]
+        title = f"Source {number} of {len(self.citations)}"
+        if self.selection.run.surface == "explore" and self.feed.inspector is not None and self.feed.shown:
+            self.feed.open_inspector(self.body, title=title)
+            if self.body in self.feed.inspector.body.objects:
+                return
+        # The host split belongs to Explore, not the dashboard's drawer.
+        if self.dialog is None:
+            self.dialog = pn.ui.Dialog(self.body, show_close_button=True, close_on_escape=True, width_option="md")
+            self.dialog.param.watch(self._dialog_changed, "open")
+            self.view.append(self.dialog)
+        self.dialog.param.update(title=title, open=True)
+
+    def _dialog_changed(self, event):
+        if not event.new:
+            self.preview.clear()
+            self.body.clear()
+
+    def _data(self, number, event):
+        if source := self._authorize(number):
+            citation, doc = source
+            chat = self.selection.chat
+            chat.session.set_source_target(citation, number, doc.revision)
+            self.close()
+            chat.app.navigate(f"/data/documents/{doc.document_id}/{doc.version}")
+
+    def close(self):
+        self.choice.clear()
+        self.preview.clear()
+        self.body.clear()
+        if self.dialog is not None:
+            self.dialog.open = False
+        if self.feed.inspector is not None and self.body in self.feed.inspector.body.objects:
+            self.feed.close_inspector()
+
+    def dispose(self, *, clear_draft=True):
+        if self.closed:
+            return
+        self.closed = True
+        if clear_draft and self.selection.chat.session is not None:
+            with edit_readonly(self.composer):
+                self.composer.value_input = ""
+        self.close()
+        self.view.clear()
+
+    def unavailable(self):
+        self.dispose()
+        self.selection.chat.previous = None
+        self.view.append(plain_text("Source unavailable. Check your access and ask again."))

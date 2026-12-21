@@ -17,6 +17,9 @@ from typing import Any
 
 import sqlglot
 
+from panel_flowdash.config_check import (
+    CheckDiagnostic, CheckWarning, stored_config,
+)
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.qualify import qualify
@@ -35,10 +38,8 @@ from ..util import normalize_table_name
 from .defaults import field_column
 from .results import expand, merge
 
-try:
-    from panel_flowdash.config_check import stored_config
-except ImportError:
-    stored_config = None
+# The metric node in nodes.py still imports this name.
+_unverified = CheckWarning
 
 # Seconds the engine may take to plan a query in ``check_sql_config``, waiting
 # for the source's previous probe included.
@@ -61,54 +62,32 @@ DENIED_FUNCTIONS = frozenset({
     "current_database", "current_catalog", "current_schema", "current_schemas", "version",
     "pragma_version", "pragma_platform", "duckdb_settings", "set_config", "getvariable",
     "fts3_tokenizer", "current_query", "txid_current", "current_role",
+    # PostgreSQL: files on the database server, other databases, and the
+    # contents or definitions of tables the query does not name
+    "pg_read_file", "pg_read_binary_file", "pg_stat_file", "pg_logdir_ls", "loread", "lowrite",
+    "pg_get_viewdef", "pg_get_functiondef", "pg_get_ruledef", "pg_get_triggerdef",
+    "pg_get_indexdef", "pg_get_constraintdef",
+    "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
+    # DuckDB: the secrets the engine holds and the databases it has attached
+    "which_secret", "duckdb_secrets", "pragma_database_list",
 })
+
+# Families of the denied functions above, by name prefix or suffix, e.g.
+# query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
+# and pg_file_unlink, lo_import and lo_export, or dblink_exec.
+DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$")
+DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
+
+
+def denied_function(name: str) -> bool:
+    """Whether a query may not call the scalar function ``name`` (lowercase)."""
+    return name in DENIED_FUNCTIONS or name.startswith(DENIED_PREFIXES) or name.endswith(DENIED_SUFFIXES)
 
 _CANDIDATE_BINDINGS_RE = re.compile(r'Candidate bindings:\s*(?::\s*)?"([^"]+)"')
 _LINE_BLOCK_RE = re.compile(
     r"(?m)^(?P<prefix>LINE\s+(?P<line>\d+):\s?)(?P<snippet>[^\n]*)\n(?P<carets>[ \t]*\^+)"
 )
 _LINE_COL_RE = re.compile(r"Line\s+(\d+),\s*Col:\s*(\d+)")
-
-
-class CheckDiagnostic(str):
-    """A config check error message with optional 1-based position and suggestion.
-
-    Subclasses ``str`` so callers expecting a plain string from a check
-    continue to work unchanged.
-    """
-
-    line: int | None
-    column: int | None
-    end_column: int | None
-    field: str | None
-    suggestion: str | None
-
-    def __new__(
-        cls,
-        message: str,
-        *,
-        line: int | None = None,
-        column: int | None = None,
-        end_column: int | None = None,
-        field: str | None = None,
-        suggestion: str | None = None,
-    ) -> CheckDiagnostic:
-        obj = super().__new__(cls, message)
-        obj.line = line
-        obj.column = column
-        obj.end_column = end_column
-        obj.field = field
-        obj.suggestion = suggestion
-        return obj
-
-    def __repr__(self) -> str:
-        attrs = []
-        for name in ("line", "column", "end_column", "field", "suggestion"):
-            value = getattr(self, name)
-            if value is not None:
-                attrs.append(f"{name}={value!r}")
-        suffix = f", {', '.join(attrs)}" if attrs else ""
-        return f"CheckDiagnostic({super().__repr__()}{suffix})"
 
 
 class _DiagnosticError(ValueError):
@@ -448,7 +427,7 @@ def check_query(
     tables (bare, or qualified with DuckDB's default ``main`` schema and
     ``memory`` catalog), CTEs of its own, or the table functions and files the
     declared tables are defined by, and that calls none of the scalar
-    functions in ``DENIED_FUNCTIONS``. Other scalar functions are not
+    functions ``denied_function`` names. Other scalar functions are not
     restricted.
 
     The tables an error lists or suggests are only those the session in
@@ -465,10 +444,11 @@ def check_query(
         raise ValueError("The query reads no table. Select from the source's tables instead of returning literal values.")
     for func in parsed.find_all(exp.Func):
         func_name = _function_name(func)
-        if func_name in DENIED_FUNCTIONS:
+        if denied_function(func_name):
             line, column, end_column = _locate_token(sql, func_name, dialect=dialect, is_call=True)
             raise _DiagnosticError(CheckDiagnostic(
-                f"The query calls {func_name}(), which reads the engine's settings or environment.",
+                f"The query calls {func_name}(), which reads the engine's settings, environment, "
+                "files or tables the query does not name.",
                 line=line,
                 column=column,
                 end_column=end_column,
@@ -614,30 +594,27 @@ def check_table_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | 
     source's.
     """
     from .access import (
-        access_denied_source, access_denied_tables, authorized_tables,
-        can_access_source, can_access_table,
+        access_denied_source, authorized_sources, can_access_source,
+        can_access_table,
     )
-    from .nodes import host_sources, lookup_source, missing_source
+    from .nodes import lookup_source, missing_source, missing_table
 
     source, table, ref = inputs.get("source"), config.get("table"), config.get("ref")
     ignored = None
     if source is None and ref:
         source = lookup_source(ref)
-        if source is None:
-            return missing_source(ref, host_sources())
-        if not can_access_source(source):
-            return access_denied_source(ref)
+        # A source or table the session may not use is reported like one that does not exist
+        if source is None or not can_access_source(source):
+            return missing_source(ref, authorized_sources())
     elif ref:
-        ignored = _unverified(
+        ignored = CheckWarning(
             f"The ref {ref!r} is ignored while a source is connected; clear it or disconnect the source."
         )
     if source is not None and not can_access_source(source):
         return access_denied_source(ref or source.name)
     if source is not None and table:
-        if not can_access_table(source, table):
-            return access_denied_tables([table], ref or None)
-        if table not in source.get_tables():
-            return f"The source has no table {table!r}. Its tables are: {', '.join(sorted(authorized_tables(source)))}."
+        if not can_access_table(source, table) or table not in source.get_tables():
+            return missing_table(source, table)
     return ignored
 
 
@@ -806,15 +783,6 @@ def check_unbound_sql(sql: str) -> None:
         ) from errors[0]
 
 
-def _unverified(message: str) -> Any:
-    """A warning that does not refuse the config, on panel-flowdash versions that have one."""
-    try:
-        from panel_flowdash import CheckWarning
-    except ImportError:
-        return None
-    return CheckWarning(message)
-
-
 async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
     """
     Check a ``Lumen/sql`` config without running the full query.
@@ -836,10 +804,9 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
             f"The table name {table!r} should be letters, digits and underscores, "
             f"e.g. {normalize_table_name(table) or 'result'!r}."
         )
-        # Without stored_config a saved name cannot be told from a new one, so neither is refused.
-        if stored_config is not None and ((stored := stored_config()) is None or stored.get("table") != table):
+        if (stored := stored_config()) is None or stored.get("table") != table:
             return CheckDiagnostic(message, field="table")
-        warning = _unverified(message)
+        warning = CheckWarning(message)
         if not (config.get("sql") or "").strip():
             return warning
     else:
@@ -885,7 +852,7 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
     except ValueError as exc:
         return CheckDiagnostic(ANSI_ESCAPE.sub("", str(exc)), field="sql")
     except QueryTimeoutError:
-        return _unverified(
+        return CheckWarning(
             f"Could not verify the query: the engine did not answer within {PROBE_TIMEOUT} seconds. "
             "The node reports any error when it runs the query."
         )
@@ -898,17 +865,16 @@ async def check_sql_config(config: dict[str, Any], inputs: dict[str, Any]) -> An
 
 def check_source_config(config: dict[str, Any], inputs: dict[str, Any]) -> str | None:
     """Check a ``Lumen/source`` config: the ref must name a source the host provides."""
-    from .access import access_denied_source, can_access_source
-    from .nodes import host_sources, lookup_source, missing_source
+    from .access import authorized_sources, can_access_source
+    from .nodes import lookup_source, missing_source
 
     ref = config.get("ref")
     if not ref:
         return None
     source = lookup_source(ref)
-    if source is None:
-        return missing_source(ref, host_sources())
-    if not can_access_source(source):
-        return access_denied_source(ref)
+    # A source the session may not use is reported like one that does not exist
+    if source is None or not can_access_source(source):
+        return missing_source(ref, authorized_sources())
     return None
 
 
@@ -983,56 +949,3 @@ def selection_warnings(spec: dict[str, Any]) -> list[str]:
                 "position and no filter can use it; give it `fields`."
             )
     return list(dict.fromkeys(warnings))
-
-
-def check_view_spec(
-    config: dict[str, Any], inputs: dict[str, Any], *, settings: Any = (),
-    check: Any = None, warnings: Any = None, requires_spec: bool = True,
-) -> Any:
-    """
-    Check the ``spec`` of a view node's config. The problems of the spec's
-    declared ``settings`` (``panel_flowdash.SpecSetting``) come first. Then,
-    with an input pipeline, ``check(spec, columns)`` checks the spec against
-    the pipeline's columns and raises ``ValueError`` saying what to fix, and
-    ``warnings(spec)`` lists problems shown with the config without refusing
-    it. An empty spec is not checked unless the view draws without one
-    (``requires_spec=False``).
-    """
-    pipeline, spec = inputs.get("pipeline"), config.get("spec") or {}
-    if not spec and requires_spec:
-        return None
-    if settings and spec:
-        try:
-            from panel_flowdash.spec_settings import problems
-        except ImportError:  # panel-flowdash without spec settings
-            problems = None
-        if problems is not None and (found := problems(spec, settings)):
-            return " ".join(found)
-    if pipeline is None:
-        return None
-    if check is not None:
-        try:
-            check(spec, pipeline_columns(pipeline))
-        except _DiagnosticError as exc:
-            return exc.diagnostic
-        except ValueError as exc:
-            return CheckDiagnostic(str(exc), field="spec")
-    if warnings is None:
-        return None
-    found = [w for w in map(_unverified, warnings(spec)) if w is not None]
-    return found or None
-
-
-def check_view_config(config: dict[str, Any], inputs: dict[str, Any]) -> Any:
-    """
-    Check a chart's config with ``check_chart`` against the columns of its
-    input pipeline, ``data`` (``pipeline`` in dashboards saved before the
-    built-in views), warning about selections a filter cannot apply exactly.
-    """
-    from panel_flowdash.views import VEGA_LITE_SETTINGS
-
-    pipeline = inputs.get("data", inputs.get("pipeline"))
-    return check_view_spec(
-        config, {} if pipeline is None else {"pipeline": pipeline}, settings=VEGA_LITE_SETTINGS,
-        check=check_chart, warnings=selection_warnings,
-    )

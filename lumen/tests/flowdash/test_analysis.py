@@ -26,6 +26,7 @@ from lumen.flowdash.nodes import set_row_ceiling
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._analyses import Cells, LoadCells, RankByName
 from lumen.tests.flowdash.util import read_output
 from lumen.transforms.base import Filter as FilterTransform
 from lumen.views import Panel as LumenPanelView
@@ -106,13 +107,15 @@ def _component(ops, name):
 
 @pytest.fixture
 def duck():
-    return DuckDBSource(
+    source = DuckDBSource(
         uri=":memory:",
         tables={
             "sales": ("SELECT * FROM (VALUES ('A', 10), ('A', 5), ('B', 20)) AS t(category, amount)"),
             "names": "SELECT * FROM (VALUES ('alice'), ('bob')) AS t(label)",
         },
     )
+    yield source
+    source.close()
 
 
 def _setup(duck, analyses=None):
@@ -338,17 +341,6 @@ def test_build_routes_accepts_analyses_without_marking_sensitive(tmp_path):
         app.editor.dispose()
 
 
-class RankByName(Analysis):
-    """Rank rows by a column named in a String field parameter."""
-
-    column = param.String(default="amount")
-
-    _field_params = ["column"]
-
-    def __call__(self, pipeline, context):
-        return pipeline.data.sort_values(self.column).reset_index(drop=True)
-
-
 class Broken(Analysis):
     """Fails with an error that is not a ValueError."""
 
@@ -365,6 +357,26 @@ def test_a_field_param_that_is_not_a_selector_is_checked_against_the_columns():
     assert build_analysis(RankByName, {"column": "nope"}).column == "nope"
     # A Selector field still gets the columns as its objects.
     assert build_analysis(TopByColumn, {"column": "amount"}, columns=columns).param["column"].objects == columns
+
+
+class Lookup(Analysis):
+    """Takes a frame and an array as settings."""
+
+    table = param.DataFrame(default=None)
+
+    weights = param.Array(default=None)
+
+    def __call__(self, pipeline, context):
+        return self.table
+
+
+def test_a_configured_frame_or_array_setting_is_kept():
+    import numpy as np
+
+    table, weights = pd.DataFrame({"a": [1, 2]}), np.array([0.5, 0.5])
+    built = build_analysis(Lookup.instance(name="lookup", table=table, weights=weights))
+    assert built.table is table and built.weights is weights
+    assert build_analysis(Lookup.instance(name="empty")).table is None
 
 
 def test_a_bad_string_field_param_is_refused_in_the_config(duck):
@@ -605,11 +617,12 @@ def test_analysis_access_choices_presets_and_config_check(duck):
             assert analysis_choices({}, {}) == {"analysis": ["SummaryView"]}
             assert [p["config"]["analysis"] for p in analysis_presets(editor.context)] == ["SummaryView"]
             diag = check_analysis_config({"analysis": "ScaleAmount"}, {})
-            assert diag is not None and "permission" in str(diag).lower()
             missing = check_analysis_config({"analysis": "DoesNotExist"}, {})
             assert missing is not None and "ScaleAmount" not in str(missing) and "SummaryView" in str(missing)
+            # An analysis the user may not run is reported like one that does not exist
+            assert str(diag) == str(missing).replace("DoesNotExist", "ScaleAmount")
 
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no analysis `ScaleAmount`"):
             ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount"}, name="nope")
 
         # When every registered analysis is restricted, missing_analysis avoids host-setup advice.
@@ -667,7 +680,7 @@ def test_analysis_access_saved_dashboard_fails_closed(duck):
         nodes = ops.preview()["nodes"]
         assert nodes["public"]["status"] == "ok"
         assert nodes["restricted"]["status"] in ("invalid", "failed")
-        assert "permission" in nodes["restricted"]["message"].lower()
+        assert "no analysis `ScaleAmount`" in nodes["restricted"]["message"]
     finally:
         viewer.dispose()
 
@@ -725,7 +738,7 @@ def test_bind_and_unbind_analysis_access(duck):
         ops.connect("sales.pipeline", "bound.pipeline")
         assert _component(ops, "bound")._error is None
         bind_analysis(editor, ScaleAmount, access={"allow_groups": ["hr"]})
-        assert "permission" in (_component(ops, "bound")._error or "").lower()
+        assert "no analysis `ScaleAmount`" in (_component(ops, "bound")._error or "")
         unbind_analysis(editor, "ScaleAmount")
         assert "ScaleAmount" not in editor.context[ANALYSES_ACCESS_KEY]
     finally:
@@ -772,20 +785,6 @@ def test_build_routes_analysis_access_and_unknown_key_warning(tmp_path, caplog):
         assert can_access_analysis("SummaryView", app.editor.context, identity=sales_user)
     finally:
         app.editor.dispose()
-
-
-class Cells:
-    """Stands in for a domain object such as an AnnData."""
-
-    def __init__(self, n_obs):
-        self.n_obs = n_obs
-
-
-class LoadCells(Analysis):
-    """Return a domain object built from the pipeline."""
-
-    def __call__(self, pipeline, context):
-        return Cells(len(pipeline.data))
 
 
 class CountCells(Analysis):

@@ -25,6 +25,7 @@ from panel.ui import (
 )
 from panel.viewable import Viewable, Viewer
 
+from ..notebook.export import format_output, make_md_cell, make_preamble
 from ..util import try_import
 from ..views.base import Panel, View
 from .actor import (
@@ -38,8 +39,8 @@ from .context import (
 )
 from .editors import LumenEditor
 from .export import (
-    docx_add_chart, docx_add_markdown, docx_add_table, format_output,
-    make_md_cell, make_preamble, write_notebook,
+    docx_add_chart, docx_add_markdown, docx_add_table, markdown_source,
+    write_notebook,
 )
 from .llm import Llm, Message
 from .tools import FunctionTool, Tool
@@ -1188,7 +1189,7 @@ class Report(TaskGroup):
                 pending_headers.append(make_md_cell(f"{prefix}{out.object}"))
                 continue
             elif isinstance(out, Markdown):
-                cell = make_md_cell(out.object)
+                cell = make_md_cell(markdown_source(out))
             elif isinstance(out, LumenEditor):
                 cell, ext = format_output(out)
             elif isinstance(out, str):
@@ -1198,7 +1199,7 @@ class Report(TaskGroup):
                 if isinstance(obj, str):
                     cell = make_md_cell(obj)
                 elif isinstance(obj, Markdown):
-                    cell = make_md_cell(obj.object)
+                    cell = make_md_cell(markdown_source(obj))
             # Skip non-LumenEditor Viewables (not meaningfully exportable)
 
             if cell is None:
@@ -1248,6 +1249,10 @@ class Report(TaskGroup):
             pending.clear()
 
         for out in self._export_views:
+            if (plain_heading := getattr(out, "_docx_heading", None)) is not None:
+                pending.append(plain_heading)
+                flush_headers()
+                continue
             if isinstance(out, Typography):
                 obj = out.object or ""
                 if out.variant and out.variant.startswith('h'):

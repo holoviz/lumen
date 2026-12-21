@@ -33,6 +33,7 @@ from .catalog import (
     SAMPLE_TIMEOUT, TableDetail, TableInfo, forget_catalog, plain_text,
     remember_info, remember_tables, safe_error, table_detail, table_info,
 )
+from .documents_tables import DENIED, document_read, require_access
 from .project import Problem
 
 logger = logging.getLogger(__name__)
@@ -108,21 +109,6 @@ def _identity_name(app: t.Any) -> str:
     return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
-def _unlink_disk_cache(source: Source, *, schema: bool = False, metadata: bool = False) -> None:
-    """Remove on-disk schema or metadata cache files when ``source.cache_dir`` is set."""
-    if not getattr(source, "cache_dir", None):
-        return
-    try:
-        sha = source._get_source_hash()
-        cache_dir = Path(source.root) / source.cache_dir
-    except Exception:
-        return
-    if schema:
-        (cache_dir / f"{source.name}_{sha}.json").unlink(missing_ok=True)
-    if metadata:
-        (cache_dir / f"{source.name}_{sha}_metadata.json").unlink(missing_ok=True)
-
-
 def _invalidate_agent_metaset(source: Source) -> None:
     from .home import forget_columns
 
@@ -154,7 +140,6 @@ def apply_descriptions(
     if clean_cols:
         entry["columns"] = clean_cols
     source._set_descriptions(table, entry)
-    _unlink_disk_cache(source, metadata=True)
     _invalidate_agent_metaset(source)
 
 
@@ -242,6 +227,8 @@ class DescriptionStore:
         ``source`` when given. Requires a live admin session unless
         ``check_admin=False``. Returns any problems that stopped the save.
         """
+        if document_read(source):
+            return [Problem("Document table descriptions cannot be stored in the shared catalog.")]
         if check_admin and not _is_admin(app):
             return [Problem(NOT_ADMIN_ENRICH)]
         desc_text = (description or "").strip()
@@ -280,7 +267,7 @@ class DescriptionStore:
         restored = 0
         for ref, tables in self.load().items():
             source = sources.get(ref)
-            if source is None:
+            if source is None or document_read(source):
                 continue
             for table, entry in tables.items():
                 if entry.description or entry.columns:
@@ -334,16 +321,10 @@ def invalidate_table(source: Source, table: str) -> None:
     from .nodes import invalidate_source_schemas
 
     forget_catalog(source, table)
-
-    schema_cache = getattr(source, "_schema_cache", None)
-    if isinstance(schema_cache, dict):
-        schema_cache.pop(table, None)
-    metadata_cache = getattr(source, "_metadata_cache", None)
-    if isinstance(metadata_cache, dict):
-        metadata_cache.pop(table, None)
-    _unlink_disk_cache(source, schema=True, metadata=True)
+    source._clear_schema_cache(table)
     invalidate_source_schemas(source, table)
-    get_stats_store().invalidate(source, table)
+    if not document_read(source):
+        get_stats_store().invalidate(source, table)
     _invalidate_agent_metaset(source)
 
 
@@ -357,14 +338,10 @@ def invalidate_source(source: Source, tables: Sequence[str] = ()) -> None:
     from .nodes import invalidate_source_schemas
 
     forget_catalog(source)
-
-    if isinstance(getattr(source, "_schema_cache", None), dict):
-        source._schema_cache = {}
-    if isinstance(getattr(source, "_metadata_cache", None), dict):
-        source._metadata_cache = {}
-    _unlink_disk_cache(source, schema=True, metadata=True)
+    source._clear_schema_cache()
     invalidate_source_schemas(source)
-    get_stats_store().invalidate(source, tables=tables)
+    if not document_read(source):
+        get_stats_store().invalidate(source, tables=tables)
     _invalidate_agent_metaset(source)
 
 
@@ -402,6 +379,7 @@ def refresh_source(
     """
     from .nodes import listed_tables
 
+    require_access(source)
     if tables is None:
         try:
             names = list(listed_tables(source))
@@ -414,7 +392,7 @@ def refresh_source(
     invalidate_source(source, names)
     if tables is None:
         remember_tables(source, names)
-    store = get_stats_store()
+    store = None if document_read(source) else get_stats_store()
     infos: dict[str, TableInfo] = {}
     for i, table in enumerate(names[:limit]):
         info = table_info(source, table)
@@ -429,7 +407,7 @@ def refresh_source(
                 info.rows = length
             if info.columns is None:
                 info.columns = [str(k) for k in schema if k != "__len__"]
-        if i < profile:
+        if store is not None and i < profile:
             try:
                 stats = store.compute(source, table)
             except Exception as exc:
@@ -441,6 +419,9 @@ def refresh_source(
                     info.columns = [c.name for c in stats.columns]
         remember_info(source, table, info)
         infos[table] = info
+    if store is None:
+        require_access(source)
+        return infos, None
     try:
         store.infer_references(source, names[:profile])
     except Exception as exc:
@@ -543,6 +524,8 @@ def build_enrichment_prompt(
     source: Source | None = None,
 ) -> str:
     """Build the user prompt summarizing ``table``'s schema, stats and sample rows for LLM enrichment."""
+    if document_read(source):
+        raise PermissionError(DENIED)
     kind = type(source).__name__.removesuffix("Source") if source is not None else ""
     header = f"Table: {table}"
     if ref:
@@ -625,6 +608,8 @@ async def enrich_table(
     the draft before saving. ``context`` holds the access rules to check
     (``dashboard_context()`` by default).
     """
+    if document_read(source):
+        raise PermissionError(DENIED)
     if check_admin and not _is_admin(app):
         raise PermissionError(NOT_ADMIN_ENRICH)
     if check_admin:

@@ -11,16 +11,12 @@ pytest.importorskip("pytest_playwright")
 import panel as pn
 
 from panel.tests.util import serve_and_wait
+from panel_flowdash import users
+from panel_flowdash.project import load_project
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.project import PROJECT_FILE
-
-users = pytest.importorskip("panel_flowdash.users")
-if not hasattr(users, "NO_ACCESS_ROUTE"):
-    pytest.skip("panel-flowdash has no sign-in pages", allow_module_level=True)
-
-from panel_flowdash.project import load_project
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
@@ -28,14 +24,6 @@ SECRET = "lumen-served-access-test"
 MEMBER = "ada@example.com"
 STRANGER = "mallory@example.com"
 FLOWDASH_ENV = ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS")
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def _sign_in(context, port, email):
@@ -81,7 +69,7 @@ def served(page, tmp_path, monkeypatch):
     project = tmp_path / PROJECT_FILE
     project.write_text("users:\n  access: invited\ngeneral:\n  admins: [auth:admin@example.com]\n")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=project)
-    port = serve_and_wait(routes, page, auth_provider=CookieAuth())
+    port = serve_and_wait(routes, page, auth_provider=CookieAuth(), subpaths=True)
     directory = users.directory_for(load_project(project, {}, lazy=True), create=True)
 
     def open_as(email, path="/"):

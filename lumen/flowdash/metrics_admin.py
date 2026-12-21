@@ -1,9 +1,8 @@
 """
 The metrics' view and the setup wizard's step: the agreed definitions of
 the app's key numbers, which dashboards and the assistant use instead of
-writing their own SQL. The Data section shows the view, and so does
-panel-flowdash's admin view as its Metrics section where there are no
-sidebar sections.
+writing their own SQL. The admin view shows Metrics when the app has
+no Data section.
 
 It edits the project file's ``metrics:`` section (see
 ``lumen.flowdash.metrics``) through ``lumen.flowdash.metrics_edit``. The
@@ -44,6 +43,7 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, WIDTH, DataTable, chip as ui_chip,
     column_label, style_chip,
 )
+from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -60,12 +60,12 @@ from .data import (
 )
 from .markup import esc
 from .metrics import (
-    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page,
+    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page, table_columns,
 )
 from .metrics_edit import (
     NAME_KEY, NOT_ADMIN_PREVIEW, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET,
     PreviewResult, check_metric, delete_metric, literal_blocks, masked,
-    metric_problems, preview_metric, raw_section, replace_metric, save_metric,
+    preview_metric, raw_section, replace_metric, save_metric,
 )
 
 logger = logging.getLogger(__name__)
@@ -330,6 +330,8 @@ class MetricEditor(Viewer):
             stylesheets=[_PREVIEW_CSS], css_classes=["flowdash-metric-preview"],
         )
         self._template = template()
+        # Counts the previews started, so only the latest one is shown.
+        self._runs = 0
         self._layout = pn.ui.Column(
             self._name,
             self._description,
@@ -400,7 +402,7 @@ class MetricEditor(Viewer):
         if source is None or not can_access_table(source, table, self._context(), app=self._app):
             return []
         try:
-            schema = {str(c): spec for c, spec in source.get_schema(table).items() if c != "__len__"}
+            schema = table_columns(source, table)
         except Exception:
             return []
         # Text columns first: the template suggests the first column as a dimension.
@@ -512,8 +514,14 @@ class MetricEditor(Viewer):
                 )
         return general
 
-    def preview(self) -> list[PreviewResult]:
-        """Run the preview of the form's definition and show it; only for an admin."""
+    def preview(self) -> list[PreviewResult] | None:
+        """
+        Run the preview of the form's definition off the event loop and show
+        it; only for an admin. Returns the results once shown, at once
+        outside a served session.
+        """
+        from .nodes import in_background
+
         if not is_admin(self._app):
             self._preview.object = f'<div class="k"><span class="error-text">{esc(NOT_ADMIN_PREVIEW)}</span></div>'
             return []
@@ -521,9 +529,23 @@ class MetricEditor(Viewer):
         if problems:
             self.show_problems(problems)
             return []
-        problems, results = preview_metric(
-            self.project, self.metric_name or "preview", spec, self._dimension.value, app=self._app,
-        )
+        name, dimension = self.metric_name or "preview", self._dimension.value
+        self._runs = run = self._runs + 1
+        outcome: list[tuple[list[Problem], list[PreviewResult]]] = []
+        self._run.loading = True
+
+        def work():
+            outcome.append(preview_metric(self.project, name, spec, dimension, app=self._app))
+
+        def done():
+            self._run.loading = False
+            if run == self._runs:
+                self._show_preview(spec, *(outcome[0] if outcome else ([Problem("The preview did not finish.")], [])))
+
+        in_background(work, done)
+        return outcome[0][1] if outcome else None
+
+    def _show_preview(self, spec: Mapping[str, t.Any], problems: list[Problem], results: list[PreviewResult]):
         general = self.show_problems(problems)
         _, dimensions = _fields(spec)
         declared = spec.get("dimensions")
@@ -542,7 +564,6 @@ class MetricEditor(Viewer):
                 )
             else:
                 self._preview.object = f'<div class="k">{preview_html(results)}</div>'
-        return results
 
     def focus(self):
         """Focus the name field."""
@@ -648,33 +669,26 @@ def _focus_after_close(widget: t.Any, guard: t.Any = None):
     pn.state.add_periodic_callback(focus, period=_FOCUS_DELAY_MS, count=1)
 
 
-class MetricsSettings(Viewer):
+class MetricDrawer(Viewer):
     """
-    The metrics: the table of the project's metrics and a drawer that edits
-    one, or only shows it unless ``editable``. ``app`` is the session's
-    app, by default the one whose admin view builds it.
+    The drawer that edits one metric, or only shows it unless ``editable``,
+    and the dialog that asks before renaming or deleting one: what a
+    metric's page offers, without ``MetricsSettings``' table. ``app`` is the
+    session's app, by default the one whose admin view builds it;
+    ``on_change`` is told the metric saved (by its name) or deleted (None).
     """
 
     editable = param.Boolean(default=True)
 
     selected = param.String(default=None, allow_None=True, doc="The metric the drawer edits; None for a new one.")
 
-    filter = param.String(default="all", doc="""
-        The chip filtering the table: ``all``, ``problems``, or ``source:<ref>`` for one source.""")
-
-    query = param.String(default="")
-
     def __init__(
-        self, project: Project, editable: bool = True, app: t.Any = None, show_new: bool = True,
-        on_open: t.Callable[[str], t.Any] | None = None, on_change: t.Callable[[str | None], t.Any] | None = None,
-        new_button: t.Any = None, **params,
+        self, project: Project, editable: bool = True, app: t.Any = None,
+        on_change: t.Callable[[str | None], t.Any] | None = None, new_button: t.Any = None, **params,
     ):
         super().__init__(editable=editable, **params)
         self.project = project
         self._app = app if app is not None else current_app()
-        # Opens a metric's page when a row is clicked; without it the row opens the editor.
-        self._on_open = on_open
-        # Told the metric saved (by its name) or deleted (None).
         self._on_change = on_change
         self._base: t.Any = UNSET
         # The metric whose row menu takes the focus when the drawer or the dialog closes; None for New metric.
@@ -682,93 +696,12 @@ class MetricsSettings(Viewer):
         self._alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        # A host that shows its own New metric button passes it, so focus can return to it.
-        if new_button is None:
-            new_button = pn.ui.Button(
-                label="New metric", icon="add", variant="contained", margin=0,
-                disabled=not editable, visible=editable and show_new, css_classes=["flowdash-metrics-new"],
-            )
-            toolbar_new = [new_button]
-        else:
-            toolbar_new = []
+        # Focused once the drawer of a new metric closes.
         self._new = new_button
-        self._new.on_click(lambda _event: self.open_metric(None))
-        self._banner = pn.ui.Column(margin=0, sizing_mode="stretch_width", visible=False,
-                                    css_classes=["flowdash-metrics-banner"])
-        self._chips: dict[str, pn.ui.Chip] = {}
-        self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
-        self._count = caption("", styles={"flex": "1 1 160px", "min-width": "0", "text-align": "right"})
-        toolbar = pn.ui.Row(
-            self._chip_row,
-            self._count,
-            *toolbar_new,
-            margin=0,
-            sizing_mode="stretch_width",
-            sx={"alignItems": "center", "gap": "8px", "flexWrap": "wrap"},
-            styles={
-                "padding": "8px 12px",
-                "border-bottom": "1px solid var(--mui-palette-divider)",
-            },
-        )
-        self._table = DataTable(
-            columns=[
-                {"key": "name", "label": "Metric", "width": "2fr"},
-                {"key": "reads", "label": "Reads", "width": "1.3fr"},
-                {"key": "measures", "label": "Measures", "kind": "chip", "width": "1.4fr", "hide_below": _NARROW},
-                {"key": "dimensions", "label": "Dimensions", "kind": "chip", "width": "1.4fr",
-                 "hide_below": _NARROW},
-                {"key": "parameters", "label": "Parameters", "kind": "chip", "width": "1fr", "hide_below": _NARROW},
-                {"key": "check", "label": "Check", "kind": "chip", "width": "1.1fr"},
-                {"key": "used", "label": "Used by", "kind": "icons", "width": "0.6fr", "sortable": False,
-                 "searchable": False},
-                *([{"key": "menu", "label": "", "kind": "actions", "width": "40px"}] if editable else []),
-            ],
-            row_key="id",
-            label_key="id",
-            searchable=True,
-            search_placeholder="Search metrics",
-            clickable=True,
-            page_size=PAGE_SIZE,
-            row_class="flowdash-admin-row",
-            toolbar=toolbar,
-            footer=caption(
-                "Dashboards and the assistant read a metric by its name, so renaming or deleting one "
-                "breaks the dashboards that use it.",
-                margin=(12, 12),
-            ),
-            empty=(
-                "No metrics yet. Define the numbers people ask for most, e.g. installed capacity." if editable
-                else "No metrics yet. Admins define them."
-            ),
-            css_classes=["flowdash-admin-metrics"],
-        )
-        # The browser can send any row id and action, so both callbacks take only what the table shows.
-        self._table.on_click(self._on_row_click)
-        self._table.on_action(self._on_row_action)
-        # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
-        self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
-        self._row_focus = _RowFocus()
-        # The metrics whose rows have a menu, by name.
-        self._menus: set[str] = set()
-        # The metrics the table shows, by name.
-        self._row_ids: set[str] = set()
         self._editor = MetricEditor(project, editable=editable, app=self._app)
         self._build_drawer()
         self._build_dialog()
         self._focus_guard = _focus_guard()
-        self._layout = pn.ui.Column(
-            self._alert,
-            self._banner,
-            self._table,
-            self._drawer,
-            self._dialog,
-            self._focus_guard,
-            self._row_focus.widget,
-            margin=0,
-            sizing_mode="stretch_width",
-            css_classes=["flowdash-admin-metrics-section"],
-        )
-        self.refresh()
 
     # ------------------------------------------------------------------
     # Data
@@ -786,14 +719,13 @@ class MetricsSettings(Viewer):
         return metric_usage(visible_dashboards(self._app))
 
     def _show_problems(self, problems: Sequence[Problem]):
-        self._alert.param.update(object="\n\n".join(p.message for p in masked(problems)), visible=bool(problems))
+        self._alert.param.update(
+            object="\n\n".join(escape_markdown(p.message) for p in masked(problems)), visible=bool(problems),
+        )
 
     def _notify(self, message: str):
         if self._app is not None:
             self._app.notify("success", message)
-
-    # ------------------------------------------------------------------
-    # The table
 
     def statuses(self) -> list[MetricStatus]:
         """Each metric of the file as it is now, with whether the app uses it."""
@@ -804,167 +736,8 @@ class MetricsSettings(Viewer):
         context = self.project.context or {}
         return [status for status in statuses if can_access_metric(status, context, app=self._app)]
 
-    def _filter_passes(self, status: MetricStatus) -> bool:
-        if self.filter == "problems" and status.check == "valid":
-            return False
-        if self.filter == f"origin:{DBT_ORIGIN}" and status.origin != DBT_ORIGIN:
-            return False
-        return not (self.filter.startswith("source:") and status.spec.get("source") != self.filter[7:])
-
-    def _passes(self, status: MetricStatus) -> bool:
-        """Whether ``status`` passes the filter chip and the search, as the browser shows the rows."""
-        if not self._filter_passes(status):
-            return False
-        measures, dimensions = _fields(status.spec)
-        haystack = " ".join([status.name, status.description, str(status.spec.get("table") or ""),
-                             status.origin or "", *measures, *dimensions]).lower()
-        return all(word in haystack for word in self.query.lower().split())
-
-    def _chip(self, key: str) -> pn.ui.Chip:
-        if key not in self._chips:
-            css = "".join(c if c.isalnum() else "-" for c in key).lower()
-            widget = ui_chip(key, "filter", css_classes=[f"filter-{css}"])
-            widget.on_click(lambda *_args, key=key: setattr(self, "filter", key))
-            self._chips[key] = widget
-        return self._chips[key]
-
-    @param.depends("query", watch=True)
-    def _search_table(self):
-        self._table.search = self.query
-
-    @param.depends("filter", watch=True)
     def refresh(self):
-        """Draw the banner, the chips and the table from the project file."""
-        self._menus = set()
-        self._alert.visible = False
-        statuses = self.statuses()
-        usage = self.usage()
-        where = Path(self.project.path).name if self.project.path else "the project file"
-        n = len(statuses)
-        n_dbt = sum(s.origin == DBT_ORIGIN for s in statuses)
-        dbt_note = f" ({n_dbt} from dbt)" if n_dbt else ""
-        self._count.object = f"{n} metric{'' if n == 1 else 's'}{dbt_note} in {where}"
-        refs = list(dict.fromkeys(str(s.spec.get("source")) for s in statuses if s.spec.get("source")))
-        failing = [s for s in statuses if s.check != "valid"]
-        counts = {"all": n, f"origin:{DBT_ORIGIN}": n_dbt, "problems": len(failing)}
-        for ref in refs:
-            counts[f"source:{ref}"] = sum(s.spec.get("source") == ref for s in statuses)
-        labels = {
-            "all": "All",
-            **({f"origin:{DBT_ORIGIN}": "From dbt"} if n_dbt else {}),
-            **({f"source:{ref}": ref for ref in refs} if len(refs) > 1 else {}),
-            "problems": "Has problems",
-        }
-        if self.filter not in labels:
-            self.filter = "all"
-            return
-        with pn.io.hold():
-            chips = []
-            for key, label in labels.items():
-                active = key == self.filter
-                if key == "problems" and not counts[key] and not active:
-                    continue
-                widget = self._chip(key)
-                style_chip(widget, "filter", selected=active, label=f"{label} {counts.get(key, 0)}")
-                chips.append(widget)
-            self._chip_row[:] = chips
-            rows = [
-                self._cells(status, usage.get(status.name, []))
-                for status in statuses if self._filter_passes(status)
-            ]
-            self._row_ids = {row["id"] for row in rows}
-            self._table.object = rows
-            self._render_banner(failing, usage)
-            if self._general:
-                self._alert.param.update(
-                    object="The project file's metrics have problems: " + " ".join(self._general), visible=True,
-                )
-
-    def _render_banner(self, failing: Sequence[MetricStatus], usage: Mapping[str, Sequence[DashboardRef]]):
-        """Say which metric cannot run and what that does, for an admin to fix it."""
-        if not failing or not self.editable:
-            self._banner.visible = False
-            return
-        status = failing[0]
-        used = usage.get(status.name, [])
-        where = (
-            f"{', '.join(d.title for d in used[:3])} {'shows' if len(used) == 1 else 'show'} this error where "
-            "it uses the metric, and the" if used else "The"
-        )
-        more = f" {len(failing) - 1} more metric{'s' if len(failing) > 2 else ''} cannot run either." if len(failing) > 1 else ""
-        from .metric_page import problem_banner
-
-        open_it = pn.ui.Button(
-            label=f"Open {status.name}", variant="text", size="small", margin=0,
-            sx={"textTransform": "none"}, css_classes=["flowdash-metrics-banner-open"],
-        )
-        open_it.on_click(lambda _event, name=status.name: self.open(name))
-        self._banner[:] = [problem_banner(
-            f"{status.name} can't run",
-            f"{status.message} {where} assistant leaves the metric out until it is fixed.{more}", [open_it],
-        )]
-        self._banner.param.update(visible=True, margin=(0, 0, 16, 0))
-
-    def open(self, name: str):
-        """Open metric ``name``: its page, where there is one, else the editor."""
-        if self._on_open is not None:
-            self._on_open(name)
-        else:
-            self.open_metric(name)
-
-    def _on_row_click(self, name: str):
-        if name in self._row_ids:
-            self.open(name)
-
-    def _on_row_action(self, name: str, action: str):
-        if name in self._menus and name in self._row_ids:
-            self.run(action, name)
-
-    def problems(self, section: Mapping[str, t.Any]) -> dict[str | None, list[str]]:
-        """
-        Why the app does not use each metric of ``section``, e.g. after a hand
-        edit of the file, by metric name; None for problems of no one metric.
-        """
-        return metric_problems(self.project, section)
-
-    def _cells(self, status: MetricStatus, used: Sequence[DashboardRef]) -> dict[str, t.Any]:
-        """The DataTable row of a metric."""
-        name, spec = status.name, status.spec
-        measures, dimensions = _fields(spec)
-        parameters = [str(p) for p in spec.get("parameters") or {}] if isinstance(spec.get("parameters"), dict) else []
-        none = [{"text": "-"}]
-        table = spec.get("table") if "table" in spec else None
-        reads: dict[str, t.Any] = {
-            "text": str(spec.get("source", "")), "secondary": str(table) if table else "SQL query",
-            "mono": True, "mono_secondary": True,
-        }
-        if status.check == "table":
-            reads.update(tone="error", title=status.message)
-        check = (
-            {"label": CHECKS["valid"], "tone": "success"} if status.check == "valid"
-            else {"label": CHECKS[status.check], "tone": "error", "title": status.message}
-        )
-        row = {
-            "id": name,
-            "name": {
-                "text": name, "icon": "functions", "mono": True, "secondary": status.description or None,
-                "badges": [{"label": status.origin, "tone": "outlined"}] if status.origin else None,
-            },
-            "reads": reads,
-            "measures": ([{"text": "its query's columns"}] if "sql" in spec else measures) or none,
-            "dimensions": none if "sql" in spec else dimensions or none,
-            "parameters": parameters or none,
-            "check": check,
-            "used": used_icons("Dashboards", [d.title for d in used]),
-        }
-        if self.editable and not status.read_only:
-            row["menu"] = [
-                {"label": "Edit", "icon": "edit", "action": "edit"},
-                {"label": "Duplicate", "icon": "content_copy", "action": "duplicate"},
-                {"label": "Delete", "icon": "delete", "action": "delete"},
-            ]
-            self._menus.add(name)
-        return row
+        """Show the project file's metrics again, e.g. once one is saved."""
 
     def run(self, action: str | None, name: str):
         """Carry out the row menu's ``action`` on metric ``name``."""
@@ -1051,13 +824,15 @@ class MetricsSettings(Viewer):
         if not self._dialog.open:
             self._restore_focus()
 
+    def _opener(self) -> t.Any:
+        """What opened the drawer or the dialog on the metric last acted on, to focus once they close."""
+        return None
+
     def _restore_focus(self):
-        """Focus the row menu of the metric last acted on, or New metric when it is gone."""
-        opener = None
-        if self._return_to is not None and self._return_to in self._menus:
-            self._row_focus.selector = f".flowdash-admin-row-{_css_key(self._return_to)} .fd-table-menu"
-            opener = self._row_focus
-        _focus_after_close(opener or self._new, self._focus_guard)
+        """Focus what opened the drawer or the dialog, or New metric when it is gone."""
+        target = self._opener() or self._new
+        if target is not None:
+            _focus_after_close(target, self._focus_guard)
 
     def _set_editor_readonly(self, readonly: bool):
         disabled = readonly or not self.editable
@@ -1079,14 +854,14 @@ class MetricsSettings(Viewer):
         with pn.io.hold():
             self._drawer_alert.visible = False
             if readonly_status is not None:
-                self._drawer_title.object = title or f"{name} (from {readonly_status.origin})"
-                self._drawer_subtitle.object = f"Inherited from {readonly_status.origin} (read-only)."
+                self._drawer_title.object = escape_markdown(title or f"{name} (from {readonly_status.origin})")
+                self._drawer_subtitle.object = escape_markdown(f"Inherited from {readonly_status.origin} (read-only).")
                 self._set_editor_readonly(True)
                 self._editor.load(name or "", readonly_status.spec)
             else:
-                self._drawer_title.object = title or (
+                self._drawer_title.object = escape_markdown(title or (
                     "New metric" if name is None else f"Edit {name}" if self.editable else name
-                )
+                ))
                 self._drawer_subtitle.object = HELP
                 self._set_editor_readonly(False)
                 self._editor.load(name or "", section[name] if name is not None else spec)
@@ -1101,28 +876,52 @@ class MetricsSettings(Viewer):
 
     def save(self, confirmed: bool = False) -> bool:
         """
-        Save the editor's metric; show the problems at their fields if it is
-        refused. Renaming a metric dashboards use asks first, as deleting
-        it does, unless ``confirmed``.
+        Save the editor's metric off the event loop; show the problems at
+        their fields if it is refused. Renaming a metric dashboards use asks
+        first, as deleting it does, unless ``confirmed``. Returns whether it
+        was saved, at once outside a served session; False until then.
         """
+        from .nodes import in_background
+
         spec, problems = self._editor.spec()
         name = self._editor.metric_name
         original = self.selected
         renamed = original is not None and name != original
-        if not problems and renamed and not confirmed and (used := self.usage().get(original)):
-            problems = check_metric(self.project, name, spec, original)
-            if not problems:
+        used = self.usage().get(original) if not problems and renamed and not confirmed else None
+        if problems:
+            return self._saved(name, problems)
+        app, base = self._app if self.editable else None, self._base
+        outcome: list[list[Problem] | None] = []
+        self._save.loading = True
+
+        def work():
+            if used:
+                # Renaming a metric dashboards use is checked, then asked about, before it is saved.
+                outcome.append(check_metric(self.project, name, spec, original) or None)
+            else:
+                outcome.append(save_metric(self.project, name, spec, app=app, original=original, base=base))
+
+        def done():
+            self._save.loading = False
+            if not outcome:
+                self._saved(name, [Problem("The metric was not saved.")])
+            elif outcome[0] is None:
                 self.ask_rename(original, name, used)
-                return False
-        if not problems:
-            problems = save_metric(
-                self.project, name, spec, app=self._app if self.editable else None,
-                original=original, base=self._base,
-            )
+            else:
+                self._saved(name, outcome[0])
+
+        in_background(work, done)
+        return bool(outcome) and outcome[0] == []
+
+    def _saved(self, name: str, problems: list[Problem]) -> bool:
+        """Show why metric ``name`` was not saved, or that it was."""
         if problems:
             general = self._editor.show_problems(problems)
             self._drawer_alert.param.update(
-                object="\n\n".join(general) if general else "Fix the fields marked below, then save again.",
+                object=(
+                    "\n\n".join(map(escape_markdown, general)) if general
+                    else "Fix the fields marked below, then save again."
+                ),
                 visible=True,
             )
             return False
@@ -1144,7 +943,7 @@ class MetricsSettings(Viewer):
             n += 1
             copy_name = f"{name}_copy_{n}"
         self.open_metric(None, copy.deepcopy(section[name]), title=f"Duplicate {name}")
-        self._editor._name.value = copy_name
+        _set_text(self._editor._name, copy_name)
 
     # ------------------------------------------------------------------
     # Deleting
@@ -1244,7 +1043,9 @@ class MetricsSettings(Viewer):
         _, name, base = self._pending
         problems = delete_metric(self.project, name, app=self._app if self.editable else None, base=base)
         if problems:
-            self._dialog_alert.param.update(object="\n\n".join(p.message for p in problems), visible=True)
+            self._dialog_alert.param.update(
+                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
+            )
             return False
         if self.selected == name:
             self.close_metric()
@@ -1254,6 +1055,266 @@ class MetricsSettings(Viewer):
         if self._on_change is not None:
             self._on_change(None)
         return True
+
+    def __panel__(self):
+        return pn.ui.Column(self._drawer, self._dialog, self._focus_guard, margin=0)
+
+
+class MetricsSettings(MetricDrawer):
+    """
+    The metrics: the table of the project's metrics and a drawer that edits
+    one, or only shows it unless ``editable``. ``app`` is the session's
+    app, by default the one whose admin view builds it.
+    """
+
+    filter = param.String(default="all", doc="""
+        The chip filtering the table: ``all``, ``problems``, or ``source:<ref>`` for one source.""")
+
+    query = param.String(default="")
+
+    def __init__(
+        self, project: Project, editable: bool = True, app: t.Any = None, show_new: bool = True,
+        on_open: t.Callable[[str], t.Any] | None = None, on_change: t.Callable[[str | None], t.Any] | None = None,
+        new_button: t.Any = None, **params,
+    ):
+        # A host that shows its own New metric button passes it, so focus can return to it.
+        if new_button is None:
+            new_button = pn.ui.Button(
+                label="New metric", icon="add", variant="contained", margin=0,
+                disabled=not editable, visible=editable and show_new, css_classes=["flowdash-metrics-new"],
+            )
+            toolbar_new = [new_button]
+        else:
+            toolbar_new = []
+        super().__init__(project, editable=editable, app=app, on_change=on_change, new_button=new_button, **params)
+        # Opens a metric's page when a row is clicked; without it the row opens the editor.
+        self._on_open = on_open
+        self._new.on_click(lambda _event: self.open_metric(None))
+        self._banner = pn.ui.Column(margin=0, sizing_mode="stretch_width", visible=False,
+                                    css_classes=["flowdash-metrics-banner"])
+        self._chips: dict[str, pn.ui.Chip] = {}
+        self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
+        self._count = caption("", styles={"flex": "1 1 160px", "min-width": "0", "text-align": "right"})
+        toolbar = pn.ui.Row(
+            self._chip_row,
+            self._count,
+            *toolbar_new,
+            margin=0,
+            sizing_mode="stretch_width",
+            sx={"alignItems": "center", "gap": "8px", "flexWrap": "wrap"},
+            styles={
+                "padding": "8px 12px",
+                "border-bottom": "1px solid var(--mui-palette-divider)",
+            },
+        )
+        self._table = DataTable(
+            columns=[
+                {"key": "name", "label": "Metric", "width": "2fr"},
+                {"key": "reads", "label": "Reads", "width": "1.3fr"},
+                {"key": "measures", "label": "Measures", "kind": "chip", "width": "1.4fr", "hide_below": _NARROW},
+                {"key": "dimensions", "label": "Dimensions", "kind": "chip", "width": "1.4fr",
+                 "hide_below": _NARROW},
+                {"key": "parameters", "label": "Parameters", "kind": "chip", "width": "1fr", "hide_below": _NARROW},
+                {"key": "check", "label": "Check", "kind": "chip", "width": "1.1fr"},
+                {"key": "used", "label": "Used by", "kind": "icons", "width": "0.6fr", "sortable": False,
+                 "searchable": False},
+                *([{"key": "menu", "label": "", "kind": "actions", "width": "40px"}] if editable else []),
+            ],
+            row_key="id",
+            label_key="id",
+            searchable=True,
+            search_placeholder="Search metrics",
+            clickable=True,
+            page_size=PAGE_SIZE,
+            row_class="flowdash-admin-row",
+            toolbar=toolbar,
+            footer=caption(
+                "Dashboards and the assistant read a metric by its name, so renaming or deleting one "
+                "breaks the dashboards that use it.",
+                margin=(12, 12),
+            ),
+            empty=(
+                "No metrics yet. Define the numbers people ask for most, e.g. installed capacity." if editable
+                else "No metrics yet. Admins define them."
+            ),
+            css_classes=["flowdash-admin-metrics"],
+        )
+        # The browser can send any row id and action, so both callbacks take only what the table shows.
+        self._table.on_click(self._on_row_click)
+        self._table.on_action(self._on_row_action)
+        # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
+        self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
+        self._row_focus = _RowFocus()
+        # The metrics whose rows have a menu, by name.
+        self._menus: set[str] = set()
+        # The metrics the table shows, by name.
+        self._row_ids: set[str] = set()
+        self._layout = pn.ui.Column(
+            self._alert,
+            self._banner,
+            self._table,
+            self._drawer,
+            self._dialog,
+            self._focus_guard,
+            self._row_focus.widget,
+            margin=0,
+            sizing_mode="stretch_width",
+            css_classes=["flowdash-admin-metrics-section"],
+        )
+        self.refresh()
+
+    def _filter_passes(self, status: MetricStatus) -> bool:
+        if self.filter == "problems" and status.check == "valid":
+            return False
+        if self.filter == f"origin:{DBT_ORIGIN}" and status.origin != DBT_ORIGIN:
+            return False
+        return not (self.filter.startswith("source:") and status.spec.get("source") != self.filter[7:])
+
+    def _chip(self, key: str) -> pn.ui.Chip:
+        if key not in self._chips:
+            css = "".join(c if c.isalnum() else "-" for c in key).lower()
+            widget = ui_chip(key, "filter", css_classes=[f"filter-{css}"])
+            widget.on_click(lambda *_args, key=key: setattr(self, "filter", key))
+            self._chips[key] = widget
+        return self._chips[key]
+
+    @param.depends("query", watch=True)
+    def _search_table(self):
+        self._table.search = self.query
+
+    @param.depends("filter", watch=True)
+    def refresh(self):
+        """Draw the banner, the chips and the table from the project file."""
+        self._menus = set()
+        self._alert.visible = False
+        statuses = self.statuses()
+        usage = self.usage()
+        where = Path(self.project.path).name if self.project.path else "the project file"
+        n = len(statuses)
+        n_dbt = sum(s.origin == DBT_ORIGIN for s in statuses)
+        dbt_note = f" ({n_dbt} from dbt)" if n_dbt else ""
+        self._count.object = escape_markdown(f"{n} metric{'' if n == 1 else 's'}{dbt_note} in {where}")
+        refs = list(dict.fromkeys(str(s.spec.get("source")) for s in statuses if s.spec.get("source")))
+        failing = [s for s in statuses if s.check != "valid"]
+        counts = {"all": n, f"origin:{DBT_ORIGIN}": n_dbt, "problems": len(failing)}
+        for ref in refs:
+            counts[f"source:{ref}"] = sum(s.spec.get("source") == ref for s in statuses)
+        labels = {
+            "all": "All",
+            **({f"origin:{DBT_ORIGIN}": "From dbt"} if n_dbt else {}),
+            **({f"source:{ref}": ref for ref in refs} if len(refs) > 1 else {}),
+            "problems": "Has problems",
+        }
+        if self.filter not in labels:
+            self.filter = "all"
+            return
+        with pn.io.hold():
+            chips = []
+            for key, label in labels.items():
+                active = key == self.filter
+                if key == "problems" and not counts[key] and not active:
+                    continue
+                widget = self._chip(key)
+                style_chip(widget, "filter", selected=active, label=f"{label} {counts.get(key, 0)}")
+                chips.append(widget)
+            self._chip_row[:] = chips
+            rows = [
+                self._cells(status, usage.get(status.name, []))
+                for status in statuses if self._filter_passes(status)
+            ]
+            self._row_ids = {row["id"] for row in rows}
+            self._table.object = rows
+            self._render_banner(failing, usage)
+            if self._general:
+                self._alert.param.update(
+                    object=escape_markdown("The project file's metrics have problems: " + " ".join(self._general)),
+                    visible=True,
+                )
+
+    def _render_banner(self, failing: Sequence[MetricStatus], usage: Mapping[str, Sequence[DashboardRef]]):
+        """Say which metric cannot run and what that does, for an admin to fix it."""
+        if not failing or not self.editable:
+            self._banner.visible = False
+            return
+        status = failing[0]
+        used = usage.get(status.name, [])
+        where = (
+            f"{', '.join(d.title for d in used[:3])} {'shows' if len(used) == 1 else 'show'} this error where "
+            "it uses the metric, and the" if used else "The"
+        )
+        more = f" {len(failing) - 1} more metric{'s' if len(failing) > 2 else ''} cannot run either." if len(failing) > 1 else ""
+        from .metric_page import problem_banner
+
+        open_it = pn.ui.Button(
+            label=f"Open {status.name}", variant="text", size="small", margin=0,
+            sx={"textTransform": "none"}, css_classes=["flowdash-metrics-banner-open"],
+        )
+        open_it.on_click(lambda _event, name=status.name: self.open(name))
+        self._banner[:] = [problem_banner(
+            f"{status.name} can't run",
+            f"{status.message} {where} assistant leaves the metric out until it is fixed.{more}", [open_it],
+        )]
+        self._banner.param.update(visible=True, margin=(0, 0, 16, 0))
+
+    def open(self, name: str):
+        """Open metric ``name``: its page, where there is one, else the editor."""
+        if self._on_open is not None:
+            self._on_open(name)
+        else:
+            self.open_metric(name)
+
+    def _on_row_click(self, name: str):
+        if name in self._row_ids:
+            self.open(name)
+
+    def _on_row_action(self, name: str, action: str):
+        if name in self._menus and name in self._row_ids:
+            self.run(action, name)
+
+    def _cells(self, status: MetricStatus, used: Sequence[DashboardRef]) -> dict[str, t.Any]:
+        """The DataTable row of a metric."""
+        name, spec = status.name, status.spec
+        measures, dimensions = _fields(spec)
+        parameters = [str(p) for p in spec.get("parameters") or {}] if isinstance(spec.get("parameters"), dict) else []
+        none = [{"text": "-"}]
+        table = spec.get("table") if "table" in spec else None
+        reads: dict[str, t.Any] = {
+            "text": str(spec.get("source", "")), "secondary": str(table) if table else "SQL query",
+            "mono": True, "mono_secondary": True,
+        }
+        if status.check == "table":
+            reads.update(tone="error", title=status.message)
+        check = (
+            {"label": CHECKS["valid"], "tone": "success"} if status.check == "valid"
+            else {"label": CHECKS[status.check], "tone": "error", "title": status.message}
+        )
+        row = {
+            "id": name,
+            "name": {
+                "text": name, "icon": "functions", "mono": True, "secondary": status.description or None,
+                "badges": [{"label": status.origin, "tone": "outlined"}] if status.origin else None,
+            },
+            "reads": reads,
+            "measures": ([{"text": "its query's columns"}] if "sql" in spec else measures) or none,
+            "dimensions": none if "sql" in spec else dimensions or none,
+            "parameters": parameters or none,
+            "check": check,
+            "used": used_icons("Dashboards", [d.title for d in used]),
+        }
+        if self.editable and not status.read_only:
+            row["menu"] = [
+                {"label": "Edit", "icon": "edit", "action": "edit"},
+                {"label": "Duplicate", "icon": "content_copy", "action": "duplicate"},
+                {"label": "Delete", "icon": "delete", "action": "delete"},
+            ]
+            self._menus.add(name)
+        return row
+
+    def _opener(self) -> t.Any:
+        if self._return_to is None or self._return_to not in self._menus:
+            return None
+        self._row_focus.selector = f".flowdash-admin-row-{_css_key(self._return_to)} .fd-table-menu"
+        return self._row_focus
 
     def __panel__(self):
         return self._layout

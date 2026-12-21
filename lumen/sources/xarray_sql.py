@@ -284,15 +284,10 @@ class XArraySQLSource(BaseSQLSource):
         """Access the underlying xarray Dataset."""
         return self._dataset
 
-    def get_schema(self, table=None, limit=None, shuffle=False):
-        # DataFusion supports neither TABLESAMPLE nor ORDER BY RAND(),
-        # so force shuffle=False to make the parent use SQLLimit instead.
-        schema = super().get_schema(table, limit, shuffle=False)
-        if table is None:
-            for tname, tschema in schema.items():
-                self._annotate_dimensions(tname, tschema)
-        else:
-            self._annotate_dimensions(table, schema)
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
+        # DataFusion supports neither TABLESAMPLE nor ORDER BY RAND().
+        schema = super()._load_schema(table, limit, shuffle=False)
+        self._annotate_dimensions(table, schema)
         return schema
 
     def _annotate_dimensions(self, table: str, tschema: dict[str, Any]) -> None:

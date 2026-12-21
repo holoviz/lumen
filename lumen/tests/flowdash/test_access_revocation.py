@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from panel_flowdash.auth import Identity
 
@@ -25,7 +24,7 @@ from lumen.flowdash.project import PROJECT_FILE
 from lumen.flowdash.source_registry import SourceRegistry
 from lumen.flowdash.uploads import Uploads
 
-from .test_access import HR_TABLES, FakeApp, _make_context
+from ._access import HR_TABLES, FakeApp, _make_context
 
 
 class StaleAdmin(FakeApp):

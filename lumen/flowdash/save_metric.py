@@ -31,6 +31,7 @@ import re
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from itertools import dropwhile
 from typing import Any
 
 import pandas as pd
@@ -40,15 +41,20 @@ import sqlglot
 import yaml
 
 from panel.viewable import Viewer
+from panel_flowdash.node_actions import NodeAction, register_node_action
+from panel_flowdash.value_text import redact_secrets
 from sqlglot import exp
+from sqlglot.dialects.bigquery import BigQuery
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
+from ..data.relations import listed_table, written_name
 from ..sources.base import BaseSQLSource
 from .contracts import DATA_ID, METRIC_ID, SQL_ID
 from .metrics import (
-    METRICS_KEY, SECTION, MetricSet, Query, check_expression, metrics_page,
-    read_metrics,
+    _NAME, METRICS_KEY, Query, check_expression, metrics_page, table_sql,
 )
-from .project import Project, ProjectError, parse_project
+from .project import Project, ProjectError
 from .transforms import (
     AGGREGATE_ID, COUNT_COLUMN, METHODS, SQLAggregate,
 )
@@ -68,8 +74,6 @@ DEPTH = 4
 # Rows of a result the preview shows at most.
 PREVIEW_ROWS = 5
 
-_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_USERINFO = re.compile(r"(\w+://)[^/\s@]+@")
 
 GENERIC = "Computed by its own SQL query; no metric was used."
 
@@ -360,8 +364,7 @@ def _base(ctx: Any, name: str) -> tuple[str, str | None, str, list[str]]:
         ref, table = _ref_of(source, ctx.context), config.get("table")
         if ref is None or not table:
             raise ValueError("its table node reads no source the app serves")
-        sql = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True))).sql(
-            dialect=_dialect(source))
+        sql = table_sql(table, _dialect(source))
         limit = config.get("limit")
         notes = [f"The table node's limit of {limit:,} rows is left out, so the metric reads every row of "
                  f"{table}."] if isinstance(limit, int) and not isinstance(limit, bool) else []
@@ -408,11 +411,27 @@ def _filter_note(columns: list[str]) -> list[str]:
             f"out; add {'them' if many else 'it'} as dimensions to filter by."]
 
 
-def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+# Why a SELECT with each clause does not map to a structured metric; one with any clause
+# but its columns, FROM and GROUP BY does not map either.
+_UNSTRUCTURED = {
+    "with": "it uses a WITH clause", "with_": "it uses a WITH clause", "joins": "it joins tables",
+    "where": "it filters rows with WHERE", "having": "it filters groups with HAVING",
+    "qualify": "it filters rows with QUALIFY", "order": "it sorts its rows", "limit": "it limits its rows",
+    "offset": "it skips rows with OFFSET", "distinct": "it selects DISTINCT rows",
+}
+_STRUCTURED_ARGS = frozenset({"expressions", "from", "from_", "group"})
+
+
+def structured_form(
+    sql: str, dialect: str | None = None, tables: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
     """
     ``sql`` as the table, measures and dimensions of a structured metric,
     or None and why it does not map: only ``SELECT <columns>, <aggregates>
-    FROM <table> GROUP BY <columns>`` does, each aggregate named.
+    FROM <table> GROUP BY <columns>`` does, each aggregate named and each
+    column one of the table's. The table is the one of ``tables``, the
+    source's, with the same catalog, schema and name; without ``tables``
+    it is the name as written, with its schema.
     """
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
@@ -420,25 +439,33 @@ def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any
         return None, "the query does not parse"
     if not isinstance(parsed, exp.Select):
         return None, "it is not one SELECT"
-    for key, why in (("with", "it uses a WITH clause"), ("joins", "it joins tables"),
-                     ("where", "it filters rows with WHERE"), ("having", "it filters groups with HAVING"),
-                     ("order", "it sorts its rows"), ("limit", "it limits its rows"),
-                     ("distinct", "it selects DISTINCT rows")):
+    for key, why in _UNSTRUCTURED.items():
         if parsed.args.get(key):
             return None, why
+    if other := next((key for key, value in parsed.args.items() if value and key not in _STRUCTURED_ARGS), None):
+        return None, f"it uses {other.rstrip('_').upper()}"
     source = parsed.args.get("from_") or parsed.args.get("from")
     if source is None or not isinstance(source.this, exp.Table) or not isinstance(source.this.this, exp.Identifier):
         return None, "it reads a subquery rather than a table"
+    if any(value for key, value in source.this.args.items() if key not in ("this", "db", "catalog", "alias")):
+        return None, f"it reads {source.this.sql(dialect=dialect)} rather than a plain table"
+    if (alias := source.this.args.get("alias")) is not None and alias.columns:
+        return None, "it renames the columns of its table"
+    if written_name(source.this) is None:
+        return None, "its table's name has a dot in it, which a metric's table cannot tell from a schema"
     group = parsed.args.get("group")
-    keys = {k.name for k in (group.expressions if group is not None else []) if isinstance(k, exp.Column)}
+    if group is not None and any(value for key, value in group.args.items() if key != "expressions"):
+        return None, "it groups by ROLLUP, CUBE or GROUPING SETS"
+    owner = source.this.alias_or_name.lower()
+    keys = {k.name for k in (group.expressions if group is not None else []) if _table_column(k, owner)}
     if group is not None and len(keys) != len(group.expressions):
-        return None, "it groups by an expression"
+        return None, "it groups by an expression or a path into a column"
     measures: dict[str, Any] = {}
     dimensions: dict[str, Any] = {}
     for item in parsed.expressions:
         inner = item.this if isinstance(item, exp.Alias) else item
         name = item.alias_or_name
-        if isinstance(inner, exp.Column) and inner.name in keys:
+        if _table_column(inner, owner) and inner.name in keys:
             if not _NAME.fullmatch(name):
                 return None, f"column {name!r} is not a plain name"
             dimensions[name] = inner.name if name == inner.name else {"column": inner.name}
@@ -457,7 +484,61 @@ def structured_form(sql: str, dialect: str | None = None) -> tuple[dict[str, Any
         return None, "it computes no aggregate"
     if set(keys) - {d if isinstance(d, str) else d["column"] for d in dimensions.values()}:
         return None, "it groups by a column it does not select"
-    return {"table": source.this.name, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+    table = _metric_table(source.this, dialect, tables)
+    if table is None:
+        written = source.this.sql(dialect=dialect)
+        if tables is not None:
+            return None, f"the source lists no table that is exactly {written}, so a metric's table cannot read the same table"
+        return None, f"a metric's table cannot name {written} so that it reads the same table"
+    return {"table": table, "measures": measures, **({"dimensions": dimensions} if dimensions else {})}, None
+
+
+def _table_column(node: exp.Expression, owner: str) -> bool:
+    """
+    Whether ``node`` names a column of the table read as ``owner``: bare,
+    or qualified by ``owner`` alone. ``payload.id`` or ``main.sales.id``
+    may be a path into a struct column, which a dimension cannot keep.
+    """
+    return (
+        isinstance(node, exp.Column) and isinstance(node.this, exp.Identifier)
+        and not node.args.get("db") and not node.args.get("catalog") and node.table.lower() in ("", owner)
+    )
+
+
+def _read_as(table: exp.Table, dialect: str | None) -> tuple[str, str, str]:
+    """
+    The catalog, schema and name ``table`` reads in ``dialect``, each slot
+    in its place and empty where left out. BigQuery's table names are case
+    sensitive, though SQLGlot folds an unqualified one as it would a CTE's,
+    so they are kept as written there.
+    """
+    table = exp.Table(**{k: table.args[k].copy() for k in ("this", "db", "catalog") if table.args.get(k)})
+    if not isinstance(Dialect.get_or_raise(dialect), BigQuery):
+        table = normalize_identifiers(table, dialect=dialect)
+    return table.catalog, table.db, table.name
+
+
+def _metric_table(table: exp.Table, dialect: str | None, tables: Sequence[str] | None) -> str | None:
+    """
+    The name a structured metric gives the table ``table`` reads, which
+    ``table_sql`` reads it by: the one of ``tables``, when given, with the
+    same catalog, schema and name in ``dialect``, slot for slot, else the
+    name as written when ``table_sql`` reads it back the same. None when
+    that cannot be told, e.g. no listed table or two match, or the schema
+    is left out between a catalog and a name, as in Snowflake's
+    ``ANALYTICS..ORDERS``. A listed ``sales`` never stands in for
+    ``main.sales``, which a temporary table of that name may shadow.
+    """
+    key = _read_as(table, dialect)
+    if tables is not None:
+        listed = [t for t in tables if _read_as(listed_table(t), dialect) == key]
+        return listed[0] if len(listed) == 1 else None
+    written = [table.catalog, table.db, table.name]
+    for parts in (written, list(key)):
+        name = ".".join(dropwhile(lambda part: not part, parts))
+        if _read_as(listed_table(name), dialect) == key:
+            return name
+    return None
 
 
 def _slug(text: str) -> str:
@@ -502,6 +583,8 @@ def derive_draft(ctx: Any) -> MetricDraft:
     see the module docstring. Raises ``ValueError`` when there is no query
     to derive one from.
     """
+    from .nodes import lookup_source
+
     found = query_node(ctx)
     if found is None:
         raise ValueError("Its numbers do not come from a Lumen SQL or aggregate node.")
@@ -519,7 +602,7 @@ def derive_draft(ctx: Any) -> MetricDraft:
         ref = _ref_of(root, ctx.context)
         if ref is None:
             raise ValueError("Its SQL node reads no source the app serves.")
-        shape, why = structured_form(statement, _dialect(root))
+        shape, why = structured_form(statement, _dialect(root), root.get_tables())
         if shape is not None:
             definition, structured = {"source": ref, **shape}, True
             dimensions = list(shape.get("dimensions", {}))
@@ -538,9 +621,11 @@ def derive_draft(ctx: Any) -> MetricDraft:
             raise ValueError(f"Its aggregate node cannot be saved as a metric: {exc}.") from None
         method, by, columns = config.get("method") or "sum", list(config.get("by") or []), list(config.get("columns") or [])
         dimensions = by
+        # Written in the source's dialect, which the metric is read in.
+        dialect = _dialect(lookup_source(ref, ctx.context))
         if table is not None:
             measures = {
-                c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql()
+                c: "COUNT(*)" if not columns else exp.func(METHODS[method], exp.column(c, quoted=True)).sql(dialect)
                 for c in columns or [COUNT_COLUMN]
             }
             definition = {"source": ref, "table": table, "measures": measures}
@@ -548,7 +633,8 @@ def derive_draft(ctx: Any) -> MetricDraft:
                 definition["dimensions"] = {d: d for d in by}
             structured = True
         else:
-            definition = {"source": ref, "sql": SQLAggregate(by=by, columns=columns, method=method).apply(sql)}
+            aggregate = SQLAggregate(by=by, columns=columns, method=method, read=dialect, write=dialect)
+            definition = {"source": ref, "sql": aggregate.apply(sql)}
             notes.append("It aggregates the result of a SQL node, so it is kept as a SQL metric over that query.")
     filtered = [node, *([upstream] if upstream else [])]
     notes += _filter_note(_filtered_by(ctx, filtered))
@@ -578,69 +664,39 @@ class MetricPreview:
         return not self.problems and self.data is not None
 
 
-def scrub(text: str) -> str:
-    """``text`` without the user and password a connection URI in it may carry."""
-    return _USERINFO.sub(r"\1***@", str(text))
-
-
-def check_definition(name: str, definition: Mapping[str, Any], context: Mapping[str, Any]) -> MetricSet:
-    """
-    The metric ``name`` of ``definition`` read and checked as the
-    ``metrics:`` section reads and checks the project file's, against the
-    sources of ``context``. Raises ``ProjectError`` with every problem.
-    """
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise ProjectError([_problem(f"The metric's name {name!r} must be letters, digits and underscores.")])
-    text = yaml.safe_dump({SECTION: {name: dict(definition)}}, sort_keys=False)
-    project = parse_project(text, context=context)
-    metrics = read_metrics(project)
-    if name not in metrics:
-        # A metric over a source the app does not serve is left out with a warning.
-        warnings = "; ".join(str(w) for w in project.warnings) or f"The metric {name!r} was left out."
-        raise ProjectError([_problem(warnings)])
-    return metrics
-
-
-def _problem(message: str) -> Any:
-    from .project import Problem
-
-    return Problem(message)
-
-
 def preview_metric(name: str, definition: Mapping[str, Any], context: Mapping[str, Any],
-                   measure: str | None = None, dimensions: list[str] | None = None) -> MetricPreview:
+                   measure: str | None = None, dimensions: list[str] | None = None, *,
+                   app: Any = None) -> MetricPreview:
     """
     What the metric ``name`` of ``definition`` gives for ``measure`` (all
     measures when None) grouped by ``dimensions``, the SQL it runs and,
-    for one row, the number to compare. A problem is reported, never raised.
+    for one row, the number to compare: one query, after the checks a save
+    makes short of asking the engine to plan it (see
+    ``metrics_edit.preview_metric``). With ``app``, its session must be
+    allowed to read the metric's source and table. A problem is reported,
+    never raised.
     """
-    from .metrics import bind_sql, table_sql
-    from .nodes import fetch, lookup_source, metric_pipeline
+    from . import metrics_edit
+    from .nodes import NODE_TIMEOUT, lookup_source
 
+    if (problem := metrics_edit.name_problem(name)) is not None:
+        return MetricPreview(problems=[problem.message])
+    query = Query(measures=[measure] if measure else [], dimensions=list(dimensions or []))
+    problems, results = metrics_edit.preview_metric(
+        Project(None, {}, {}, context), name, dict(definition), limit=PREVIEW_ROWS, timeout=NODE_TIMEOUT,
+        query=query, app=app,
+    )
+    if problems:
+        return MetricPreview(problems=[p.message for p in problems])
+    result = results[0]
+    if result.error:
+        return MetricPreview(problems=[redact_secrets(result.error)])
+    dialect = _dialect(lookup_source(definition.get("source"), context))
     try:
-        metric = check_definition(name, definition, context)[name]
-    except ProjectError as exc:
-        return MetricPreview(problems=[scrub(getattr(p, "message", p)) for p in exc.problems])
-    source = lookup_source(metric.source, context)
-    if metric.form == "structured":
-        measures = [measure] if measure in metric.measures else list(metric.measures)
-        dims = [d for d in dimensions or [] if d in metric.dimensions]
-        query = Query(measures=measures, dimensions=dims)
-    else:
-        query = Query()
-    try:
-        pipeline = metric_pipeline(metric, source, query, PREVIEW_ROWS * 20)
-        data = fetch(pipeline, PREVIEW_ROWS * 20)
-        if metric.form == "structured":
-            sql = pipeline.sql_transforms[0].apply(table_sql(metric.table, _dialect(source)))
-        else:
-            sql = bind_sql(metric, metric.values({}), source.dialect)
-    except Exception as exc:
-        return MetricPreview(problems=[scrub(str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__)])
-    try:
-        sql = sqlglot.transpile(sql, read=_dialect(source), write=_dialect(source), pretty=True)[0]
+        sql = sqlglot.transpile(result.statement, read=dialect, write=dialect, pretty=True)[0]
     except sqlglot.errors.SqlglotError:
-        pass
+        sql = result.statement
+    data = result.frame
     numeric = [c for c in data.columns if pd.api.types.is_numeric_dtype(data[c])]
     column = measure if measure in data.columns else numeric[0] if len(numeric) == 1 else None
     value = _value(data[column].iloc[-1]) if column is not None and len(data) == 1 else None
@@ -656,7 +712,7 @@ def _value(value: Any) -> Any:
 def agree(current: Any, metric: Any) -> bool | None:
     """Whether two numbers agree to about six significant digits; None if either is not a number."""
     numbers = (int, float)
-    if not isinstance(current, numbers) or not isinstance(metric, numbers) or isinstance(current, bool):
+    if any(not isinstance(value, numbers) or isinstance(value, bool) for value in (current, metric)):
         return None
     scale = max(abs(current), abs(metric), 1e-12)
     return abs(current - metric) / scale < 1e-6
@@ -672,8 +728,15 @@ class _Admin:
     """The admin check ``metrics_edit.save_metric`` asks before writing, answered by the node action's context."""
 
     def __init__(self, ctx: Any):
+        from .access import session_identity
+
         self._ctx = ctx
-        self.identity = None
+        # The person saving, so the save is attributed to them and an access: rule cannot lock them out.
+        self.identity = session_identity(dict(ctx.context))
+
+    @property
+    def is_admin(self) -> bool:
+        return self._ctx.is_admin()
 
     def still_admin(self) -> bool:
         return self._ctx.is_admin()
@@ -833,6 +896,8 @@ class SaveMetricDialog(Viewer):
         self.ctx, self.draft = ctx, draft
         self.preview: MetricPreview | None = None
         self.saved: str | None = None
+        # Counts the previews and saves started, so only the latest one shows its outcome.
+        self._runs = 0
         self._name = pn.ui.TextInput.from_param(
             self.param.metric_name, label="Name", sizing_mode="stretch_width", css_classes=["lumen-save-metric-name"])
         self._description = pn.ui.TextInput.from_param(
@@ -880,6 +945,10 @@ class SaveMetricDialog(Viewer):
         self.run_preview()
 
     def _definition(self) -> dict[str, Any]:
+        from .metrics_admin import _yaml_refusal
+
+        if (refusal := _yaml_refusal(self.definition)) is not None:
+            raise ValueError(refusal)
         try:
             value = yaml.safe_load(self.definition) or {}
         except yaml.YAMLError as exc:
@@ -891,11 +960,19 @@ class SaveMetricDialog(Viewer):
         return value
 
     def _stale(self):
+        # A preview still running shows the definition as it was, so it is dropped.
+        self._runs += 1
         self._save.disabled = True
         self._metric[1].object = "…"
         self._verdict.object = "Preview the changed definition before saving."
 
-    def run_preview(self) -> MetricPreview:
+    def run_preview(self) -> MetricPreview | None:
+        """
+        Preview the definition off the event loop and show it; returns the
+        preview once shown, at once outside a served session.
+        """
+        from .nodes import in_background
+
         self._message.visible = False
         if not self.ctx.is_admin():
             message = "Only an admin of the project may preview a metric."
@@ -906,8 +983,26 @@ class SaveMetricDialog(Viewer):
         except ValueError as exc:
             self._fail(str(exc))
             return MetricPreview(problems=[str(exc)])
-        preview = self.preview = preview_metric(
-            self.metric_name, definition, self.ctx.context, self.draft.measure, self.draft.dimensions)
+        name, context, run = self.metric_name, self.ctx.context, self._runs + 1
+        app = _Admin(self.ctx)
+        self._runs = run
+        result: list[MetricPreview] = []
+        self._preview_button.loading = True
+
+        def work():
+            result.append(preview_metric(name, definition, context, self.draft.measure, self.draft.dimensions, app=app))
+
+        def done():
+            self._preview_button.loading = False
+            if run != self._runs:
+                return
+            self._show(result[0] if result else MetricPreview(problems=["The preview did not finish."]))
+
+        in_background(work, done)
+        return self.preview if result and run == self._runs else None
+
+    def _show(self, preview: MetricPreview) -> None:
+        self.preview = preview
         if not preview.ok:
             self._fail(" ".join(preview.problems))
             return preview
@@ -922,7 +1017,6 @@ class SaveMetricDialog(Viewer):
             "Compare the rows below with the node."
         )
         self._save.disabled = False
-        return preview
 
     def _fail(self, message: str):
         self._message.param.update(object=_literal(message), severity="error", visible=True)
@@ -930,27 +1024,55 @@ class SaveMetricDialog(Viewer):
         self._metric[1].object = "-"
         self._verdict.object = ""
 
-    def save(self) -> bool:
+    def save(self) -> bool | None:
+        """
+        Save the definition off the event loop and show the outcome; returns
+        whether it was saved once shown, at once outside a served session.
+        """
+        from .nodes import in_background
+
         try:
-            save_metric(self.ctx, self.metric_name, self._definition())
-        except PermissionError as exc:
-            self._fail(str(exc))
-            return False
-        except ProjectError as exc:
-            self._fail(" ".join(scrub(getattr(p, "message", p)) for p in exc.problems))
-            return False
+            definition = self._definition()
         except ValueError as exc:
-            self._fail(scrub(exc))
+            self._fail(redact_secrets(str(exc)))
             return False
-        self.saved = self.metric_name
+        name = self.metric_name
+        outcome: list[str | None] = []
+        self._save.loading = True
+
+        def work():
+            try:
+                save_metric(self.ctx, name, definition)
+            except PermissionError as exc:
+                outcome.append(str(exc))
+            except ProjectError as exc:
+                outcome.append(" ".join(redact_secrets(str(getattr(p, "message", p))) for p in exc.problems))
+            except ValueError as exc:
+                outcome.append(redact_secrets(str(exc)))
+            else:
+                outcome.append(None)
+
+        def done():
+            self._save.loading = False
+            if not outcome:
+                self._fail("The metric was not saved.")
+            elif outcome[0] is not None:
+                self._fail(outcome[0])
+            else:
+                self._saved(name)
+
+        in_background(work, done)
+        return (outcome[0] is None) if outcome else None
+
+    def _saved(self, name: str) -> None:
+        self.saved = name
         self._message.param.update(
-            object=_literal(f"Saved the metric {self.metric_name} to the project file."), severity="success",
+            object=_literal(f"Saved the metric {name} to the project file."), severity="success",
             visible=True)
         self._save.visible = False
         self._preview_button.visible = False
         self._close.label = "Done"
         self._point.visible = self.ctx.mode == "edit"
-        return True
 
     def point(self) -> str | None:
         if self.saved is None:
@@ -959,7 +1081,7 @@ class SaveMetricDialog(Viewer):
         try:
             name = point_at_metric(self.ctx, self.draft, self.saved, column)
         except Exception as exc:
-            self._fail(scrub(exc))
+            self._fail(redact_secrets(str(exc)))
             return None
         self.close()
         self.ctx.notify("success", (
@@ -977,7 +1099,7 @@ class SaveMetricDialog(Viewer):
 
 def _stat(label: str, value: str, css: str):
     return pn.ui.Column(
-        pn.ui.Typography(label, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        pn.ui.Typography(_literal(label), variant="caption", margin=0, sx={"color": "text.secondary"}),
         pn.ui.Typography(_literal(value), variant="h5", margin=0),
         margin=(8, 24, 0, 0), css_classes=[css],
     )
@@ -1011,15 +1133,6 @@ def open_save_dialog(ctx: Any) -> SaveMetricDialog | None:
 
 def register_action() -> None:
     """Offer "Save as metric…" in FlowDash's node menus, to admins only, in edit mode."""
-    try:
-        from panel_flowdash.node_actions import (
-            NodeAction, NodeActionContext, register_node_action,
-        )
-    except ImportError:
-        # A panel-flowdash without node actions offers no menu entry.
-        return
-    if not hasattr(NodeActionContext, "replace_node"):
-        return
     register_node_action(NodeAction(
         ACTION_KEY, "Save as metric…", run=open_save_dialog, applies=can_save_from, icon="functions",
         admin_only=True,

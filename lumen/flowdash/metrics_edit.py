@@ -1,8 +1,7 @@
 """
 Reading, checking, previewing and writing the project file's ``metrics:``
 section (see ``lumen.flowdash.metrics``), for any view that edits it: the
-Data section, the admin view's Metrics on a panel-flowdash without sidebar
-sections, the setup wizard and Save as metric.
+Data section, the admin view, the setup wizard and Save as metric.
 
 ``raw_section`` reads the section as the file has it now; ``check_metric``
 says why a definition would be refused, by the field each problem
@@ -31,8 +30,9 @@ from .access import (
     session_identity,
 )
 from .metrics import (
-    _NAME, DBT_KEY, SECTION, Metric, MetricSet, Query, _Reader, aggregate,
-    bind_sql, check_metrics, coerce_dimension_values, prepare, table_sql,
+    _NAME, DBT_KEY, SECTION, Metric, MetricCheckError, MetricSet, Query,
+    _Reader, aggregate, bind_sql, check_metrics, coerce_dimension_values,
+    prepare, table_columns, table_sql,
 )
 from .project import (
     Problem, Project, ProjectError, Section,
@@ -112,23 +112,6 @@ def load_metrics(project: Project, section: Mapping[str, t.Any]) -> tuple[Metric
     return check_metrics(metrics, project.context)
 
 
-def metric_problems(project: Project, section: Mapping[str, t.Any]) -> dict[str | None, list[str]]:
-    """
-    Why the app does not use each metric of ``section``, e.g. after a hand
-    edit of the file, by metric name; None for problems of no one metric.
-    Checking runs each metric's query on its source.
-    """
-    if not section:
-        return {}
-    _, problems = load_metrics(project, section)
-    by_metric: dict[str | None, list[str]] = {}
-    for problem in masked(problems):
-        keys = tuple(problem.keys or ())
-        name = keys[0] if problem.section in (None, SECTION) and keys and keys[0] in section else None
-        by_metric.setdefault(name, []).append(problem.message)
-    return by_metric
-
-
 def _readonly_origin(project: Project, name: str) -> str | None:
     """The external origin (e.g. ``'dbt'``) of ``name`` if it is a read-only inherited metric."""
     from .metrics import METRICS_KEY
@@ -145,19 +128,20 @@ def _readonly_origin(project: Project, name: str) -> str | None:
     return None
 
 
-def check_metric(
-    project: Project, name: str, spec: t.Any, original: str | None = None,
-    current: Mapping[str, t.Any] | None = None,
+def name_problem(name: t.Any) -> Problem | None:
+    """Why ``name`` cannot name a metric, if it cannot."""
+    if isinstance(name, str) and _NAME.fullmatch(name):
+        return None
+    return _problem(str(name), (NAME_KEY,), "A metric's name is letters, digits and underscores, "
+                    "starting with a letter, e.g. capacity_mw.")
+
+
+def _name_problems(
+    project: Project, name: str, spec: t.Any, original: str | None, current: Mapping[str, t.Any] | None,
 ) -> list[Problem]:
-    """
-    Why the ``metrics:`` section with ``spec`` written as metric ``name``
-    (in place of ``original``) would be refused, by the field each problem
-    concerns; none when it would be saved. ``current`` is the section as
-    the file has it now, read when not given.
-    """
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        return [_problem(str(name), (NAME_KEY,), "A metric's name is letters, digits and underscores, "
-                         "starting with a letter, e.g. capacity_mw.")]
+    """Why metric ``name`` may not be written in place of ``original``, before reading its definition."""
+    if (problem := name_problem(name)) is not None:
+        return [problem]
     if name == DBT_KEY:
         return [_problem(name, (NAME_KEY,), "'dbt' is reserved for the dbt Semantic Layer connection.")]
     if original is not None and (origin := _readonly_origin(project, original)):
@@ -169,10 +153,40 @@ def check_metric(
     current = raw_section(project) if current is None else current
     if name != original and name in current:
         return [_problem(name, (NAME_KEY,), f"A metric named {name!r} exists already.")]
-    metrics, problems = load_metrics(project, replace_metric(current, original, name, spec))
-    # Another metric that does not run is left out on its own, so it does not stop this one.
-    others = set(metrics.failures) - {name}
-    return masked([p for p in problems if not (p.keys and p.keys[0] in others)])
+    return []
+
+
+def _definition_problems(project: Project, name: str, spec: dict[str, t.Any]) -> list[Problem]:
+    """
+    Why ``spec`` would not load as metric ``name``: read on its own, as
+    the app reads the section, and checked on its source when the
+    project's context has the sources. No other metric is read or probed.
+    """
+    from .nodes import SOURCES_KEY
+
+    section = {name: spec}
+    candidate = Project(project.path, {**project.data, SECTION: section}, {}, project.context)
+    try:
+        metrics = _Reader(Section(SECTION, section, candidate)).read()
+    except ProjectError as exc:
+        return masked(exc.problems)
+    if SOURCES_KEY not in (project.context or {}):
+        return []
+    return masked(check_metrics(metrics, project.context)[1])
+
+
+def check_metric(
+    project: Project, name: str, spec: t.Any, original: str | None = None,
+    current: Mapping[str, t.Any] | None = None,
+) -> list[Problem]:
+    """
+    Why the ``metrics:`` section with ``spec`` written as metric ``name``
+    (in place of ``original``) would be refused, by the field each problem
+    concerns; none when it would be saved. ``current`` is the section as
+    the file has it now, read when not given. Only this metric is probed
+    on its source; a check it passed recently is not run again.
+    """
+    return _name_problems(project, name, spec, original, current) or _definition_problems(project, name, spec)
 
 
 def literal_blocks(value: t.Any) -> t.Any:
@@ -194,11 +208,32 @@ def _who(app: t.Any) -> str:
     return getattr(getattr(app, "identity", None), "user", None) or "someone"
 
 
-def _write(project: Project, section: dict[str, t.Any]) -> list[Problem]:
+class _Refused(Exception):
+    def __init__(self, problems: list[Problem]):
+        self.problems = problems
+
+
+def _update(
+    project: Project, change: t.Callable[[dict[str, t.Any]], dict[str, t.Any] | list[Problem]],
+) -> list[Problem]:
+    """
+    Write the ``metrics:`` section ``change`` makes of the section as the
+    file has it now, or return the problems ``change`` refused it with. The
+    read, ``change`` and the write hold the project's write lock, which other
+    processes serving the same file take too, so no concurrent edit is lost.
+    """
     from panel_flowdash.value_text import error_text
 
+    def apply(raw: t.Any) -> dict[str, t.Any]:
+        result = change(raw if isinstance(raw, dict) else {})
+        if isinstance(result, list):
+            raise _Refused(result)
+        return result
+
     try:
-        project.set(SECTION, section)
+        project.update(SECTION, apply)
+    except _Refused as exc:
+        return exc.problems
     except ProjectError as exc:
         return masked(exc.problems)
     except OSError as exc:
@@ -218,15 +253,13 @@ def save_metric(
     Only an admin (``app.still_admin()``) may save. Returns the problems
     that stopped it; none when it was written.
     """
-    from panel_flowdash.project import FILE_LOCK
+    if not is_admin(app):
+        return [Problem(NOT_ADMIN)]
+    from .metrics import reusing_failures
 
-    with FILE_LOCK:
+    def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
             return [Problem(NOT_ADMIN)]
-        try:
-            current = raw_section(project)
-        except ProjectError as exc:
-            return masked(exc.problems)
         if original is not None and base is not UNSET:
             if original not in current:
                 return [_problem(name, (), f"Metric {original!r} was deleted since you opened it; "
@@ -234,7 +267,7 @@ def save_metric(
             if current[original] != base:
                 return [_problem(name, (), f"Metric {original!r} was changed since you opened it. "
                                  "Close the editor and open it again to see the change.")]
-        problems = check_metric(project, name, spec, original, current)
+        problems = _name_problems(project, name, spec, original, current)
         if problems:
             return problems
         if "access" in spec:
@@ -243,7 +276,19 @@ def save_metric(
                 return access_problems
             if reason := lockout_reason(perm, session_identity(project.context or {}, app=app)):
                 return [_problem(name, ("access",), reason)]
-        problems = _write(project, replace_metric(current, original, name, spec))
+        return replace_metric(current, original, name, spec)
+
+    with reusing_failures():
+        # The probes run before the write lock is taken, which every reader and writer of the file waits on.
+        try:
+            current = raw_section(project)
+        except ProjectError as exc:
+            return masked(exc.problems)
+        if problems := check_metric(project, name, spec, original, current):
+            return problems
+        # Loading the section again under the lock then finds every metric's outcome kept.
+        load_metrics(project, replace_metric(current, original, name, spec))
+        problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s saved metric %r.", _who(app), name)
         from .nodes import metrics_changed
@@ -254,26 +299,21 @@ def save_metric(
 
 def delete_metric(project: Project, name: str, *, app: t.Any, base: t.Any = UNSET) -> list[Problem]:
     """Delete metric ``name`` from the project file; only an admin may. Returns the problems that stopped it."""
-    from panel_flowdash.project import FILE_LOCK
-
-    with FILE_LOCK:
+    def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
             return [Problem(NOT_ADMIN.replace("saved", "deleted"))]
         if name == DBT_KEY:
             return [_problem(name, (), "'dbt' is the dbt Semantic Layer connection, not a metric.")]
         if (origin := _readonly_origin(project, name)):
             return [_problem(name, (), f"Metric {name!r} comes from {origin} and is read-only.")]
-        try:
-            current = raw_section(project)
-        except ProjectError as exc:
-            return masked(exc.problems)
         if name not in current:
             return [_problem(name, (), f"Metric {name!r} is not in the project file any more.")]
         if base is not UNSET and current[name] != base:
             return [_problem(name, (), f"Metric {name!r} was changed since you opened it; look again before "
                              "deleting it.")]
-        rest = {key: value for key, value in current.items() if key != name}
-        problems = _write(project, rest)
+        return {key: value for key, value in current.items() if key != name}
+
+    problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s deleted metric %r.", _who(app), name)
         from .nodes import metrics_changed
@@ -296,9 +336,7 @@ def set_metric_access(
     would lock out the saving admin. ``base`` is the metric's ``access:`` value
     when the editor opened, so another admin's concurrent edit is not overwritten.
     """
-    from panel_flowdash.project import FILE_LOCK
-
-    with FILE_LOCK:
+    def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
             return [Problem(NOT_ADMIN_ACCESS)]
         perm, problems = normalize_access(access, section=SECTION, keys=(name, "access"))
@@ -307,10 +345,6 @@ def set_metric_access(
         identity = session_identity(project.context or {}, app=app)
         if reason := lockout_reason(perm, identity):
             return [_problem(name, ("access",), reason)]
-        try:
-            current = raw_section(project)
-        except ProjectError as exc:
-            return masked(exc.problems)
         if name not in current or not isinstance(current[name], dict):
             return [_problem(name, (), f"Metric {name!r} is not in the project file any more.")]
         if base is not UNSET and current[name].get("access") != base:
@@ -322,7 +356,9 @@ def set_metric_access(
             updated["access"] = access_dict
         else:
             updated.pop("access", None)
-        problems = _write(project, replace_metric(current, name, name, updated))
+        return replace_metric(current, name, name, updated)
+
+    problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s updated access rules for metric %r.", _who(app), name)
         from .nodes import metrics_changed
@@ -345,6 +381,10 @@ class PreviewResult:
     rows: list[list[t.Any]] = field(default_factory=list)
     error: str | None = None
     seconds: float | None = None
+    statement: str = ""
+    """The metric's SQL for the query, before the preview's row cap."""
+    frame: t.Any = field(default=None, repr=False, compare=False)
+    """The rows as the engine returned them, a DataFrame."""
 
 
 def _safe(exc: BaseException) -> str:
@@ -366,8 +406,9 @@ def _run(
     from .nodes import execute, result_sql
 
     check_query(sql, source)
+    result.statement = sql
     result.sql = result_sql(source, sql, limit)
-    frame = execute(source, result.sql, timeout).head(limit)
+    frame = result.frame = execute(source, result.sql, timeout).head(limit)
     record_query(source, result.sql, ref=ref)
     result.columns = [str(c) for c in frame.columns]
     result.rows = frame.astype(object).where(frame.notna(), None).values.tolist()
@@ -392,18 +433,22 @@ def preview_queries(metric: Metric, dimension: str | None = None) -> list[tuple[
 
 def preview_metric(
     project: Project, name: str, spec: t.Any, dimension: str | None = None, *,
-    limit: int = PREVIEW_ROWS, timeout: float = PREVIEW_TIMEOUT, app: t.Any = None,
+    limit: int = PREVIEW_ROWS, timeout: float = PREVIEW_TIMEOUT, app: t.Any = None, query: Query | None = None,
 ) -> tuple[list[Problem], list[PreviewResult]]:
     """
     Run metric ``name`` defined as ``spec`` on its source as the app would,
     read-only, with at most ``limit`` rows in ``timeout`` seconds: a
-    structured metric's measures alone and by one dimension, a SQL metric's
-    query with its defaults. Returns the problems with the definition, or
-    the results; an error a query hits is kept in its result, with any
-    credentials masked. With ``app``, its session must be allowed to read
-    the metric's source and table: an explicit deny holds for admins too.
+    structured metric's measures alone and by one dimension, or only
+    ``query`` when given (without the fields the metric lacks), a SQL
+    metric's query with its defaults. Returns the problems with the
+    definition, checked as a save checks it but without asking the engine
+    to plan it, or the results; an error a query hits is kept in its
+    result, with any credentials masked. With ``app``, its session must be
+    allowed to read the metric's source and table: an explicit deny holds
+    for admins too.
     """
     from .access import can_access_source, can_access_table, sql_access_denied
+    from .metrics import check_metric as check_on_source
     from .nodes import lookup_source
 
     if not isinstance(name, str) or not _NAME.fullmatch(name):
@@ -425,7 +470,16 @@ def preview_metric(
         return [_problem(name, ("source",), f"{type(source).__name__} does not run SQL.")], []
     if app is not None and not can_access_source(source, project.context, app=app):
         return [_problem(name, ("source",), f"You may not read the source {metric.source!r}.")], []
-    results = []
+    # Before the check, which reads the table's schema and names its columns in what it reports.
+    if (app is not None and metric.form != "sql"
+            and not can_access_table(source, metric.table, project.context, app=app)):
+        return [_problem(name, ("table",), f"You may not read the table {metric.table!r}.")], []
+    try:
+        check_on_source(metric, source, probe=False)
+    except MetricCheckError as exc:
+        return masked([_problem(name, exc.path, str(exc))]), []
+    except Exception as exc:
+        return [_problem(name, ("source",), f"Could not read the source's tables: {_safe(exc)}")], []
     if metric.form == "sql":
         result = PreviewResult("The query, with its defaults")
         try:
@@ -436,18 +490,14 @@ def preview_metric(
         except Exception as exc:
             result.error = _safe(exc)
         return [], [result]
-    try:
-        tables = source.get_tables()
-    except Exception as exc:
-        return [_problem(name, ("source",), f"Could not list the source's tables: {_safe(exc)}")], []
-    if metric.table not in tables:
-        return [_problem(name, ("table",), f"The source {metric.source!r} has no table {metric.table!r}.")], []
-    if app is not None and not can_access_table(source, metric.table, project.context, app=app):
-        return [_problem(name, ("table",), f"You may not read the table {metric.table!r}.")], []
-    columns = {str(c): s for c, s in source.get_schema(metric.table).items() if c != "__len__"}
-    for label, query in preview_queries(metric, dimension):
-        results.append(_run_query(metric, source, query, label, limit, timeout, columns))
-    return [], results
+    if query is None:
+        queries = preview_queries(metric, dimension)
+    else:
+        measures = [m for m in query.measures if m in metric.measures] or list(metric.measures)
+        dimensions = [d for d in query.dimensions if d in metric.dimensions]
+        queries = [("Preview", dataclasses.replace(query, measures=measures, dimensions=dimensions))]
+    columns = table_columns(source, metric.table)
+    return [], [_run_query(metric, source, q, label, limit, timeout, columns) for label, q in queries]
 
 
 def _run_query(
@@ -463,7 +513,7 @@ def _run_query(
             sql = bind_sql(metric, values, source.dialect)
         else:
             if columns is None:
-                columns = {str(c): s for c, s in source.get_schema(metric.table).items() if c != "__len__"}
+                columns = table_columns(source, metric.table)
             values = coerce_dimension_values(metric, values, columns)
             transform = aggregate(metric, query, values, source.dialect)
             transform.columns = list(columns)

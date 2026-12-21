@@ -11,30 +11,32 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 from asyncio.subprocess import DEVNULL, PIPE
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from .connectors.local import MAX_BYTES
+from .coords import PageGeometry, box, quad
+from .extractors.base import parser_result
+from .extractors.pdf import MAX_BATCH, MAX_CHARS, MAX_LAYOUT
+from .jobs import JobQueue, Lease
+from .models import DocumentError, LayoutSpan, Page
 
 if TYPE_CHECKING:
     from .isolation import PodmanLauncher
 
-if __name__ != '__main__':
-    from .connectors.local import MAX_BYTES
-    from .coords import PageGeometry, box, quad
-    from .extractors.pdf import MAX_CHARS
-    from .jobs import JobQueue, Lease
-    from .models import DocumentError, Page
-
 _HELPER = Path(__file__).parent / 'extractors' / 'pdf.py'
-_VALIDATOR = Path(__file__).resolve()
+_VALIDATOR = _HELPER
 _TIMEOUT = 60
 _MAX_OUTPUT = 8 * 1024 * 1024
 _ERRORS = {
     'missing_extra': 'Install lumen[docs] to read PDF pages.',
+    'limit': 'Too many page elements for table detection.',
     'encrypted': 'Encrypted PDFs are not supported.',
     'empty': 'PDF has no pages.',
     'corrupt': 'Cannot read this PDF. It may be damaged or incomplete.',
@@ -45,72 +47,6 @@ _ERRORS = {
     'invalid_page': 'Page number outside document.',
     'unmappable': 'Page contains glyphs without a reliable Unicode mapping.',
 }
-
-
-def _validate_pdf(max_pages, max_pixels):
-    """Child only. Check the claimed count before walking the page tree or opening pages."""
-    try:
-        import pypdfium2 as pdfium
-
-        from pypdf import PdfReader
-        from pypdf.errors import DependencyError, PyPdfError
-        from pypdfium2 import raw
-    except ImportError:
-        return {'error': 'missing_extra'}
-
-    data = sys.stdin.buffer.read()
-    if b'%%EOF' not in data[-1024:]:
-        return {'error': 'corrupt'}
-    try:
-        reader = PdfReader(BytesIO(data), strict=False)
-        if reader.is_encrypted:
-            return {'error': 'encrypted'}
-        pages = reader.root_object['/Pages']
-        count = pages['/Count']
-        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
-            return {'error': 'corrupt'}
-        if not count:
-            return {'error': 'corrupt' if pages['/Kids'] else 'empty'}
-        if count > max_pages:
-            return {'error': 'page_limit'}
-        with pdfium.PdfDocument(data) as document:
-            if len(document) != count or len(reader.pages) != count:
-                return {'error': 'corrupt'}
-            for i, page in enumerate(reader.pages):
-                unit = float(page.user_unit)
-                width, height = document.get_page_size(i)
-                if not all(math.isfinite(v) and v > 0 for v in (unit, width, height)):
-                    return {'error': 'corrupt'}
-                if math.ceil(width * unit) * math.ceil(height * unit) > max_pixels:
-                    return {'error': 'pixel_limit'}
-        return {'pages': count}
-    except DependencyError:
-        return {'error': 'encrypted'}
-    except pdfium.PdfiumError as exc:
-        if exc.err_code in (raw.FPDF_ERR_PASSWORD, raw.FPDF_ERR_SECURITY):
-            return {'error': 'encrypted'}
-        return {'error': 'corrupt'}
-    except (PyPdfError, ValueError, OverflowError, TypeError, IndexError, KeyError, RecursionError):
-        return {'error': 'corrupt'}
-
-
-if __name__ == '__main__':
-    import resource
-
-    pages, pixels, memory = map(int, sys.argv[1:])
-    try:
-        if sys.platform == 'linux':
-            bounds = resource.getrlimit(resource.RLIMIT_DATA)
-            cap = min([memory, *(b for b in bounds if b != resource.RLIM_INFINITY)])
-            resource.setrlimit(resource.RLIMIT_DATA, (cap, cap))
-        result = _validate_pdf(pages, pixels)
-        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if peak * (1 if sys.platform == 'darwin' else 1024) > memory:
-            result = {'error': 'memory_limit'}
-        sys.stdout.write(json.dumps(result))
-    except MemoryError:
-        sys.stdout.write('{"error":"memory_limit"}')
-    sys.exit()
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +104,31 @@ async def _reap(process):
     await process.wait()
 
 
+class ParserSlots:
+    """Bound concurrent helper processes across every event loop and session in this process."""
+
+    def __init__(self, slots: int):
+        if type(slots) is not int or slots < 1:
+            raise ValueError('Specify a positive number of parser slots.')
+        self._free = threading.BoundedSemaphore(slots)
+
+    @asynccontextmanager
+    async def acquire(self, seconds: float):
+        # Poll rather than block a thread, so a cancelled wait never takes a slot later.
+        deadline = time.monotonic() + seconds
+        while not self._free.acquire(blocking=False):
+            if time.monotonic() >= deadline:
+                raise DocumentError('transient', 'Too many PDFs are being read. Try again shortly.')
+            await asyncio.sleep(0.05)
+        try:
+            yield
+        finally:
+            self._free.release()
+
+
+PARSER_SLOTS = ParserSlots(min(4, os.cpu_count() or 1))
+
+
 async def _collect(process, limit):
     try:
         await process.stdout.readexactly(limit + 1)
@@ -212,34 +173,28 @@ async def _execute(data, helper, args, limits, scratch):
 
 async def _parse(data, helper, args, limits):
     # The repository snapshot or queue read enforces its own byte limit before parsing.
-    scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
-    try:
-        async with asyncio.timeout(limits.seconds):
-            return await _execute(data, helper, args, limits, scratch.name)
-    except TimeoutError:
-        raise DocumentError('timeout', 'PDF extraction timed out.') from None
-    finally:
-        await asyncio.to_thread(scratch.cleanup)
+    async with PARSER_SLOTS.acquire(limits.seconds):
+        scratch = tempfile.TemporaryDirectory(prefix='lumen-parser-')
+        try:
+            async with asyncio.timeout(limits.seconds):
+                return await _execute(data, helper, (*args, math.ceil(limits.seconds)), limits, scratch.name)
+        except TimeoutError:
+            raise DocumentError('timeout', 'PDF extraction timed out.') from None
+        finally:
+            await asyncio.to_thread(scratch.cleanup)
 
 
-async def _run(data: bytes, number: int) -> bytes:
-    return await _parse(data, _HELPER, (number,), Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT))
+async def _run(data: bytes, number: int | str, *regions: str) -> bytes:
+    limits = Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT)
+    return await _parse(data, _HELPER, ('page', number, *regions, limits.pixels, limits.rss), limits)
 
 
-def _result(payload, fields):
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError('Duplicate field.')
-        return obj
-
-    result = json.loads(payload.decode('utf-8'), object_pairs_hook=unique)
-    if not isinstance(result, dict):
-        raise ValueError('Expected an object.')
+def _result(payload, fields, optional=frozenset()):
+    result = parser_result(payload.decode('utf-8'))
     if result.keys() == {'error'}:
         code = result['error']
         raise DocumentError(code, _ERRORS[code])
-    if result.keys() != fields:
+    if result.keys() - optional != fields:
         raise ValueError('Unexpected fields.')
     return result
 
@@ -248,6 +203,23 @@ def _bounds(values):
     if not isinstance(values, list) or not all(type(v) in (float, int) for v in values):
         raise ValueError('Invalid rectangle.')
     return box(values)
+
+
+def _layout(spans, text):
+    if not isinstance(spans, list) or len(spans) > MAX_LAYOUT:
+        raise ValueError('Invalid page layout.')
+    last = 0
+    for start, end, kind, region in spans:
+        if (
+            type(start) is not int or type(end) is not int or not last <= start < end <= len(text) or
+            kind not in ('header', 'footer', 'table', 'caption') or
+            (kind in ('header', 'footer') and region is not None) or (kind == 'table' and region is None) or
+            (start and not text.endswith('\r\n', 0, start)) or (end < len(text) and not text.startswith('\r\n', end)) or
+            '\r' in text[start:end] or '\n' in text[start:end]
+        ):
+            raise ValueError('Invalid page layout span.')
+        yield LayoutSpan(start, end, kind, None if region is None else _bounds(region))
+        last = end
 
 
 def _decode(payload, document_id, version, extraction_id, number, limits=None):
@@ -259,7 +231,7 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
             raise ValueError('Too many page elements.')
         result = _result(payload, {
             'media_box', 'crop_box', 'rotation', 'user_unit', 'text', 'boxes', 'status', 'page_count',
-        })
+        }, optional={'layout', 'ocr_reason'})
         rotation, unit, count = result['rotation'], result['user_unit'], result['page_count']
         if (
             type(count) is not int or not 1 <= number <= count <= limits.pages or
@@ -268,25 +240,85 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
             raise ValueError('Invalid page metadata.')
         geometry = PageGeometry(_bounds(result['media_box']), _bounds(result['crop_box']), rotation, unit)
         text, boxes, status = result['text'], result['boxes'], result['status']
+        reason = result.get('ocr_reason')
         if (
             not isinstance(text, str) or not isinstance(boxes, list) or
             len(text) != len(boxes) or len(text) > MAX_CHARS or
             status not in ('ok', 'empty', 'needs_ocr') or
-            (not text.strip() if status == 'ok' else bool(text))
+            (status == 'ok' and not text.strip()) or (status == 'empty' and text) or
+            (reason is not None and (status != 'needs_ocr' or reason not in ('image', 'encoding'))) or
+            (status == 'needs_ocr' and text and (reason != 'image' or len(text.strip()) > 64))
         ):
             raise ValueError('Invalid glyph data.')
         text.encode('utf-8')  # Reject unpaired surrogates before caching or indexing.
         return Page(
             document_id, version, extraction_id, number, count, geometry,
             status, text, tuple(None if b is None else quad(_bounds(b)) for b in boxes),
+            tuple(_layout(result.get('layout', []), text)), ocr_reason=reason,
         )
     except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         raise DocumentError('corrupt', _ERRORS['corrupt']) from exc
 
 
-async def read_page(data: bytes, document_id: str, version: str, extraction_id: str, number: int) -> Page:
-    payload = await _run(data, number)
+async def read_page(
+    data: bytes, document_id: str, version: str, extraction_id: str, number: int, *, table_regions=(),
+) -> Page:
+    """Use unrotated PDF boxes for table boundaries supplied by a trusted extractor."""
+    if type(number) is not int or number < 1:
+        raise ValueError('Provide a positive page number.')
+    if table_regions:
+        if len(table_regions) > MAX_LAYOUT:
+            raise ValueError('Too many table regions.')
+        tables = json.dumps([_bounds(list(region)) for region in table_regions], allow_nan=False)
+        payload = await _run(data, number, '--tables', tables)
+    else:
+        payload = await _run(data, number)
     return await asyncio.to_thread(_decode, payload, document_id, version, extraction_id, number)
+
+
+async def read_pages(data, document_id, version, extraction_id, numbers):
+    """Share an isolated open, but never increase a parser's output allowance."""
+    if not 1 <= len(numbers) <= MAX_BATCH or any(type(n) is not int or n < 1 for n in numbers):
+        raise ValueError('Invalid PDF page batch.')
+    try:
+        payload = await _run(data, json.dumps(numbers))
+    except DocumentError as exc:
+        if exc.code != 'output_limit' or len(numbers) == 1:
+            raise
+        return [await read_page(data, document_id, version, extraction_id, n) for n in numbers]
+    lines = payload.splitlines()
+    if len(lines) == 1 and len(numbers) > 1:
+        # A document-level refusal precedes the individual page responses.
+        await asyncio.to_thread(_decode, lines[0], document_id, version, extraction_id, numbers[0])
+    if len(lines) != len(numbers):
+        raise DocumentError('corrupt', _ERRORS['corrupt'])
+    return [await asyncio.to_thread(_decode, line, document_id, version, extraction_id, n)
+            for n, line in zip(numbers, lines, strict=True)]
+
+
+def _table_args(numbers, limits):
+    if not 1 <= len(numbers) <= MAX_BATCH or any(type(n) is not int or not 1 <= n <= limits.pages for n in numbers):
+        raise DocumentError('invalid_page', _ERRORS['invalid_page'])
+    return 'tables', json.dumps(numbers), limits.rss
+
+
+async def read_text(data: bytes, reader: str) -> bytes:
+    limits = Limits()
+    return await _parse(data, _HELPER.with_name('text.py'), ('text', reader, limits.rss), limits)
+
+
+async def detect_tables(data: bytes, numbers: list[int], limits: Limits) -> bytes:
+    helper = _HELPER.with_name('pdf_tables.py')
+    return await _parse(data, helper, _table_args(numbers, limits), limits)
+
+
+def table_result(payload):
+    try:
+        if len(payload) > 1024 * 1024 or payload.count(b',') > 65536:
+            raise ValueError('Too many table elements.')
+        return _result(payload, {'method', 'grids'})
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError) as exc:
+        raise DocumentError('invalid_grid', 'Invalid table result.') from exc
 
 
 def _page_count(payload, limits):
@@ -361,7 +393,7 @@ class DocumentWorker:
         data = await self._transfer(self.queue.read, lease, limits.max_bytes)
         if self.launcher is not None:
             return await self.launcher.validate(data)
-        payload = await _parse(data, _VALIDATOR, (limits.pages, limits.pixels, limits.rss), limits)
+        payload = await _parse(data, _VALIDATOR, ('validate', limits.pages, limits.pixels, limits.rss), limits)
         return await asyncio.to_thread(_page_count, payload, limits)
 
     async def _process(self, lease):

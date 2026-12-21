@@ -1,10 +1,11 @@
 """The project file's ``catalog:`` section and the admin view's Catalog section, without a browser."""
+import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash.admin import using_app
+from panel_flowdash.project import Problem
 
 from lumen.flowdash import (
     CATALOG_KEY, SOURCE_ALIASES_KEY, SOURCES_KEY, Catalog, ProjectCatalog,
@@ -17,7 +18,12 @@ from lumen.flowdash.catalog_admin import (
 )
 from lumen.flowdash.project import PROJECT_FILE, ProjectError, load_project
 from lumen.flowdash.results import derive
+from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import Admin
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 TABLES = {
     "orders": "SELECT * FROM (VALUES (1, 'paid', 30), (2, 'paid', 20), (3, 'open', 40)) AS t(order_id, status, amount)",
@@ -36,17 +42,11 @@ catalog:
 """
 
 
-class Admin:
-    def __init__(self, admin=True):
-        self.admin = admin
-
-    def still_admin(self):
-        return self.admin
-
-
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
+    source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -394,3 +394,21 @@ def test_only_the_actions_a_rows_menu_offers_run(project, monkeypatch):
     assert ran == []
     view._table._handle_msg({"type": "action", "row": "shop--orders", "action": "refresh"})
     assert ran == [("refresh", "shop", "orders")]
+
+
+def test_the_drawer_and_alerts_show_table_names_and_errors_as_text(tmp_path):
+    # DuckDB makes table names identifiers, but a source's ref is any text.
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS x"}, name=MARKUP)
+    path = tmp_path / PROJECT_FILE
+    path.write_text("")
+    view = _settings(load_project(path, {SOURCES_KEY: {MARKUP: source}}))
+    view.open_table(MARKUP, "orders")
+    assert view._drawer.open and view._drawer_title.object == "orders"
+    assert_shown_as_text(markdown_html(view._drawer_subtitle))
+    data = InMemorySource(tables={MARKUP: pd.DataFrame({"x": [1]})}, name="mem")
+    view = _settings(load_project(path, {SOURCES_KEY: {"mem": data}}))
+    view.open_table("mem", MARKUP)
+    assert view._drawer.open
+    assert_shown_as_text(markdown_html(view._drawer_title))
+    view._show_problems([Problem(f"Could not refresh {MARKUP}")])
+    assert_shown_as_text(markdown_html(view._alert))

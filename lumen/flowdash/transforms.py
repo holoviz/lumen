@@ -40,12 +40,13 @@ from ..transforms.sql import SQLLimit, SQLTransform
 from ..util import as_pandas
 from .audit import query_source_of, reads_from
 from .checks import (
-    DENIED_FUNCTIONS, _function_name, _read, pipeline_columns,
+    _function_name, _read, denied_function, pipeline_columns,
 )
 from .choices import pipeline_column_types
+from .documents_tables import _DocumentSource, document_read, make_pipeline
 from .nodes import (
-    PIPELINE_TYPE, PipelineNode, _clone, _free_table, fetch, reads_as_data,
-    row_ceiling,
+    PIPELINE_TYPE, PipelineNode, _clone, _free_table, _limit_start, fetch,
+    reads_as_data, row_ceiling,
 )
 
 AGGREGATE_ID = "Lumen/aggregate"
@@ -180,19 +181,20 @@ def frame_pipeline(pipeline: Pipeline) -> Pipeline:
     """
     rows = as_pandas(fetch(pipeline, sys.maxsize)).copy()
     table = re.sub(r"\W+", "_", pipeline.table or "").strip("_") or "frame"
-    source = DuckDBSource.from_df({table: rows})
+    if read := document_read(pipeline):
+        source = _DocumentSource.from_frame(read, table, rows)
+    else:
+        source = DuckDBSource.from_df({table: rows})
     reads_from(source, query_source_of(pipeline.source))
-    return Pipeline(source=source, table=table, name=table)
+    return make_pipeline(source=source, table=table, name=table)
 
 
 def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
     """
-    ``pipeline``, read straight from a SQL source, with its predicates part
-    of its table: its query, without its trailing row limit, as the table
-    of a source of its own, so a step after it reads the filtered rows. A
-    pipeline's predicates filter its output, wherever they are pushed down,
-    so a step added to the pipeline itself would run before them. None
-    when its query does not compile, e.g. on a table that takes parameters.
+    Make the filtered query a table so the next step reads the filtered
+    rows. Keep trailing SQL limits on the new pipeline, outside the table,
+    so they cap the step's output rather than its input. Return None if
+    the query does not compile, e.g. on a table that takes parameters.
     """
     if not pipeline.predicates:
         return pipeline
@@ -204,7 +206,11 @@ def settled_pipeline(pipeline: Pipeline) -> Pipeline | None:
     kwargs = {"materialize": False} if isinstance(source, DuckDBSource) else {}
     derived = source.create_sql_expr_source({table: sql}, **kwargs)
     reads_from(derived, source)
-    return Pipeline(source=derived, table=table, schema=dict(pipeline.schema or {}), name=table)
+    transforms = pipeline.sql_transforms
+    return make_pipeline(
+        source=derived, table=table, schema=dict(pipeline.schema or {}), name=table,
+        sql_transforms=transforms[_limit_start(transforms):],
+    )
 
 
 def step_dialect(pipeline: Pipeline) -> str:
@@ -335,8 +341,8 @@ def parse_expression(expression: str, dialect: str) -> exp.Expression:
     """
     The one scalar SQL expression ``expression`` parsed, or ``ValueError``
     saying why it is not one: it must not be a query or read a table, use
-    an aggregate outside a window, name itself, or call a function in
-    ``DENIED_FUNCTIONS``.
+    an aggregate outside a window, name itself, or call a function
+    ``denied_function`` names.
     """
     read = _read(dialect)
     try:
@@ -358,8 +364,11 @@ def parse_expression(expression: str, dialect: str) -> exp.Expression:
     if parsed.find(exp.Query, exp.Table):
         raise ValueError("The expression may only read the input's columns, not a query or a table.")
     for func in parsed.find_all(exp.Func):
-        if _function_name(func) in DENIED_FUNCTIONS:
-            raise ValueError(f"The expression calls {_function_name(func)}(), which reads the engine's settings or environment.")
+        if denied_function(_function_name(func)):
+            raise ValueError(
+                f"The expression calls {_function_name(func)}(), which reads the engine's settings, "
+                "environment, files or other tables."
+            )
         if isinstance(func, exp.AggFunc) and not func.find_ancestor(exp.Window):
             raise ValueError("Aggregate in an aggregate node; an expression computes one value per row.")
     return parsed
