@@ -110,17 +110,17 @@ VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_
 # Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, which hold
 # other people's queries and the names and statistics of every table, read as other data under access rules.
 METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
-METADATA_DATABASES = {
-    "snowflake": frozenset({"snowflake"}),
-    "trino": frozenset({"system"}),
-    "tsql": frozenset({"master", "msdb", "model", "tempdb"}),
-}
-# Further schemas of the engine's own views by dialect, e.g. ClickHouse's system.query_log or MySQL's mysql.user.
-DIALECT_METADATA_SCHEMAS = {
+METADATA_DIALECT_SCHEMAS = {
+    "mssql": frozenset({"sys"}), "tsql": frozenset({"sys"}),
     "clickhouse": frozenset({"system"}),
     "duckdb": frozenset({"md_information_schema"}),
     "mysql": frozenset({"mysql", "performance_schema", "sys"}),
-    "tsql": frozenset({"sys"}),
+}
+_SQL_SERVER_DATABASES = frozenset({"master", "msdb", "model", "tempdb"})
+METADATA_DATABASES = {
+    "snowflake": frozenset({"snowflake"}),
+    "mssql": _SQL_SERVER_DATABASES, "tsql": _SQL_SERVER_DATABASES,
+    "trino": frozenset({"system"}),
 }
 # Characters of a table name that make DuckDB read it as a file path (``FROM 'data.csv'``).
 _PATH_CHARS = frozenset("./\\*:?")
@@ -1077,9 +1077,8 @@ def file_reads(sql: str, source: Source) -> list[str]:
 
     dialect = getattr(source, "dialect", None)
     parsed = sqlglot.parse_one(sql, read=dialect)
-    name = {"mssql": "tsql", "postgresql": "postgres"}.get(str(dialect or "").lower(), str(dialect or "").lower())
-    databases = METADATA_DATABASES.get(name, frozenset())
-    schemas = METADATA_SCHEMAS | DIALECT_METADATA_SCHEMAS.get(name, frozenset())
+    databases = METADATA_DATABASES.get(str(dialect or "").lower(), frozenset())
+    schemas = METADATA_SCHEMAS | METADATA_DIALECT_SCHEMAS.get(str(dialect or "").lower(), frozenset())
     found: dict[str, None] = {}
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Var):

@@ -100,9 +100,9 @@ class Connector[Input, Output]:
     hosts: tuple[str, ...] = ()
     """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
     group: str = "Other"
-    """Its group in the Add data dialog: "Files and URLs", "Warehouses", "Databases", "Lakes and object storage" or "Semantic layers"."""
+    """The heading its tile is under in the Add data dialog, e.g. "Warehouses"."""
     icon: str = ""
-    """The file name of its logo under ``static/connectors``; empty for the generic glyph."""
+    """The file name of its logo under ``lumen/flowdash/static/connectors``; empty for a generic glyph."""
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
@@ -678,7 +678,7 @@ SQLSERVER = register_connector(Connector(
     build=_sqlserver, describe=lambda values: _location("mssql", values, "1433", "database"),
     requires=("sqlalchemy", "pymssql"), extra="sqlserver",
     location_fields=("host", "port", "database", "encryption"), hosts=("host",),
-    group="Databases", icon="microsoftsqlserver.svg",
+    group="Databases",
     hint="Signs in with a SQL Server login. The connection is encrypted, but pymssql does not verify the "
          "server's certificate. The password is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to "
          "read it from the server's environment.",
@@ -715,7 +715,7 @@ REDSHIFT = register_connector(Connector(
     build=_redshift, describe=lambda values: _location("redshift", values, "5439", "database"),
     requires=("sqlalchemy", "sqlalchemy_redshift", "redshift_connector"), extra="redshift",
     location_fields=("host", "port", "database", "sslmode"), hosts=("host",),
-    group="Warehouses", icon="amazonredshift.svg",
+    group="Warehouses",
     hint="Signs in with a database user and password, of a provisioned cluster or a Serverless workgroup. The "
          "password is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
          "environment.",

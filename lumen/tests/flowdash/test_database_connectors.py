@@ -73,7 +73,7 @@ def test_each_connector_is_offered_in_its_group_with_a_logo_from_simple_icons():
     for connector in NEW:
         if connector.icon:
             assert (static / connector.icon).read_text().startswith("<svg") and connector.icon in readme
-    assert MOTHERDUCK.icon == ""
+    assert (SQLSERVER.icon, REDSHIFT.icon, MOTHERDUCK.icon) == ("", "", "")
 
 
 @pytest.mark.parametrize(("connector", "secrets", "location"), [
