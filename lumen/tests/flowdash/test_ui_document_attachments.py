@@ -157,7 +157,7 @@ def _open(page, label='Attach PDF'):
     dialog = page.get_by_role('dialog').filter(has_text='Attach a PDF to this chat')
     expect(dialog.get_by_text('New private collection', exact=True)).to_be_visible()
     dialog.get_by_role('checkbox').check()
-    return dialog.get_by_role('button', name='Drop PDFs here or choose files')
+    return dialog.get_by_role('button', name='Drop documents here or choose files')
 
 
 def _pick(page, data, label='Attach PDF', filename='Baseline.pdf'):

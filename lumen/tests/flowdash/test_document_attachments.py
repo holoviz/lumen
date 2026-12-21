@@ -203,6 +203,20 @@ def test_paused_upload_stays_pending(attachments):
     assert 'Failed' not in attachments.items[-1].label
 
 
+@pytest.mark.parametrize('name', ['notes.md', 'page.html', 'plain.txt', 'report.pdf.txt'])
+async def test_attaching_a_non_pdf_is_refused_before_upload(uploading, name):
+    chat = uploading.chat
+    chat.session.upload.reset_mock()
+    uploading._pending = None
+    uploading._input = source = SimpleNamespace(request='request')
+    uploading.dialog.open = True
+    uploading.body[:] = [pn.ui.Checkbox(value=True)]
+    await uploading._submit(source, [(name, b'text')])
+    chat.session.upload.assert_not_called()
+    assert uploading.notice.object == 'Choose a PDF file.'
+    assert uploading._input is source and not uploading._pending
+
+
 @pytest.mark.parametrize(('text', 'limit', 'expected'), [
     ('x:material/delete:.pdf', 24, 'x\uff1amaterial/delete\uff1a.pdf'),
     ('a:bcdef', 5, 'a\uff1abc…'),

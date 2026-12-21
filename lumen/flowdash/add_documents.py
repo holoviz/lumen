@@ -17,7 +17,7 @@ from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
 from ..documents.connectors.upload import MAX_BATCH, MAX_FILE, MAX_FILES
-from ..documents.extractors.base import FORMATS
+from ..documents.extractors.base import FORMATS, mime_type
 from ..documents.policy import unavailable
 from .doc_viewer_pane import _chip_text, plain_text
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
@@ -315,12 +315,16 @@ class ChatAttachments(AddDocuments):
                                      'Add the uploaded PDF to this chat'), margin=0)
         source = self._input
         source.count = 1
+        source.accept = '.pdf'
         source.visible = grant.param.value
         self.body[:] = [grant, source]
 
     async def _submit(self, source, files):
         if (not self._active() or not self.dialog.open or source is not self._input or
                 len(files) != 1 or not self.body[0].value):
+            return
+        if mime_type(files[0][0]) != 'application/pdf':
+            self.notice.object = 'Choose a PDF file.'
             return
         session, destination = self.chat.session, self._chosen
         self._input = None
