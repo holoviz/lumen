@@ -21,7 +21,7 @@ from ..data.utils import format_error
 from ..sources.data import joins_grids
 from ..sources.xarray_sql import XArraySQLSource
 from ..util import as_pandas, log
-from .models import _shapes, model_fingerprint, shared_rows
+from .models import _shapes, shared_rows
 from .usage import UsageCollector
 
 if TYPE_CHECKING:
@@ -107,10 +107,6 @@ class AgentState:
         if conversation is not None and conversation.seen == self.seen and conversation.binding == binding:
             return conversation
         return None
-
-    def detached(self) -> AgentState:
-        """These messages without the session, e.g. for the answer cache, which must not keep sessions open."""
-        return AgentState(None, self.seen, self.level, self.scope)
 
 
 def sharing_level() -> tuple[str, bool]:
@@ -199,7 +195,7 @@ class AgentBackend:
 
     def _session(self) -> Conversation:
         from ..agent import AgentSession
-        from ..flowdash.nodes import set_row_ceiling
+        from ..flowdash.nodes import MAX_ROW_CEILING, set_row_ceiling
 
         if (access := self.document_access) is not None:
             # Even alongside a Pipeline, document tools must not see the underlying
@@ -208,7 +204,7 @@ class AgentBackend:
                 None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
             ))
         session = AgentSession(self.source, self.model, instructions=self._instructions())
-        set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else 2**63 - 1)
+        set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else MAX_ROW_CEILING)
         if self.visible_slugs is not None:
             self._keep_to_visible(session)
         conversation = Conversation(session)
@@ -451,14 +447,6 @@ class AgentBackend:
         editor._lumen_conversation = conversation
         editor.param.update(explore=True, **params)
         return editor
-
-    def fingerprint(self) -> str:
-        """
-        The model's settings, the backend and the tables the agent is told to
-        answer from. lumen.agent's prompts and tools are not in it, so a cached
-        answer outlives a change to them within one process.
-        """
-        return "\0".join(("agent", model_fingerprint(self.model), self._instructions(), str(self.max_rows)))
 
     @contextmanager
     def usage(self):

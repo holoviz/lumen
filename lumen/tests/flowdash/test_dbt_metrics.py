@@ -522,7 +522,7 @@ metrics:
 
     # Filtering by origin:dbt shows only dbt metrics.
     ms.filter = "origin:dbt"
-    assert [s.name for s in ms.statuses() if ms._passes(s)] == ["revenue", "rolling_revenue"]
+    assert [row["id"] for row in ms._table.object] == ["revenue", "rolling_revenue"]
 
     # 2. Individual dbt metric page (structured)
     dbt_page = DataPage(admin, project, "metrics/revenue", admin=True, navigate=lambda _url: None)

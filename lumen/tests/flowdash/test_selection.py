@@ -6,19 +6,21 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-selection_module = pytest.importorskip("panel_flowdash.selection")
 
-from panel_flowdash import FlowDash, Predicate, Selection
+from panel_flowdash import (
+    FlowDash, Predicate, Selection, geometry,
+)
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
+from panel_flowdash.selection import DEBOUNCE
 
 from lumen.data.predicates import Range
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ID, SQL_ID, TABLE_ID, TABLE_VIEW_ID,
-    VIEW_ID, bind_source, check_view_config, pipeline_sql,
-    selection_conditions, selection_warnings,
+    VIEW_ID, bind_source, pipeline_sql, selection_conditions,
+    selection_warnings,
 )
 from lumen.flowdash.nodes import set_row_ceiling
-from lumen.tests.flowdash.util import read_output
+from lumen.tests.flowdash.util import data_queries, read_output
 
 BRUSH = {
     "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}],
@@ -37,9 +39,6 @@ def output(ops, name, port):
 def instance(ops, name):
     return ops.editor.node_component(ops.instance_id(name))
 
-
-def data_queries(executed):
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def brushed_dashboard(source, spec=BRUSH):
@@ -96,7 +95,6 @@ def test_selected_kpi_counts_more_than_the_row_ceiling(source, executed):
 
 
 def test_linked_views_need_no_filter_node(source, executed):
-    pytest.importorskip("panel_flowdash.selection_queries")
     editor = FlowDash(components=COMPONENTS)
     bind_source(editor, source)
     ops = DashboardOps(editor)
@@ -178,7 +176,7 @@ def test_chart_with_a_selection_output_is_shown_as_a_tile(source):
 def test_view_debounce_reaches_the_chart(source):
     ops = brushed_dashboard(source)
     pane = instance(ops, "chart")._pane
-    assert pane.debounce == selection_module.DEBOUNCE
+    assert pane.debounce == DEBOUNCE
     ops.set_config("chart", {"spec": BRUSH, "debounce": 300})
     assert instance(ops, "chart")._pane.debounce == 300
 
@@ -198,7 +196,6 @@ def test_selection_conditions():
 
 def test_chart_lasso_filters_linked_sql_table(source, executed):
     """A chart's lasso reaches a table through the editor, without a filter node."""
-    geometry = pytest.importorskip("panel_flowdash.geometry")
     editor = FlowDash(components=COMPONENTS)
     bind_source(editor, source)
     ops = DashboardOps(editor)
@@ -223,7 +220,6 @@ def test_chart_lasso_filters_linked_sql_table(source, executed):
 
 
 def test_filter_combines_shapes_and_ranges_and_reports_all_missing_coordinates(source):
-    geometry = pytest.importorskip("panel_flowdash.geometry")
     ops = brushed_dashboard(source)
     shape = geometry.Circle(10, 10, 8)
     node = instance(ops, "brushed")
@@ -240,7 +236,6 @@ def test_filter_combines_shapes_and_ranges_and_reports_all_missing_coordinates(s
 
 
 def test_unselected_metric_dimension_does_not_rename_other_filter_errors(source):
-    geometry = pytest.importorskip("panel_flowdash.geometry")
     from lumen.flowdash.metrics import (
         Dimension, Measure, Metric, Query,
     )
@@ -312,14 +307,6 @@ def test_selection_warnings(spec, warning):
 ])
 def test_no_selection_warnings(spec):
     assert selection_warnings(spec) == []
-
-
-def test_view_check_warns_about_a_histogram_without_a_bin_step(source):
-    ops = brushed_dashboard(source)
-    pipeline = output(ops, "sales", "pipeline")
-    (warning,) = check_view_config({"spec": HISTOGRAM}, {"pipeline": pipeline})
-    assert type(warning).__name__ == "CheckWarning"
-    assert check_view_config({"spec": BRUSH}, {"pipeline": pipeline}) is None
 
 
 def test_agent_that_can_place_filter_nodes_is_told_how_to_link_selections(monkeypatch):

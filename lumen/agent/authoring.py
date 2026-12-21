@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import json
 import math
 
@@ -11,7 +10,7 @@ from typing import Any, Literal
 
 import sqlglot
 
-from panel_flowdash.agent import DashboardOps, FlowDashDeps, OperationError
+from panel_flowdash.agent import ExplorationOps, FlowDashDeps, OperationError
 from panel_flowdash.views.chart_design import derived_title, has_title
 from panel_flowdash.views.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
@@ -58,11 +57,6 @@ from .edits import (
 )
 from .facts import answer_notes
 from .notices import refused
-
-try:
-    from panel_flowdash.agent import ExplorationOps
-except ImportError:
-    ExplorationOps = None
 
 
 def _place(ops, component: str, name: str, config: dict[str, Any], source: str, target: str) -> None:
@@ -680,8 +674,7 @@ async def add_analysis(
 
     verb = "Changed" if change else "Placed"
     if view is not None:
-        explore = ExplorationOps is not None and isinstance(ops, ExplorationOps)
-        if not explore and hasattr(ops, "place_tile"):
+        if not isinstance(ops, ExplorationOps):
             try:
                 ops.place_tile(target, visible=True)
             except OperationError:
@@ -877,9 +870,6 @@ def _upstream_port(deps: FlowDashDeps, data: str) -> str:
 
 
 TEXT_IDS = {"heading": HEADING_ID, "markdown": MARKDOWN_ID, "divider": DIVIDER_ID}
-# FlowDash releases before place_tile took before and after cannot put a tile beside another,
-# nor keep a title placed at the top in front of the tiles added after it.
-PLACES_BESIDE = "before" in inspect.signature(DashboardOps.place_tile).parameters
 # The most characters each text field may hold; prose longer than this belongs in several tiles.
 TEXT_LIMITS = {
     (HEADING_ID, "text"): 200, (HEADING_ID, "subtitle"): 400,
@@ -934,7 +924,7 @@ def add_text(
     if kind != "divider" and not text.strip():
         raise ModelRetry(f"Write the {kind}'s text.")
     # Explore shows each answer in its feed, which has no layout to place text in.
-    explore = ExplorationOps is not None and isinstance(ops, ExplorationOps)
+    explore = isinstance(ops, ExplorationOps)
     if not explore and any(p is not None for p in (position, before, after)):
         _check_placement(ops, kind, position, before, after)
     config: dict[str, Any] = {TEXT_FIELDS[component]: text} if text else {}
@@ -976,8 +966,7 @@ def add_text(
             placed += f" at the {position}"
     except OperationError as exc:
         placed += f", but not moved: {exc}"
-    describe = getattr(ops, "describe_layout", None)
-    return f"{placed}." + (f"\nLayout now:\n{describe()}" if describe is not None else "")
+    return f"{placed}.\nLayout now:\n{ops.describe_layout()}"
 
 
 def _check_placement(ops, kind: str, position: str | None, before: str | None, after: str | None) -> None:
@@ -987,9 +976,7 @@ def _check_placement(ops, kind: str, position: str | None, before: str | None, a
     for other in (before, after):
         if other is not None and other not in _graph.nodes(ops):
             raise ModelRetry(f"No node {other!r} to place the {kind} beside.")
-    if (before is not None or after is not None) and not PLACES_BESIDE:
-        raise ModelRetry("This FlowDash version cannot place text beside a tile; use position.")
-    hidden = ops.hidden_tiles() if hasattr(ops, "hidden_tiles") else []
+    hidden = ops.hidden_tiles()
     for other in (before, after):
         if other in hidden:
             raise ModelRetry(

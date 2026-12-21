@@ -12,7 +12,7 @@ from . import worker
 from .connectors.local import LocalFolder
 from .extractors import ocr
 from .isolation import PodmanLauncher
-from .jobs import HOSTED_PROFILE
+from .jobs import HOSTED_PROFILE, PDFTables
 from .models import (
     Document, DocumentError, Page, Snapshot, Version,
 )
@@ -24,6 +24,11 @@ def _profile():
         return f"layout-v2:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}:scan-v1"
     except PackageNotFoundError as exc:
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
+
+
+def compatible_profile(current: str, base: str) -> bool:
+    """An OCR or table publication still matches its underlying text parser."""
+    return ocr.matches(current, base) or PDFTables.matches(current, base)
 
 
 def _check_encoding(page):
@@ -140,7 +145,7 @@ class DocumentLibrary:
         if current.parser_profile.startswith(HOSTED_PROFILE) and self._launcher is None:
             raise DocumentError('containment_required', 'Hosted documents require the matching sandbox launcher.')
         profile = self.parser_profile() if self._launcher is None else self._launcher.profile
-        if not ocr.matches(current.parser_profile, profile):
+        if not compatible_profile(current.parser_profile, profile):
             raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
         return current, None
 

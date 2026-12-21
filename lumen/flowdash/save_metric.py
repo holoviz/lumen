@@ -41,6 +41,7 @@ import sqlglot
 import yaml
 
 from panel.viewable import Viewer
+from panel_flowdash.node_actions import NodeAction, register_node_action
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
 from sqlglot.dialects.dialect import Dialect
@@ -1105,15 +1106,6 @@ def open_save_dialog(ctx: Any) -> SaveMetricDialog | None:
 
 def register_action() -> None:
     """Offer "Save as metric…" in FlowDash's node menus, to admins only, in edit mode."""
-    try:
-        from panel_flowdash.node_actions import (
-            NodeAction, NodeActionContext, register_node_action,
-        )
-    except ImportError:
-        # A panel-flowdash without node actions offers no menu entry.
-        return
-    if not hasattr(NodeActionContext, "replace_node"):
-        return
     register_node_action(NodeAction(
         ACTION_KEY, "Save as metric…", run=open_save_dialog, applies=can_save_from, icon="functions",
         admin_only=True,

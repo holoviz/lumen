@@ -12,9 +12,6 @@ import yaml
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.sidebar")
-pytest.importorskip("panel_flowdash.mcp")
-pytest.importorskip("panel_flowdash.admin.mcp")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect

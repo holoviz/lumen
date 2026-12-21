@@ -28,7 +28,7 @@ from .extractors import ocr
 from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, JobQueue, TransientError
-from .library import DocumentLibrary, pdf_pages
+from .library import DocumentLibrary, compatible_profile, pdf_pages
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, SyncProgress
@@ -425,7 +425,7 @@ class SyncJob:
                 db.execute('RELEASE probe')
                 return target, row['digest']
             target = self.store._prepare(db, self.collection, item.external_id)
-            if row and row['build'] and ocr.matches(target.expected.parser_profile, self.profile) and (
+            if row and row['build'] and compatible_profile(target.expected.parser_profile, self.profile) and (
                 row['validator'], row['provider_version'], row['size'], row['content_digest']
             ) == (item.validator, item.version, item.size, item.fingerprint):
                 if row['title'] != item.label:
@@ -446,7 +446,7 @@ class SyncJob:
 
         with blobs.stage(self.store._directory, BytesIO(data), self.limit) as staged:
             old = target.expected
-            if old and digest == staged.digest and ocr.matches(old.parser_profile, self.profile):
+            if old and digest == staged.digest and compatible_profile(old.parser_profile, self.profile):
                 candidate = old
             else:
                 candidate = Version(old.document_id if old else uuid4().hex, uuid4().hex, uuid4().hex, self.profile)

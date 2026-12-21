@@ -7,9 +7,12 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
-from .chunking import WORD, SectionAnchor, fold
+from .chunking import (
+    WORD, SectionAnchor, fold, table_windows,
+)
 from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
+from .text import TextEvidence, TextLibrary
 
 if TYPE_CHECKING:
     from .index import PassageIndex
@@ -140,6 +143,7 @@ def _original_ranges(text, start, matches, cuts):
 
 def _candidates(rows, read, sources, phrase, terms):
     """Yield match ranges in rank order, then None if the source limit cut the ranking short."""
+    groups = {}
     for row in rows:
         key = row['build'], row['locator']
         if key not in sources:
@@ -148,8 +152,15 @@ def _candidates(rows, read, sources, phrase, terms):
                 return
             source = read(row)
             sources[key] = source, _number_cuts(source.text), {}
+            groups[key] = dict(table_windows(source)) if isinstance(source, Page) else {}
         source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
+        if group := groups[key].get((a, b)):
+            # A header boosts the row group but cannot stand in for a matched cell.
+            for ref in group.refs:
+                for left, right in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts):
+                    yield row, key, left, right
+            continue
         matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
         for left, right in matches or ((a, a + 1),):
             yield row, key, left, right
@@ -187,7 +198,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         text = source.text
         size = min(budget, 1024, right - left + 512)
         lo, hi = 0, len(text)
-        if isinstance(source, Page) and source.layout:
+        if isinstance(source, Page) and (source.layout or source.tables):
             bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)
             if bounds is None:
                 partial = True
@@ -272,10 +283,12 @@ class Search:
     def more(self):
         return self.index < len(self.documents)
 
-    async def scan(self, library: DocumentLibrary) -> list[Anchor]:
+    async def scan(self, library: DocumentLibrary | TextLibrary) -> list[Anchor | TextEvidence]:
+        if not self.more:
+            return []
+        if isinstance(library, TextLibrary):
+            return library.scan(self, _MAX_HITS)
         if isinstance(library, IndexedLibrary):
-            if not self.more:
-                return []
             try:
                 result = await library.search(self.query, self.documents)
             except DocumentError as exc:

@@ -19,7 +19,7 @@ from lumen.documents import (
 from lumen.documents.connectors.local import LocalFolder
 from lumen.documents.extractors import ocr
 from lumen.documents.isolation import PodmanLauncher
-from lumen.documents.jobs import JobQueue
+from lumen.documents.jobs import JobQueue, PDFTables
 from lumen.documents.policy import Access, Policy
 from lumen.documents.progress import Failure
 from lumen.documents.store import SQLiteStore
@@ -63,9 +63,30 @@ def test_layout_span_must_cover_one_complete_line(text, start, end):
     assert error.value.code == 'corrupt'
 
 
+@pytest.mark.parametrize('missing', ['pdfplumber', 'helper', None])
+def test_table_probe_checks_both_helper_and_dependency(monkeypatch, missing):
+    monkeypatch.setattr(isolation, '_check_profile', Mock())
+    monkeypatch.setattr(isolation, 'os', Mock())
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    for module in ('pypdf', 'pypdfium2', 'pdfplumber'):
+        monkeypatch.setitem(sys.modules, module, None if module == missing else Mock())
+    probe = Mock()
+    if missing == 'helper':
+        probe.run_path.side_effect = FileNotFoundError
+    monkeypatch.setattr(isolation, 'runpy', probe)
+    output = BytesIO()
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(
+        argv=['parser', '1024', '60', '42', 'check', 'tables'],
+        stdin=SimpleNamespace(buffer=BytesIO(isolation._PROBE)), stdout=SimpleNamespace(buffer=output),
+    ))
+    isolation._inside()
+    assert output.getvalue() == (b'missing_extra' if missing else isolation._PROBE)
+
+
 @pytest.mark.parametrize(('helper', 'args'), [
     ('pdf.py', ['validate', '500', '40000000', '536870912']), ('pdf.py', ['page', '1']),
     ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
+    ('pdf_tables.py', ['tables', '1', '536870912', '60']),
 ])
 def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
     monkeypatch.setattr(isolation, '_check_profile', Mock())
@@ -258,7 +279,7 @@ async def test_startup_refuses_incomplete_profile_before_claim(sandbox, tmp_path
 
 async def test_hosted_worker_rejects_trust_override_and_stale_profile(sandbox):
     runner = DocumentWorker(Mock(), launcher=sandbox)
-    for trusted, profile in [(True, sandbox.profile), (False, 'local')]:
+    for trusted, profile in [(True, sandbox.profile), (False, 'local'), (False, PDFTables(launcher=sandbox).profile)]:
         with pytest.raises(DocumentError, match='hosted'):
             await runner.enqueue(None, BytesIO(), title='Test', trusted=trusted, profile=profile)
     runner.queue.enqueue.assert_not_called()
@@ -276,7 +297,28 @@ async def test_invalid_page_never_starts_container(sandbox, tmp_path, number):
     with pytest.raises(DocumentError) as error:
         await sandbox.read_page(b'pdf', 'doc', 'version', 'extraction', number)
     assert error.value.code == 'invalid_page'
+    with pytest.raises(DocumentError) as error:
+        await sandbox.detect_tables(b'pdf', [number])
+    assert error.value.code == 'invalid_page'
     assert not (tmp_path / 'commands').exists()
+
+
+async def test_table_probe_reports_missing_extra_before_parsing(sandbox, monkeypatch):
+    check = AsyncMock(return_value=b'missing_extra')
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match='docs-tables') as error:
+        await sandbox.check(tables=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables')
+
+
+async def test_table_detector_runs_in_the_pinned_image(sandbox, tmp_path):
+    payload = b'{"method":"ruled","grids":[]}\n' * 2
+    (tmp_path / 'reply').write_bytes(payload)
+    assert await sandbox.detect_tables(b'pdf', [1, 3]) == payload
+    create, start, remove = commands(tmp_path)
+    assert create[-4:] == ['tables', '[1, 3]', '536870912', '60']
+    assert create[1] == f'--name={start[-1]}' and start[-1] == remove[-1]
 
 
 @pytest.mark.parametrize(('status', 'code'), [(125, 'containment_required'), (1, 'parser_failed')])
@@ -367,10 +409,12 @@ async def test_profile_alone_cannot_publish(sandbox, tmp_path):
     queue = JobQueue(store)
     queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile=sandbox.profile)
     lease = queue.claim()
-    with pytest.raises(DocumentError, match='sandbox'):
+    with pytest.raises(DocumentError) as trusted:
         queue.complete(lease)
-    with pytest.raises(DocumentError, match='sandbox'):
+    assert trusted.value.code == Failure.CONTAINMENT
+    with pytest.raises(DocumentError) as other_image:
         queue._complete(lease, contained_profile=replace(sandbox, image='b' * 64).profile)
+    assert other_image.value.code == Failure.CONTAINMENT
     queue.cancel(lease.id)
     (tmp_path / 'reply').write_bytes(b'{"pages":1,"other":0}')
     job = queue.enqueue(target, BytesIO(b'pdf'), title='Report', profile=sandbox.profile)

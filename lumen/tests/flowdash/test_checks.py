@@ -1,12 +1,12 @@
-from types import SimpleNamespace
-
 import pytest
 
 pytest.importorskip("duckdb")
 
+from panel_flowdash.config_check import CheckDiagnostic as FlowDashDiagnostic
+
 from lumen.flowdash import (
     CheckDiagnostic, check_columns, check_query, check_sql_config,
-    check_view_config, extract_sql_error_location, nodes as flowdash_nodes,
+    extract_sql_error_location, nodes as flowdash_nodes,
 )
 from lumen.sources.duckdb import DuckDBSource
 
@@ -21,6 +21,7 @@ def test_check_diagnostic_is_str_subclass():
         suggestion="p_year",
     )
 
+    assert isinstance(diag, FlowDashDiagnostic)
     assert isinstance(diag, str)
     assert str(diag) == "Bad column"
     assert diag == "Bad column"
@@ -138,17 +139,6 @@ async def test_check_columns_reports_unresolved_column_location():
 
     with pytest.raises(ValueError, match="price"):
         check_columns(sql, uncancellable)
-
-
-def test_check_view_config_reports_a_spec_diagnostic():
-    pipeline = SimpleNamespace(schema={"category": {}, "total": {}})
-    bad_field = check_view_config(
-        {"spec": {"mark": "bar", "encoding": {"x": {"field": "revenue", "type": "nominal"}}}},
-        {"pipeline": pipeline},
-    )
-    assert isinstance(bad_field, CheckDiagnostic)
-    assert isinstance(bad_field, str)
-    assert bad_field.field == "spec"
 
 
 def test_extract_sql_error_location_handles_comments_duplicates_and_truncation():

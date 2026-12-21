@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Literal, get_args,
+    TYPE_CHECKING, Any, ClassVar, Literal,
 )
 
 import narwhals as nw
@@ -864,10 +864,8 @@ class Pipeline(Viewer, Component):
 
     def predicate_ops(self) -> set[str]:
         """Only SQL pipelines can evaluate a lasso without loading the input rows."""
-        from panel_flowdash.queryable import PredicateOp
-
         ops = {"eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "range", "contains", "is_null", "is_not_null"}
-        if "within" in get_args(PredicateOp) and self._is_lean_sql():
+        if self._is_lean_sql():
             ops.add("within")
         return ops
 

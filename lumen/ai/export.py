@@ -9,6 +9,7 @@ from typing import Any
 import nbformat
 import yaml
 
+from markdown_it import MarkdownIt
 from panel.pane import Markdown
 from panel.pane.image import ImageBase
 from panel.viewable import Viewable
@@ -17,6 +18,45 @@ from ..config import config
 from ..pipeline import Pipeline
 from ..util import as_pandas
 from ..views import View
+
+# Raw HTML in the text is escaped, so in the output every ``<`` starts a tag
+_MARKDOWN = MarkdownIt("gfm-like", {"html": False})
+_TAG = re.compile(r"(<[^>]*>)")
+_INERT = re.compile(r"[\\$\n]")
+
+
+def _inert_char(match: re.Match) -> str:
+    char = match.group(0)
+    return "&#10;" if char == "\n" else f"<span>&#{ord(char)};</span>"
+
+
+def inert_html(markup: str) -> str:
+    """
+    ``markup``, whose text must be HTML-escaped, as HTML that a notebook
+    shows as typed, both as an output and inside a Markdown cell. Jupyter
+    renders raw HTML there and typesets math, so the block is kept from
+    MathJax and each backslash and dollar sign in its text becomes its own
+    element, which no math delimiter can span. Line breaks become character
+    references, so a Markdown cell holds the whole block as one HTML block.
+    """
+    parts = _TAG.split(markup)
+    parts[::2] = [_INERT.sub(_inert_char, part) for part in parts[::2]]
+    return f'<div class="tex2jax_ignore mathjax_ignore">{"".join(parts)}</div>'
+
+
+def inert_markdown(text: str) -> str:
+    """Markdown ``text`` rendered for a notebook: formatting kept, raw HTML and math shown as typed."""
+    return inert_html(_MARKDOWN.render(text)) if text else ""
+
+
+def markdown_source(pane: Markdown) -> str:
+    """
+    The Markdown cell source for ``pane``: its text, or its text rendered
+    as inert HTML when the pane shows raw HTML in it as typed.
+    """
+    if (getattr(pane, "renderer_options", None) or {}).get("html", True) is False:
+        return inert_markdown(pane.object)
+    return pane.object
 
 
 def make_md_cell(text: str):

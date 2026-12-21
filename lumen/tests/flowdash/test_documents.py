@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import panel as pn
+import param
 import pytest
 import yaml
 
@@ -23,6 +24,9 @@ from panel.io.document import set_curdoc
 from panel_flowdash.audit import AUDIT_FILE
 from panel_flowdash.auth import Identity
 from tornado.ioloop import IOLoop
+
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
 
 from lumen.command.serve import LumenServe
 from lumen.documents import DocumentError
@@ -102,8 +106,7 @@ def signed_in(project, service, tmp_path, monkeypatch):
             session = routes["/"]()
         sessions.append(session)
         # A bare Bokeh document has no server session to start the periodic access check.
-        if hasattr(session, "_access_gate"):
-            session._access_watched = True
+        session._access_watched = True
         return doc, session
 
     yield open_session
@@ -148,6 +151,7 @@ def test_never_fall_back_to_an_ordinary_project(tmp_path, monkeypatch, caplog, s
     assert CANARY not in caplog.text + str(error.value)
 
 
+@posix
 def test_registration_does_not_open_storage(spec, tmp_path):
     config = parse_project(yaml.safe_dump(spec)).get("documents")
     assert config.launcher.limits.pages == 10
@@ -191,8 +195,7 @@ def test_two_routes_attach_separate_handles_after_access(project, tmp_path, monk
     monkeypatch.setattr("panel.config.authorize_callback", None)
     with patch.object(host.FlowDashApp, "build_routes", wraps=host.FlowDashApp.build_routes) as build:
         routes, loaded = build_project_routes(project=project, url_prefix="/reports")
-    if hasattr(host.FlowDashApp, "_access_gate"):
-        assert build.call_args.kwargs["url_prefix"] == "/reports"
+    assert build.call_args.kwargs["url_prefix"] == "/reports"
     service = loaded.context[DOCUMENT_SERVICE]
     _, again = build_project_routes(project=project, url_prefix="/reports")
     assert again.context[DOCUMENT_SERVICE] is service
@@ -229,7 +232,8 @@ def test_missing_or_denied_identity_never_gets_a_handle(service, identity):
 
 @posix
 def test_invited_access_uses_the_handle_not_the_current_document(signed_in, service, project):
-    users = pytest.importorskip("panel_flowdash.users")
+    from panel_flowdash import users
+
     project.set("users", {"access": "invited"})
     project.set("permissions", {"people": {"bob": {"groups": ["staff"]}}})
     alice_doc, alice = signed_in("alice")
@@ -248,8 +252,6 @@ def test_invited_access_uses_the_handle_not_the_current_document(signed_in, serv
 @posix
 @pytest.mark.parametrize("condition", ["_access_ended", "_admin_by_token", "shared_password", "unverified"])
 def test_sign_in_must_remain_valid(signed_in, service, condition, monkeypatch):
-    if condition == "unverified":
-        pytest.importorskip("panel_flowdash.users")
     _, alice = signed_in("alice")
     handle = service.session(alice)
     if condition == "shared_password":
@@ -482,7 +484,6 @@ async def test_progress_and_controls_recheck_current_access(service, scheduled, 
 
 @posix
 async def test_invited_admin_can_sync_without_a_current_document(service, scheduled, project, signed_in, monkeypatch):
-    pytest.importorskip("panel_flowdash.users")
     project.set("users", {"access": "invited"})
     doc, alice = signed_in("alice")
 
@@ -787,6 +788,37 @@ async def test_library_page_follows_the_published_version(service):
         assert view.detail.text.object == "Replacement"
     finally:
         view.stop()
+
+
+@posix
+@pytest.mark.parametrize("change", ["none", "policy", "version", "denied"])
+def test_data_rechecks_the_publication_on_a_viewer_error(service, change):
+    class Reader(pn.ui.Str):
+        page = param.Integer(default=1)
+
+        def on_load_error(self, callback):
+            self.report_error = callback
+
+    owner = service.session(app())
+    key = owner.create_collection()
+    index = PassageIndex(owner._store)
+    doc = publish_pages(index, key, "First|Second").document_id
+    snapshot = owner.library(selected=doc)
+    view = DocumentsView(owner, None)
+    view.detail.update(snapshot.selected, snapshot.page, ("/content", Reader, None))
+    reader = view.detail.preview.layout[-1]
+    if change == "policy":
+        owner.set_policy(key, Policy(assistant=True))
+    elif change == "version":
+        publish_pages(index, key, "Replacement")
+    reader.report_error(403 if change == "denied" else None)
+    assert reader.object is None
+    if change == "none":
+        assert view.detail.text.object == "First"
+        assert not view.message.object
+    else:
+        assert view.detail.item is None
+        assert "Documents unavailable" in view.message.object
 
 
 @posix

@@ -4,9 +4,8 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-config_choices = pytest.importorskip("panel_flowdash.config_choices")
 
-from panel_flowdash import FlowDash
+from panel_flowdash import FlowDash, config_choices
 from panel_flowdash.agent import DashboardOps, OperationError
 
 from lumen.flowdash import (
@@ -23,6 +22,7 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash.util import data_queries
 
 ROWS = [("A", "north", 10), ("B", "south", 20), ("A", "south", 5), ("C", "north", 1)]
 SALES = pd.DataFrame(ROWS, columns=["category", "region", "amount"])
@@ -86,9 +86,6 @@ def result(ops):
 def rows(ops):
     return [tuple(row) for row in ops.node_output("rows.data").values.tolist()]
 
-
-def data_queries(executed):
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def test_aggregate_groups_and_aggregates(any_source):

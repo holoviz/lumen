@@ -3,9 +3,13 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
+import string
 import sys
 import threading
+import weakref
 
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import duckdb
@@ -47,6 +51,98 @@ _READ_CALL = re.compile(r"\bread_\w+\s*\(")
 TABLE_FUNCTION = re.compile(r"^[A-Za-z_]\w*\s*\(.*\)$", re.DOTALL)
 
 MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exist", re.IGNORECASE)
+
+
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold_ident(name: str) -> str:
+    """
+    An identifier as DuckDB compares it: ASCII letters case-insensitively,
+    every other character as written, so "ÉTÉ" and "été" are two tables.
+    """
+    return name.translate(_ASCII_LOWER)
+
+
+# The writes made through Lumen to each database, counted for every source
+# reading it: a file by its path, which every connection to it in this
+# process shares, a private in-memory database by its connection
+_database_writes: dict[str, int] = {}
+_connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+def _only_reads(connection, sql: str) -> bool:
+    """
+    Whether every statement in sql is a SELECT, which includes DESCRIBE, SHOW
+    and SUMMARIZE, by DuckDB's own parser on connection, so a parser extension
+    it loaded is honoured and nothing is logged. Any other statement, or one
+    that does not parse, may write.
+    """
+    try:
+        statements = connection.extract_statements(sql)
+    except Exception:
+        return False
+    return bool(statements) and all(
+        statement.type == duckdb.StatementType.SELECT for statement in statements
+    )
+
+
+class _MirrorRegistration:
+    """
+    A mirror exposed as a table on one connection, shared by every source
+    reading it there. While any of them still follows it, one watcher on a
+    mirrored Pipeline re-ingests its data and refreshes each reader; it is
+    removed, and the registration with it, when the last reader stops.
+    """
+
+    def __init__(self, mirror: Any, table: str, views: tuple[threading.Lock, dict], reader: DuckDBSource):
+        self.mirror, self.table = mirror, table
+        self._lock, self._exposed = views
+        self._key = ('mirror', _fold_ident(table))
+        self._readers: weakref.WeakSet[DuckDBSource] = weakref.WeakSet([reader])
+        self._watcher = None if isinstance(mirror, pd.DataFrame | tuple) else mirror.param.watch(self._update, 'data')
+
+    def _live_readers(self) -> list[DuckDBSource]:
+        return [reader for reader in list(self._readers) if reader._connection is not None]
+
+    def add(self, reader: DuckDBSource) -> bool:
+        """Follow the mirror for reader too; False once the registration has ended. Called under the lock."""
+        if self._exposed.get(self._key) is not self:
+            return False
+        self._readers.add(reader)
+        return True
+
+    def remove(self, reader: DuckDBSource) -> None:
+        with self._lock:
+            self._readers.discard(reader)
+            if self._live_readers():
+                return
+            if self._exposed.get(self._key) is self:
+                del self._exposed[self._key]
+        self._unwatch()
+
+    def _unwatch(self) -> None:
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            self.mirror.param.unwatch(watcher)
+
+    def _update(self, event) -> None:
+        with self._lock:
+            replaced = self._exposed.get(self._key) is not self
+            readers = self._live_readers()
+            if not readers and not replaced:
+                del self._exposed[self._key]
+        if replaced or not readers:
+            # Every reader is gone, or another mirror has replaced this one on the connection
+            self._unwatch()
+            return
+        # from_df and select_dtypes are pandas only, and a mirrored
+        # Pipeline hands over whichever library its source produced.
+        df = as_pandas(event.new)
+        for col in df.select_dtypes(include=['string']).columns:
+            df[col] = df[col].astype(object)
+        readers[0]._ingest_table(self.table, df)
+        for reader in readers:
+            reader._refresh_mirror(self._key[1], df)
 
 
 def _quote_ident(ident: str) -> str:
@@ -116,6 +212,8 @@ class DuckDBSource(BaseSQLSource):
 
     source_type = 'duckdb'
 
+    _tracks_changes = True
+
     dialect = 'duckdb'
 
     cancels_queries: ClassVar[bool] = True
@@ -129,11 +227,14 @@ class DuckDBSource(BaseSQLSource):
         super().__init__(**params)
         # A connection handed in belongs to the caller, so close() leaves it open
         self._owns_connection = not connection
-        # The Pipelines mirrored in, and the watchers re-ingesting their data
-        self._mirror_watchers: list = []
-        # The body of each view created on the connection, and the lock creating them, shared
-        # by the sources reusing it, so their tables' views are not created again concurrently.
-        self._views: tuple[threading.Lock, dict[str, str]] = views if connection and views else (threading.Lock(), {})
+        # The registrations of the mirrors this source reads, shared with the other sources on its connection
+        self._mirrors: list[_MirrorRegistration] = []
+        # The keys of the results cached for each mirrored table, by its folded name
+        self._table_cache_keys: dict[str, set[str]] = {}
+        # The body of each view created on the connection and, under ('mirror', table), each
+        # mirror exposed on it, and the lock creating them, shared by the sources reusing it,
+        # so their tables are not created again, concurrently or at all.
+        self._views: tuple[threading.Lock, dict[Any, Any]] = views if connection and views else (threading.Lock(), {})
         if connection:
             self._connection = connection
         else:
@@ -198,7 +299,22 @@ class DuckDBSource(BaseSQLSource):
             uri = self.uri if '://' in self.uri or self.uri.startswith('md:') else os.path.abspath(self.uri)
             self._cache_scope = (uri, self._file_based_tables)
 
+        lock, exposed = self._views
         for table, mirror in self.mirrors.items():
+            key = ('mirror', _fold_ident(table))
+            with lock:
+                current = exposed.get(key)
+                if current is not None and current.mirror is mirror and current.add(self):
+                    # A source made from another on its connection, e.g. by
+                    # create_sql_expr_source, finds the other's mirror there
+                    # already, which the shared registration keeps current for both
+                    self._mirrors.append(current)
+                    continue
+                registration = exposed[key] = _MirrorRegistration(mirror, table, self._views, self)
+            if current is not None:
+                # The mirror it replaces on the connection stops following its upstream now
+                current._unwatch()
+            self._mirrors.append(registration)
             if isinstance(mirror, pd.DataFrame):
                 df = mirror
             elif isinstance(mirror, tuple):
@@ -206,15 +322,6 @@ class DuckDBSource(BaseSQLSource):
                 df = source.get(src_table)
             else:
                 df = mirror.data
-                def update(e, table=table):
-                    # from_df and select_dtypes are pandas only, and a mirrored
-                    # Pipeline hands over whichever library its source produced.
-                    df = as_pandas(e.new)
-                    for col in df.select_dtypes(include=['string']).columns:
-                        df[col] = df[col].astype(object)
-                    self._ingest_table(table, df)
-                    self._set_cache(df, table)
-                self._mirror_watchers.append((mirror, mirror.param.watch(update, 'data')))
             df = as_pandas(df)
             try:
                 for col in df.select_dtypes(include=['string']).columns:
@@ -223,11 +330,98 @@ class DuckDBSource(BaseSQLSource):
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
 
+    def _write_counts(self) -> tuple[Any, Any] | None:
+        """
+        Where the writes to this source's database are counted, and its key
+        there; None for a remote database, e.g. MotherDuck, which others write.
+        """
+        uri = self.uri or ':memory:'
+        if '://' in uri or uri.startswith('md:') or self._connection is None:
+            return None
+        if uri == ':memory:':
+            return _connection_writes, self._connection
+        # A named in-memory database is shared by name
+        return _database_writes, uri if uri.startswith(':memory:') else os.path.realpath(uri)
+
+    def _record_write(self) -> None:
+        if (counts := self._write_counts()) is not None:
+            writes, key = counts
+            writes[key] = writes.get(key, 0) + 1
+
+    @contextmanager
+    def _writing(self, sql: str | None = None, cursor=None):
+        """
+        Count a write to this source's database, unless sql, parsed on
+        cursor, only reads, both before and after it runs, failed or not, so
+        neither a read made before nor one made while it runs matches the
+        revision after it.
+        """
+        if sql is not None and cursor is not None and _only_reads(cursor, sql):
+            yield
+            return
+        self._record_write()
+        try:
+            yield
+        finally:
+            self._record_write()
+
+    def _revision(self) -> tuple | None:
+        revision = super()._revision()
+        if revision is None or (counts := self._write_counts()) is None:
+            return None
+        writes, key = counts
+        return (*revision, writes.get(key, 0))
+
+    def _cached(self, key: str, table: str) -> None:
+        folded = _fold_ident(table)
+        if any(_fold_ident(name) == folded for name in self.mirrors):
+            self._table_cache_keys.setdefault(folded, set()).add(key)
+
+    def _evicted(self, key: str) -> None:
+        if self._disk_cache_enabled:
+            # Its file stays, so a mirror update still has to drop it
+            return
+        for table, keys in list(self._table_cache_keys.items()):
+            keys.discard(key)
+            if not keys:
+                del self._table_cache_keys[table]
+
+    def clear_cache(self, *events: param.parameterized.Event):
+        super().clear_cache(*events)
+        if not self._disk_cache_enabled:
+            # Only results still held need dropping when a mirror updates
+            self._table_cache_keys = {
+                table: kept for table, keys in self._table_cache_keys.items() if (kept := keys & self._cache.keys())
+            }
+
+    def _refresh_mirror(self, table: str, df: pd.DataFrame) -> None:
+        """
+        Drop every result cached for the mirrored table, filtered or not, and
+        cache its new data under the name this source gives it.
+        """
+        self._cache_generation += 1
+        for key in self._table_cache_keys.pop(table, ()):
+            self._cache.pop(key, None)
+            if self._disk_cache_enabled:
+                path = self.root / self.cache_dir / f'{key}.parq'
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
+                path.with_suffix('.backend').unlink(missing_ok=True)
+        name = next((name for name in self.mirrors if _fold_ident(name) == table), None)
+        if name is not None:
+            self._set_cache(df, name)
+
     def stop_mirroring(self) -> None:
-        """Stop re-ingesting mirrored Pipelines when their data changes; the tables keep what they hold."""
-        for mirror, watcher in self._mirror_watchers:
-            mirror.param.unwatch(watcher)
-        self._mirror_watchers = []
+        """
+        Stop re-ingesting mirrored Pipelines for this source when their data
+        changes; the tables keep what they hold. Other sources reading the
+        same mirror on the connection keep following it.
+        """
+        for registration in self._mirrors:
+            registration.remove(self)
+        self._mirrors = []
 
     @property
     def connection(self):
@@ -277,13 +471,27 @@ class DuckDBSource(BaseSQLSource):
         """Create a view `name` defined by `body`, returning its quoted name or None on failure."""
         quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
         lock, created = self._views
+        unquoted = quoted[1:-1].replace('""', '"')
+        # DuckDB matches identifiers case-insensitively, quoted or not
+        key = _fold_ident(unquoted)
         try:
             with lock:
-                if created.get(quoted) == body:
+                if (previous := created.get(key)) == body:
                     return quoted
                 with self._connection.cursor() as cursor:
-                    cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
-                created[quoted] = body
+                    # Counted as a write unless the view is provably new: another source,
+                    # connection or library may have made the one this replaces
+                    try:
+                        new = previous is None and not any(
+                            _fold_ident(view) == key for (view,) in cursor.execute(
+                                "SELECT view_name FROM duckdb_views() WHERE NOT internal"
+                            ).fetchall()
+                        )
+                    except duckdb.Error:
+                        new = False
+                    with nullcontext() if new else self._writing():
+                        cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
+                created[key] = body
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -296,7 +504,7 @@ class DuckDBSource(BaseSQLSource):
             return None
         name = match.group(1)
         # DuckDB resolves identifiers case-insensitively.
-        return next((table for table in self.get_tables() if table.lower() == name.lower()), name)
+        return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
         cursor = self._connection.cursor()
@@ -341,6 +549,14 @@ class DuckDBSource(BaseSQLSource):
         recorded on its GEOMETRY('<crs>') column type for `_fetch_df` to
         reapply after fetching.
         """
+        lock, created = self._views
+        with lock:
+            # A view this replaces is made again when asked for, even with the same body
+            created.pop(_fold_ident(name), None)
+        with self._writing():
+            self._expose_frame(name, df)
+
+    def _expose_frame(self, name: str, df: pd.DataFrame):
         geom_cols = geometry_columns(df)
         if not geom_cols:
             self._drop_relation('TABLE', name)
@@ -406,7 +622,8 @@ class DuckDBSource(BaseSQLSource):
 
     def _run_initializer(self, init: str) -> None:
         try:
-            with self._connection.cursor() as cursor:
+            # Counted as a write whatever it says: an initializer can change any setting or table
+            with self._connection.cursor() as cursor, self._writing():
                 cursor.execute(init)
             if re.search(r'\bLOAD\s+spatial\b', init, re.IGNORECASE):
                 self._set_axis_order()
@@ -718,7 +935,8 @@ class DuckDBSource(BaseSQLSource):
         resolved: set[str] = set()
         while True:
             try:
-                return cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
+                with self._writing(sql_expr, cursor):
+                    return cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
             except duckdb.CatalogException as e:
                 original = original or e
                 name = self.missing_table(e)
@@ -745,13 +963,14 @@ class DuckDBSource(BaseSQLSource):
         other library would hold the column as opaque bytes, drop it from the
         schema, and render a blank map with nothing raising.
         """
-        if backend in ('polars', 'pyarrow'):
-            # Through a relation on every version: what execute() returns
-            # has no pl() or arrow() on duckdb 2. pandas stays on execute()
-            # since relations lack fetch_df on duckdb 1.2.
-            rel = cursor.sql(sql_expr, params=params)
-        else:
-            rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
+        with self._writing(sql_expr, cursor):
+            if backend in ('polars', 'pyarrow'):
+                # Through a relation on every version: what execute() returns
+                # has no pl() or arrow() on duckdb 2. pandas stays on execute()
+                # since relations lack fetch_df on duckdb 1.2.
+                rel = cursor.sql(sql_expr, params=params)
+            else:
+                rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
         geom_crs = {
             d[0]: (m.group(1) if (m := GEOMETRY_CRS.search(str(d[1]))) else self._missing_crs(sql_expr, d[0]))
             for d in rel.description if str(d[1]).startswith('GEOMETRY')
@@ -913,7 +1132,17 @@ class DuckDBSource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up server-side resources.
         """
-        if self._connection is not None:
-            if self._owns_connection:
-                self._connection.close()
-            self._connection = None
+        if self._connection is not None and self._owns_connection:
+            # Every mirror on the connection ends with it, whichever source still reads it
+            lock, exposed = self._views
+            with lock:
+                ended = [
+                    exposed.pop(key) for key, value in list(exposed.items())
+                    if isinstance(value, _MirrorRegistration)
+                ]
+            for registration in ended:
+                registration._unwatch()
+            self._mirrors = []
+            self._connection.close()
+        self.stop_mirroring()
+        self._connection = None

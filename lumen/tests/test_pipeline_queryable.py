@@ -12,7 +12,7 @@ import pytest
 
 from panel_flowdash import (
     ColumnMeta, Predicate, Queryable, Selection, as_queryable, columns_of,
-    is_queryable,
+    geometry, is_queryable,
 )
 from panel_flowdash.global_filters import (
     column_options, column_span, filter_frame_checked,
@@ -170,11 +170,10 @@ class TestPipelineQueryableConformance:
         backend, pipeline = backend_pipeline
         ops = pipeline.predicate_ops()
         assert {"in", "range"} <= ops
-        assert ("within" in ops) == (hasattr(Predicate, "y") and backend != "pandas")
+        assert ("within" in ops) == (backend != "pandas")
 
     @pytest.mark.parametrize("spatial", [False, True])
     def test_lasso_filters_before_limit(self, spatial):
-        geometry = pytest.importorskip("panel_flowdash.geometry")
         pipeline = _make_duckdb_pipeline()
         if spatial:
             import duckdb
@@ -193,7 +192,6 @@ class TestPipelineQueryableConformance:
 
     @pytest.mark.parametrize("grouped", [False, True])
     def test_within_filters_metric_input_not_aggregated_values(self, grouped):
-        geometry = pytest.importorskip("panel_flowdash.geometry")
         source = _make_duckdb_pipeline().source
         step = MetricAggregate(
             columns=["year", "mw"], dimensions=[("date_key", "year")] if grouped else [],
@@ -206,18 +204,15 @@ class TestPipelineQueryableConformance:
         assert selected.to_frame()["capacity"].sum() == 6.5
 
     def test_within_rejects_an_invalid_shape(self):
-        pytest.importorskip("panel_flowdash.geometry")
         with pytest.raises(PredicateError, match="shape"):
             Within("year", "mw", object())
 
     def test_within_rejects_unknown_sql_placeholders(self, monkeypatch):
-        geometry = pytest.importorskip("panel_flowdash.geometry")
         monkeypatch.setattr(geometry, "within_sql", lambda *args, **kwargs: "x > 0 AND other < 1")
         with pytest.raises(PredicateError, match="other"):
             compile_predicate(Within("year", "mw", geometry.Box(0, 0, 1, 1)))
 
     def test_within_needs_two_numeric_columns_and_a_sql_source(self):
-        geometry = pytest.importorskip("panel_flowdash.geometry")
         for pipeline, y in [(_make_duckdb_pipeline(), "absent"), (_make_duckdb_pipeline(), "state"),
                             (_make_pandas_pipeline(), "mw")]:
             predicate = Predicate("year", "within", (geometry.Box(2000, 0, 2019, 3),), y=y)

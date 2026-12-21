@@ -3,7 +3,6 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash.admin import using_app
 from panel_flowdash.project import Problem
