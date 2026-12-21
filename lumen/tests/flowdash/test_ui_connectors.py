@@ -1,7 +1,7 @@
 """
 The Data section's Add data dialog, driven through the browser: a file
 added there shows at once, and Connect a source asks for the fields of
-the source type picked. Runs where pytest-playwright is installed.
+the source picked from its tiles. Runs where pytest-playwright is installed.
 """
 import getpass
 
@@ -48,25 +48,54 @@ def test_a_file_added_on_the_tables_page_shows_without_a_reload(data_page, tmp_p
     assert urlsplit(page.url).path == urlsplit(url).path
 
 
-def test_connect_a_source_asks_for_the_fields_of_the_source_type(data_page):
-    page = data_page
+def _connect(page):
     page.locator(".lumen-data-add button").click()
     page.locator(".flowdash-add-data-mode").get_by_text("Connect a source").click()
-    expect(page.locator(".flowdash-connect-location input")).to_be_visible()
+    expect(page.locator(".flowdash-connector-tile")).to_have_count(5)
 
-    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
-    page.get_by_role("option", name="Snowflake").click()
+
+def _tile(page, name):
+    return page.locator(f".flowdash-connector-tile-{name}").get_by_role("button")
+
+
+def test_connect_a_source_asks_for_the_fields_of_the_source_type(data_page):
+    page = data_page
+    _connect(page)
+    expect(page.locator(".flowdash-connect-group")).to_have_count(4)
+    expect(page.locator(".flowdash-connect-location")).to_be_hidden()
+
+    _tile(page, "snowflake").click()
+    expect(page.locator(".flowdash-connect-heading")).to_contain_text("Snowflake")
     expect(page.locator(".flowdash-connect-account input")).to_be_visible()
     expect(page.locator(".flowdash-connect-password input")).to_have_attribute("type", "password")
     expect(page.locator(".flowdash-connect-private-key")).to_be_hidden()
-    expect(page.locator(".flowdash-connect-location")).to_have_count(0)
+    expect(page.locator(".flowdash-connector-tile")).to_have_count(5)
+    expect(page.locator(".flowdash-connector-tile").first).to_be_hidden()
 
     page.locator(".flowdash-connect-auth").get_by_role("combobox").click()
     page.get_by_role("option", name="Key pair").click()
     expect(page.locator(".flowdash-connect-private-key textarea").first).to_be_visible()
     expect(page.locator(".flowdash-connect-password")).to_be_hidden()
 
-    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
-    page.get_by_role("option", name="BigQuery").click()
+    page.locator(".flowdash-connect-back button").click()
+    expect(page.locator(".flowdash-connect-account")).to_be_hidden()
+    _tile(page, "bigquery").click()
     expect(page.locator(".flowdash-connect-service-account textarea").first).to_be_visible()
     expect(page.locator(".flowdash-connect-account")).to_have_count(0)
+
+
+def test_connector_tiles_are_picked_with_the_keyboard(data_page):
+    page = data_page
+    _connect(page)
+    _tile(page, "location").focus()
+    page.keyboard.press("Tab")
+    expect(_tile(page, "snowflake")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.locator(".flowdash-connect-account input")).to_be_visible()
+
+    page.locator(".flowdash-connect-back button").focus()
+    page.keyboard.press("Enter")
+    expect(page.locator(".flowdash-connect-account")).to_be_hidden()
+    _tile(page, "postgres").focus()
+    page.keyboard.press(" ")
+    expect(page.locator(".flowdash-connect-host input")).to_be_visible()

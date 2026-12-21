@@ -99,6 +99,10 @@ class Connector[Input, Output]:
     """Groups of fields given all or none, e.g. an access key ID and its secret."""
     hosts: tuple[str, ...] = ()
     """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
+    group: str = "Other"
+    """The heading its tile is under in the Add data dialog, e.g. "Warehouses"."""
+    icon: str = ""
+    """The file name of its logo under ``lumen/flowdash/static/connectors``; empty for a generic glyph."""
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
@@ -325,7 +329,7 @@ LOCATION = register_connector(Connector(
         "location", "File, URL or connection string", required=True,
         placeholder="e.g. windfarm.duckdb, https://example.com/data.parquet or postgresql://user@host/db",
     ),),
-    build=_location_only, describe=lambda values: values.get("location", ""),
+    build=_location_only, describe=lambda values: values.get("location", ""), group="Files and URLs",
     hint="Read as lumen serve reads its data. A password is stored encrypted, or write it as "
          "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
 ))
@@ -385,7 +389,7 @@ SNOWFLAKE = register_connector(Connector(
     ),
     build=_snowflake, describe=_snowflake_location, requires=("snowflake.connector", "cryptography"),
     location_fields=("account",),
-    extra="snowflake",
+    extra="snowflake", group="Warehouses", icon="snowflake.svg",
     hint="A password or private key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from "
          "the server's environment. Browser sign-in (SSO) is not offered, as the server has no browser to sign in with.",
 ))
@@ -436,6 +440,7 @@ BIGQUERY = register_connector(Connector(
         Field("location", "Location", placeholder="e.g. US or europe-west3"),
     ),
     build=_bigquery, describe=_bigquery_location, requires=("google.cloud.bigquery",), extra="bigquery",
+    group="Warehouses", icon="googlebigquery.svg",
     location_fields=("project_id",),
     hint="The key is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the server's "
          "environment.",
@@ -490,7 +495,7 @@ POSTGRES = register_connector(Connector(
         Field("tables", "Tables", placeholder="All tables of the schema; or e.g. orders, customers"),
     ),
     build=_postgres, describe=_postgres_location, requires=("sqlalchemy", "psycopg2|psycopg"),
-    location_fields=("host", "port", "database", "sslmode"), hosts=("host",),
+    location_fields=("host", "port", "database", "sslmode"), hosts=("host",), group="Databases", icon="postgresql.svg",
     hint="The password is stored encrypted, or write it as ${FLOWDASH_CONNECTOR_...} to read it from the "
          "server's environment.",
 ))
@@ -560,6 +565,7 @@ S3 = register_connector(Connector(
     ),
     build=_s3, describe=_s3_location, requires=("duckdb",),
     location_fields=("endpoint",), hosts=("endpoint",), together=(("access_key_id", "secret_access_key"),),
+    group="Lakes and object storage",
     hint="Each file is a table, read by DuckDB. The secret key is stored encrypted, or write it as "
          "${FLOWDASH_CONNECTOR_...} to read it from the server's environment.",
 ))

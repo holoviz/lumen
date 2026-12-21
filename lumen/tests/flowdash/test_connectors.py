@@ -264,7 +264,7 @@ def test_a_manifest_written_before_connectors_still_reads(project, tmp_path):
 def _dialog(project, connector):
     dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
     dialog.open("connect")
-    dialog._connector.value = connector
+    dialog.pick(connector)
     return dialog
 
 
@@ -276,7 +276,7 @@ def test_the_dialog_shows_the_fields_of_the_source_type_picked(project):
     dialog._fields["snowflake"]["auth"].value = "key_pair"
     assert "Private key (PEM)" in shown() and "Password" not in shown()
     assert "Private key passphrase (optional)" in shown()
-    dialog._connector.value = "location"
+    dialog.pick("location")
     assert [w.label for w in dialog._form] == ["File, URL or connection string"]
 
 
@@ -348,18 +348,96 @@ def test_the_dialog_says_when_a_driver_is_missing(project, monkeypatch):
                                  describe=lambda v: "", requires=("no_such_driver",)))
     dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
     dialog.open("connect")
-    dialog._connector.value = "nodriver"
+    dialog.pick("nodriver")
     assert dialog._read.disabled and "no_such_driver" in dialog._alert.object and dialog._alert.visible
+
+
+def _tile_names(dialog):
+    return [
+        [tile.css_classes[-1].removeprefix("flowdash-connector-tile-") for tile in group[1]]
+        for group in dialog._tiles_grid
+    ]
+
+
+def test_connecting_shows_a_tile_per_connector_grouped(project):
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    assert dialog.picking and dialog._tiles_pane.visible and not dialog._form_pane.visible
+    headings = [group[0].object for group in dialog._tiles_grid]
+    assert headings == ["Files and URLs", "Warehouses", "Databases", "Lakes and object storage"]
+    assert _tile_names(dialog) == [["location"], ["snowflake", "bigquery"], ["postgres"], ["s3"]]
+    assert not dialog._filter.visible and dialog._submit.disabled
+
+
+def test_picking_a_tile_shows_its_form_and_back_shows_the_tiles(project):
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    dialog._tiles["postgres"].clicks += 1
+    assert dialog.connector.name == "postgres" and dialog._form_pane.visible and not dialog._tiles_pane.visible
+    assert "PostgreSQL" in dialog._heading.object and "<svg" in dialog._heading.object
+    assert "Host" in [w.label for w in dialog._form]
+    dialog._back.param.trigger("clicks")
+    assert dialog.picking and dialog._tiles_pane.visible and not dialog._form_pane.visible
+
+
+@pytest.mark.parametrize("name", ["snowflake", "bigquery", "postgres"])
+def test_a_connector_tile_shows_its_vendored_logo(name):
+    from lumen.flowdash.add_data import LOGOS, connector_logo
+
+    connector = connectors()[name]
+    assert (LOGOS / connector.icon).is_file()
+    svg = connector_logo(connector)
+    assert svg.startswith('<svg aria-hidden="true"') and "<title>" not in svg and "<path" in svg
+
+
+@pytest.mark.parametrize("icon", ["", "missing.svg", "../connectors.py", "snowflake.png", "/etc/passwd"])
+def test_a_connector_without_a_vendored_logo_gets_its_group_glyph(icon):
+    from lumen.flowdash.add_data import connector_logo
+
+    connector = Connector("x", "X", (), build=lambda v: None, describe=lambda v: "", group="Warehouses", icon=icon)
+    assert connector_logo(connector).startswith('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"')
+
+
+def test_a_tile_whose_driver_is_missing_stays_and_says_what_to_install(project, monkeypatch):
+    from lumen.flowdash.add_data import tile_html
+
+    monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
+    register_connector(Connector("nodriver", "No driver", (Field("x", "X"),), build=lambda v: None,
+                                 describe=lambda v: "", requires=("no_such_driver",), extra="nodriver"))
+    html = tile_html(connectors()["nodriver"])
+    assert 'class="tile muted"' in html and "Needs lumen[nodriver]" in html
+    assert "pip install &#x27;lumen[nodriver]&#x27;" in html
+    assert 'class="tile"' in tile_html(connectors()["location"]) and "Needs" not in tile_html(connectors()["location"])
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    assert _tile_names(dialog)[-1] == ["nodriver"] and dialog._tile_groups["Other"].visible
+    dialog._tiles["nodriver"].clicks += 1
+    assert dialog._read.disabled and "no_such_driver" in dialog._alert.object and dialog._alert.visible
+
+
+def test_many_connectors_get_a_search_field(project, monkeypatch):
+    monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
+    for n in range(10):
+        register_connector(Connector(f"db{n}", f"Database {n}", (), build=lambda v: None, describe=lambda v: "",
+                                     group="Databases"))
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    assert dialog._filter.visible
+    dialog._filter._process_events({"value_input": "snow"})
+    assert [name for name, tile in dialog._tiles.items() if tile.visible] == ["snowflake"]
+    assert [group for group, column in dialog._tile_groups.items() if column.visible] == ["Warehouses"]
+    dialog._filter._process_events({"value_input": "databases"})
+    assert dialog._tile_groups["Databases"].visible and not dialog._tile_groups["Warehouses"].visible
 
 
 def test_reopening_fills_the_connector_fields_in_again(project):
     dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
     dialog.open("connect", name="sales", connector="snowflake", values={"account": "acme", "auth": "key_pair"})
-    assert dialog._connector.value == "snowflake" and dialog._ref.value == "sales"
+    assert dialog.connector.name == "snowflake" and dialog._ref.value == "sales"
     assert dialog.values()["account"] == "acme" and dialog.values()["private_key"] == ""
     assert dialog._fields["snowflake"]["private_key"].visible
     dialog.open("connect", location="plant.db")
-    assert dialog._connector.value == "location" and dialog._location.value == "plant.db"
+    assert dialog.connector.name == "location" and dialog._location.value == "plant.db"
 
 
 # ---------------------------------------------------------------------------
