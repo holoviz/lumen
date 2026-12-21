@@ -139,7 +139,7 @@ Now users can ask "Analyze wind patterns" and get both charts automatically.
 
 ## Real-world example: Weather data explorer
 
-For a complete real-world example, see the [Weather Data AI Explorer tutorial](../examples/tutorials/weather_data_ai_explorer.md). It demonstrates:
+For a complete real-world example, see the [Weather Data AI Explorer tutorial](https://lumen.holoviz.org/en/docs/1.4.0/examples/tutorials/weather_data_ai_explorer/) in the Lumen 1.x docs. It demonstrates:
 
 - Building a `SkewTAnalysis` class that creates atmospheric Skew-T diagrams
 - Using template overrides to add meteorological domain knowledge

@@ -9,13 +9,11 @@ from __future__ import annotations
 import json
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import MemoryAssetStore
 from panel_flowdash.admin import using_app
 from panel_flowdash.auth import AuthConfig, Identity
 from pydantic_ai.messages import ModelResponse, ToolCallPart
@@ -37,9 +35,12 @@ from lumen.flowdash.metadata import (
     refresh_source, refresh_table,
 )
 from lumen.flowdash.nodes import _SCHEMAS_READ, _read_schemas
-from lumen.flowdash.project import PROJECT_FILE, load_project
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.flowdash.project import PROJECT_FILE
+from lumen.flowdash.uploads import UPLOADS_KEY
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import (
+    MetadataSession as Session, make_project,
+)
 
 TABLES = {
     "orders": (
@@ -76,40 +77,6 @@ def _fake_model(description: str = "Customer orders with payment status and amou
     return FunctionModel(respond)
 
 
-class AgentSession:
-    """The parts of panel-flowdash's AgentSession that model resolution reads, without a model policy."""
-
-    def __init__(self, model):
-        self.runner = SimpleNamespace(model=model, agent=None, run_kwargs={})
-        self.ledger = None
-
-    def plan_request(self, target):
-        return None, {}, None
-
-
-class Session:
-    def __init__(self, project, *, admin: bool = True, user: str = "ana", agent_model=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = Identity(user)
-        self.agent_session = AgentSession(agent_model) if agent_model is not None else None
-        self.notified: list[tuple[str, str]] = []
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self) -> bool:
-        return False
-
-    def notify(self, severity: str, message: str, duration: int = 3000):
-        self.notified.append((severity, message))
-
-
 @pytest.fixture(autouse=True)
 def isolated_stats_store(tmp_path):
     """Keep TableStatsStore isolated per test so disk caches never leak across tests."""
@@ -121,18 +88,16 @@ def isolated_stats_store(tmp_path):
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=dict(TABLES), name="shop")
+    source = DuckDBSource(uri=":memory:", tables=dict(TABLES), name="shop")
+    yield source
+    source.close()
 
 
 @pytest.fixture
 def project(tmp_path, source):
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text("general:\n  admins: [ana]\n")
-    proj = load_project(path, {SOURCES_KEY: sources})
-    uploads = proj.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=proj)
-    proj.context[DESCRIPTIONS_KEY] = uploads.descriptions
-    return proj
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
+    return project
 
 
 @pytest.fixture
@@ -688,3 +653,49 @@ def test_descriptions_apply_to_a_source_added_while_the_app_runs(project):
     uploads.descriptions.put("sales", {"sales": {"description": "Saved before"}})
     upload = uploads.add(b"id,amount\n1,30\n", "sales.csv", app=Session(project, admin=True))
     assert uploads.sources[upload.ref].get_metadata("sales")["description"] == "Saved before"
+
+
+def test_the_description_store_reads_its_file_again_only_once_it_changed(tmp_path, monkeypatch):
+    import json
+    import os
+
+    from lumen.flowdash.metadata import DescriptionStore
+
+    store = DescriptionStore(tmp_path / "descriptions.json")
+    assert store.get("shop", "orders") is None
+    assert store.save("shop", "orders", "Orders", {"id": "Key"}, check_admin=False) == []
+    reads = []
+    read = store._read_raw
+    monkeypatch.setattr(store, "_read_raw", lambda: reads.append(1) or read())
+    assert store.get("shop", "orders").description == "Orders"
+    assert store.get("shop", "orders").columns == {"id": "Key"} and len(reads) == 1
+    # Changed by another process: read again.
+    data = json.loads(store.path.read_text())
+    data["sources"]["shop"]["orders"]["description"] = "All the orders"
+    store.path.write_text(json.dumps(data))
+    stat = store.path.stat()
+    os.utime(store.path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    assert store.get("shop", "orders").description == "All the orders" and len(reads) == 2
+    # Saved here, or removed: read again too.
+    assert store.save("shop", "orders", "", {}, check_admin=False) == []
+    assert store.get("shop", "orders") is None
+    store.path.unlink()
+    assert store.load() == {}
+
+
+def test_the_description_store_reads_a_same_size_replacement_with_the_old_mtime(tmp_path):
+    import os
+
+    from lumen.flowdash.metadata import DescriptionStore
+
+    store = DescriptionStore(tmp_path / "descriptions.json")
+    assert store.save("shop", "orders", "Orders", {}, check_admin=False) == []
+    assert store.get("shop", "orders").description == "Orders"
+    # Another worker replaces the file within the filesystem's mtime granularity.
+    stat = store.path.stat()
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text(store.path.read_text().replace('"Orders"', '"Orderz"'))
+    os.replace(replacement, store.path)
+    os.utime(store.path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert store.path.stat().st_size == stat.st_size
+    assert store.get("shop", "orders").description == "Orderz"

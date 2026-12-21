@@ -187,7 +187,7 @@ panel-pdf = { git = "https://github.com/panel-extensions/panel-pdf", rev = "3629
 
 [feature.test-ui.tasks]
 _install-ui = 'playwright install chromium'
-test-ui = { cmd = 'pytest lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
+test-ui = { cmd = 'pytest --ui lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
 
 # =============================================
 # =================== DOCS ====================

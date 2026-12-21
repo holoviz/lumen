@@ -1,4 +1,6 @@
 """The admin view's Metrics section and the setup wizard's Key numbers step, without a browser."""
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -78,7 +80,9 @@ class Admin:
 def source(tmp_path):
     data = tmp_path / "turbines.csv"
     data.write_text("p_name,t_state,p_year,p_cap,t_cap\n" + "".join(f"{n},{s},{y},{p},{c}\n" for n, s, y, p, c in ROWS))
-    return DuckDBSource(uri=":memory:", tables={"turbines": f"SELECT * FROM read_csv_auto('{data}')"})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": f"SELECT * FROM read_csv_auto('{data}')"})
+    yield source
+    source.close()
 
 
 @pytest.fixture
@@ -116,6 +120,92 @@ def test_an_admin_saves_a_metric_and_keeps_the_others(project):
     assert section["capacity"] == CAPACITY
     assert load_project(project.path).get("general") == {"admins": ["ana"]}
     assert list(read_metrics(project)) == ["fleet", "capacity"]
+
+
+@pytest.fixture
+def probes(monkeypatch):
+    """The metrics probed on their source, by name, and whether the project file's write lock was held."""
+    from panel_flowdash.project import FILE_LOCK
+
+    from lumen.flowdash import metrics
+
+    checked = metrics.check_metric
+    calls = []
+
+    def probe(metric, source):
+        calls.append((metric.name, FILE_LOCK._is_owned()))
+        return checked(metric, source)
+
+    monkeypatch.setattr(metrics, "check_metric", probe)
+    return calls
+
+
+def test_saving_a_metric_probes_only_it_and_never_under_the_write_lock(project, probes):
+    for i in range(5):
+        assert save_metric(project, f"extra_{i}", {**FLEET, "measures": {"n": f"COUNT(*) + {i}"}}, app=Admin()) == []
+    probes.clear()
+    assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
+    assert probes == [("capacity", False)]
+    assert list(read_metrics(project)) == ["fleet", *(f"extra_{i}" for i in range(5)), "capacity"]
+
+
+def test_checking_a_metric_probes_only_it(project, probes):
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert probes == [("capacity", False)]
+
+
+def test_a_metric_that_passed_is_probed_again_once_its_source_changes(project, source, probes):
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 1
+    source.tables = {**source.tables, "other": "SELECT 1 AS x"}
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 2
+
+
+def test_a_metric_that_failed_its_check_is_probed_again(project, probes):
+    spec = {**FLEET, "measures": {"x": "SUM(nope)"}}
+    assert check_metric(project, "broken", spec)
+    assert check_metric(project, "broken", spec)
+    assert probes == [("broken", False), ("broken", False)]
+
+
+def test_a_failing_metric_is_not_probed_again_under_the_write_lock(tmp_path, source, probes):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(YAML + "  bad:\n    source: turbines\n    table: turbines\n    measures:\n      x: SUM(t_cap)\n")
+    project = load_project(path, {SOURCES_KEY: {"turbines": source}})
+    # Valid as read, failing on the engine, so the file keeps it and every load probes it.
+    path.write_text(path.read_text().replace("SUM(t_cap)", "SUM(nope)"))
+    probes.clear()
+    assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
+    assert ("capacity", False) in probes and ("bad", False) in probes
+    assert all(not locked for _, locked in probes)
+
+
+def test_a_metric_is_probed_again_after_its_sources_cache_is_cleared(project, source, probes, monkeypatch):
+    from lumen.flowdash import nodes
+
+    # A cleared cache is freed, and a later one may get its address: here every object has the same id.
+    monkeypatch.setattr(nodes, "id", lambda obj: 0, raising=False)
+    assert check_metric(project, "capacity", CAPACITY) == []
+    source.clear_cache()
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 2
+
+
+def test_saving_to_a_project_file_that_does_not_read_gives_problems(project):
+    Path(project.path).write_text("metrics: [unclosed\n")
+    problems = save_metric(project, "capacity", CAPACITY, app=Admin())
+    assert problems and all(isinstance(p, Problem) for p in problems)
+
+
+def test_the_preview_does_not_read_the_schema_of_a_denied_table(project, monkeypatch):
+    from lumen.flowdash import access
+
+    monkeypatch.setattr(access, "can_access_table", lambda *args, **kwargs: False)
+    problems, results = preview_metric(project, "x", {**FLEET, "measures": {"x": "SUM(t_ca)"}}, app=Admin())
+    assert [p.message for p in problems] == ["You may not read the table 'turbines'."]
+    assert results == []
 
 
 def test_renaming_keeps_the_metric_in_its_place(project):
@@ -362,6 +452,8 @@ def source_down(monkeypatch):
         raise RuntimeError(f"could not connect to {SECRET_URL}")
 
     monkeypatch.setattr(metrics, "check_metric", fail)
+    # The project's fixture checked the metrics on the source before it went down.
+    metrics.forget_checks()
     return calls
 
 
@@ -457,6 +549,80 @@ def test_reads_do_not_wait_on_a_slow_retry(project, monkeypatch):
         retrying.join(10)
 
 
+def test_a_read_during_the_first_load_waits_for_its_metrics(project, monkeypatch):
+    import threading
+
+    from lumen.flowdash import metrics as module
+
+    metrics = ProjectMetrics(project)
+    loading, release = threading.Event(), threading.Event()
+    read = module.read_metrics
+
+    def slow_read(project):
+        loading.set()
+        release.wait(10)
+        return read(project)
+
+    monkeypatch.setattr(module, "read_metrics", slow_read)
+    first, second = [], []
+    loader = threading.Thread(target=lambda: first.append(list(metrics.snapshot())))
+    loader.start()
+    assert loading.wait(10)
+    reader = threading.Thread(target=lambda: second.append(list(metrics.snapshot())))
+    reader.start()
+    reader.join(0.2)
+    assert reader.is_alive()
+    release.set()
+    loader.join(10)
+    reader.join(10)
+    assert first == second == [["fleet"]]
+
+
+_EDIT_ELSEWHERE = """
+import sys
+from lumen.flowdash.project import load_project
+
+def add(section):
+    print("locked", flush=True)
+    sys.stdin.readline()
+    return {**section, "elsewhere": section["fleet"]}
+
+load_project(sys.argv[1], lazy=True).update("metrics", add)
+"""
+
+
+def test_an_edit_another_process_makes_meanwhile_is_kept(project):
+    import os
+    import subprocess
+    import sys
+    import threading
+
+    from pathlib import Path
+
+    import lumen
+
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(lumen.__file__).parents[1]), *sys.path])}
+    other = subprocess.Popen(
+        [sys.executable, "-c", _EDIT_ELSEWHERE, project.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, env=env,
+    )
+    try:
+        assert other.stdout.readline().strip() == "locked"
+        saved = []
+        saving = threading.Thread(target=lambda: saved.append(save_metric(project, "capacity", CAPACITY, app=Admin())))
+        saving.start()
+        saving.join(0.5)
+        assert saving.is_alive()
+        other.stdin.write("\n")
+        other.stdin.flush()
+        assert other.wait(30) == 0
+        saving.join(30)
+    finally:
+        other.kill()
+    assert saved == [[]]
+    assert list(raw_section(project)) == ["fleet", "elsewhere", "capacity"]
+
+
 def test_a_metric_deleted_while_the_metrics_are_read_does_not_break_the_reading(project):
     from lumen.flowdash.nodes import host_metrics
 
@@ -493,6 +659,14 @@ def _settings(project, *dashboards):
     with using_app(Admin(store=store)):
         view = MetricsSettings(project)
     return view, lambda name: _set_text(view._editor._name, name)
+
+
+def test_a_duplicate_saves_under_its_copy_name(project):
+    view, _ = _settings(project)
+    view.duplicate("fleet")
+    assert view._editor.metric_name == "fleet_copy"
+    assert view.save()
+    assert list(raw_section(project)) == ["fleet", "fleet_copy"]
 
 
 def test_renaming_a_metric_dashboards_use_asks_first(project):

@@ -11,6 +11,8 @@ from uuid import uuid4
 import pytest
 import yaml
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
 pytest.importorskip('duckdb')
 
 from lumen.documents import DocumentError
@@ -20,9 +22,9 @@ from lumen.documents.models import Version
 from lumen.documents.policy import Policy
 from lumen.flowdash.documents import Folder, ProjectDocuments
 from lumen.flowdash.project import ProjectError, load_project
-from lumen.tests.documents.test_index import page
-from lumen.tests.documents.test_pdf import line, make_pdf
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.documents._helpers import page
+from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._documents import app
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX')
 PDF = make_pdf(line('Private revenue'))
@@ -130,6 +132,8 @@ async def test_group_upload_does_not_grant_admin_and_rechecks_at_publication(pro
     monkeypatch.setattr(PodmanLauncher, 'read_page', revoke)
     await service.start()
     try:
+        with pytest.raises(DocumentError):
+            await session.upload(uuid4().hex, FILES, new_assistant=True)
         await session.upload(uuid4().hex, FILES)
         await service._uploads['bob']
         assert not service.session(actor).list()
@@ -253,6 +257,35 @@ async def test_duplicate_names_retry_and_two_users(service):
     assert (await other.upload(request, FILES))[0].job != receipts[0].job
     await service._uploads['bob']
     assert len(other.list()) == 1 and len(owner.list()) == 2
+
+
+async def test_chat_receipt_identifies_one_publication_not_a_name_or_replacement(service, monkeypatch):
+    trail = Mock()
+    monkeypatch.setattr('lumen.flowdash.audit.trail_for', lambda _: trail)
+    owner = service.session(app())
+    request = uuid4().hex
+    failed, = await owner.upload(uuid4().hex, [('Bad.pdf', b'bad')], new_assistant=True)
+    assert failed.error and not owner.library().destinations
+    first, = await owner.upload(request, FILES, new_assistant=True)
+    await service._uploads['alice']
+    snapshot = owner.library(upload_ids=[first.job])
+    item = snapshot.uploaded[first.job]
+    destination = snapshot.destinations[item.collection]
+    assert destination.assistant and not destination.shared
+    assert await owner.upload(request, FILES, new_assistant=True) == [first]
+    second, = await owner.upload(uuid4().hex, FILES, destination)
+    await service._uploads['alice']
+    assert [(event.kwargs['action'], event.kwargs['resource_id']) for event in trail.record.call_args_list] == [
+        ('create', item.collection), ('policy', item.collection),
+    ]
+    jobs = [first.job, second.job]
+    same_name = owner.library(upload_ids=jobs).uploaded[second.job]
+    assert same_name.key != item.key and same_name.title == item.title
+    await owner.upload(uuid4().hex, [(item.title, NEW)], destination, replace=(item.key, item.version))
+    await service._uploads['alice']
+    assert owner.library(upload_ids=jobs).uploaded == {second.job: same_name}
+    owner.set_policy(item.collection, Policy())
+    assert not owner.library(upload_ids=jobs).uploaded
 
 
 async def test_mixed_batch_rejects_bad_items_and_redacts_errors(service, caplog):

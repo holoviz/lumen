@@ -7,6 +7,8 @@ import os
 import pytest
 import yaml
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
 pytest.importorskip('pytest_playwright')
 
 from panel.tests.util import serve_component
@@ -15,8 +17,8 @@ from playwright.sync_api import expect
 from lumen.documents import DocumentError
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.policy import Policy
-from lumen.tests.documents.test_pdf import line, make_pdf
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._documents import app
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX'),
@@ -49,11 +51,11 @@ def test_drop_pdfs_and_replace(page, uploads, tmp_path, monkeypatch):
     errors = []
     page.on('pageerror', errors.append)
     serve_component(page, routes, suffix='/data/documents', subpaths=True)
-    page.get_by_role('button', name='Upload PDFs').click(timeout=15000)
+    page.get_by_role('button', name='Upload documents').click(timeout=15000)
     dialog = page.get_by_role('dialog')
     expect(dialog.get_by_text('New private collection', exact=True)).to_be_visible()
     expect(dialog.get_by_text('Private to you.', exact=False)).to_contain_text('Assistant access is off')
-    drop = dialog.get_by_role('button', name='Drop PDFs here or choose files')
+    drop = dialog.get_by_role('button', name='Drop documents here or choose files')
     expect(drop).to_be_visible()
     page.screenshot(path=tmp_path / 'DX13-drop.png', animations='disabled')
     drop.evaluate('''(zone, data) => {
@@ -94,7 +96,7 @@ def test_choose_shared_destination_and_skip_oversized_input(page, uploads, caplo
     key = owner.create_collection()
     owner.set_policy(key, Policy(readers=frozenset({'bob'}), assistant=True))
     serve_component(page, routes, suffix='/data/documents', subpaths=True)
-    page.get_by_role('button', name='Upload PDFs').click(timeout=15000)
+    page.get_by_role('button', name='Upload documents').click(timeout=15000)
     dialog = page.get_by_role('dialog')
     dialog.get_by_role('combobox', name='Destination').click()
     page.get_by_role('option', name=f'Collection {key[:8]}', exact=True).click()
@@ -128,7 +130,7 @@ def test_group_uploader_can_remove_and_purge_but_not_share(page, reports, tmp_pa
     bob = app('bob', admin=False, groups=['finance'])
     monkeypatch.setattr('panel_flowdash.app.resolve_identity', lambda *a, **kw: bob.identity)
     serve_component(page, routes, suffix='/data/documents', subpaths=True)
-    page.get_by_role('button', name='Upload PDFs').click(timeout=15000)
+    page.get_by_role('button', name='Upload documents').click(timeout=15000)
     dialog = page.get_by_role('dialog')
     dialog.locator('input[type=file]').set_input_files({
         'name': 'Invoice #12.pdf', 'mimeType': 'application/pdf', 'buffer': make_pdf(line('Report')),

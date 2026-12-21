@@ -13,8 +13,8 @@ from playwright.sync_api import expect
 
 from lumen.documents.index import PassageIndex
 from lumen.documents.policy import Policy
-from lumen.tests.documents.test_index import publish as publish_pages
-from lumen.tests.flowdash.test_documents import app, publish
+from lumen.tests.documents._helpers import publish as publish_pages
+from lumen.tests.flowdash._documents import app, publish
 
 pytestmark = [
     pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX"),
@@ -30,7 +30,7 @@ def test_read_while_indexing_and_recover(page, reports):
     expect(connect).to_be_visible(timeout=15000)
     connect.click()
     page.get_by_role("button", name="Estimate").click()
-    expect(page.get_by_text("4 PDFs", exact=False)).to_be_visible()
+    expect(page.get_by_text("4 files", exact=False)).to_be_visible()
     page.get_by_role("button", name="Start sync").click()
     expect(page.get_by_text("3 indexing", exact=False)).to_be_visible(timeout=10000)
     page.get_by_role("button", name="Annual report.pdf").click()

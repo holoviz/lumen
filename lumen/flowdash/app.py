@@ -824,9 +824,12 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
     """
     from panel_flowdash.home import DataAction
 
-    from .access import is_admin
+    from .access import session_is_admin
 
-    if uploads is None or not (uploads.offered(app) or is_admin(app)):
+    if uploads is None:
+        return None
+    admin = session_is_admin(app=app)
+    if not (admin or uploads.offered(app, admin=admin)):
         return None
     return DataAction(label="Add data", action=f"/{DATA_ROUTE}?add=1", icon="add")
 

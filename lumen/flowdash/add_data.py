@@ -634,10 +634,15 @@ class UploadButton(Viewer):
         editor = getattr(self._app, "editor", None)
         with pn.io.hold():
             self.button.stylesheets = _icon_only(bool(editor is not None and editor.editable))
-            self._layout.visible = editor is not None and self.uploads.offered(self._app)
+            self._layout.visible = editor is not None and self._offered()
+
+    def _offered(self) -> bool:
+        from .access import session_is_admin
+
+        return self.uploads.offered(self._app, admin=session_is_admin(app=self._app))
 
     def open(self):
-        if not self.uploads.offered(self._app):
+        if not self._offered():
             self.sync()
             return
         if self.dialog is None:

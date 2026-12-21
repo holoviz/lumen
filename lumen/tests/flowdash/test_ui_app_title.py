@@ -16,14 +16,6 @@ from lumen.flowdash.project import PROJECT_FILE
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_the_tab_uses_the_hosts_default_title(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     routes = build_routes([], db_path=tmp_path / "dash.db", default_title="Fleet")

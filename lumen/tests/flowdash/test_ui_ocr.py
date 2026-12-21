@@ -21,8 +21,8 @@ from lumen.documents.extractors import ocr
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
-from lumen.tests.documents.test_index import page as pdf_page
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.documents._helpers import page as pdf_page
+from lumen.tests.flowdash._documents import app
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX'),

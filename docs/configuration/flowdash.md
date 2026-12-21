@@ -73,6 +73,8 @@ A figure citation supports **only the caption**. When `source.figure` is present
 
 Reprocess local PDFs published under the earlier parser profile to use layout-aware search. The new reading order can change offsets. Old citations remain tied to the original extraction.
 
+Page text leaves out text a reader cannot see: invisible text (render mode 3), unless it lies over an upright, unclipped scan covering at least half the page, as OCR tools produce; transparent text; and pale, translucent or clip-only text that doesn't stand out from what is painted under or through it, where pale means any colour that renders within 40 grey levels of white and isn't strongly saturated, so pure yellow is kept. Words hyphenated across a line break are joined, which also joins a compound word split at its hyphen, so `eighty-` at a line end followed by `five` reads `eightyfive`. These changes come with a new parser profile. The next sync reprocesses previously published PDFs, and until then reads of those documents ask for a sync and search leaves them out with a partial result. Lumen only compares pale, translucent and clip-only text with its surroundings, so dark text on an equally dark background is kept, and so is text hidden under later paint, by an unrelated clip path, or by a blend mode or soft mask.
+
 A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
 
 ### Run a local PDF queue without a browser
@@ -107,7 +109,11 @@ Only set `trusted=True` for operator-trusted files. The process group limits the
 
 By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and each parser checks its peak before returning. Local indexing batches up to five pages under the same output limit. These are local safeguards, not hard isolation.
 
-### Sync a local or mounted PDF folder
+### Sync a local or mounted document folder
+
+Project sync and uploads accept PDFs and UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`) and plain text (`.txt`). **Check existing folder connections**: an empty filename filter now includes these text files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
+
+Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per section, subject to the worker and index limits. Split longer paragraphs with blank lines. Lumen reads HTML 4 and XHTML exports as HTML, recovering visible text from mismatched tags. It doesn't load scripts, images or external resources. Remove XML entity declarations and flatten nested tables before syncing. HTML tables and Markdown pipe tables retain their physical cells for citations, without creating SQL tables.
 
 For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
 
@@ -127,7 +133,7 @@ with LocalConnector("reports") as folder:
 
 Pass `library` to `AgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
 
-If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
+If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages or sections commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
 
 Call `await job.run(interval=3600)` from a scheduler tick to sync at most hourly. Early and overlapping ticks return `None`. When a provider asks for a retry, `job.progress().retry_at` gives the earliest retry time in Unix seconds. Cancel the task to resume from its checkpoint later. Use `job.cancel()` to abandon a scan, `job.boost(external_id)` to move a queued file ahead of others and `await job.run()` to rescan after failures.
 
@@ -214,7 +220,7 @@ Folder sync recognizes the first 25 pages that need OCR per PDF and leaves the r
 
 ### Run a hosted PDF queue on Linux
 
-Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation, page reads and optional local OCR.
+Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. Rebuild the parser image with the text reader below. The startup check requires it even for PDF-only folders.
 
 Install rootless Podman 5.6 or later on the Linux host and use a dedicated unprivileged service account. Give it subordinate UID/GID ranges, a systemd user session with `/run/user/<uid>`, and cgroup v2 with CPU, memory, swap and PID controls delegated. Keep Podman local, with its default seccomp profile, no automatic host mounts, secrets, hooks or remote connections. The service doesn't need a privileged container socket. Trust the launcher, its configuration and the image as part of your deployment.
 
@@ -223,10 +229,10 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 ```bash
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
-RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
+RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5' markdown-it-py lxml
 # Optional for English OCR. Install other language packs here as needed.
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py /opt/parser/
+COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py extractors/text.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
 # Omit LUMEN_TEST_TESSERACT if the image lacks English OCR.
@@ -288,11 +294,11 @@ When `app.editor.context["lumen.document_session"]` is present, server-side inte
 
 Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. With the optional viewer and [PDF range endpoint](#serve-pdf-ranges-to-a-viewer), Data also shows the original PDF. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
 
-As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
+As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching files and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
 
 Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
 
-#### Upload private PDFs
+#### Upload private documents
 
 Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
 
@@ -303,23 +309,51 @@ Set `documents.uploads: true` for admins only. To set byte limits or allow speci
     quota_bytes: 104857600
 ```
 
-In **Data > Documents**, choose **Upload PDFs**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
+In **Data > Documents**, choose **Upload documents**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
 
 After each upload processing step, every open session rechecks access to each published table on the server event loop. When sizing a deployment, allow for the number of open sessions times the number of published tables.
 
 Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
 
-A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one PDF. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
+A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
+
+For text documents, use **Next section** and **Previous section** to browse the extracted text. The inspector shows the heading path and a unique section ID even when headings repeat. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
+
+![Chat citation showing section html:4 under Annual results](../assets/configuration/document-section.png)
+
+![The same passage in Data, with its section ID and character range](../assets/configuration/document-section-data.png)
+
+Character offsets start at zero within the extracted section and exclude the end position. In Python, `section.raw_range(start, end)` maps them to the extracted block before newline normalization and removal of invisible controls. For Markdown and plain text, `section.source_range` identifies the original lines in the decoded file by character offsets. For HTML, `section.path` identifies the DOM element.
 
 #### Ask about signed-in documents
 
 To enable private chat, list each approved model under `documents.assistant_models` and pass its ID to `--agent-model` at startup. For example, set `assistant_models: ["ollama:gemma3"]` and run `lumen serve flowdash.yaml --agent-model ollama:gemma3` with your sign-in options. If a model can't load, check its ID and provider credentials. Without compatible FlowDash private chat hooks, the library remains available but chat stays off.
 
-Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual PDF before asking. Match each PDF to its collection by the first eight characters of the collection ID. Admins who manage a connected folder also see its root alias.
+Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual document before asking. Match each document to its collection by the first eight characters of the collection ID. Admins who manage a connected folder also see its root alias.
 
 Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
 
 Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
+
+#### Attach a PDF in Explore
+
+Choose **Attach PDF** in a signed-in chat. Check who can read the destination, confirm the choice, then drop one PDF or use the file picker. The same upload groups, byte limits and quota apply as in **Data > Documents**. Choose a collection you own with assistant access already on. An admin can instead opt in to assistant access for a new private collection. You still approve each question separately.
+
+Wait for **Ready** before asking about the file. Only that upload joins the chat, even if other files have the same name. If the destination was already in scope as a collection, the chat keeps its current files as individual choices. Choose **Try again** after a failure. Click a file chip to remove it from this chat without deleting the library copy. Leaving during processing keeps the upload in the library but doesn't attach it to the next chat.
+
+#### Compare reports
+
+Select the reports and ask, for example, “Compare guidance and capex in Q1, Q2 and Q3.” FlowDash searches each report separately. Choose up to eight reports and eight short topics per question. All cells share the turn's context budget and a 30-second search deadline, with at most four reads at once.
+
+![Quarterly reports with guidance in all three rows and no capex match for Q3](../assets/flowdash/comparison.png)
+
+Each value is an exact extract. Focus its numbered button to preview the passage, then press Enter to inspect the source.
+
+![Source 4 shows the Q2 capex on page 2 in the inspector](../assets/flowdash/inspector.png)
+
+**Not found** means the search found no match for that term. **Not indexed yet**, **Read failed**, **Incomplete search** and **Context limit** mean the search could not establish that. **No verified value** means a passage matched but the answer supplied no supported value. None of these means zero.
+
+Ask “Compare only their guidance” to narrow the last comparison without changing the selected files. Put identifiers such as “ITS-09/b” in quotes to preserve case, even if you omit the quotes in a follow-up. FlowDash checks access again and searches for the requested fields rather than sending the previous matrix back to the model. Check the passages for differences in units or reporting periods. The comparison doesn't calculate totals.
 
 #### Share and remove files
 
@@ -357,6 +391,8 @@ If you embed the app, pass all static directories as `static_roots` to `build_pr
 In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
 
 To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
+
+In Explore, select a short line in the PDF, check the quoted text and choose **Ask about selection**. Lumen matches up to 512 characters against the indexed page and the position of the text. If it can't identify one occurrence, select a more distinctive phrase. The chip previews the passage without pasting it into your draft or submitting a question. Click the chip to drop it. You can attach another PDF to compare before sending the question. After a cited answer, **Return to selected passage** reopens the highlight at the same zoom and rotation.
 
 #### Serve PDF ranges to a viewer
 
