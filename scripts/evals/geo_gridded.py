@@ -34,8 +34,8 @@ from shapely.geometry import LineString, Point, box
 
 import lumen
 
-from lumen.ai.answer import Answer, aask
 from lumen.ai.llm import ClaudeCode, Kilo
+from lumen.notebook.answer import Answer, aask
 
 GEOD = Geod(ellps="WGS84")
 EARTH_RADIUS_KM = 6371.0088  # the mean radius ST_Distance_Sphere uses

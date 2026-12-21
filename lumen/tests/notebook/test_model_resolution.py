@@ -3,11 +3,13 @@ import pytest
 
 from pydantic_ai.models.test import TestModel as OfflineModel
 
-import lumen.ai.answer as answer_module
+pytest.importorskip("duckdb")
+
+import lumen.notebook.answer as answer_module
 
 from lumen.ai import llm as L
-from lumen.ai.answer import aask, configure
-from lumen.ai.models import (
+from lumen.notebook.answer import aask, configure
+from lumen.notebook.models import (
     model_fingerprint, model_label, resolve_model, to_pydantic_ai,
 )
 
@@ -325,9 +327,9 @@ async def test_keyless_kilo_asks_for_structured_results_as_plain_json(monkeypatc
 
     import httpx
 
-    from lumen.ai._agent_backend import AgentBackend
-    from lumen.ai.checks import acheck
-    from lumen.ai.overview import aoverview
+    from lumen.notebook._agent import AgentBackend
+    from lumen.notebook.checks import acheck
+    from lumen.notebook.overview import aoverview
     from lumen.sources.data import read
 
     monkeypatch.delenv("KILO_API_KEY", raising=False)

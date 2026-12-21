@@ -15,21 +15,21 @@ from sqlglot import exp
 from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import Scope, traverse_scope
 
+from ..data.sharing import sharing
 from ..data.sql import validate_read_only_sql
 from ..data.utils import format_error
 from ..sources import Source
 from ..sources.base import BaseSQLSource
 from ..transforms.sql import SQLLimit
-from .answer import (
-    _answer_model, _as_input_type, _read_kinds, _run,
-)
+from ._bridge import _run
+from ._data import _as_input_type, _read_kinds
+from .answer import _answer_model
 from .models import _check_options
-from .sharing import sharing
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
-    from .llm import Llm
+    from ..ai.llm import Llm
 
 #: Offending rows kept on a result; count has them all
 MAX_ROWS = 1_000

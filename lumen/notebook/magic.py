@@ -1,7 +1,7 @@
 """
 The %%lumen and %lumen magics: ask a source a question from a cell.
 
-    %load_ext lumen.ai.notebook
+    %load_ext lumen.notebook
 
     %%lumen penguins --as heaviest
     Which species was heaviest in {year}?
@@ -89,7 +89,3 @@ class LumenMagics(Magics):
         answer = ask(namespace[source], question)
         namespace[name] = answer
         return answer
-
-
-def load_ipython_extension(ipython) -> None:
-    ipython.register_magics(LumenMagics)

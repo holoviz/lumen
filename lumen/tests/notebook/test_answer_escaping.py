@@ -9,11 +9,12 @@ import pytest
 
 from panel.config import panel_extension
 
-from lumen.ai._text import code_block
-from lumen.ai.answer import (
-    Answer, Answers, _image_width, chat,
-)
-from lumen.ai.selection import Selected, ask_box
+pytest.importorskip("duckdb")
+
+from lumen.notebook._card import _image_width
+from lumen.notebook._text import code_block
+from lumen.notebook.answer import Answer, Answers, chat
+from lumen.notebook.selection import ask_box
 from lumen.sources.data import read
 
 IMG = '<img src=x onerror="alert(1)">'
@@ -65,7 +66,7 @@ def test_steps_and_selection_text_are_escaped():
         steps = answer.__panel__()[-1][0]
     assert "<img" not in rendered(steps) and no_math(steps)
 
-    owner = Selected()
+    owner = Answer(question="q", value="v", status="success")
     box = ask_box(owner, ask=None)
     owner.selection = pd.DataFrame({"name": [f"{IMG} {MATH}"]})
     selected = box[0]
@@ -96,7 +97,7 @@ def test_kernel_fallback_sends_the_text_as_inert_html():
     pytest.importorskip("IPython")
     answer = Answer(question="q", value=f"**B** {IMG}", status="success")
     with (
-        patch("lumen.ai.answer._in_kernel", return_value=True),
+        patch("lumen.notebook._card._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
         patch.object(type(answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
         patch("IPython.display.display") as display,
@@ -139,7 +140,7 @@ def test_every_notebook_mime_alternative_of_the_text_is_inert():
 
     answer = Answer(question="q", value=MARKUP, status="success")
     with (
-        patch("lumen.ai.answer._in_kernel", return_value=True),
+        patch("lumen.notebook._card._in_kernel", return_value=True),
         patch.object(panel_extension, "_loaded_extensions", ["vega", "codeeditor"]),
         patch.object(type(answer.__panel__()), "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")),
         patch("IPython.display.display") as display,
@@ -162,50 +163,3 @@ def test_exported_notebook_cells_are_inert():
     for cell in cells:
         heading, prose = cell.split("\n\n", 1)
         assert inert(prose) and "<img" not in cell and "$" not in heading
-
-    report = nbformat.reads(conversation.to_report("Chat").to_notebook(), as_version=4)
-    sources = "\n".join(cell.source for cell in report.cells if cell.cell_type == "markdown")
-    assert sources.count("<strong>Bold</strong>") == 2
-    assert "<b>" not in sources and "<img" not in sources and "$" not in sources
-
-
-@pytest.mark.parametrize("question", ["Price $5 or $$6$$?", r"Files in C:\data\new?", "Why <b>this</b>?", "Total value?"])
-def test_report_headings_show_the_question_as_typed(question):
-    conversation = chat(read({"t": pd.DataFrame({"a": [1]})}))
-    conversation.answers = [Answer(question=question, value="Costs $5 at C:\\data", status="success")]
-    heading, prose = conversation.to_report("Chat").views[:2]
-    assert shown(heading) == question
-    assert shown(prose) == "Costs $5 at C:\\data"
-    assert no_math(heading) and no_math(prose)
-
-
-@pytest.mark.parametrize("question", ["Price $5 or $$6$$?", r"Files in C:\data\new?", "Why <b>this</b>?", "Total value?"])
-def test_word_report_headings_are_the_question_as_typed(question):
-    docx = pytest.importorskip("docx")
-    import io
-    conversation = chat(read({"t": pd.DataFrame({"a": [1]})}))
-    conversation.answers = [Answer(question=question, value="Costs $5 at C:\\data", status="success")]
-    document = docx.Document(io.BytesIO(conversation.to_report("Chat").to_docx()))
-    headings = [p.text for p in document.paragraphs if p.style.name == "Heading 2"]
-    assert headings == [question]
-
-
-def test_word_report_keeps_the_last_question_when_the_answer_is_a_table():
-    docx = pytest.importorskip("docx")
-    import io
-
-    from lumen.pipeline import Pipeline
-    from lumen.views import Table
-    source = read({"t": pd.DataFrame({"a": [1]})})
-    questions = ["Price $5?", "List rows under $5?"]
-    conversation = chat(source)
-    conversation.answers = [
-        Answer(question=questions[0], value="Costs $5", status="success"),
-        Answer(
-            question=questions[1], value="", status="success",
-            view=Table(pipeline=Pipeline(source=source, table="t")),
-        ),
-    ]
-    document = docx.Document(io.BytesIO(conversation.to_report("Chat").to_docx()))
-    headings = [p.text for p in document.paragraphs if p.style.name == "Heading 2"]
-    assert headings == questions

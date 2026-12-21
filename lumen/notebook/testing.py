@@ -1,8 +1,8 @@
 """
 Record a real LLM's answers once and replay them in CI, so tests of code
-built on lumen.ai run fast, offline and the same every time.
+built on lumen.notebook run fast, offline and the same every time.
 
-    from lumen.ai.testing import cassette
+    from lumen.notebook.testing import cassette
 
     def test_heaviest_species():
         with cassette("tests/cassettes/heaviest.json") as llm:
@@ -10,7 +10,7 @@ built on lumen.ai run fast, offline and the same every time.
         assert answer.result == "Gentoo"
 
 The cassette replays by default. With LUMEN_AI_RECORD=1 set it records
-with the LLM given, or the one lumen.ai would pick, and writes the file.
+with the LLM given, or the one lumen.notebook would pick, and writes the file.
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.models.wrapper import WrapperModel
 
 if TYPE_CHECKING:
-    from .llm import Llm
+    from ..ai.llm import Llm
 
 CASSETTE_VERSION = 3
 
@@ -87,7 +87,7 @@ def _load(path: Path) -> dict[str, Any]:
         return {"version": CASSETTE_VERSION, "calls": {}}
     cassette = json.loads(path.read_text(encoding="utf-8"))
     if cassette.get("version") != CASSETTE_VERSION:
-        raise ValueError(f"{path} was recorded by another version of lumen.ai.testing; record it again.")
+        raise ValueError(f"{path} was recorded by another version of lumen.notebook.testing; record it again.")
     return cassette
 
 

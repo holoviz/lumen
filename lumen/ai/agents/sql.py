@@ -1601,7 +1601,7 @@ class SQLAgent(BaseLumenAgent):
                 if last.get("sql") is None:
                     raise
                 # Carries the failed query to callers that show errors, e.g.
-                # lumen.ai.ask, with the attempt's own error rather than the
+                # lumen.notebook.ask, with the attempt's own error rather than the
                 # retry wrapper's "Maximum number of retries exceeded."
                 error_cls = DeterministicQueryError if isinstance(e, DeterministicError) else QueryError
                 raise error_cls(last.get("error", str(e)), last["sql"]) from e

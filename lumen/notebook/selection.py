@@ -1,7 +1,7 @@
 """
 Clicks and box selections on a chart as rows of its data, and a box to ask
-about them. Answer cards in a notebook and the explorations of the chat UI
-share it.
+about them. Answer cards in a notebook use it, as do the explorations of the classic
+chat UI.
 """
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from panel.ui import (
     Button, Column, Row, Vega,
 )
 
+from ..data.sharing import shares_values, sharing
+from ..data.utils import format_error
 from ..util import as_pandas, geometry_columns
 from ..views import View
 from ._text import escape_markdown, markdown_pane, text_alert
-from .sharing import shares_values, sharing
-from .utils import format_error
 
 #: The Vega-Lite selection a click on a chart reports
 CLICK = "lumen_click"
@@ -68,7 +68,7 @@ def about(question: str, rows: pd.DataFrame) -> str:
     if sharing.share != "sample":
         raise ValueError(
             f"Asking about rows sends them to the LLM, which share={sharing.share!r} does not allow. "
-            "Use lumen.ai.configure(share='sample') to ask about them."
+            "Use lumen.notebook.configure(share='sample') to ask about them."
         )
     # A shape's coordinates say little to the LLM and can run to megabytes
     geometry = set(geometry_columns(rows))
@@ -304,9 +304,3 @@ def ask_box(owner: param.Parameterized, ask: Callable[[str], Awaitable[Any]]) ->
     owner.param.watch(on_selection, "selection")
     button.on_click(on_ask)
     return box
-
-
-class Selected(param.Parameterized):
-    """The rows selected on one chart, for charts that are not an Answer's."""
-
-    selection = param.DataFrame(default=None, allow_None=True)

@@ -2,14 +2,14 @@ import pandas as pd
 import pytest
 
 try:
-    import lumen.ai  # noqa
+    import lumen.notebook  # noqa
 except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
+    pytest.skip("lumen.notebook could not be imported, skipping tests.", allow_module_level=True)
 
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.ai.checks import acheck
+from lumen.notebook.checks import acheck
 from lumen.sources.data import read
 
 
@@ -105,7 +105,7 @@ def test_source_check_works_in_a_plain_test(penguins):
 
 
 async def test_a_plain_language_rule_sends_names_only_when_nothing_is_shared(penguins):
-    from lumen.ai.answer import configure
+    from lumen.notebook.answer import configure
     llm = RuleLLM()
     configure(share="none")
     try:

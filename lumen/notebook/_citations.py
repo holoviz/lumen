@@ -13,7 +13,7 @@ import panel as pn
 from ..agent.documents import STALE
 from ..documents import DocumentError
 from ..documents._pdf_viewer import citation_highlight, pdf_components
-from .answer import _on_loop
+from ._bridge import _on_loop
 
 if TYPE_CHECKING:
     from ..agent.citations import Citation
