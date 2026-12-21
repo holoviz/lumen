@@ -20,9 +20,7 @@ This module also reads what the app's sources say of their tables
 tables each source lists and their rows and columns for every session (so
 a view draws them from ``known_tables`` and ``cached_info`` at once and
 reads the rest off the event loop), and writes the
-section (``set_assistant``), for any view that shows them: the Data
-section (``lumen.flowdash.data_section``), or the admin view's Catalog on a
-panel-flowdash without sidebar sections (``lumen.flowdash.catalog_admin``).
+section (``set_assistant``) for the Data section or the admin view's Catalog.
 """
 from __future__ import annotations
 
@@ -47,16 +45,16 @@ import sqlglot
 
 from panel_flowdash.auth import Permission
 
-from ..data.relations import listed_reads
+from ..data.relations import listed_reads, physical_tables, written_parts
 from ..sources.base import BaseSQLSource, Source
-from ..transforms.sql import SQLLimit
 from .access import (
-    access_to_dict, authorized_tables, is_admin, lockout_reason,
+    TableNames, access_to_dict, authorized_tables, is_admin, lockout_reason,
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
+from .documents_tables import document_read, require_access
 from .project import (
-    Problem, Project, ProjectError, ProjectSection, Section, register_section,
+    Problem, Project, ProjectError, Section, register_section,
 )
 
 logger = logging.getLogger(__name__)
@@ -256,20 +254,43 @@ def _root(source: Source) -> Source:
     return root_of(source) if is_derived(source) else source
 
 
-def _with_legacy_names(source: Source, hidden: set[str]) -> frozenset[str]:
-    """``hidden`` with the unlisted names that only keep an earlier name of one of its tables."""
+def _with_legacy_names(source: Source, hidden: set[str]) -> TableNames:
+    """
+    ``hidden`` with the unlisted names that only keep an earlier name of
+    one of its tables, and the stored tables the definitions of its tables
+    read that the source does not declare, e.g. ``raw_pay`` of a table
+    defined as ``SELECT * FROM raw_pay``, as reading one by that name
+    reads the table.
+    """
     from .nodes import LEGACY_TABLE
 
+    names = TableNames(hidden)
     declared = getattr(source, "tables", None)
-    if isinstance(declared, Mapping):
-        for name, sql in declared.items():
-            if isinstance(sql, str) and LEGACY_TABLE in sql and (match := _LEGACY_TARGET.search(sql)):
-                if match.group(1).replace('""', '"') in hidden:
-                    hidden.add(name)
-    return frozenset(hidden)
+    if not isinstance(declared, Mapping):
+        return TableNames(hidden)
+    own = TableNames(declared)
+    for name, sql in declared.items():
+        if not isinstance(sql, str):
+            continue
+        if LEGACY_TABLE in sql and (match := _LEGACY_TARGET.search(sql)):
+            if match.group(1).replace('""', '"') in names:
+                hidden.add(name)
+        elif name in names:
+            hidden.update(_stored_reads(source, sql, own))
+    return TableNames(hidden)
 
 
-def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> frozenset[str]:
+def _stored_reads(source: Source, sql: str, own: TableNames) -> set[str]:
+    """The stored tables ``sql``, a table's definition on ``source``, reads that are not in ``own``, as written."""
+    try:
+        parsed = sqlglot.parse_one(sql, read=getattr(source, "dialect", None))
+    except sqlglot.errors.SqlglotError:
+        return set()
+    reads = {".".join(part for part in written_parts(table) if part) for table in physical_tables(parsed)}
+    return {name for name in reads if name not in own}
+
+
+def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> TableNames:
     """
     The tables of ``source``, a host source or a SQL node's result over
     one, that the catalog in ``context`` (or ``dashboard_context()``) turns
@@ -281,16 +302,18 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> f
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
+    if document_read(source):
+        return TableNames(source.tables)
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
     if not hidden_by_ref:
-        return frozenset()
+        return TableNames()
     root = _root(source)
     hidden: set[str] = set()
     for ref, tables in hidden_by_ref.items():
         if lookup_source(ref, context) is root:
             hidden |= tables
-    return _with_legacy_names(root, hidden) if hidden else frozenset()
+    return _with_legacy_names(root, hidden) if hidden else TableNames()
 
 
 def assistant_tables(
@@ -301,6 +324,8 @@ def assistant_tables(
     without those turned off, of ``listed`` when given instead of listing
     them again.
     """
+    if document_read(source):
+        return []
     hidden = hidden_tables(source, context)
     return [table for table in authorized_tables(source, context, listed=listed) if table not in hidden]
 
@@ -400,11 +425,22 @@ def shared_read(key: tuple[Any, ...], read: Callable[[], Any]) -> Any:
             _READING.pop(key, None)
 
 
+def _catalog_readable(source: Source) -> bool:
+    # Access can change between listing the sources and drawing their metadata.
+    try:
+        require_access(source)
+    except PermissionError:
+        return False
+    return True
+
+
 def known_tables(source: Source) -> list[str] | None:
     """The tables ``source`` listed last, however long ago, or None when it has not listed them or failed to."""
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
-    return None if entry is None or entry[1] is None else list(entry[1])
+    if entry is None or entry[1] is None or not _catalog_readable(source):
+        return None
+    return list(entry[1])
 
 
 def listing_error(source: Source) -> str | None:
@@ -460,14 +496,14 @@ def cached_info(source: Source, table: str) -> TableInfo | None:
     """The rows, columns and description of ``table`` read within ``INFO_TTL``, without reading it."""
     with _CACHE_LOCK:
         entry = _INFOS.get(source, {}).get(table)
-    if entry is None or time.monotonic() - entry[0] > INFO_TTL:
+    if entry is None or time.monotonic() - entry[0] > INFO_TTL or not _catalog_readable(source):
         return None
     return dataclasses.replace(entry[1])
 
 
 def remember_info(source: Source, table: str, info: TableInfo) -> None:
     """Keep what was read of ``table`` for ``cached_info``; an error or a placeholder is not kept."""
-    if info.error is not None or info.loading:
+    if document_read(source) or info.error is not None or info.loading:
         return
     with _CACHE_LOCK:
         _INFOS.setdefault(source, {})[table] = (time.monotonic(), dataclasses.replace(info))
@@ -521,7 +557,8 @@ def catalog_tables(
                 continue
         off = hidden.get(id(source), set())
         upload = uploads.get(ref) if uploads is not None else None
-        tables.extend(CatalogTable(ref, table, source, table not in off, upload) for table in names)
+        assistant = document_read(source) is None
+        tables.extend(CatalogTable(ref, table, source, assistant and table not in off, upload) for table in names)
     return tables, errors
 
 
@@ -602,6 +639,14 @@ def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def table_description(source: Source, table: str) -> str:
+    """The table's own description, without querying the source."""
+    if not _catalog_readable(source):
+        return ""
+    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
+    return _text(described.get("description")) if isinstance(described, Mapping) else ""
+
+
 def known_info(source: Source, table: str) -> TableInfo | None:
     """
     What is known of ``table`` without a query: what a session read of it
@@ -616,10 +661,9 @@ def known_info(source: Source, table: str) -> TableInfo | None:
         rows, columns = _table_metadata(source, table, source._get_schema_cache() or {})
     except Exception:
         return None
-    if columns is None:
+    if columns is None or not _catalog_readable(source):
         return None
-    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table) or {}
-    return TableInfo(rows=rows, columns=columns, description=_text(described.get("description")))
+    return TableInfo(rows=rows, columns=columns, description=table_description(source, table))
 
 
 def table_info(source: Source, table: str) -> TableInfo:
@@ -643,6 +687,11 @@ def table_info(source: Source, table: str) -> TableInfo:
         remember_info(source, table, info)
         return info
 
+    if document_read(source):
+        require_access(source)
+        info = read()
+        require_access(source)
+        return info
     return dataclasses.replace(shared_read(("info", id(source), table), read))
 
 
@@ -677,6 +726,8 @@ def _type(spec: Mapping[str, Any], metadata: Mapping[str, Any]) -> str:
 
 def sample_sql(source: BaseSQLSource, table: str, rows: int = SAMPLE_ROWS) -> str:
     """The statement reading the first ``rows`` rows of ``table``."""
+    from ..transforms.sql import SQLLimit
+
     return SQLLimit(limit=rows, write=source.dialect).apply(source.get_sql_expr(source.normalize_table(table)))
 
 
@@ -784,8 +835,9 @@ def table_detail(
     """
     The columns of ``table`` with their types, statistics, value ranges and
     descriptions, its other metadata and, for a SQL source, its first rows.
-    An inferred join to a table of ``source`` outside ``visible``, when
-    given, is left out, so a viewer never sees a restricted table's name.
+    A join, declared or inferred, to a table of ``source`` outside
+    ``visible``, when given, is left out, so a viewer never sees a
+    restricted table's name.
     Reading the schema and computing ``TableStatsStore`` statistics query
     the table; run this off the event loop. Statistics not cached yet are
     waited for at most ``stats_timeout`` seconds (``stats_pending`` is then
@@ -796,6 +848,7 @@ def table_detail(
     from ..data.stats import compact_geometry_type, get_stats_store
     from .nodes import execute
 
+    require_access(source)
     detail = TableDetail()
     try:
         metadata = source.get_metadata(table)
@@ -808,14 +861,15 @@ def table_detail(
         schema = {}
         detail.error = detail.error or safe_error(exc)
     stats = None
-    try:
-        store = get_stats_store()
-        if compute_stats:
-            stats = store.compute(source, table)
-        elif (stats := store.get(source, table)) is None:
-            stats, detail.stats_pending = store.compute_within(source, table, stats_timeout)
-    except Exception as exc:
-        logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
+    if not document_read(source):
+        try:
+            store = get_stats_store()
+            if compute_stats:
+                stats = store.compute(source, table)
+            elif (stats := store.get(source, table)) is None:
+                stats, detail.stats_pending = store.compute_within(source, table, stats_timeout)
+        except Exception as exc:
+            logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
     if stats is not None and stats.columns:
         try:
             # Joins to the other profiled tables, which the drawer marks as inferred.
@@ -842,10 +896,12 @@ def table_detail(
         column = columns_meta.get(name)
         column = column if isinstance(column, Mapping) else {"description": column} if isinstance(column, str) else {}
         scol = stats_by_name.get(str(name))
-        inferred = scol is not None and bool(scol.references and scol.references_inferred)
-        if inferred and visible is not None and not any(scol.references.startswith(f"{t}.") for t in visible):
+        if scol is not None and scol.references and visible is not None and not any(
+            scol.references.lower().startswith(f"{t.lower()}.") for t in visible
+        ):
+            # A join, declared by the database or inferred, names the table it points to
             scol = dataclasses.replace(scol, references=None, references_inferred=False)
-            inferred = False
+        inferred = scol is not None and bool(scol.references and scol.references_inferred)
         sql_type = compact_geometry_type(scol.type) if scol is not None and scol.type else ""
         stats_summary = _format_stats_summary(scol, stats) if scol is not None else ""
         values = _values(spec) or stats_summary
@@ -872,6 +928,7 @@ def table_detail(
             record_query(source, tables=[table], ref=ref)
         except Exception as exc:
             detail.sample_error = safe_error(exc)
+    require_access(source)
     return detail
 
 
@@ -1100,15 +1157,11 @@ def _settings_view(project: Project, editable: bool) -> Any:
 def _register() -> None:
     from .metrics import _DataSection
 
-    admin = {
-        key: value for key, value in {"settings_view": _settings_view, "group": "Data"}.items()
-        if key in getattr(ProjectSection, "__dataclass_fields__", {})
-    }
-    register_section((_DataSection if admin else ProjectSection)(
+    register_section(_DataSection(
         SECTION, load_section, title="Catalog", icon="storage",
         description="The sources the app serves and their tables. Turn a table off to keep the assistant from "
         "using it; dashboards still read it.",
-        **admin,
+        settings_view=_settings_view, group="Data",
     ))
 
 

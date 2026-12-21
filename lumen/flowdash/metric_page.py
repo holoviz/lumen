@@ -12,6 +12,7 @@ gets Edit, Duplicate and Delete, through the metrics' editor.
 from __future__ import annotations
 
 import copy
+import logging
 import typing as t
 
 from pathlib import PureWindowsPath
@@ -25,6 +26,8 @@ from panel_flowdash.project import Problem, ProjectError
 from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, column_icon_html, column_label,
 )
+from panel_flowdash.ui.text import escape_markdown, text_typography
+from panel_flowdash.value_text import error_text
 
 from .access import effective_metric_access
 from .access_editor import (
@@ -35,6 +38,8 @@ from .metrics import DBT_ORIGIN, MEASURE_TYPE, dimension_types
 from .metrics_edit import (
     NOT_ADMIN_ACCESS, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET, set_metric_access,
 )
+
+logger = logging.getLogger(__name__)
 
 _MONO_SX = {"fontFamily": '"Roboto Mono", ui-monospace, monospace', "fontSize": "0.8125rem"}
 
@@ -51,12 +56,12 @@ _ERROR_SVG = (
 )
 
 
-def problem_banner(title: str, text: str, actions: t.Sequence[t.Any] = (), **params) -> pn.Column:
+def problem_banner(title: str, text: str, actions: t.Sequence[t.Any] = (), **params) -> pn.ui.Column:
     """A tinted banner saying what cannot run and why, with ``actions`` under the text."""
     body = cell(f'<div class="banner">{_ERROR_SVG}<div><b>{esc(title)}</b><p>{esc(text)}</p></div></div>',
                 stylesheets=[_BANNER_CSS])
-    return pn.Column(
-        body, *([pn.Row(*actions, margin=(4, 0, 0, 24), styles={"gap": "8px"})] if actions else []),
+    return pn.ui.Column(
+        body, *([pn.ui.Row(*actions, margin=(4, 0, 0, 24), sx={"gap": "8px"})] if actions else []),
         margin=0, sizing_mode="stretch_width",
         styles={"background": "rgba(var(--mui-palette-error-mainChannel) / 0.08)", "border-radius": "var(--fd-radius-md, 8px)",
                 "padding": "12px 16px 8px 16px", "box-sizing": "border-box"},
@@ -169,10 +174,15 @@ def _values(text: str, kind: str) -> t.Any:
     return text
 
 
+def _typed(widget: t.Any) -> str:
+    """What a text field shows: what was last typed, even an emptied field."""
+    return widget.value_input or ""
+
+
 class MetricPage(Viewer):
     """
     The page of one metric, a ``data.MetricStatus``. ``controller`` is the
-    metrics' editor (``MetricsSettings``) an admin edits it with;
+    metrics' editor (``MetricDrawer``) an admin edits it with;
     ``navigate`` opens a URL in the app.
     """
 
@@ -207,7 +217,7 @@ class MetricPage(Viewer):
                     sx={"textTransform": "none", "minWidth": 0}, css_classes=["lumen-metric-access-edit"],
                 )
                 self._access_btn.on_click(lambda _event: self.open_access_editor())
-                self._access_panel: t.Any = pn.Column(
+                self._access_panel: t.Any = pn.ui.Column(
                     self._access_editor, margin=(4, 0, 4, 0), sizing_mode="stretch_width", visible=False,
                     css_classes=["lumen-metric-access-editor"],
                 )
@@ -216,24 +226,26 @@ class MetricPage(Viewer):
             self._render_access()
         else:
             self._access_summary = self._access_btn = self._access_editor = self._access_panel = None
-        main = pn.Column(
+        main = pn.ui.Column(
             self._head(),
             *self._problem(),
             self._facts(),
             *([self._access_panel] if self._access_panel is not None else []),
             *self._definition(),
             margin=0, sizing_mode="stretch_width", min_width=0,
-            styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "min-width": "0", "gap": "12px",
+            sx={"gap": "12px"},
+            styles={"padding": "24px 32px 48px 32px", "box-sizing": "border-box", "min-width": "0",
                     "flex": "1 1 auto"},
             stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ padding: 16px !important; }} }}"],
             css_classes=["lumen-metric-definition"],
         )
-        side = pn.Column(
+        side = pn.ui.Column(
             *self._try_it(),
             margin=0, sizing_mode="stretch_width", min_width=0,
+            sx={"gap": "12px"},
             styles={"flex": "0 0 380px", "max-width": "380px", "padding": "24px 24px 48px 24px",
                     "box-sizing": "border-box", "border-left": "1px solid var(--mui-palette-divider)",
-                    "min-height": "calc(100vh - 56px)", "gap": "12px"},
+                    "min-height": "calc(100vh - 56px)"},
             stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ max-width: none !important; "
                          "border-left: none !important; min-height: 0 !important; }} }}"],
             css_classes=["lumen-metric-try"],
@@ -242,16 +254,15 @@ class MetricPage(Viewer):
         if controller is not None and not status.read_only:
             parts += [controller._drawer, controller._dialog, controller._focus_guard]
         # An explicit least width, so Panel does not add up its children's into one a phone cannot fit.
-        self._layout = pn.Row(
+        self._layout = pn.ui.Row(
             *parts, margin=0, sizing_mode="stretch_width", min_width=0, css_classes=["lumen-metric-page"],
-            styles={"align-items": "stretch"},
-            stylesheets=[f"@media (max-width: {_STACKED - 0.05}px) {{ :host {{ flex-direction: column !important; }} }}"],
+            sx={"alignItems": "stretch", f"@media (max-width: {_STACKED - 0.05}px)": {"flexDirection": "column"}},
         )
 
     # ------------------------------------------------------------------
     # The definition
 
-    def _head(self) -> pn.Row:
+    def _head(self) -> pn.ui.Row:
         from .data import CHECKS
 
         status = self.status
@@ -283,8 +294,8 @@ class MetricPage(Viewer):
             )
             menu.on_click(lambda item: self.controller.run(item.get("action"), status.name))
             actions = [edit, menu]
-        return pn.Row(head, pn.layout.HSpacer(), *actions, margin=0, sizing_mode="stretch_width",
-                      styles={"align-items": "flex-start", "gap": "8px"})
+        return pn.ui.Row(head, pn.ui.HSpacer(), *actions, margin=0, sizing_mode="stretch_width",
+                         sx={"alignItems": "flex-start", "gap": "8px"})
 
     def _where_it_shows(self) -> str:
         if not self.used:
@@ -320,52 +331,52 @@ class MetricPage(Viewer):
         button.on_click(lambda _event: self._navigate(url))
         return button
 
-    def _fact(self, label: str, *value: t.Any) -> pn.Row:
-        return pn.Row(
-            pn.ui.Typography(label, variant="body2", margin=0,
-                            sx={"color": "text.secondary"}, styles={"flex": "0 0 120px", "width": "120px"}),
-            pn.Row(*value, margin=0, sizing_mode="stretch_width",
-                   styles={"flex-wrap": "wrap", "align-items": "center", "gap": "0 8px", "min-height": "30px"}),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "center"},
+    def _fact(self, label: str, *value: t.Any) -> pn.ui.Row:
+        return pn.ui.Row(
+            text_typography(label, variant="body2", margin=0,
+                           sx={"color": "text.secondary"}, styles={"flex": "0 0 120px", "width": "120px"}),
+            pn.ui.Row(*value, margin=0, sizing_mode="stretch_width",
+                      sx={"flexWrap": "wrap", "alignItems": "center", "gap": "0 8px"}, styles={"min-height": "30px"}),
+            margin=0, sizing_mode="stretch_width", sx={"gap": "16px", "alignItems": "center"},
         )
 
-    def _facts(self) -> pn.Column:
+    def _facts(self) -> pn.ui.Column:
         from .data import hidden_reads_of, metric_tables
 
         status, spec = self.status, self.status.spec
         ref = str(spec.get("source") or "")
         rows = []
-        reads: list[t.Any] = [pn.ui.Typography(f"{ref} ·", variant="body2", margin=0, sx=_MONO_SX)]
+        reads: list[t.Any] = [text_typography(f"{ref} ·", variant="body2", margin=0, sx=_MONO_SX)]
         if status.check == "table" and spec.get("table"):
-            reads.append(pn.ui.Typography(str(spec["table"]), variant="body2", margin=0,
-                                         sx={**_MONO_SX, "color": "error.main"}))
+            reads.append(text_typography(str(spec["table"]), variant="body2", margin=0,
+                                        sx={**_MONO_SX, "color": "error.main"}))
             reads.append(caption("not found"))
         else:
             tables = metric_tables(spec, self.context)
             for table_ref, table in tables[:6]:
                 reads.append(self._link(table, f"/data?table={quote(f'{table_ref}.{table}', safe='')}", mono=True))
             note = "opens the table" if spec.get("table") else "its SQL query reads it" if len(tables) == 1 else "its SQL query reads them"
-            reads.append(caption(note))
+            reads.append(caption(escape_markdown(note)))
         rows.append(self._fact("Reads", *reads))
         if status.origin == DBT_ORIGIN:
             detail = "dbt Semantic Layer (read-only · compiled SQL)" if self.metric and self.metric.form == "sql" else "dbt Semantic Layer (read-only)"
-            rows.append(self._fact("Origin", caption(detail)))
+            rows.append(self._fact("Origin", caption(escape_markdown(detail))))
         if status.check == "valid":
-            rows.append(self._fact("On dashboards", caption(f"Σ  Metric: {status.name}")))
+            rows.append(self._fact("On dashboards", caption(f"Σ  Metric: {escape_markdown(status.name)}")))
         used = [self._link(d.title, f"/asset/{d.dashboard_id}", icon="space_dashboard") for d in self.used[:8]]
         rows.append(self._fact("Used by", *(used or [caption("No dashboard yet")])))
         if hidden := hidden_reads_of(spec, self.context):
             names = ", ".join(hidden)
             rows.append(self._fact("Assistant", caption(
-                f"Leaves this metric out: {names} {'is' if len(hidden) == 1 else 'are'} turned off for the assistant.")))
+                f"Leaves this metric out: {escape_markdown(names)} {'is' if len(hidden) == 1 else 'are'} turned off for the assistant.")))
         if self.admin and self._access_summary is not None:
             access_row = self._fact(
                 "Access", self._access_summary, *([self._access_btn] if self._access_btn is not None else []),
             )
             access_row.css_classes = ["lumen-metric-access-row"]
             rows.append(access_row)
-        return pn.Column(*rows, margin=(4, 0, 4, 0), sizing_mode="stretch_width", styles={"gap": "4px"},
-                         css_classes=["lumen-metric-facts"])
+        return pn.ui.Column(*rows, margin=(4, 0, 4, 0), sizing_mode="stretch_width", sx={"gap": "4px"},
+                            css_classes=["lumen-metric-facts"])
 
     def _effective_access(self):
         from .catalog import raw_section as raw_catalog_section
@@ -440,7 +451,7 @@ class MetricPage(Viewer):
         parts: list[t.Any] = []
 
         def section(title: str, html: str):
-            parts.append(pn.ui.Typography(title, variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)))
+            parts.append(text_typography(title, variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)))
             parts.append(cell(f'<div class="k">{html}</div>', stylesheets=[_PAGE_CSS, COLUMN_ICON_CSS]))
 
         if metric is None:
@@ -475,7 +486,7 @@ class MetricPage(Viewer):
             first = metric.dimensions[filters[0]]
             parts.append(caption(
                 f"{'No parameters. ' if not metric.parameters else ''}Every dimension also filters, e.g. "
-                f"{filters[0]} = a value or a list of values of {first.column}.", margin=(4, 0, 0, 0)))
+                f"{escape_markdown(filters[0])} = a value or a list of values of {escape_markdown(first.column)}.", margin=(4, 0, 0, 0)))
         return parts
 
     # ------------------------------------------------------------------
@@ -488,7 +499,7 @@ class MetricPage(Viewer):
             parts.append(cell(f'<div class="blocked">{esc(_BLOCKED.get(status.check, _BLOCKED["query"]))}</div>',
                               stylesheets=[_PAGE_CSS], css_classes=["lumen-metric-blocked"]))
             parts.append(pn.ui.Typography("Where it shows", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)))
-            parts.append(caption(self._where_it_shows()))
+            parts.append(caption(escape_markdown(self._where_it_shows())))
             return parts
         self._inputs: dict[str, t.Any] = {}
         dimensions = list(metric.dimensions)
@@ -522,8 +533,8 @@ class MetricPage(Viewer):
                                          sizing_mode="stretch_width", css_classes=["lumen-try-order"])
             self._limit = pn.ui.IntInput(label="limit", value=5, start=1, end=PREVIEW_ROWS, margin=0, width=110,
                                         css_classes=["lumen-try-limit"])
-            parts.append(pn.Row(self._order, self._limit, margin=0, sizing_mode="stretch_width",
-                                styles={"gap": "12px"}))
+            parts.append(pn.ui.Row(self._order, self._limit, margin=0, sizing_mode="stretch_width",
+                                   sx={"gap": "12px"}))
         else:
             self._order = self._limit = None
         self._run_button = pn.ui.Button(label="Run", icon="play_arrow", variant="outlined", margin=0,
@@ -567,14 +578,14 @@ class MetricPage(Viewer):
         from .metrics import Query
 
         metric = self.metric
-        values = {name: _values(widget.value_input or widget.value or "", kind)
+        values = {name: _values(_typed(widget), kind)
                   for name, (widget, kind) in self._inputs.items()}
         dimension = self._group.value if self._group is not None else ""
-        if self._filter.visible and (given := _values(self._filter.value_input or self._filter.value or "", "")):
+        if self._filter.visible and (given := _values(_typed(self._filter), "")):
             values[dimension] = given
         if metric.form == "sql":
             return Query(parameters={k: v for k, v in values.items() if v is not None})
-        order = [p.strip() for p in (self._order.value_input or self._order.value or "").split(",") if p.strip()] \
+        order = [p.strip() for p in _typed(self._order).split(",") if p.strip()] \
             if self._order is not None else []
         dimensions = [dimension] if dimension else []
         grain = None
@@ -588,9 +599,27 @@ class MetricPage(Viewer):
             parameters={k: v for k, v in values.items() if v is not None},
         )
 
+    def _current_definition(self) -> t.Any:
+        """
+        The metric as the project file defines it now, or as the host
+        provides it (e.g. from dbt); None once it is gone or unreadable.
+        """
+        from .metrics_edit import raw_section
+        from .nodes import host_metrics
+
+        try:
+            if getattr(self.status, "origin", None) is not None:
+                return host_metrics(self.context).get(self.status.name)
+            spec = raw_section(self.project).get(self.status.name)
+            return spec if isinstance(spec, dict) else None
+        except Exception as exc:
+            logger.warning("Could not read metric %r again: %s", self.status.name, error_text(exc))
+            return None
+
     def run(self) -> t.Any:
         """Run the metric with the inputs, off the event loop, and show the result."""
-        from .metrics_edit import try_metric
+        from .access import can_access_metric
+        from .metrics_edit import PreviewResult, try_metric
         from .nodes import in_background
 
         query = self.query()
@@ -598,6 +627,14 @@ class MetricPage(Viewer):
         self._run_button.loading = True
 
         def work():
+            # Access may have been revoked since the page opened, in the project file too
+            current = self._current_definition()
+            if (
+                current is None or not can_access_metric(current, self.context, app=self.app)
+                or not can_access_metric(self.status, self.context, app=self.app)
+            ):
+                result.append(PreviewResult("Try it", error="You no longer have access to this metric."))
+                return
             result.append(try_metric(self.metric, self.context, query))
 
         def done():
@@ -629,7 +666,7 @@ class MetricPage(Viewer):
             if not result.error:
                 took = f" · {result.seconds:.1f} s" if result.seconds is not None else ""
                 self._took.param.update(
-                    object=f"Runs read-only, at most {PREVIEW_ROWS} rows in {PREVIEW_TIMEOUT} seconds{took}",
+                    object=f"Runs read-only, at most {PREVIEW_ROWS} rows in {PREVIEW_TIMEOUT} seconds{escape_markdown(took)}",
                     visible=True,
                 )
             self._sql.object = f'<div class="k"><pre>{esc(result.sql)}</pre></div>' if result.sql else ""

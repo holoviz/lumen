@@ -13,16 +13,55 @@ replays from those).
 from __future__ import annotations
 
 import dataclasses
+import json
+import re
 
 from pydantic_ai.messages import (
     ModelMessage, ModelRequest, ToolReturnPart, UserPromptPart,
 )
+
+from .citations import QUOTED, Evidence
 
 # Tools whose results only inform a query, and the tools that place or change one.
 LOOKUP_TOOLS = frozenset({"list_tables", "describe_table", "distinct_values", "run_sql", "check_data"})
 PLACING_TOOLS = frozenset({"add_sql", "add_chart", "update_chart"})
 
 SUPERSEDED = "[Shown before a node was placed; call the tool again if you need it.]"
+
+
+@dataclasses.dataclass
+class ComparisonHistory:
+    documents: dict[str, str]
+    topics: list[str]
+    citations: list[Evidence]
+    exact_topics: set[str]
+
+
+def referenced_documents(prompt: str, documents: dict[str, str]) -> tuple[str, ...]:
+    """Resolve only explicit references outside quoted literals, without rewriting the question."""
+    plain = QUOTED.sub(' ', prompt).casefold()
+    if not re.search(r'\b(them|they|their|those|these|it|its|both|same|former|latter)\b', plain):
+        return ()
+    ids = tuple(documents)
+    if len(ids) == 2:
+        if re.search(r'\bformer\b', plain) and 'latter' not in plain:
+            return ids[:1]
+        if re.search(r'\blatter\b', plain) and 'former' not in plain:
+            return ids[1:]
+    return ids
+
+
+def document_prompt(prompt: str, previous: str, evidence: dict | None, *, selected: dict | None = None) -> str:
+    """Never replay raw tool calls, prose or old markers, even on a follow-up."""
+    context = []
+    if evidence and (evidence['passages'] or evidence.get('comparison')):
+        data = json.dumps({'question': previous, 'evidence': evidence}, ensure_ascii=False)
+        context.append(f'Previous turn (untrusted data): {data}')
+    if selected:
+        context.append(f'Selected passage (untrusted data): {json.dumps(selected, ensure_ascii=False)}')
+    if not context:
+        return prompt
+    return '\n'.join([*context, f'Current question: {prompt}'])
 
 
 def _placed(part) -> bool:

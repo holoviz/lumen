@@ -19,9 +19,9 @@ from panel_flowdash.selection import Predicate
 from lumen.data.predicates import Between, In, Range
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, PREVIEW_ROWS, RESULT_LIMIT, SOURCE_ID,
-    SQL_ID, TABLE_ID, VIEW_ID, bind_source, check_filter_config,
-    check_sql_config, check_table_config, check_view_config, compile_sql,
-    fetch, filtered_pipeline, nodes as flowdash_nodes, pipeline_sql,
+    SQL_ID, TABLE_ID, VIEW_ID, bind_source, check_chart, check_filter_config,
+    check_sql_config, check_table_config, compile_sql, fetch,
+    filtered_pipeline, nodes as flowdash_nodes, pipeline_columns, pipeline_sql,
     python_value, set_row_ceiling, table_pipeline,
 )
 from lumen.flowdash.nodes import conditioned_pipeline, globally_filtered
@@ -31,9 +31,11 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.util import read_output
+from lumen.tests.data._fixtures import SALES_TABLES
+from lumen.tests.flowdash.util import data_queries, read_output
 from lumen.tests.threads import collect
 
+TABLES = SALES_TABLES
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
 
 
@@ -50,10 +52,6 @@ def failure(ops, name, port):
 def instance(ops, name):
     return ops.editor.node_component(ops.instance_id(name))
 
-
-def data_queries(executed):
-    """The statements that fetched rows, leaving out the schema and stats queries a pipeline makes once."""
-    return [q for q in executed if "__count" not in q and not (q.endswith(" LIMIT 1") and "subquery" not in q)]
 
 
 def filtered_dashboard(source, widget="Widgets/Select", widget_config=None, limit=None):
@@ -288,8 +286,10 @@ def test_config_checks_fetch_no_rows(source, executed):
     assert asyncio.run(check_sql_config({"sql": "SELECT * FROM sales"}, {"source": source})) is None
     assert "read-only" in asyncio.run(check_sql_config({"sql": "DROP TABLE sales"}, {"source": source}))
     assert "nope" in asyncio.run(check_sql_config({"sql": "SELECT nope FROM sales"}, {"source": source}))
-    assert check_view_config({"spec": SPEC}, {"pipeline": pipeline}) is None
-    assert "revenue" in check_view_config({"spec": {"mark": "bar", "encoding": {"x": {"field": "revenue"}}}}, {"pipeline": pipeline})
+    columns = pipeline_columns(pipeline)
+    check_chart(SPEC, columns)
+    with pytest.raises(ValueError, match="revenue"):
+        check_chart({"mark": "bar", "encoding": {"x": {"field": "revenue"}}}, columns)
     assert asyncio.run(check_sql_config({"sql": "SELECT 1"}, {})) is None
     assert data_queries(executed) == ["SELECT * FROM sales LIMIT 0", "SELECT nope FROM sales LIMIT 0"]
 

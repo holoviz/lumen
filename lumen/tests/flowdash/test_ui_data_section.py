@@ -1,7 +1,6 @@
 """
 The Data section driven through the browser: the tables, a table's
-drawer, the metrics and a metric's page. Runs where pytest-playwright is
-installed and panel-flowdash has sidebar sections.
+drawer, the metrics and a metric's page.
 """
 import getpass
 import re
@@ -13,12 +12,8 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.sidebar")
 
-import panel_flowdash
-
-from packaging.version import Version
-from panel.tests.util import serve_component
+from panel.tests.util import serve_component, wait_until
 from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
 
@@ -57,14 +52,6 @@ metrics:
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def _path(page):
     return urlsplit(page.url).path
 
@@ -80,7 +67,7 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
         ["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
     )
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
     base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
 
     expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
@@ -114,6 +101,21 @@ def test_the_data_section_shows_the_tables_and_the_metrics(page, tmp_path, monke
     result = page.locator(".lumen-try-result")
     expect(result).to_contain_text("CA", timeout=15000)
     expect(result).to_contain_text("TX")
+
+    definition = page.locator(".lumen-metric-definition")
+    preview = page.locator(".lumen-metric-try")
+    wide = definition.bounding_box()
+    assert preview.bounding_box()["x"] >= wide["x"] + wide["width"] - 1
+
+    def check_stacked():
+        narrow = definition.bounding_box()
+        below = preview.bounding_box()
+        assert narrow and below
+        assert below["y"] >= narrow["y"] + narrow["height"] - 1
+
+    page.set_viewport_size({"width": 1000, "height": 900})
+    wait_until(check_stacked, page)
+    page.set_viewport_size({"width": 1440, "height": 900})
 
     page.goto(f"{base}/data/metrics/output")
     expect(page.locator(".lumen-metric-problem")).to_contain_text("has no table 'hourly_output'", timeout=20000)
@@ -161,7 +163,7 @@ def test_the_data_section_hides_what_the_session_may_not_access(page, tmp_path, 
         ["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
     )
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
     base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
 
     expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
@@ -185,6 +187,27 @@ def test_the_data_section_hides_what_the_session_may_not_access(page, tmp_path, 
     expect(page.locator("body")).not_to_contain_text("Restricted readings")
 
 
+def test_a_metric_name_from_the_url_shows_as_text(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
+    routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    dialogs = []
+    page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.dismiss()))
+    serve_component(page, routes, suffix="/data", subpaths=True)
+    base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
+    expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
+
+    # Browsers send "<", ">", "`" and spaces in a path percent-encoded, but not Markdown's other markup.
+    name = "**bold**[link](https:x)$$x$$"
+    page.goto(f"{base}/data/metrics/{name}")
+    title = page.locator(".lumen-data-title")
+    expect(title).to_have_text(name, timeout=20000)
+    expect(title.locator("strong, a, mjx-container")).to_have_count(0)
+    expect(page.locator("body")).to_contain_text("The project defines no metric of this name")
+    assert dialogs == []
+
+
 def test_the_tables_show_before_a_slow_source_counts_their_rows(page, tmp_path, monkeypatch):
     import threading
 
@@ -203,7 +226,7 @@ def test_the_tables_show_before_a_slow_source_counts_their_rows(page, tmp_path, 
     routes = build_routes([source], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1440, "height": 900})
     try:
-        serve_component(page, routes, suffix="/data")
+        serve_component(page, routes, suffix="/data", subpaths=True)
         expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
         expect(page.locator(".lumen-data-source-warehouse")).to_contain_text("1 table")
         orders = page.locator(".flowdash-admin-row-warehouse--orders")
@@ -230,7 +253,7 @@ def _wide(tmp_path, monkeypatch, admins):
 def test_the_table_drawer_stacks_the_first_rows_below_the_columns(page, tmp_path, monkeypatch, width):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": width, "height": 800})
-    serve_component(page, routes, suffix="/data?table=wide.wide")
+    serve_component(page, routes, suffix="/data?table=wide.wide", subpaths=True)
 
     drawer = page.locator(".flowdash-admin-catalog-drawer")
     columns = drawer.locator(".flowdash-catalog-detail .k").first
@@ -256,7 +279,7 @@ def test_the_old_catalog_route_opens_the_data_sections_tables(page, tmp_path, mo
     (tmp_path / PROJECT_FILE).write_text(PROJECT.format(user=getpass.getuser()))
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/admin/catalog")
+    serve_component(page, routes, suffix="/admin/catalog", subpaths=True)
 
     expect(page.locator(".lumen-data-title")).to_have_text("Tables", timeout=20000)
     assert _path(page) == "/data"
@@ -270,7 +293,7 @@ def _menu_items(page):
 def test_an_admin_gets_every_table_action_in_its_menus(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
 
     row = page.locator(".flowdash-admin-row-wide--wide")
     expect(row).to_contain_text("30 columns", timeout=20000)
@@ -293,7 +316,7 @@ def test_an_admin_gets_every_table_action_in_its_menus(page, tmp_path, monkeypat
 def test_a_viewer_only_gets_the_table_actions_they_may_take(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, "someone_else")
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
 
     row = page.locator(".flowdash-admin-row-wide--wide")
     expect(row).to_contain_text("30 columns", timeout=20000)
@@ -310,7 +333,7 @@ def test_a_viewer_only_gets_the_table_actions_they_may_take(page, tmp_path, monk
 def test_the_table_menus_hover_without_a_light_square_in_dark_mode(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data?table=wide.wide&theme=dark")
+    serve_component(page, routes, suffix="/data?table=wide.wide&theme=dark", subpaths=True)
 
     drawer = page.locator(".flowdash-admin-catalog-drawer")
     expect(drawer).to_contain_text("c29", timeout=20000)
@@ -327,7 +350,7 @@ def test_the_table_menus_hover_without_a_light_square_in_dark_mode(page, tmp_pat
 def test_the_tables_page_is_a_centred_wide_column_with_filter_chips(page, tmp_path, monkeypatch, theme):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1920, "height": 900})
-    serve_component(page, routes, suffix=f"/data?theme={theme}")
+    serve_component(page, routes, suffix=f"/data?theme={theme}", subpaths=True)
 
     column = page.locator(".lumen-data-column")
     expect(column).to_contain_text("30 columns", timeout=20000)
@@ -379,7 +402,7 @@ def test_the_used_by_column_keeps_each_kind_in_its_own_column(page, tmp_path, mo
         ["turbines.csv", "readings.csv", "plants.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE
     )
     page.set_viewport_size({"width": width, "height": 900})
-    serve_component(page, routes, suffix=f"/data?theme={theme}")
+    serve_component(page, routes, suffix=f"/data?theme={theme}", subpaths=True)
 
     # The rows are drawn again once the background reads count them; measure them after that.
     expect(page.locator(".flowdash-admin-row-local--turbines .fd-cell-rows")).to_have_text("2", timeout=20000)
@@ -410,7 +433,7 @@ def test_the_used_by_column_keeps_each_kind_in_its_own_column(page, tmp_path, mo
 def test_the_data_nav_lines_up_its_icons_with_or_without_focus(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
 
     selected = page.locator(".lumen-data-nav .MuiListItemButton-root.Mui-selected")
     expect(selected).to_contain_text("Tables", timeout=20000)
@@ -442,7 +465,7 @@ def test_the_data_nav_lines_up_its_icons_with_or_without_focus(page, tmp_path, m
 def test_the_table_drawer_spaces_its_contents_on_the_scale(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data?table=wide.wide")
+    serve_component(page, routes, suffix="/data?table=wide.wide", subpaths=True)
 
     drawer = page.locator(".flowdash-admin-catalog-drawer")
     columns = drawer.locator(".flowdash-catalog-detail .k").first
@@ -451,14 +474,10 @@ def test_the_table_drawer_spaces_its_contents_on_the_scale(page, tmp_path, monke
     assert columns.bounding_box()["x"] - paper.bounding_box()["x"] == pytest.approx(24, abs=0.5)
 
 
-@pytest.mark.skipif(
-    Version(panel_flowdash.__version__) < Version("0.1.0rc36"),
-    reason="panel-flowdash keeps a section's page mounted across its paths from 0.1.0rc36 on",
-)
 def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
 
     nav = page.locator(".flowdash-section-nav .lumen-data-nav")
     expect(nav.locator(".Mui-selected")).to_contain_text("Tables", timeout=20000)
@@ -489,10 +508,6 @@ def test_the_data_nav_stays_mounted_while_moving_between_its_pages(page, tmp_pat
     assert nav.evaluate("el => el === window.dataNav")
 
 
-@pytest.mark.skipif(
-    not hasattr(panel_flowdash.sidebar, "SECTION_NAV_CLASS"),
-    reason="panel-flowdash keeps a section's navigation in view while a page loads from #558 on",
-)
 def test_the_data_nav_stays_in_view_while_the_next_page_loads(page, tmp_path, monkeypatch):
     routes = _wide(tmp_path, monkeypatch, getpass.getuser())
     release = threading.Event()
@@ -505,7 +520,7 @@ def test_the_data_nav_stays_in_view_while_the_next_page_loads(page, tmp_path, mo
 
     monkeypatch.setattr(DataPage, "show", held)
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
 
     nav = page.locator(".flowdash-section-nav .lumen-data-nav")
     title = page.locator(".lumen-data-title")
@@ -529,7 +544,7 @@ def test_the_data_nav_keeps_its_height_and_place_while_the_tables_scroll(page, t
     (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\n")
     routes = build_routes(names, db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1440, "height": 600})
-    serve_component(page, routes, suffix="/data")
+    serve_component(page, routes, suffix="/data", subpaths=True)
 
     last = page.locator("[class*='flowdash-admin-row-'][class*='t19']")
     expect(last).to_be_attached(timeout=20000)

@@ -150,7 +150,6 @@ def test_a_call_that_does_not_wait_returns_while_another_runs(shop, table_stats_
 
 
 def test_the_prompt_and_drawer_name_no_join_to_a_table_the_reader_cannot_see(shop, table_stats_store):
-    pytest.importorskip("panel_flowdash")
     from lumen.flowdash.catalog import table_detail
 
     computed(table_stats_store, shop)
@@ -175,6 +174,27 @@ def test_the_prompt_and_drawer_name_no_join_to_a_table_the_reader_cannot_see(sho
 
     assert drawer(None) == {"customer_id": ("customers.id", True), "product_code": ("products.code", True)}
     assert drawer({"orders", "products"}) == {"product_code": ("products.code", True)}
+
+
+def test_the_prompt_and_drawer_name_no_declared_join_to_a_table_the_reader_cannot_see(shop, table_stats_store):
+    from lumen.flowdash.catalog import table_detail
+
+    stats = computed(table_stats_store, shop)
+    stats["orders"].column("customer_id").references = "customers.id"
+    catalog = {
+        f"shop{SOURCE_TABLE_SEPARATOR}orders": TableCatalogEntry(f"shop{SOURCE_TABLE_SEPARATOR}orders", 1.0, [], source=shop)
+    }
+    meta = Metaset(query=None, catalog=catalog)
+    meta.stats = {f"shop{SOURCE_TABLE_SEPARATOR}orders": table_stats_store.get(shop, "orders")}
+    assert "customers" not in meta.table_detail(f"shop{SOURCE_TABLE_SEPARATOR}orders")
+
+    def drawer(visible):
+        detail = table_detail(shop, "orders", include_sample=False, visible=visible)
+        return {c.name: c.references for c in detail.columns if c.name == "customer_id" and c.references}
+
+    assert drawer(None) == {"customer_id": "customers.id"}
+    assert drawer({"orders", "CUSTOMERS"}) == {"customer_id": "customers.id"}
+    assert drawer({"orders", "products"}) == {}
 
 
 @pytest.fixture
@@ -239,7 +259,6 @@ def test_plural_and_compound_table_names():
 
 
 def test_inferred_references_are_marked_in_the_prompt_and_the_drawer():
-    pytest.importorskip("panel_flowdash")
     from lumen.flowdash.catalog import ColumnInfo
     from lumen.flowdash.catalog_admin import _columns_html
 

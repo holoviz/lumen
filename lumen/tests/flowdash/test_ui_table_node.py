@@ -17,20 +17,7 @@ from playwright.sync_api import expect
 from lumen.flowdash import (
     COMPONENTS, SOURCES_KEY, TABLE_ID, TABLE_VIEW_ID,
 )
-from lumen.flowdash.choices import palette_presets, table_presets
 from lumen.sources.duckdb import DuckDBSource
-
-pytestmark = pytest.mark.skipif(
-    not palette_presets(table_presets), reason="panel-flowdash without palette_presets"
-)
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def test_a_table_dragged_from_the_palette_reads_its_source(page):
@@ -55,6 +42,18 @@ def test_a_table_dragged_from_the_palette_reads_its_source(page):
     wait_until(lambda: node._object is not None and node._error is None, page, timeout=10000)
     assert node._object.source is source
     expect(page.locator(".react-flow__node")).to_have_count(1)
+
+
+def test_table_view_warns_when_the_source_exceeds_the_row_ceiling(page):
+    source = DuckDBSource(uri=":memory:", tables={"nums": "SELECT * FROM range(100001) AS t(i)"})
+    editor = FlowDash(components=COMPONENTS, notifications=False, context={SOURCES_KEY: {"shop": source}})
+    ops = DashboardOps(editor)
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "nums"}, name="numbers")
+    ops.add_node(TABLE_VIEW_ID, {}, name="rows")
+    ops.connect("numbers.pipeline", "rows.data")
+    editor.mode = "dashboard"
+    serve_component(page, editor)
+    expect(page.get_by_text("Showing the first 100,000 rows")).to_be_visible(timeout=20000)
 
 
 def serve_hours(page, formatter):

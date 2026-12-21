@@ -44,11 +44,14 @@ def visible_dashboards(app: t.Any) -> list[t.Any]:
     """
     from panel_flowdash.value_text import error_text
 
+    from .access import is_admin
+
     store = getattr(app, "store", None)
     if store is None:
         return []
     try:
-        if getattr(app, "is_admin", False):
+        # Read again from the project file: this runs as a page opens, not on every edit
+        if is_admin(app):
             return list(store.all_assets())
         identity = getattr(app, "identity", None)
         if identity is None:
@@ -418,7 +421,7 @@ def _with_cached_dbt(snapshot: t.Any, context: Mapping[str, t.Any]) -> t.Any:
     from .nodes import SOURCES_KEY
 
     config = getattr(snapshot, "dbt_config", None)
-    cached = cached_dbt_metrics(config) if config is not None else None
+    cached = cached_dbt_metrics(config, context) if config is not None else None
     if not cached:
         return snapshot
     inherited = MetricSet({name: m for name, m in cached.items() if name not in snapshot})

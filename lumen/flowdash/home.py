@@ -3,7 +3,7 @@ Lumen's side of panel-flowdash's Ask home (``FlowDashApp(home="explore")``):
 the data chips it offers, the scope a chat started there keeps the agent to,
 the questions it suggests and its "Your data" card.
 
-A chip is one table the session may give the assistant, grouped by its
+A table chip names a table the session may give the assistant, grouped by its
 source. Its id is the source's ref and the table joined by
 ``CHIP_SEPARATOR``; an id that is only a ref stands for all of that source's
 tables. A chat keeps the chips picked as its scope, and Lumen's agent tools
@@ -19,9 +19,12 @@ import typing as t
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import cache
 
-from .access import authorized_sources, authorized_tables, session_identity
-from .catalog import hidden_tables
+from .access import (
+    authorized_sources, authorized_tables, can_access_table, session_identity,
+)
+from .catalog import hidden_tables, table_description
 
 if t.TYPE_CHECKING:
     from panel_flowdash.auth import Identity
@@ -31,6 +34,9 @@ if t.TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CHIP_SEPARATOR = "::"
+# An empty SQL ref is reserved. Never infer the type from a browser-supplied label.
+DOCUMENT_PREFIX = "::document:"
+COLLECTION_PREFIX = "::collection:"
 
 #: The tables whose columns ``suggest_questions`` looks at when no chip is picked.
 SUGGEST_TABLES = 3
@@ -45,9 +51,6 @@ OVERVIEW_TABLES = 5
 #: The seconds a source gets to list its tables, and again to sample them, before its suggestions are dropped.
 SOURCE_TIMEOUT = 10
 
-# Sources are read on a pool of their own, so reads of a source that hangs
-# cannot fill the loop's default executor that the rest of the server uses.
-_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="lumen-suggest")
 # The reads still running, by what they read, so a later call waits on the
 # same read rather than starting another one beside it.
 _IN_FLIGHT: dict[tuple[t.Any, ...], Future] = {}
@@ -131,10 +134,9 @@ def chip_description(source: Source, table: str) -> str:
     What the chip of ``table`` says on hover: the table's description from
     the catalog, else the source's own, without reading the table.
     """
-    described = (source.descriptions or {}).get(table) or (source.metadata or {}).get(table)
-    text = described.get("description") if isinstance(described, Mapping) else None
-    if not (isinstance(text, str) and text.strip()):
-        text = getattr(source, "description", None)
+    if description := table_description(source, table):
+        return description
+    text = getattr(source, "description", None)
     return text.strip() if isinstance(text, str) else ""
 
 
@@ -161,7 +163,16 @@ def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -
             if description := chip_description(source, table):
                 chip["description"] = description
             chips.append(chip)
+    if chat := _document_chat(context):
+        chips.extend(chat.chips(identity))
     return chips
+
+
+def _document_chat(context):
+    from .project import DOCUMENT_SESSION
+
+    session = context.get(DOCUMENT_SESSION)
+    return session.chat if session is not None else None
 
 
 def _chip_value(chip: t.Any, key: str) -> t.Any:
@@ -172,12 +183,14 @@ class Scope:
     """
     The tables a chat's chips keep Lumen's agent to, resolved against the
     session's sources. Built with ``Scope.of``, which gives None for no
-    chips: then the agent may use everything the session may access.
+    chips: then the agent may use all authorized tables but no documents.
+    An empty document selection is distinct from a table-only scope.
     """
 
-    def __init__(self, entries: Mapping[int, tuple[str, frozenset[str] | None]], labels: Sequence[str]):
+    def __init__(self, entries: Mapping[int, tuple[str, frozenset[str] | None]], labels: Sequence[str], documents=None):
         self._entries = dict(entries)
         self.labels = list(labels)
+        self.documents = documents
 
     @classmethod
     def of(cls, chips: Sequence[t.Any] | None, context: Mapping[str, t.Any]) -> Scope | None:
@@ -188,9 +201,13 @@ class Scope:
 
         tables: dict[int, tuple[str, set[str] | None]] = {}
         labels = []
+        requested = set()
         for chip in chips:
             value = chip if isinstance(chip, str) else _chip_value(chip, "id")
             if not isinstance(value, str) or not value:
+                continue
+            if value.startswith(CHIP_SEPARATOR):
+                requested.add(value)
                 continue
             ref, table = parse_chip_id(value)
             labels.append(f"{ref}.{table}" if table else ref)
@@ -205,7 +222,12 @@ class Scope:
             else:
                 found.add(table)
         entries = {key: (ref, None if found is None else frozenset(found)) for key, (ref, found) in tables.items()}
-        return cls(entries, labels)
+        documents = None
+        if requested:
+            chat = _document_chat(context)
+            documents = chat.select(requested) if chat else ()
+            labels.append(count_text(len(documents), "document"))
+        return cls(entries, labels, documents)
 
     @staticmethod
     def _root(source: Source) -> Source:
@@ -240,12 +262,15 @@ class Scope:
 
         Scope is enforced as a blocklist of the tables the source lists, so
         a query reading something it does not list (a DuckDB table function,
-        a table in another schema) is not refused here. That is enough
-        because a scope only narrows what the session may access: the
-        access checks (``sql_access_denied``) still run on every query.
+        a table in another schema) is not refused here, except the stored
+        tables an out-of-scope table is defined over; the agent refuses
+        table functions and files while a scope is set.
         """
+        from .catalog import _with_legacy_names
+
         root = self._root(source)
-        return frozenset(table for table in root.get_tables() if not self.allows_table(root, table))
+        outside = {table for table in root.get_tables() if not self.allows_table(root, table)}
+        return _with_legacy_names(root, outside) if outside else frozenset()
 
     def refuse_reads(self, sql: str, source: Source) -> str | None:
         """
@@ -284,10 +309,11 @@ def scope_of(ops: t.Any) -> Scope | None:
     from panel_flowdash.agent import open_model
     from panel_flowdash.home import chat_scope
 
-    chips = chat_scope(open_model(ops))
-    if not chips:
-        return None
-    return Scope.of(chips, ops.editor.context)
+    context = ops.editor.context
+    chat = _document_chat(context)
+    asset = open_model(ops)
+    chips = chat.turns.scope(asset) if chat else chat_scope(asset)
+    return Scope.of(chips, context)
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +365,7 @@ def table_columns(source: Source, table: str) -> dict[str, t.Any]:
             key=lambda name: (bool(_LABEL_NAME.search(name)), len(schema[name]["enum"])),
         ),
         "rows": rows if isinstance(rows, int) else None,
+        "columns": list(schema),
     }
     cache[table] = found
     return found
@@ -381,19 +408,25 @@ def _source_tables(
 ) -> list[str]:
     """
     The tables named by a source's chips, a None standing for all the
-    session may give the assistant. A whole-source chip whose tables cannot
-    be listed is left out, keeping the tables picked by name.
+    session may give the assistant, which alone a chip may name, as the
+    source lists them: the chip ids come from the browser. A source whose
+    tables cannot be listed keeps the tables picked by name that the
+    session may give the assistant.
     """
+    try:
+        allowed: list[str] | None = chip_tables(source, context, identity)
+    except Exception as exc:
+        logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
+        allowed = None
+    kwargs = {} if identity is None else {"identity": identity}
     found: list[str] = []
     for table in tables:
-        if table:
+        if allowed is not None:
+            names = allowed if not table else [table] if table in allowed else []
+        elif table and can_access_table(source, table, context, **kwargs) and table not in hidden_tables(source, context):
             names = [table]
         else:
-            try:
-                names = chip_tables(source, context, identity)
-            except Exception as exc:
-                logger.warning("Could not list the tables of %r for suggested questions: %s", source.name, exc)
-                continue
+            names = []
         found.extend(name for name in names if name not in found)
     return found
 
@@ -407,6 +440,12 @@ def _source_columns(source: Source, tables: Sequence[str]) -> dict[str, t.Any]:
         except Exception as exc:
             logger.warning("Could not read the columns of %r for suggested questions: %s", table, exc)
     return found
+
+
+@cache
+def _executor() -> ThreadPoolExecutor:
+    # Slow source reads must not fill the event loop's default pool.
+    return ThreadPoolExecutor(max_workers=4, thread_name_prefix="lumen-suggest")
 
 
 def _forget(key: tuple[t.Any, ...], future: Future) -> None:
@@ -429,7 +468,7 @@ async def _off_loop(
         future = _IN_FLIGHT.get(key)
         started = future is None
         if started:
-            future = _IN_FLIGHT[key] = _EXECUTOR.submit(func, *args)
+            future = _IN_FLIGHT[key] = _executor().submit(func, *args)
     if started:
         # Outside the lock: a read that has already finished runs the callback at once.
         future.add_done_callback(lambda done: _forget(key, done))
@@ -451,7 +490,10 @@ async def _picked_tables(
     wanted: dict[int, tuple[str, Source, list[str | None]]] = {}
     if chips:
         for chip in chips:
-            ref, table = parse_chip_id(_chip_value(chip, "id") or "")
+            value = _chip_value(chip, "id")
+            if not isinstance(value, str) or value.startswith(CHIP_SEPARATOR):
+                continue
+            ref, table = parse_chip_id(value)
             if (source := lookup_source(ref, context)) is not None:
                 wanted.setdefault(id(source), (ref, source, []))[2].append(table)
     else:
@@ -571,8 +613,8 @@ def overview_html(
     """
     from panel_flowdash.admin import chip
 
-    from .access import can_access_source, can_access_table
-    from .catalog import catalog_tables, known_info
+    from .access import can_access_source
+    from .catalog import TableInfo, catalog_tables, known_info
     from .data import source_summaries
     from .markup import esc
 
@@ -601,6 +643,11 @@ def overview_html(
         rows = []
         for entry in entries[:OVERVIEW_TABLES]:
             info = known_info(entry.source, entry.table)
+            if info is None and (sample := vars(entry.source).get(_COLUMNS, {}).get(entry.table)):
+                info = TableInfo(
+                    rows=sample["rows"], columns=sample["columns"],
+                    description=table_description(entry.source, entry.table),
+                )
             about = info.description if info is not None and info.description else ""
             line = _table_line(info)
             status = chip("Off for the assistant", "outlined") if entry.table in hidden else ""

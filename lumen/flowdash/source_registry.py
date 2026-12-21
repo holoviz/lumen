@@ -33,7 +33,8 @@ from panel_flowdash.sources import (
 )
 
 from .connectors import (
-    LOCATION, Connector, ConnectorError, connectors, get_connector, masked,
+    LOCATION, Connector, ConnectorError, allowed_env_vars, connectors,
+    get_connector, masked, reuse_secrets,
 )
 from .uploads import (
     Connection, UploadError, Uploads, resolved_location,
@@ -66,9 +67,6 @@ def schema(connector: Connector) -> dict[str, t.Any]:
     }
 
 
-# Whether panel-flowdash lists a source locked, as defined elsewhere; an older one would offer to edit it.
-_FD_LISTS_LOCKED = "defined_in" in getattr(ConnectedSource, "__dataclass_fields__", {})
-
 # When each source served without an admin connecting it was last checked here, as an ISO 8601 time.
 _CHECKED: weakref.WeakKeyDictionary[Source, str] = weakref.WeakKeyDictionary()
 
@@ -83,6 +81,11 @@ class SourceRegistry(_SourceRegistry):
     def __init__(self, uploads: Uploads, app: t.Any):
         self.uploads = uploads
         self.app = app
+
+    @property
+    def allowed_env(self) -> tuple[str, ...]:  # type: ignore[override]
+        """The environment variables a connection may reference, as the connectors allow them."""
+        return allowed_env_vars()
 
     # ------------------------------------------------------------------
     # Kinds
@@ -119,24 +122,18 @@ class SourceRegistry(_SourceRegistry):
             return values
         if not connection.connector:
             if values.get("location") == connection.shown:
-                values["location"] = resolved_location(connection)
+                try:
+                    values["location"] = resolved_location(connection)
+                except UploadError as exc:
+                    raise SourceError(str(exc)) from None
             return values
         connector = self._connector(connection.connector)
-        empty = [f for f in connector.fields if f.secret and not values.get(f.name)]
-        if not empty:
+        if not any(f.secret and not values.get(f.name) for f in connector.fields):
             return values
         try:
-            stored = Uploads._resolved(connection)
-        except UploadError as exc:
+            reuse_secrets(connector, values, Uploads._resolved(connection), connection.options or {})
+        except (UploadError, ConnectorError) as exc:
             raise SourceError(str(exc)) from None
-        empty = [f for f in empty if stored.get(f.name)]
-        options = connection.options or {}
-        if empty and any(values.get(name, "") != options.get(name, "") for name in connector.location_fields):
-            raise SourceError(
-                f"Enter the {' and '.join(f.label.lower() for f in empty)} again when you change where it connects."
-            )
-        for f in empty:
-            values[f.name] = stored[f.name]
         return values
 
     def _read(self, request: SourceRequest) -> tuple[dict[str, str], list[str], Source]:
@@ -276,8 +273,6 @@ class SourceRegistry(_SourceRegistry):
 
     def sources(self) -> list[ConnectedSource]:
         connected = [self._source(connection) for connection in self.uploads.connections()]
-        if not _FD_LISTS_LOCKED:
-            return connected
         return connected + [self._defined(ref, source) for ref, source in self._served().items()]
 
     def disconnect(self, name: str, person: str | None = None) -> None:
@@ -286,6 +281,13 @@ class SourceRegistry(_SourceRegistry):
 
     def check(self, name: str) -> SourceCheck:
         """List the tables of source ``name`` again, connected here or served by the app."""
+        from .access import can_access_source, is_admin
+
+        # An explicit deny holds for admins too
+        context = getattr(self.uploads, "project", None)
+        context = getattr(context, "context", None)
+        if not is_admin(self.app) or not can_access_source(name, context, app=self.app):
+            return SourceCheck(False, f"You may not check {name!r}.")
         if self.uploads.connection(name) is None and (source := self._served().get(name)) is not None:
             return self._check_served(source)
         if problem := self.uploads.connection_problem(name):
@@ -309,7 +311,11 @@ class SourceRegistry(_SourceRegistry):
         return SourceCheck(True, "Connected.", tuple(tables))
 
     def used_by(self, name: str) -> Sequence[str]:
-        """The titles of the dashboards and reports whose spec reads source ``name``."""
+        """The titles of the dashboards and reports whose spec reads source ``name``, for an admin only."""
+        from .access import is_admin
+
+        if not is_admin(self.app):
+            return []
         return dashboards_using(getattr(self.app, "store", None), name)
 
 
@@ -352,7 +358,7 @@ def lineage_reads(model: t.Any) -> list[t.Any]:
 
 def attach_source_registry(app: t.Any, uploads: Uploads | None) -> SourceRegistry | None:
     """Give ``app`` a registry of ``uploads``' sources, for its admin view's Sources section."""
-    if uploads is None or "source_registry" not in app.param:
+    if uploads is None:
         return None
     registry = SourceRegistry(uploads, app)
     app.source_registry = registry

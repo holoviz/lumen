@@ -1,7 +1,7 @@
-import asyncio
 import os
 import tempfile
 
+from importlib.util import find_spec
 from unittest.mock import Mock
 
 import pandas as pd
@@ -21,6 +21,10 @@ from lumen.tests.utils import makeMixedDataFrame
 from lumen.util import try_import
 
 
+def pytest_addoption(parser):
+    parser.addoption("--ui", action="store_true", help="Include FlowDash browser tests")
+
+
 def pytest_configure():
     # Install the extensions once, before xdist starts its workers,
     # so they don't race to download them; on Windows the loser fails with
@@ -29,6 +33,12 @@ def pytest_configure():
         duckdb.execute("INSTALL sqlite")
         duckdb.execute("INSTALL httpfs")
         duckdb.execute("INSTALL spatial")
+
+
+@pytest.fixture
+def require_document_chat():
+    if find_spec("panel_flowdash.agent.chat_policy") is None:
+        pytest.skip("Private document chat requires a FlowDash build newer than rc38")
 
 
 @pytest.fixture
@@ -176,12 +186,3 @@ def penguins_file(tmp_path):
     """
     fn.write_text(penguins)
     return fn
-
-
-@pytest.fixture
-def asyncio_loop():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(asyncio.new_event_loop())
-    yield
-    loop.stop()
-    loop.close()

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import json
 import math
 
@@ -11,7 +10,7 @@ from typing import Any, Literal
 
 import sqlglot
 
-from panel_flowdash.agent import DashboardOps, FlowDashDeps, OperationError
+from panel_flowdash.agent import ExplorationOps, FlowDashDeps, OperationError
 from panel_flowdash.views.chart_design import derived_title, has_title
 from panel_flowdash.views.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
@@ -23,34 +22,34 @@ from pydantic_ai.messages import ToolReturn
 from ..data.sql import Disclosure
 from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
-    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_VIEW_ID,
-    VIEW_ID, CheckDiagnostic, check_query, check_sql_config, effective_limit,
-    fetch, hidden_tables, pipeline_columns, primed_result, result_sql,
-    row_ceiling, selection_warnings,
+    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_ID,
+    TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query, check_sql_config,
+    effective_limit, fetch, pipeline_columns, primed_result, row_ceiling,
+    selection_warnings,
 )
-from ..flowdash.access import (
-    access_denied_source, can_access_source, sql_access_denial,
-)
+from ..flowdash.access import access_denied_source, can_access_source
 from ..flowdash.analysis import (
     _bounded_pipeline, build_analysis, missing_columns,
 )
-from ..flowdash.catalog import hidden_reads, turned_off
 from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
-from ..flowdash.nodes import default_table, metric_query, result_table
+from ..flowdash.nodes import (
+    default_table, metric_query, result_table, sql_node_statement,
+)
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
+from ..sources.base import Source
 from ..util import as_pandas
 from . import _graph
 from ._graph import (
     DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
 )
 from .data import (
-    _sources_by_name, looked_at, metric_shown, name_problems, node_disclosure,
-    node_shown, prepare_metric, prepare_node, prepare_shown, preview,
-    refuse_reads, resolve_source, result_notes, review_once, shown_of,
-    source_output,
+    _sources_by_name, lineage_refusal, looked_at, metric_shown, name_problems,
+    node_disclosure, node_shown, prepare_metric, prepare_node, prepare_shown,
+    preview, read_refusal, resolve_source, result_notes, review_once, shown_of,
+    source_output, table_node_source, table_refusal,
 )
 from .edits import (
     PATCH_DEPTH, changed_layers, depth, kind, merge_chart_layers, merge_patch,
@@ -58,11 +57,6 @@ from .edits import (
 )
 from .facts import answer_notes
 from .notices import refused
-
-try:
-    from panel_flowdash.agent import ExplorationOps
-except ImportError:
-    ExplorationOps = None
 
 
 def _place(ops, component: str, name: str, config: dict[str, Any], source: str, target: str) -> None:
@@ -137,14 +131,9 @@ async def _test_run(
     try:
         sql = clean_sql(str(sql).strip(), src.dialect, prettify=True)
         check_query(sql, src, context, assistant=True)
-        if context is not None:
-            if not can_access_source(src, context):
-                raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
-            if denial := sql_access_denial(sql, src, context):
-                raise ModelRetry(refused(denial[0], "access", src.name, denial[1], source=src, context=context))
-            if read := hidden_reads(sql, src, hidden_tables(src, context)):
-                raise ModelRetry(refused(turned_off(read), "turned_off", src.name, read, source=src, context=context))
-        if refusal := refuse_reads(scope, sql, src, src.name, context):
+        if context is not None and not can_access_source(src, context):
+            raise ModelRetry(refused(access_denied_source(src.name), "access", src.name, source=src, context=context))
+        if refusal := read_refusal(src, sql, src.name, context, scope):
             raise ModelRetry(refusal)
         if problems := name_problems(sql, src, seen):
             raise ModelRetry(problems)
@@ -154,7 +143,7 @@ async def _test_run(
     if ops is not None and (review := await review_once(ops, root, statement)):
         raise ModelRetry(review)
     try:
-        statement = result_sql(root, statement, limit)
+        statement = sql_node_statement(root, statement, limit)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         raise ModelRetry(format_error(exc)) from exc
     try:
@@ -232,6 +221,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     try:
         await _graph.settled(ops, name)
         frame = _graph.output(ops, name, "data")
+        pipeline = _graph.output(ops, name, "pipeline")
         notes = "".join([await _capped_note(ops, src, upstream) for upstream in upstreams])
     except OperationError as exc:
         ops.remove_node(name)
@@ -239,7 +229,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
         f"{preview(frame, shown)}"
@@ -337,6 +327,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         try:
             await _graph.settled(ops, name)
             frame = _graph.output(ops, name, "data")
+            pipeline = _graph.output(ops, name, "pipeline")
         except OperationError as exc:
             ops.remove_node(name)
             raise ModelRetry(str(exc)) from exc
@@ -346,7 +337,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
             + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
 
@@ -419,6 +410,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             target = _graph.edited(ops, name, existing)
         await _graph.settled(ops, target)
         frame = _graph.output(ops, target, "data")
+        pipeline = _graph.output(ops, target, "pipeline")
     except (OperationError, ValueError) as exc:
         if target in _graph.nodes(ops):
             ops.set_config(target, {"sql": before.get("sql", "")})
@@ -428,7 +420,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
             f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
@@ -448,6 +440,8 @@ def place_view(ctx: RunContext[FlowDashDeps], component: str, data: str, name: s
     """
     ops = ctx.deps.ops
     port = _upstream_port(ctx.deps, data)
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
     try:
         pipeline = _graph.output(ops, data, port)
     except OperationError as exc:
@@ -631,6 +625,8 @@ async def add_analysis(
         )
     entry = available[analysis]
     port = _upstream_port(ctx.deps, data)
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
     try:
         pipeline = _graph.output(ops, data, port)
     except OperationError as exc:
@@ -678,8 +674,7 @@ async def add_analysis(
 
     verb = "Changed" if change else "Placed"
     if view is not None:
-        explore = ExplorationOps is not None and isinstance(ops, ExplorationOps)
-        if not explore and hasattr(ops, "place_tile"):
+        if not isinstance(ops, ExplorationOps):
             try:
                 ops.place_tile(target, visible=True)
             except OperationError:
@@ -875,9 +870,6 @@ def _upstream_port(deps: FlowDashDeps, data: str) -> str:
 
 
 TEXT_IDS = {"heading": HEADING_ID, "markdown": MARKDOWN_ID, "divider": DIVIDER_ID}
-# FlowDash releases before place_tile took before and after cannot put a tile beside another,
-# nor keep a title placed at the top in front of the tiles added after it.
-PLACES_BESIDE = "before" in inspect.signature(DashboardOps.place_tile).parameters
 # The most characters each text field may hold; prose longer than this belongs in several tiles.
 TEXT_LIMITS = {
     (HEADING_ID, "text"): 200, (HEADING_ID, "subtitle"): 400,
@@ -932,7 +924,7 @@ def add_text(
     if kind != "divider" and not text.strip():
         raise ModelRetry(f"Write the {kind}'s text.")
     # Explore shows each answer in its feed, which has no layout to place text in.
-    explore = ExplorationOps is not None and isinstance(ops, ExplorationOps)
+    explore = isinstance(ops, ExplorationOps)
     if not explore and any(p is not None for p in (position, before, after)):
         _check_placement(ops, kind, position, before, after)
     config: dict[str, Any] = {TEXT_FIELDS[component]: text} if text else {}
@@ -974,8 +966,7 @@ def add_text(
             placed += f" at the {position}"
     except OperationError as exc:
         placed += f", but not moved: {exc}"
-    describe = getattr(ops, "describe_layout", None)
-    return f"{placed}." + (f"\nLayout now:\n{describe()}" if describe is not None else "")
+    return f"{placed}.\nLayout now:\n{ops.describe_layout()}"
 
 
 def _check_placement(ops, kind: str, position: str | None, before: str | None, after: str | None) -> None:
@@ -985,9 +976,7 @@ def _check_placement(ops, kind: str, position: str | None, before: str | None, a
     for other in (before, after):
         if other is not None and other not in _graph.nodes(ops):
             raise ModelRetry(f"No node {other!r} to place the {kind} beside.")
-    if (before is not None or after is not None) and not PLACES_BESIDE:
-        raise ModelRetry("This FlowDash version cannot place text beside a tile; use position.")
-    hidden = ops.hidden_tiles() if hasattr(ops, "hidden_tiles") else []
+    hidden = ops.hidden_tiles()
     for other in (before, after):
         if other in hidden:
             raise ModelRetry(
@@ -1038,6 +1027,8 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     except RecursionError:
         return "Refused: the changes nest too deeply to merge. Nothing was changed."
     data = _graph.upstream(ops, name)
+    if data and (refusal := lineage_refusal(ops, data)):
+        raise ModelRetry(refusal)
     port = _graph.pipeline_port(ops, data) if data else None
     try:
         pipeline = _graph.output(ops, data, port) if port else None
@@ -1110,18 +1101,64 @@ def _refused(result: Any) -> bool:
     return isinstance(text, str) and text.startswith(("Refused:", "Not available:"))
 
 
+def _check_wiring(ops, output: Any, target: Any) -> None:
+    """
+    Raise ``ModelRetry`` when connecting ``output`` to ``target`` would run
+    a SQL node's query on a source it may not read, as add_sql refuses it:
+    a query written while the node was not connected, which ``set_config``
+    could not check against a source.
+    """
+    if not isinstance(output, str) or not isinstance(target, str) or "." not in target:
+        return
+    name, _, port = target.rpartition(".")
+    if name not in _graph.nodes(ops) or (component := _graph.component_of(ops, name)) not in (SQL_ID, TABLE_ID):
+        return
+    spec = ops.editor.component_specs.get(component)
+    if (spec.resolve_name(port) if spec is not None else port) != "source":
+        return
+    if component == TABLE_ID:
+        if not (table := _graph.config_of(ops, name).get("table")):
+            return
+        try:
+            src = _graph.source_of(ops, output)
+        except (OperationError, ValueError) as exc:
+            raise ModelRetry(f"{name!r} cannot read {output}: {format_error(exc)}") from exc
+        if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, str(table))):
+            raise ModelRetry(refusal)
+        return
+    sql = _graph.config_of(ops, name).get("sql")
+    if not sql:
+        return
+    try:
+        ports = [*_graph.feeding_all(ops, target), output]
+        src = merge([_graph.source_of(ops, port) for port in dict.fromkeys(ports)])
+        sql = clean_sql(str(sql).strip(), src.dialect)
+        check_query(sql, src, ops.editor.context, assistant=True)
+        if not can_access_source(src, ops.editor.context):
+            raise ModelRetry(access_denied_source(name))
+        if refusal := read_refusal(src, sql, name, ops.editor.context, scope_of(ops)):
+            raise ModelRetry(refusal)
+    except (OperationError, ValueError, sqlglot.errors.SqlglotError) as exc:
+        raise ModelRetry(f"{name!r} cannot read {output}: {format_error(exc)}") from exc
+
+
 class CheckedConfig(AbstractCapability[FlowDashDeps]):
     """
     Checks what ``set_config`` gives a Lumen SQL or view node as add_sql and
     add_chart check it, before the node changes: SQL is cleaned, checked and
     run, a view's spec is checked by its ``check_spec`` against its data's
     columns, and the text of a heading, Markdown or divider as add_text
-    checks it. A problem comes back for the model to fix, and a changed
+    checks it. A table or metric node only takes a table or metric the
+    assistant may read, and no node's config is checked against data it
+    may not. A problem comes back for the model to fix, and a changed
     query reports its result and which SQL nodes reading its result
     directly its change breaks.
     """
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
+        if tool_def.name == "connect":
+            _check_wiring(ctx.deps.ops, args.get("source"), args.get("target"))
+            return await handler(args)
         config = args.get("config") if tool_def.name == "set_config" else None
         if not isinstance(config, dict):
             return await handler(args)
@@ -1134,6 +1171,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             return await handler(args)
         if (view := _graph.view_kind(component)) is not None and "spec" in config:
             data = _graph.upstream(ops, name)
+            if data and (refusal := lineage_refusal(ops, data)):
+                raise ModelRetry(refusal)
             port = _graph.pipeline_port(ops, data) if data else None
             try:
                 pipeline = _graph.output(ops, data, port) if port else None
@@ -1155,6 +1194,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                         f"No analysis {analysis_name!r}. The analyses are: {', '.join(sorted(available)) or 'none'}."
                     )
                 upstream = _graph.upstream(ops, name)
+                if upstream and (refusal := lineage_refusal(ops, upstream)):
+                    raise ModelRetry(refusal)
                 port = _graph.pipeline_port(ops, upstream) if upstream else None
                 try:
                     pipeline = _graph.output(ops, upstream, port) if port else None
@@ -1162,6 +1203,21 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                     pipeline = None
                 columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else None
                 _check_analysis(ops, analysis_name, available[analysis_name], merged.get("params"), upstream, columns)
+            return await handler(args)
+        if component == TABLE_ID:
+            merged = {**_graph.config_of(ops, name), **config}
+            if table := merged.get("table"):
+                try:
+                    src = table_node_source(ops, name, merged.get("ref"))
+                except OperationError as exc:
+                    raise ModelRetry(str(exc)) from exc
+                if isinstance(src, Source) and (refusal := table_refusal(ops, name, src, str(table))):
+                    raise ModelRetry(refusal)
+            return await handler(args)
+        if component == METRIC_ID:
+            metric = {**_graph.config_of(ops, name), **config}.get("metric")
+            if metric and metric not in (available := _graph.metrics(ops)):
+                raise ModelRetry(f"No metric {metric!r}. The metrics are: {', '.join(sorted(available)) or 'none'}.")
             return await handler(args)
         if component != SQL_ID:
             return await handler(args)
@@ -1186,13 +1242,14 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
         target = _graph.edited(ops, name, placed)
         try:
             frame = _graph.output(ops, target, "data")
+            pipeline = _graph.output(ops, target, "pipeline")
         except OperationError as exc:
             ops.set_config(target, {key: before[key] for key in config if key in before})
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
         samples = await prepare_shown(ops, src, sql)
-        shown = shown_of(src, sql, frame, samples)
+        shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
         text = f"\n\nResult{capped}: {preview(frame, shown)}"
         text += _notes(await result_notes(src, sql, frame, shown))
         text += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))

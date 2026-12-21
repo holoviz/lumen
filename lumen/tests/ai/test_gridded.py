@@ -11,12 +11,12 @@ from hvplot.ui import hvDataFrameExplorer, hvGridExplorer
 xr = pytest.importorskip("xarray")
 pytest.importorskip("xarray_sql")
 
-from lumen.ai.answer import Answer
 from lumen.ai.config import PROMPTS_DIR
 from lumen.ai.utils import (
     _spec_field_references, get_gridded_metadata, render_template,
     subset_gridded_to_2d,
 )
+from lumen.notebook.answer import Answer
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.xarray_sql import XArraySQLSource

@@ -1,31 +1,33 @@
 """The Data section of the sidebar and where the catalog and the metrics move from the admin view, without a browser."""
 import getpass
-import sys
+
+from types import SimpleNamespace
 
 import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
 from panel_flowdash import AssetItem, MemoryAssetStore
 from panel_flowdash.admin import admin_sections
-from panel_flowdash.auth import Identity
 from panel_flowdash.ui import column_label, page_column
 
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
+from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
-from lumen.flowdash.data_section import (
-    SECTION_ID, DataPage, data_section, data_view,
-)
+from lumen.flowdash.data_section import SECTION_ID, DataPage, data_view
 from lumen.flowdash.metrics import ProjectMetrics
-from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.flowdash.project import DOCUMENT_SESSION, PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import FakeSession as Session, make_project
+from lumen.tests.flowdash.util import (
+    MARKUP, assert_shown_as_text, markdown_html,
+)
 
 TABLES = {"orders": "SELECT * FROM (VALUES (1, 'paid', 30), (2, 'open', 20), (3, 'paid', 5)) AS t(order_id, status, amount)"}
 
@@ -49,32 +51,6 @@ metrics:
       output: SUM(kw)
 """
 
-needs_sidebar = pytest.mark.skipif(data_section() is None, reason="panel-flowdash has no sidebar sections")
-
-
-class Session:
-    """The parts of a FlowDash app's session the Data section's pages use."""
-
-    def __init__(self, project, admin=False, user="bo", store=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = store or MemoryAssetStore()
-        self.identity = Identity(user)
-        self.notified = []
-
-    def still_admin(self):
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self):
-        return False
-
-    def notify(self, severity, message, duration=3000):
-        self.notified.append((severity, message))
-
 
 class Context:
     def __init__(self, app):
@@ -89,13 +65,10 @@ class Context:
 @pytest.fixture
 def project(tmp_path):
     source = DuckDBSource(uri=":memory:", tables=TABLES, name="shop")
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text(YAML)
-    project = load_project(path, {SOURCES_KEY: sources})
-    project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
+    project = make_project(tmp_path, YAML, source)
     project.context[METRICS_KEY] = ProjectMetrics(project)
-    return project
+    yield project
+    source.close()
 
 
 def page(project, path="", search="", admin=False, **params):
@@ -125,32 +98,19 @@ def _serve(tmp_path, monkeypatch, **params):
 # The section and the admin view
 
 
-@needs_sidebar
 def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tmp_path, monkeypatch):
     routes = _serve(tmp_path, monkeypatch)
-    assert "/data" in routes and any(path.startswith("/data/") for path in routes)
     with set_curdoc(Document()):
         app = routes["/"]()
         # Lumen opens on Ask, which lists chats beside the dashboards and reports.
         assert [s.id for s in app.sections] == ["dashboards", "chats", "reports", SECTION_ID]
+        # Served below the app's root, which reads /data and /data/<page> from the URL.
+        assert app.sections[-1].route == "data"
         names = _admin_names()
         assert "catalog" not in names and "metrics" not in names
         assert "uploads" in names
 
 
-def test_without_sidebar_sections_the_admin_view_keeps_them(tmp_path, monkeypatch):
-    # A panel-flowdash without the sidebar module, as before sidebar sections.
-    monkeypatch.setitem(sys.modules, "panel_flowdash.sidebar", None)
-    assert data_section() is None
-    routes = _serve(tmp_path, monkeypatch)
-    assert not any(path.startswith("/data") for path in routes)
-    with set_curdoc(Document()):
-        app = routes["/"]()
-        assert SECTION_ID not in [s.id for s in getattr(app, "sections", [])]
-        assert {"catalog", "metrics", "uploads"} <= set(_admin_names())
-
-
-@needs_sidebar
 @pytest.mark.parametrize("params", [{"nav_variant": "left"}, {"sections": "own"}])
 def test_the_admin_view_keeps_them_where_the_data_section_is_not_shown(tmp_path, monkeypatch, params):
     from panel_flowdash.sidebar import SidebarSection
@@ -174,7 +134,6 @@ def test_the_admin_views_old_routes_lead_to_data():
     assert redirects["catalog"] == "/data" and redirects["metrics"] == "/elsewhere"
 
 
-@needs_sidebar
 def test_the_section_opens_the_page_its_path_names(project):
     context = Context(Session(project, admin=True))
     assert data_view(context, "").page == "tables"
@@ -183,7 +142,6 @@ def test_the_section_opens_the_page_its_path_names(project):
     assert data_view(context, "nothing/here").page == "tables"
 
 
-@needs_sidebar
 def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     context = Context(Session(project, admin=True))
     first = data_view(context, "")
@@ -204,6 +162,30 @@ def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     assert data_view(Context(context.app), "") is first
     context.app.is_admin = False
     assert data_view(Context(context.app), "").admin is False
+
+
+async def test_documents_only_navigation_releases_the_session(tmp_path):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(f'''documents:
+  project_id: reports
+  storage: /private
+  image: "{'a' * 64}"
+  access: {{allow_users: [bo]}}
+''')
+    project = load_project(path)
+    app = Session(project)
+    session = SimpleNamespace()
+    app.editor = SimpleNamespace(context={DOCUMENT_SESSION: session})
+    view = DataPage(app, project)
+    assert view.documents.session is session and session.on_change
+    view.show('metrics')
+    assert view.documents is None and session.on_change is session.on_close is None
+    assert 'This page is unavailable' in _text(view)
+    assert [item['label'] for item in view._pages_menu.items] == ['Documents']
+    app.editor.context.clear()
+    view.show('documents')
+    assert 'This page is unavailable' in _text(view)
+    assert not view._pages_menu.items and not view._narrow_nav().objects
 
 
 def test_the_nav_column_carries_the_section_nav_class(project):
@@ -234,7 +216,7 @@ def test_a_source_listing_its_tables_counts_them_in_the_same_nav(project):
 
 @pytest.mark.parametrize("path", ["", "metrics"])
 def test_the_tables_and_metrics_sit_in_a_wide_page_column(project, path):
-    columns = [obj for obj in page(project, path, admin=True).__panel__().select(pn.Column)
+    columns = [obj for obj in page(project, path, admin=True).__panel__().select(pn.ui.Column)
                if "lumen-data-column" in obj.css_classes]
     assert len(columns) == 1 and page_column("wide").items() <= columns[0].styles.items()
 
@@ -268,7 +250,7 @@ def test_the_nav_counts_the_data_and_filters_by_source(project):
     view = page(project, admin=True)
     text = _text(view)
     assert "1 source · 1 table · 2 metrics" in text and "Admin, Uploads" in text
-    nav = [o for o in view.__panel__().select() if "lumen-data-nav-sources" in getattr(o, "css_classes", [])][0]
+    nav = next(o for o in view.__panel__().select() if "lumen-data-nav-sources" in getattr(o, "css_classes", []))
     nav._process_click({}, (0,), nav.items[0])
     assert view.opened == ["/data?source=shop"]
     assert page(project, search="?source=shop", admin=True).catalog.filter == "source:shop"
@@ -294,6 +276,9 @@ def test_a_viewer_sees_status_and_no_add_data_where_uploads_are_off(project):
     assert not catalog.set_assistant("shop", "orders", False) and raw_section(project) == {}
     assert not catalog.may_add()
     assert "Adding files is off in this app." in _text(view)
+    catalog.add_data()
+    assert catalog.upload_dialog() is None and not catalog.upload_slot.objects
+    assert not [o for o in view.__panel__().select(AddDataDialog)]
 
 
 def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project):
@@ -301,8 +286,9 @@ def test_a_viewer_allowed_to_upload_adds_a_file_without_the_connect_tab(project)
     view = page(project)
     catalog = view.catalog
     assert catalog.may_add() and "You can add files" in _text(view)
-    dialog = catalog._upload_dialog
+    assert not catalog.upload_slot.objects
     catalog.add_data("connect")
+    dialog = catalog._upload_dialog
     assert not dialog._mode.visible and not dialog.connecting
     dialog.choose(b"region,revenue\nNorth,1\n", "sales.csv")
     assert dialog._preview.tables == ["sales"] and "Added as the source sales" in dialog._note.object
@@ -451,6 +437,16 @@ def test_the_metric_page_shows_the_definition_and_runs_try_it(project):
     assert "LIMIT" in result.sql and metric._sql_card.visible
 
 
+def test_a_cleared_field_of_the_metric_page_asks_for_nothing(project):
+    metric = page(project, "metrics/paid").metric
+    assert metric.query().order_by == ["-amount"]
+    metric._order._process_events({"value_input": ""})
+    metric._inputs["since"][0]._process_events({"value_input": ""})
+    assert metric._order.value == "-amount"
+    query = metric.query()
+    assert query.order_by == [] and "since" not in query.parameters
+
+
 def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):
     view = page(project, "metrics/paid")
     text = _text(view)
@@ -473,7 +469,7 @@ def test_the_metric_page_says_where_a_metric_is_defined_as_caption_text(project)
     text = _text(view)
     assert f'<span class="origin muted small">{PROJECT_FILE}</span>' in text and "chip outlined" not in text
     # Try it goes under the definition below MUI's lg breakpoint.
-    assert "max-width: 1199.95px" in view.metric._layout.stylesheets[0]
+    assert view.metric._layout.sx["@media (max-width: 1199.95px)"]["flexDirection"] == "column"
 
 
 def test_a_failing_metric_page_says_why_and_try_it_waits(project):
@@ -497,6 +493,16 @@ def test_an_admin_edits_a_metric_from_its_page(project):
     controller.run("delete", "paid")
     assert controller.confirm()
     assert view.opened == ["/data/metrics"] and "paid" not in load_project(project.path).raw("metrics")
+
+
+def test_an_admins_metric_page_builds_only_the_editor_not_the_metrics_table(project, monkeypatch):
+    from lumen.flowdash import metrics_admin
+
+    built = []
+    monkeypatch.setattr(metrics_admin.MetricsSettings, "refresh", lambda self: built.append(self))
+    controller = page(project, "metrics/paid", admin=True).metric.controller
+    assert isinstance(controller, metrics_admin.MetricDrawer) and built == []
+    assert not hasattr(controller, "_table")
 
 
 def test_the_metrics_count_only_the_dashboards_the_session_may_open(project):
@@ -636,10 +642,10 @@ def test_an_error_shown_with_a_table_never_shows_a_server_folder():
 
 
 def test_the_ask_homes_add_data_link_opens_the_dialog_only_for_someone_who_may_add(project):
-    assert not page(project, search="?add=1").catalog._upload_dialog._dialog.open
+    assert page(project, search="?add=1").catalog._upload_dialog is None
     project.set("uploads", {"enabled": True})
     assert page(project, search="?add=1").catalog._upload_dialog._dialog.open
-    assert not page(project, search="?add=0").catalog._upload_dialog._dialog.open
+    assert page(project, search="?add=0").catalog._upload_dialog is None
 
 
 # ---------------------------------------------------------------------------
@@ -816,3 +822,21 @@ def test_sessions_reading_the_same_table_at_once_read_it_once(monkeypatch):
     first.join(5)
     second.join(5)
     assert results == ["rows", "rows"] and calls == [1]
+
+
+def test_the_page_of_an_unknown_metric_shows_the_name_from_the_url_as_text(project):
+    view = page(project, f"metrics/{MARKUP}")
+    html = markdown_html(view.__panel__())
+    assert_shown_as_text(html)
+    assert "<p>The project defines no metric of this name, or no longer does.</p>" in html
+
+
+def test_a_failing_metric_page_shows_the_table_and_dashboard_names_as_text(project):
+    project.set("metrics", {"hourly": {"source": "shop", "table": MARKUP, "measures": {"output": "SUM(kw)"}}})
+    store = MemoryAssetStore()
+    model = store.create_asset("bo", MARKUP)
+    model.items = [AssetItem("m", METRIC_ID, config={"metric": "hourly"})]
+    store.save_asset(model)
+    view = page(project, "metrics/hourly", admin=True, store=store)
+    assert view.metric.status.check == "table"
+    assert_shown_as_text(markdown_html(view.__panel__()))

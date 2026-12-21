@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Any
 
 import param
 
-from panel.chat import ChatFeed
-from panel.param import Param
+from panel.chat import ChatFeed  # Accept classic feeds too.
+from panel.ui import Param
 from panel.viewable import Viewable
 
 from .base import Component

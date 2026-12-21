@@ -49,6 +49,9 @@ room for them.
 """
 from __future__ import annotations
 
+import collections
+import contextlib
+import contextvars
 import copy
 import dataclasses
 import datetime as dt
@@ -72,6 +75,9 @@ from panel_flowdash.auth import Permission
 from sqlglot import exp
 
 from ..data import predicates as P
+from ..data.relations import (
+    OuterRelations, filtered_relation, listed_table, outermost_selects,
+)
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import NO_BOOLEAN_LITERALS, MetricAggregate, SQLPreFilter
 from .access import parse_access
@@ -308,6 +314,16 @@ class Dimension:
     format: str | None = None
     description: str = ""
 
+    def target(self, dialect: str | None) -> exp.Expression:
+        """
+        What the dimension groups by: its column, quoted, or else its
+        ``expr`` read in ``dialect``. A column is never read back from
+        ``expr``, whose ANSI quotes MySQL and BigQuery read as a string.
+        """
+        if self.column is not None:
+            return exp.column(self.column, quoted=True)
+        return parse_expression(self.expr, dialect)
+
 
 MEASURE_TYPE = "number"
 
@@ -487,16 +503,6 @@ def parse_expression(text: str, dialect: str | None = None) -> exp.Expression:
     return _parse(text, dialect).copy()
 
 
-def _denied() -> frozenset[str]:
-    from .checks import DENIED_FUNCTIONS
-
-    return DENIED_FUNCTIONS
-
-
-def _function_name(func: exp.Func) -> str:
-    return (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
-
-
 def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> exp.Expression:
     """
     ``text`` parsed as one scalar expression over the table's columns, or
@@ -504,6 +510,8 @@ def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> 
     ``COUNT(*)``, none of the functions ``check_query`` denies, and an
     aggregate for a measure (``aggregate``) or none for a dimension.
     """
+    from .checks import _function_name, denied_function
+
     if not isinstance(text, str) or not text.strip():
         raise ValueError("expected a SQL expression")
     try:
@@ -518,8 +526,8 @@ def check_expression(text: str, aggregate: bool, dialect: str | None = None) -> 
         if not isinstance(star.parent, exp.Count):
             raise ValueError("may only use * inside COUNT(*)")
     for func in parsed.find_all(exp.Func):
-        if _function_name(func) in _denied():
-            raise ValueError(f"calls {_function_name(func)}(), which reads the engine's settings or environment")
+        if denied_function(name := _function_name(func)):
+            raise ValueError(f"calls {name}(), which reads the engine's settings, environment, files or other tables")
     for column in parsed.find_all(exp.Column):
         if column.table:
             raise ValueError(f"names {column.sql()}; name the table's columns without a table")
@@ -548,6 +556,15 @@ class _Reader:
 
     def fail(self, path: tuple, message: str, key: bool = False) -> None:
         self.problems.append(self.section.problem(path, message, key=key))
+
+    def dialect(self, ref: str | None) -> str | None:
+        """The dialect of the source ``ref`` names, once the section's context serves it, else None."""
+        from .nodes import SOURCES_KEY, lookup_source
+
+        if not ref or SOURCES_KEY not in self.section.context:
+            return None
+        dialect = getattr(lookup_source(ref, self.section.context), "dialect", None)
+        return None if dialect in (None, "any") else dialect
 
     def mapping(self, value: Any, path: tuple, what: str, keys: set[str] | None = None) -> dict | None:
         if not isinstance(value, dict):
@@ -623,13 +640,14 @@ class _Reader:
             return None
         measures: dict[str, Measure] = {}
         dimensions: dict[str, Dimension] = {}
+        dialect = self.dialect(source)
         if sql is not None:
             for key in ("measures", "dimensions"):
                 if key in spec:
                     self.fail((*path, key), f"A SQL metric has no {key}; its columns are the query's.")
         else:
-            measures = self.measures(spec.get("measures"), (*path, "measures"))
-            dimensions = self.dimensions(spec.get("dimensions"), (*path, "dimensions"))
+            measures = self.measures(spec.get("measures"), (*path, "measures"), dialect)
+            dimensions = self.dimensions(spec.get("dimensions"), (*path, "dimensions"), dialect)
             if not measures and not spec.get("measures"):
                 self.fail(path, f"Metric {name!r} needs at least one measure.")
             for clash in set(measures) & set(dimensions):
@@ -641,12 +659,12 @@ class _Reader:
         access, access_problems = parse_access(spec.get("access"), self.section, (*path, "access"))
         self.problems.extend(access_problems)
         if sql is not None:
-            self.check_sql(sql, parameters, (*path, "sql"), spec.get("parameters") or {})
+            self.check_sql(sql, parameters, (*path, "sql"), spec.get("parameters") or {}, dialect)
         if len(self.problems) > before:
             return None
         return Metric(name, source, description, table, sql, measures, dimensions, parameters, access=access)
 
-    def measures(self, spec: Any, path: tuple) -> dict[str, Measure]:
+    def measures(self, spec: Any, path: tuple, dialect: str | None = None) -> dict[str, Measure]:
         spec = self.mapping(spec or {}, path, "measures")
         measures = {}
         for name, value in (spec or {}).items():
@@ -658,7 +676,7 @@ class _Reader:
                 continue
             expr = item.get("expr")
             try:
-                check_expression(expr, aggregate=True)
+                check_expression(expr, aggregate=True, dialect=dialect)
             except ValueError as exc:
                 self.fail((*path, name, "expr") if "expr" in item else (*path, name), f"Measure {name!r} {exc}.")
                 continue
@@ -668,7 +686,7 @@ class _Reader:
             )
         return measures
 
-    def dimensions(self, spec: Any, path: tuple) -> dict[str, Dimension]:
+    def dimensions(self, spec: Any, path: tuple, dialect: str | None = None) -> dict[str, Dimension]:
         spec = self.mapping(spec or {}, path, "dimensions")
         dimensions = {}
         for name, value in (spec or {}).items():
@@ -689,7 +707,7 @@ class _Reader:
                 expr = exp.column(column, quoted=True).sql()
             else:
                 try:
-                    check_expression(expr, aggregate=False)
+                    check_expression(expr, aggregate=False, dialect=dialect)
                 except ValueError as exc:
                     self.fail((*path, name, "expr"), f"Dimension {name!r} {exc}.")
                     continue
@@ -798,9 +816,11 @@ class _Reader:
                 return None
         return parameter
 
-    def check_sql(self, sql: str, parameters: dict[str, Parameter], path: tuple, declared: Any = ()) -> None:
+    def check_sql(
+        self, sql: str, parameters: dict[str, Parameter], path: tuple, declared: Any = (), dialect: str | None = None,
+    ) -> None:
         try:
-            parsed = parse_expression(sql)
+            parsed = parse_expression(sql, dialect)
         except sqlglot.errors.SqlglotError as exc:
             self.fail(path, f"The query does not parse: {str(exc).splitlines()[0]}")
             return
@@ -808,7 +828,7 @@ class _Reader:
             self.fail(path, "The query must be one SELECT or WITH query.")
             return
         _parenthesize_in(parsed)
-        used = placeholders(sql)
+        used = placeholders(sql, dialect)
         for name in used:
             if name not in parameters and name not in declared:
                 self.fail(path, f"The query uses :{name}, which is not a parameter of the metric.")
@@ -966,35 +986,19 @@ class MetricPreFilter(SQLPreFilter):
     def prefilter_tables(self) -> dict[str, list[str]]:
         return self.tables
 
-    @staticmethod
-    def top_level_tables(parsed: exp.Expression) -> list[exp.Table]:
-        """The tables in the FROM and JOINs of the SELECTs whose rows are the result, see ``outermost_selects``."""
-        found = []
-        for select in outermost_selects(parsed):
-            sources = [select.args.get("from_", select.args.get("from")), *(select.args.get("joins") or [])]
-            found += [s.this for s in sources if s is not None and isinstance(s.this, exp.Table)]
-        return found
-
-    def _filtered_table(self, table: str, alias: str | None = None) -> exp.Subquery:
-        """``table`` as a subquery keeping the rows its predicates match."""
-        query = exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True)))
-        where = P.compile_predicates(
+    def prefilter_where(self, table: str) -> exp.Expression | None:
+        return P.compile_predicates(
             self.predicates.get(table) or (), dialect=P.normalize_dialect(self.write),
             column_types=self.column_types.get(table),
         )
-        if where is not None:
-            query = query.where(where)
-        return query.subquery(alias=alias or table)
 
     def apply(self, sql_in: str) -> str:
         if not any(self.predicates.values()):
             return sql_in
         expression = self.parse_sql(sql_in)
-        ctes = {cte.alias_or_name.lower() for cte in expression.find_all(exp.CTE)}
-        for table in self.top_level_tables(expression):
-            if (self.predicates.get(table.name) and table.name.lower() not in ctes
-                    and isinstance(table.this, exp.Identifier)):
-                table.replace(self._filtered_table(table.name, table.alias or None))
+        relations = OuterRelations(expression, self.tables)
+        for table, reference in relations.references([t for t, preds in self.predicates.items() if preds]):
+            relations.wrap(reference, self.prefilter_where(table))
         return self.to_sql(expression)
 
     def input_rows(self, field: str, sql_in: str) -> str | None:
@@ -1006,7 +1010,13 @@ class MetricPreFilter(SQLPreFilter):
         table = next((name for name, columns in self.tables.items() if field in columns), None)
         if table is None:
             return None
-        return self.to_sql(exp.select("*").from_(self._filtered_table(table)))
+        try:
+            parsed = self.parse_sql(sql_in) if sql_in else None
+        except sqlglot.errors.ParseError:
+            parsed = None
+        found = OuterRelations(parsed, self.tables).references([table]) if parsed is not None else []
+        reference = found[0][1] if found else listed_table(table)
+        return self.to_sql(exp.select("*").from_(filtered_relation(reference, self.prefilter_where(table))))
 
 
 @dataclass
@@ -1147,7 +1157,7 @@ def aggregate(metric: Metric, query: Query, values: Mapping[str, Any], dialect: 
     dimensions, temporal = [], []
     for name in query.dimensions:
         dimension = metric.dimensions[name]
-        target = parse_expression(dimension.expr, read)
+        target = dimension.target(read)
         if dimension.time and query.grain:
             target = truncate(target, query.grain, read)
             temporal.append(name)
@@ -1219,24 +1229,6 @@ def _dimension_condition(column: str, value: Any, dialect: str | None) -> exp.Ex
     if isinstance(value, list):
         return target.isin(*map(item, value)) if value else None
     return target.eq(item(value))
-
-
-def outermost_selects(parsed: exp.Expression) -> list[exp.Select]:
-    """
-    The SELECTs whose rows are the result of ``parsed``: the query itself,
-    each branch of a UNION, and the left side of an EXCEPT or INTERSECT,
-    where a filter narrows the result as it would on its own. A subquery,
-    a CTE and the right side of EXCEPT are never among them.
-    """
-    if isinstance(parsed, exp.Select):
-        return [parsed]
-    if isinstance(parsed, exp.Union):
-        return [*outermost_selects(parsed.this), *outermost_selects(parsed.expression)]
-    if isinstance(parsed, (exp.Except, exp.Intersect)):
-        return outermost_selects(parsed.this)
-    if isinstance(parsed, exp.Subquery):
-        return outermost_selects(parsed.this)
-    return []
 
 
 def _empty_list(node: exp.In, values: Mapping[str, Any], metric: Metric) -> str | None:
@@ -1390,7 +1382,7 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
                  f"Metric {name!r} is left out: the app serves no source {metric.source!r}; its sources are: {refs}.")
             continue
         try:
-            check_metric(metric, source)
+            _check_once(metric, source)
         except MetricCheckError as exc:
             fail(name, exc.path, str(exc))
             continue
@@ -1403,19 +1395,114 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
     ), warnings
 
 
+# How long a metric that passed its check on a source counts as passing, while the source's tables and
+# cache are unchanged: saving one metric loads the whole section again, which would probe every metric.
+CHECK_TTL = 300.0
+_CHECK_CACHE_SIZE = 512
+# By the metric and the source's generations and tables: when it passed, and the source's data caches then.
+_CHECKED: weakref.WeakKeyDictionary[Source, collections.OrderedDict[tuple, tuple[float, tuple]]] = (
+    weakref.WeakKeyDictionary()
+)
+_CHECKED_LOCK = threading.Lock()
+# Within ``reusing_failures``: the checks that failed, by source and key, with the error and the caches then.
+_FAILED: contextvars.ContextVar[dict[tuple, tuple[Exception, tuple]] | None] = contextvars.ContextVar(
+    "_FAILED", default=None,
+)
+
+
+@contextlib.contextmanager
+def reusing_failures() -> Iterator[None]:
+    """
+    Within the block, a metric that failed its check on a source fails
+    again without a probe while the source is unchanged: saving a metric
+    reads the section before the project file's lock and again under it.
+    """
+    reset = _FAILED.set({})
+    try:
+        yield
+    finally:
+        _FAILED.reset(reset)
+
+
+def _cache_refs(caches: tuple) -> tuple | None:
+    """Weak references to the data caches ``caches``, None when one cannot be referenced weakly."""
+    try:
+        return tuple(None if cache is None else weakref.ref(cache) for cache in caches)
+    except TypeError:
+        return None
+
+
+def _same_caches(refs: tuple, caches: tuple) -> bool:
+    # By identity: a source whose cache was cleared has a new one, and an old one's id may be reused.
+    return len(refs) == len(caches) and all(
+        (cache is None) if ref is None else ref() is cache for ref, cache in zip(refs, caches, strict=True)
+    )
+
+
+def _check_once(metric: Metric, source: Source) -> None:
+    """
+    ``check_metric``, skipped for a definition that passed it on ``source``
+    less than ``CHECK_TTL`` seconds ago, before the source's tables changed
+    or its cache was cleared, e.g. by a dashboard's refresh.
+    """
+    from .nodes import source_token
+
+    state = source_token(source)
+    key = refs = None
+    if state is not None and (refs := _cache_refs(state[1])) is not None:
+        key = (repr(metric), state[0])
+        try:
+            hash(key)
+        except TypeError:
+            key = None
+    failed = _FAILED.get()
+    if key is not None:
+        if failed is not None and (hit := failed.get((id(source), key))) and _same_caches(hit[1], state[1]):
+            raise hit[0]
+        with _CHECKED_LOCK:
+            checked = _CHECKED.get(source)
+            entry = checked.get(key) if checked is not None else None
+            if entry is not None and time.monotonic() - entry[0] < CHECK_TTL and _same_caches(entry[1], state[1]):
+                checked.move_to_end(key)
+                return
+    try:
+        check_metric(metric, source)
+    except Exception as exc:
+        if key is not None and failed is not None:
+            failed[(id(source), key)] = (exc, refs)
+        raise
+    if key is not None:
+        with _CHECKED_LOCK:
+            checked = _CHECKED.setdefault(source, collections.OrderedDict())
+            checked[key] = (time.monotonic(), refs)
+            checked.move_to_end(key)
+            while len(checked) > _CHECK_CACHE_SIZE:
+                checked.popitem(last=False)
+
+
+def forget_checks() -> None:
+    """Forget every metric that passed its check, so each is probed again."""
+    with _CHECKED_LOCK:
+        _CHECKED.clear()
+
+
 class MetricCheckError(ValueError):
     def __init__(self, message: str, path: tuple = ()):
         super().__init__(message)
         self.path = path
 
 
-def _columns(source: Source, table: str) -> dict[str, Any]:
-    schema = source.get_schema(table)
-    return {column: spec for column, spec in schema.items() if column != "__len__"}
+def table_columns(source: Source, table: str) -> dict[str, Any]:
+    """The columns of ``table`` on ``source``, each with its schema, without the row count ``get_schema`` adds."""
+    return {str(column): spec for column, spec in source.get_schema(table).items() if column != "__len__"}
 
 
-def check_metric(metric: Metric, source: Source) -> None:
-    """Raise ``MetricCheckError``, with the path of the key at fault, unless ``metric`` works on ``source``."""
+def check_metric(metric: Metric, source: Source, probe: bool = True) -> None:
+    """
+    Raise ``MetricCheckError``, with the path of the key at fault, unless
+    ``metric`` works on ``source``. Without ``probe`` the engine is not
+    asked to plan its queries, e.g. for a preview that runs one anyway.
+    """
     from .checks import check_query
 
     if not isinstance(source, BaseSQLSource):
@@ -1428,25 +1515,27 @@ def check_metric(metric: Metric, source: Source) -> None:
             check_query(sql, source)
         except (ValueError, sqlglot.errors.SqlglotError) as exc:
             raise MetricCheckError(f"Metric {metric.name!r}: {exc}", ("sql",)) from None
-        _probe(source, sql, metric, ("sql",))
+        if probe:
+            _probe(source, sql, metric, ("sql",))
     else:
         tables = source.get_tables()
         if metric.table not in tables:
             close = difflib.get_close_matches(metric.table, tables, n=1)
             hint = f" Did you mean {close[0]!r}?" if close else f" Its tables are: {', '.join(sorted(tables))}."
             raise MetricCheckError(f"The source {metric.source!r} has no table {metric.table!r}.{hint}", ("table",))
-        columns = _columns(source, metric.table)
+        columns = table_columns(source, metric.table)
         lowered = {c.lower(): c for c in columns}
-        fields: list[tuple[tuple, str, str]] = [
-            *((("measures", n, "expr"), n, m.expr) for n, m in metric.measures.items()),
-            *((("dimensions", n), n, d.expr) for n, d in metric.dimensions.items()),
+        fields: list[tuple[tuple, str, str, str | None]] = [
+            *((("measures", n, "expr"), n, m.expr, None) for n, m in metric.measures.items()),
+            *((("dimensions", n), n, d.expr, d.column) for n, d in metric.dimensions.items()),
         ]
-        for path, name, expr in fields:
-            try:
-                check_expression(expr, aggregate=path[0] == "measures", dialect=dialect)
-            except ValueError as exc:
-                raise MetricCheckError(f"{path[0][:-1].capitalize()} {name!r} {exc}.", path) from None
-            for column in expression_columns(expr, dialect):
+        for path, name, expr, named in fields:
+            if named is None:
+                try:
+                    check_expression(expr, aggregate=path[0] == "measures", dialect=dialect)
+                except ValueError as exc:
+                    raise MetricCheckError(f"{path[0][:-1].capitalize()} {name!r} {exc}.", path) from None
+            for column in [named] if named is not None else expression_columns(expr, dialect):
                 if column not in columns and column.lower() not in lowered:
                     close = difflib.get_close_matches(column, list(columns), n=1)
                     hint = f" Did you mean {close[0]!r}?" if close else ""
@@ -1475,7 +1564,7 @@ def check_metric(metric: Metric, source: Source) -> None:
                 except (ValueError, sqlglot.errors.SqlglotError) as exc:
                     raise MetricCheckError(f"Metric {metric.name!r}: {exc}") from None
                 sqls.append(sql)
-            if sqls:
+            if sqls and probe:
                 _probe(source, _union_all(sqls, dialect), metric)
 
 
@@ -1491,8 +1580,12 @@ def _union_all(sqls: list[str], dialect: str | None) -> str:
 
 
 def table_sql(table: str, dialect: str | None) -> str:
-    """``SELECT * FROM <table>``, the query a metric's compiled SQL is checked over, as a SQL node's would be."""
-    return exp.select("*").from_(exp.Table(this=exp.Identifier(this=table, quoted=True))).sql(dialect=dialect)
+    """
+    ``SELECT * FROM <table>``, the query a metric's compiled SQL is checked
+    over, as a SQL node's would be; a listed ``analytics.orders`` reads
+    table ``orders`` of schema ``analytics``, see ``listed_table``.
+    """
+    return exp.select("*").from_(listed_table(table)).sql(dialect=dialect)
 
 
 def _probe(source: BaseSQLSource, sql: str, metric: Metric, path: tuple = ()) -> None:
@@ -1564,9 +1657,11 @@ class ProjectMetrics(MetricSet):
             if data is not self._data:
                 raw = data.get(SECTION)
                 changed = self._raw is _UNREAD or raw != self._raw
+                # Published only once read: a thread that finds ``data is self._data`` uses the snapshot.
+                metrics = self._read(log=True) if changed else None
                 self._data, self._raw = data, copy.deepcopy(raw)
-                if changed:
-                    return self._read(log=True)
+                if metrics is not None:
+                    return metrics
             if self._failed_at is not None and time.monotonic() - self._failed_at >= self.retry:
                 return self._read(log=False)
             if self._dbt_stale(time.monotonic()):
@@ -1606,8 +1701,12 @@ class ProjectMetrics(MetricSet):
     def _recheck(self) -> MetricSet:
         """The snapshot with the metrics left out checked again, e.g. once their source is back."""
         current = self._snapshot
+        # A dbt metric that failed to convert is a placeholder without SQL, reported at ``dbt``: only fetching
+        # dbt again retries it. A converted dbt metric that failed its check is retried like any other.
+        dbt_failures = {name: f for name, f in current.failures.items() if f.path == (DBT_KEY,)}
         retried, _ = check_metrics(
-            MetricSet({name: failure.metric for name, failure in current.failures.items()}), self.project.context,
+            MetricSet({name: f.metric for name, f in current.failures.items() if name not in dbt_failures}),
+            self.project.context,
         )
         self._checked_at = time.monotonic()
         if not retried:
@@ -1618,7 +1717,7 @@ class ProjectMetrics(MetricSet):
         order = [name for name in (self._raw if isinstance(self._raw, dict) else {}) if name in metrics]
         order += [name for name in metrics if name not in order]
         self._snapshot = MetricSet(
-            {name: metrics[name] for name in order}, current.section, retried.failures,
+            {name: metrics[name] for name in order}, current.section, {**dbt_failures, **retried.failures},
             dbt_config=current.dbt_config, dbt_error=current.dbt_error,
         )
         return self._snapshot
@@ -1729,11 +1828,7 @@ class _LumenSection(ProjectSection):
 
 
 class _DataSection(_LumenSection):
-    """
-    A Lumen section whose page is in the Data section where the app has
-    one (``shows_data``), so the admin view leaves it out; on a
-    panel-flowdash without sidebar sections it stays in the admin view.
-    """
+    """Hide a section from the admin view when the Data section already shows it."""
 
     def __getattribute__(self, name: str) -> Any:
         value = super().__getattribute__(name)
@@ -1742,16 +1837,9 @@ class _DataSection(_LumenSection):
         return value
 
 
-# The admin view and the setup wizard, on a panel-flowdash whose sections have them.
-_ADMIN = {
-    key: value for key, value in {
-        "settings_view": _settings_view, "wizard_view": _wizard_view, "group": "Data",
-    }.items() if key in getattr(ProjectSection, "__dataclass_fields__", {})
-}
-
-register_section((_DataSection if _ADMIN else ProjectSection)(
+register_section(_DataSection(
     SECTION, load_section, title="Metrics", icon="functions",
     description="Numbers defined here are the agreed definitions; the assistant uses them instead of "
     "writing its own SQL.",
-    **_ADMIN,
+    settings_view=_settings_view, wizard_view=_wizard_view, group="Data",
 ))

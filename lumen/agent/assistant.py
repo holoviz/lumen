@@ -2,17 +2,17 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import re
 
 from collections.abc import Collection
 from typing import Any
 
 from panel_flowdash.agent import (
-    LAYOUT_TOOLS, TOOLS as FLOWDASH_TOOLS, FlowDashDeps,
-    create_agent as create_flowdash_agent,
+    LAYOUT_TOOLS, FlowDashDeps, create_agent as create_flowdash_agent,
 )
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import (
+    Agent, FunctionToolset, ModelRetry, RunContext,
+)
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
@@ -22,18 +22,17 @@ from pydantic_ai.messages import (
     ToolCallPart, UserPromptPart,
 )
 
-from . import _graph
+from . import _graph, documents
 from .authoring import CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
 from .data import WithheldDashboard, data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
-from .explore import OwnNodesOnly
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
 from .local import OllamaContext, resolve_model
 from .notices import register as register_notices
-from .report import HAS_REPORT_HOOKS, REPORT_INSTRUCTIONS
+from .report import REPORT_INSTRUCTIONS
 from .step_text import register as register_step_text
 from .tool_calls import FlowDashToolCalls
 
@@ -295,16 +294,18 @@ class ReasoningBudget(AbstractCapability[Any]):
 # Added for an agent that can place filter nodes and wire them, i.e. with the add_node tool.
 SELECTION_INSTRUCTIONS = """
 ## Linking a chart's selection to other views
-To let a brush or click on a chart filter the rest of the dashboard:
-- Give the chart a selection param on the fields to filter by, e.g.
-  "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}], and
-  show it, e.g. with an opacity condition on the param. A bar chart of an aggregate selects
-  its grouping field. Bin with a fixed step and use time units starting with the year,
-  e.g. yearmonth.
-- The chart reads the unfiltered table or SQL node, so it keeps showing everything with the
-  selection highlighted. Never feed it from the filter its selection drives.
-- Add a filter node on the same table or SQL node and connect the chart's selection output
-  to the filter's selection input. Feed the KPIs, tables and other charts from the filter.
+Connect charts, tables and text directly to their data. FlowDash links views by default.
+Charts keep all their rows and highlight those matching every selection, including their own.
+Tables and text show only the matches.
+- To brush or click a chart, give it a selection param on the fields to select, e.g.
+  "params": [{"name": "brush", "select": {"type": "interval", "encodings": ["x"]}}].
+  Select the grouping field of an aggregate bar chart. Bin with a fixed step and use
+  time units starting with the year, e.g. yearmonth.
+- Omit selection opacity conditions. Do not add filter nodes for charts, tables or text.
+- For a KPI over selected rows, connect the chart's selection and the original pipeline to
+  a Lumen filter node. Call add_kpi on the filter with aggregate, e.g. aggregate="count",
+  so SQL computes the number before the row ceiling. A KPI wired directly to the pipeline
+  aggregates only the capped rows.
 """
 
 # Added for an agent that can place any component, i.e. with the add_node tool.
@@ -337,13 +338,6 @@ GLOBAL_FILTER = 'Build a filter with add_filter_control only when the user asks 
 LOCAL_FILTER = ("Add a filter, dropdown or slider the user asks for with add_filter_control on the node the views read; "
                 "it filters the views you list, or every view reading that node.")
 
-_FLOWDASH_TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS}
-# FlowDash releases before arrange_tiles have no tool to lay all tiles out again.
-HAS_ARRANGE_TILES = "arrange_tiles" in _FLOWDASH_TOOL_NAMES
-# FlowDash releases before add_filter have no tool for the global filter bar.
-HAS_ADD_FILTER = "add_filter" in _FLOWDASH_TOOL_NAMES
-# FlowDash releases before run_pending have no tool to answer pending report questions.
-HAS_RUN_PENDING = "run_pending" in _FLOWDASH_TOOL_NAMES
 # FlowDash's run_pending tool tells the model to build the answer with add_node and connect,
 # which a Lumen agent replaces with its own data and authoring tools.
 RUN_PENDING_INSTRUCTIONS = """
@@ -351,12 +345,6 @@ RUN_PENDING_INSTRUCTIONS = """
   with Lumen's tools (add_sql, add_metric, add_analysis, add_chart, add_table, add_map)
   rather than generic FlowDash nodes.
 """
-# FlowDash's own set for an assistant that lays out a dashboard, with its report, title and filter
-# tools, where FlowDash has one.
-FLOWDASH_LAYOUT_TOOLS: tuple[str, ...] | None = LAYOUT_TOOLS
-# Where FlowDash's create_agent takes it, add_filter(scope="local") points the model to
-# add_filter_control in the runs of the agents create_agent gives that tool.
-ROUTES_LOCAL_FILTER = "local_filter" in inspect.signature(create_flowdash_agent).parameters
 
 # Whether agents review their turns with ``TurnGuard`` unless told otherwise, see ``create_agent``.
 # Off: in replays of the recorded scenarios the review changed no check while adding about half
@@ -457,9 +445,11 @@ EXPLORE_BUILD_ON = """\
   when the user asks to see rows, and use set_config only
   to fix a node you placed for the current question. The user can add an answer to the
   dashboard or report from its card.
-- When the question is about what the user will select on a view, e.g. "for the cells I
-  lasso", place that view and build the rest on its selection in the same answer. The feed
-  shows the view with what follows its selection, and adds them to a dashboard together.
+- Put charts and views that should respond to a selection in the same answer. Give each
+  brushable chart a selection param. FlowDash highlights the intersection on all charts
+  and filters tables and text. Do not add opacity conditions. A KPI wired directly to a
+  pipeline sees at most the row ceiling. Use add_kpi on a SQL aggregate and do not claim
+  it follows a brush unless the selection filters the input to that aggregate.
 """
 
 EXPLORE_FOLLOW_UPS = """\
@@ -482,11 +472,7 @@ DASHBOARD_TOOLS = {
     # Answering questions: change or remove a node the agent can see in list_tables.
     "data": ("set_config", "remove_node"),
     # Also arranging what it placed: wiring nodes and placing them as tiles.
-    "layout": tuple(FLOWDASH_LAYOUT_TOOLS) if FLOWDASH_LAYOUT_TOOLS is not None else (
-        "set_config", "remove_node", "connect", "disconnect", "place_tile",
-        *(("arrange_tiles",) if HAS_ARRANGE_TILES else ()),
-        *(("add_filter",) if HAS_ADD_FILTER else ()),
-    ),
+    "layout": tuple(LAYOUT_TOOLS),
 }
 DATA_DASHBOARD_TOOLS = DASHBOARD_TOOLS["data"]
 
@@ -507,6 +493,31 @@ class _LayoutInstructions(AbstractCapability[FlowDashDeps]):
             for part in params.instruction_parts
         ]
         return dataclasses.replace(request_context, model_request_parameters=dataclasses.replace(params, instruction_parts=parts))
+
+
+def create_document_agent(model: Any, *, instructions: str = "", model_settings: dict | None = None):
+    """The read-only FlowDash agent. Never give document text to a tool that can edit the dashboard."""
+    model = resolve_model(model)
+    settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
+    text = documents.INSTRUCTIONS + (f"\n{instructions}" if instructions else "")
+    tools = FunctionToolset[FlowDashDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
+    agent = create_flowdash_agent(
+        model, instructions=text, tools=(), model_settings=settings,
+        default_instructions=False, catalogue="none", toolsets=[tools],
+        capabilities=[TurnGuard(), FlowDashToolCalls(tools.tools, editing=()), documents.DocumentRequests(),
+                      ReasoningRequired(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else [])],
+    )
+
+    # Do not inherit process-wide Agent.instrument_all() for private document traffic.
+    agent.instrument = False
+
+    @agent.output_validator
+    async def verify(ctx: RunContext[FlowDashDeps], output: str) -> str:
+        if ctx.partial_output:
+            return output
+        return await documents.verify_answer(ctx, output)
+
+    return agent
 
 
 def create_agent(model: Any = None, *, instructions: str | None = None, model_settings: dict[str, Any] | None = None,
@@ -567,7 +578,10 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         such failures, and gives a run at most ``REQUEST_BUDGET`` model
         requests, the last without tools.
     **kwargs
-        Passed on to ``panel_flowdash.agent.create_agent``.
+        Passed on to ``panel_flowdash.agent.create_agent``, except
+        ``instrument``: pydantic-ai instrumentation for this agent, False
+        unless given, so ``Agent.instrument_all()`` does not trace its
+        requests.
     """
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
@@ -601,11 +615,11 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         dashboard_instructions = dashboard_tools is None
     if dashboard_tools is None or "add_node" in dashboard_tools:
         text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
-    if HAS_REPORT_HOOKS and (dashboard_tools is None or {"edit_report", "set_report"} & set(dashboard_tools)):
+    if dashboard_tools is None or {"edit_report", "set_report"} & set(dashboard_tools):
         text += REPORT_INSTRUCTIONS
     if dashboard_tools is None or "new_dashboard_from_template" in dashboard_tools:
         text += TEMPLATE_INSTRUCTIONS
-    if HAS_RUN_PENDING and (dashboard_tools is None or "run_pending" in dashboard_tools):
+    if dashboard_tools is None or "run_pending" in dashboard_tools:
         text += RUN_PENDING_INSTRUCTIONS
     if dashboard_tools is not None and "place_tile" in dashboard_tools:
         arrange = " arrange_tiles does that, keeping place_tile sizes." if "arrange_tiles" in dashboard_tools else ""
@@ -613,13 +627,17 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         layout = LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=filters)
         text += layout
         capabilities.append(_LayoutInstructions(layout.strip()))
-    if lays_out and ROUTES_LOCAL_FILTER:
+    if lays_out:
         kwargs.setdefault("local_filter", "add_filter_control")
+    instrument = kwargs.pop("instrument", False)
     agent = create_flowdash_agent(
         model, instructions=text, toolsets=toolsets, tools=dashboard_tools, model_settings=settings,
         default_instructions=dashboard_instructions, catalogue="full" if dashboard_instructions else "none",
         capabilities=capabilities, **kwargs,
     )
+    # Like the document agent, never inherit a process-wide Agent.instrument_all():
+    # requests carry schemas, rows and SQL.
+    agent.instrument = instrument
 
     # A tool call cut off at the output limit fails its argument validation and is retried by
     # pydantic-ai; a cut-off final answer would otherwise pass as complete.
@@ -650,12 +668,13 @@ def create_explore_agent(model: Any = None, **kwargs: Any) -> Agent[FlowDashDeps
     toolsets, for ``FlowDashApp(explore_agent=...)``. Unlike the drawer's
     agent, which edits an answer in place when asked to narrow it, it
     builds every follow-up on the earlier answer with
-    ``add_sql(source=<its SQL node>)``, so the dashboard and earlier
-    answers stay as they are. Of FlowDash's dashboard tools it only gets
-    ``set_config``, which ``OwnNodesOnly`` limits to the nodes the current
-    question placed. ``kwargs`` are passed on to ``create_agent``.
+    ``add_sql(source=<its SQL node>)``. Of FlowDash's dashboard tools it
+    only gets ``set_config``. ``kwargs`` are passed on to ``create_agent``.
+
+    FlowDash's ``ExplorationOps`` refuses edits to dashboard nodes and
+    by default copies earlier answers on edit. The agent itself does not
+    enforce these limits. With ``DashboardOps`` it can edit any node.
     """
     kwargs.setdefault("name", "Explore")
     kwargs.setdefault("dashboard_tools", EXPLORE_DASHBOARD_TOOLS)
-    kwargs["capabilities"] = [OwnNodesOnly(), *kwargs.get("capabilities", [])]
     return create_agent(model, base_instructions=EXPLORE_INSTRUCTIONS, **kwargs)

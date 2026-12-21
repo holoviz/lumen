@@ -2,34 +2,22 @@
 lumen.agent must not depend on the legacy lumen.ai agent stack: its LLM
 wrappers, actors, agents, coordinator, tools, UI, editors, controls, reports,
 stories, vector stores or embeddings, nor on the lumen.ai helpers that moved
-to lumen.data.
-
-The check reads the source rather than importing it, because lumen/ai/__init__
-still loads that whole stack whenever any lumen.ai submodule is imported.
+to lumen.data. The eval contracts it implements live in lumen.evals.
 """
 import ast
+import subprocess
+import sys
+import textwrap
 
 from pathlib import Path
 
 import pytest
 
-LEGACY = (
-    "llm", "actor", "agents", "coordinator", "tools", "ui", "editors",
-    "controls", "report", "story", "vector_store", "embeddings",
-    "data_quality", "schemas", "utils",
-)
-# Legacy classes lumen/ai/__init__ re-exports at the package root.
-LEGACY_EXPORTS = (
-    "Coordinator", "DependencyResolver", "Planner", "ChatUI", "ExplorerUI",
-    "DuckDBVectorStore", "NumpyVectorStore",
-)
-BLOCKED = tuple(f"lumen.ai.{name}" for name in (*LEGACY, *LEGACY_EXPORTS, "*"))
-
 ROOT = Path(__file__).parents[2] / "agent"
 
 
 def _blocked(name):
-    return name == "lumen.ai" or any(name == b or name.startswith(b + ".") for b in BLOCKED)
+    return name == "lumen.ai" or name.startswith("lumen.ai.")
 
 
 def _module_name(path, root):
@@ -73,6 +61,49 @@ def test_lumen_agent_does_not_import_the_legacy_lumen_ai_stack():
     assert legacy_imports() == []
 
 
+def test_headless_turn_never_loads_lumen_ai():
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pydantic_ai")
+    code = textwrap.dedent("""
+        import asyncio
+        import sys
+
+        from lumen.agent import AgentSession, answer_parts
+
+        def check_imports():
+            assert not [m for m in sys.modules if m == 'lumen.ai' or m.startswith('lumen.ai.')]
+
+        check_imports()
+        from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+        from pydantic_ai.models.function import FunctionModel
+        from lumen.sources.duckdb import DuckDBSource
+
+        responses = iter([
+            ToolCallPart('describe_table', {'table': 'orders'}),
+            ToolCallPart('add_sql', {'source': 'data', 'name': 'total', 'sql': 'SELECT SUM(cost) AS amount FROM orders'}),
+            TextPart('3'),
+        ])
+
+        def scripted(messages, info):
+            return ModelResponse([next(responses)])
+
+        async def main():
+            source = DuckDBSource(uri=':memory:', tables={'orders': 'SELECT * FROM (VALUES (1),(2)) AS t(cost)'})
+            session = AgentSession(source, FunctionModel(scripted))
+            try:
+                parts = answer_parts(session, await session.ask('Total cost?'))
+                assert parts.pipeline.data.to_dict('records') == [{'amount': 3}]
+                assert len(parts.usage.records) == 3
+            finally:
+                session.close()
+                source.close()
+
+        asyncio.run(main())
+        check_imports()
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=75)
+
+
 def test_legacy_imports_resolves_relative_and_nested_imports(tmp_path):
     root = tmp_path / "lumen" / "agent"
     (root / "sub").mkdir(parents=True)
@@ -87,8 +118,8 @@ def test_legacy_imports_resolves_relative_and_nested_imports(tmp_path):
     )
     found = legacy_imports(root)
     assert [line.split(" imports ")[1] for line in found] == [
-        "lumen.ai.agents",
-        "lumen.ai", "lumen.ai", "lumen.ai.ExplorerUI", "lumen.ai.*",
+        "lumen.ai.agents", "lumen.ai.decisions",
+        "lumen.ai", "lumen.ai", "lumen.ai.ExplorerUI", "lumen.ai.decisions", "lumen.ai.*",
         "lumen.ai.agents.sql", "lumen.ai.utils",
         "lumen.ai.llm", "lumen.ai.ui",
     ]

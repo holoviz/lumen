@@ -1,8 +1,7 @@
 """
 The catalog's view: the sources the app serves and their tables, and which
-of them Lumen's assistant may use. The Data section shows it, and so does
-panel-flowdash's admin view as its Catalog section where there are no
-sidebar sections.
+of them Lumen's assistant may use. The admin view shows the Catalog
+when the app has no Data section.
 
 The table lists every table of every source with its row and column
 counts, read off the event loop; its switch turns a table off or on for
@@ -34,10 +33,11 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, DataTable, chip as ui_chip, column_icon_html,
     column_type, style_chip,
 )
+from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import describe_access, effective_table_access
+from .access import can_access_table, describe_access, effective_table_access
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
@@ -274,24 +274,25 @@ class CatalogSettings(Viewer):
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
         self._chips: dict[str, pn.ui.Chip] = {}
-        self._chip_row = pn.Row(margin=0, styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"})
+        self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
-        self._upload_dialog = (
-            AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded) if self.uploads is not None else None
-        )
+        # Created when someone who may add data opens it, so other sessions have no file input to send bytes to.
+        self._upload_dialog: AddDataDialog | None = None
+        self.upload_slot = pn.ui.Column(margin=0)
         self._upload = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0,
             visible=show_add and self.may_add(), css_classes=["flowdash-catalog-upload"],
         )
         self._upload.on_click(lambda _event: self.add_data())
-        toolbar = pn.Row(
+        toolbar = pn.ui.Row(
             self._chip_row,
-            pn.layout.HSpacer(),
+            pn.ui.HSpacer(),
             self._upload,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"alignItems": "center", "gap": "8px", "flexWrap": "wrap"},
             styles={
-                "padding": "8px 12px", "align-items": "center", "gap": "8px", "flex-wrap": "wrap",
+                "padding": "8px 12px",
                 "border-bottom": "1px solid var(--mui-palette-divider)",
             },
         )
@@ -323,12 +324,12 @@ class CatalogSettings(Viewer):
         # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
         self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
         self._build_drawer()
-        self._layout = pn.Column(
+        self._layout = pn.ui.Column(
             self._alert,
             self._table,
             self._drawer,
             self._confirm_dialog,
-            *([self._upload_dialog] if self._upload_dialog is not None else []),
+            self.upload_slot,
             margin=0,
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-catalog-section"],
@@ -347,10 +348,19 @@ class CatalogSettings(Viewer):
             return False
         return self.editable or self.uploads.offered(self._app)
 
+    def upload_dialog(self) -> AddDataDialog | None:
+        """The Add data dialog, created and mounted on first use, or None if this session may not add data."""
+        if not self.may_add():
+            return None
+        if self._upload_dialog is None:
+            self._upload_dialog = AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded)
+            self.upload_slot.append(self._upload_dialog)
+        return self._upload_dialog
+
     def add_data(self, mode: str = "upload"):
         """Open the Add data dialog."""
-        if self._upload_dialog is not None and self.may_add():
-            self._upload_dialog.open(mode)
+        if (dialog := self.upload_dialog()) is not None:
+            dialog.open(mode)
 
     def usage(self) -> tuple[dict[tuple[str, str], list[t.Any]], dict[tuple[str, str], list[str]]]:
         """
@@ -358,6 +368,7 @@ class CatalogSettings(Viewer):
         metrics computed from it, by source ref and table.
         """
         if self._usage is None:
+            from .access import can_access_metric
             from .data import metric_tables, table_usage, visible_dashboards
             from .metrics import DBT_KEY
             from .metrics_edit import raw_section as metrics_section
@@ -370,6 +381,8 @@ class CatalogSettings(Viewer):
                 section = {}
             for name, spec in section.items():
                 if name == DBT_KEY:
+                    continue
+                if not can_access_metric(spec, context, app=self._app):
                     continue
                 for key in metric_tables(spec, context):
                     metrics.setdefault(key, []).append(str(name))
@@ -393,7 +406,7 @@ class CatalogSettings(Viewer):
 
     def rows(self) -> list[dict[str, t.Any]]:
         """What the table shows for each table of each source, in the order the sources are served."""
-        from .access import can_access_source, can_access_table
+        from .access import can_access_source
 
         context = self.project.context or {}
         tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
@@ -432,7 +445,9 @@ class CatalogSettings(Viewer):
         return [row for row in self.rows() if self._passes(row)]
 
     def _show_problems(self, problems: Sequence[Problem]):
-        self._alert.param.update(object="\n\n".join(p.message for p in problems), visible=bool(problems))
+        self._alert.param.update(
+            object="\n\n".join(escape_markdown(p.message) for p in problems), visible=bool(problems),
+        )
 
     # ------------------------------------------------------------------
     # Reading the tables' metadata
@@ -511,8 +526,13 @@ class CatalogSettings(Viewer):
         Invalidate cached schema, metadata and stats for ``ref`` and read its
         tables fresh in the background, profiling only the first few.
         """
+        from .access import can_access_source
+
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
+            return
+        # An explicit deny holds for admins too
+        if not can_access_source(source, self.project.context or {}, app=self._app):
             return
         for row in self.rows():
             if row["ref"] == ref:
@@ -552,6 +572,9 @@ class CatalogSettings(Viewer):
         """Invalidate cached schema, metadata and stats for one table and read them fresh."""
         source = self.sources().get(ref)
         if source is None or not self._may_refresh():
+            return
+        # Only a table the catalog lists, as it lists it: the browser can send any name
+        if self._row(ref, table) is None or not can_access_table(source, table, self.project.context or {}, app=self._app):
             return
         self._infos[(ref, table)] = TableInfo(loading=True)
         is_open = self.selected == (ref, table)
@@ -782,8 +805,7 @@ class CatalogSettings(Viewer):
                 items.append(enrich)
             if not drawer:
                 items.append({"label": "Edit descriptions", "icon": "edit", "action": "describe"})
-                if self._access_editor is not None:
-                    items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
+                items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
         if self.uploads is not None and self.uploads.may_delete(row["upload"], self._app):
             items.append({"label": "Delete upload", "icon": "delete", "action": "delete"})
         return items
@@ -836,18 +858,18 @@ class CatalogSettings(Viewer):
         self._drawer_switch = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
         self._drawer_switch.param.watch(self._on_drawer_switch, "value")
         self._switch_text = pn.ui.Typography("", variant="body2", margin=0)
-        self._switch_row = pn.Row(
+        self._switch_row = pn.ui.Row(
             pn.ui.Typography("Assistant", variant="body2", margin=0, sx={"color": "text.secondary"}, width=120),
             self._drawer_switch, self._switch_text,
             margin=0, sizing_mode="stretch_width", visible=self.editable,
-            styles={"align-items": "center", "gap": "16px"},
+            sx={"alignItems": "center", "gap": "16px"},
         )
-        self._used_links = pn.Row(margin=0, sizing_mode="stretch_width", styles={"flex-wrap": "wrap", "gap": "0 4px"})
-        self._used_row = pn.Row(
+        self._used_links = pn.ui.Row(margin=0, sizing_mode="stretch_width", sx={"flexWrap": "wrap", "gap": "0 4px"})
+        self._used_row = pn.ui.Row(
             pn.ui.Typography("Used by", variant="body2", margin=(4, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._used_links,
-            margin=0, sizing_mode="stretch_width", styles={"gap": "16px", "align-items": "flex-start"},
+            margin=0, sizing_mode="stretch_width", sx={"gap": "16px", "alignItems": "flex-start"},
             css_classes=["flowdash-catalog-used-by"],
         )
         self._drawer_menu = pn.ui.MenuButton(
@@ -872,27 +894,27 @@ class CatalogSettings(Viewer):
         )
         self._access_btn = pn.ui.Button(
             label="Access", icon="lock_open", variant="outlined", size="small", margin=0,
-            visible=self.editable and self._access_editor is not None, css_classes=["flowdash-catalog-access"],
+            visible=self.editable, css_classes=["flowdash-catalog-access"],
         )
         self._access_btn.on_click(lambda _event: self.open_access_editor())
-        self._drawer_actions = pn.Row(
+        self._drawer_actions = pn.ui.Row(
             self._edit_desc_btn,
             self._access_btn,
             margin=0, sizing_mode="stretch_width",
-            styles={"gap": "8px", "flex-wrap": "wrap", "align-items": "center"},
+            sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"},
             css_classes=["flowdash-catalog-drawer-actions"],
         )
         self._build_enrich_panel()
         self._access_summary = cell("", stylesheets=[ACCESS_CSS], css_classes=["flowdash-catalog-access-text"])
-        self._access_row = pn.Row(
+        self._access_row = pn.ui.Row(
             pn.ui.Typography("Access", variant="body2", margin=(2, 0, 0, 0), sx={"color": "text.secondary"},
                             width=120, styles={"flex": "0 0 120px"}),
             self._access_summary,
             margin=0, sizing_mode="stretch_width", visible=self.editable,
-            styles={"gap": "16px", "align-items": "flex-start"},
+            sx={"gap": "16px", "alignItems": "flex-start"},
             css_classes=["flowdash-catalog-access-summary"],
         )
-        self._access_panel = pn.Column(
+        self._access_panel = pn.ui.Column(
             *([self._access_editor] if self._access_editor is not None else []),
             margin=0, sizing_mode="stretch_width", visible=False, styles=_GROW,
             css_classes=["flowdash-catalog-access-editor"],
@@ -901,31 +923,32 @@ class CatalogSettings(Viewer):
             self._sample, title="First rows", collapsible=True, collapsed=False, margin=0, title_variant="body1",
             sizing_mode="stretch_width", styles=_GROW, css_classes=["flowdash-catalog-first-rows"],
         )
-        self._detail_body = pn.Column(
+        self._detail_body = pn.ui.Column(
             pn.ui.Typography("Columns", variant="overline", sx=_OVERLINE_SX, margin=(12, 0, 0, 0)),
             self._columns,
             self._first_rows,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"gap": "8px", **_GROW},
+            sx={"gap": "8px"}, styles=_GROW,
             css_classes=["flowdash-catalog-detail"],
         )
         self._loading = pn.ui.LoadingSpinner(value=True, size=28, margin=(24, 0), visible=False)
         done = pn.ui.Button(label="Done", variant="contained", margin=0)
         done.on_click(lambda _event: self.close_table())
         self._build_confirm()
-        head = pn.Row(
-            pn.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
+        head = pn.ui.Row(
+            pn.ui.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
             self._drawer_menu,
             close,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"alignItems": "flex-start", "gap": "8px"},
             styles={
-                "align-items": "flex-start", "gap": "8px", "padding": "16px 24px 12px 24px",
+                "padding": "16px 24px 12px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
-        fields = pn.Column(
+        fields = pn.ui.Column(
             self._drawer_actions,
             self._enrich_panel,
             self._access_panel,
@@ -937,26 +960,28 @@ class CatalogSettings(Viewer):
             self._detail_body,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"gap": "12px"},
             styles={
-                "gap": "12px", "padding": "4px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
+                "padding": "4px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
                 "min-height": "0", "box-sizing": "border-box",
             },
         )
-        foot = pn.Row(
-            pn.layout.HSpacer(),
+        foot = pn.ui.Row(
+            pn.ui.HSpacer(),
             done,
             margin=0,
             sizing_mode="stretch_width",
+            sx={"gap": "8px"},
             styles={
-                "gap": "8px", "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
+                "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
                 "box-sizing": "border-box", "flex": "0 0 auto",
             },
         )
-        body = pn.Column(
+        body = pn.ui.Column(
             head, fields, foot,
             margin=0,
             sizing_mode="stretch_width",
-            styles={"height": "100vh", "display": "flex", "flex-direction": "column", "box-sizing": "border-box"},
+            styles={"height": "100vh", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-catalog-drawer"],
         )
         self._drawer = pn.ui.Drawer(
@@ -977,18 +1002,18 @@ class CatalogSettings(Viewer):
         self._enrich_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=(0, 0, 8, 0),
         )
-        self._enrich_spinner = pn.Row(
+        self._enrich_spinner = pn.ui.Row(
             pn.ui.LoadingSpinner(value=True, size=20, margin=0),
             pn.ui.Typography("Generating descriptions with the app's model…", variant="body2", margin=0),
-            visible=False, margin=(4, 0), styles={"align-items": "center", "gap": "8px"},
+            visible=False, margin=(4, 0), sx={"alignItems": "center", "gap": "8px"},
         )
         self._enrich_table_input = pn.ui.TextAreaInput(
             label="Table description", value="", rows=2, sizing_mode="stretch_width", margin=0,
             css_classes=["flowdash-enrich-table-desc"],
         )
-        self._enrich_cols_box = pn.Column(
+        self._enrich_cols_box = pn.ui.Column(
             margin=0, sizing_mode="stretch_width",
-            styles={"gap": "8px", "max-height": "280px", "overflow-y": "auto", "padding-top": "4px"},
+            sx={"gap": "8px"}, styles={"max-height": "280px", "overflow-y": "auto", "padding-top": "4px"},
         )
         self._enrich_cancel = pn.ui.Button(
             label="Cancel", variant="outlined", color="default", size="small", margin=0,
@@ -1005,18 +1030,18 @@ class CatalogSettings(Viewer):
             css_classes=["flowdash-enrich-save"],
         )
         self._enrich_save.on_click(lambda _event: self.save_descriptions())
-        self._enrich_form = pn.Column(
+        self._enrich_form = pn.ui.Column(
             self._enrich_table_input,
             pn.ui.Typography("Column descriptions", variant="overline", sx=_OVERLINE_SX, margin=(8, 0, 0, 0)),
             self._enrich_cols_box,
-            pn.Row(
-                pn.layout.HSpacer(), self._enrich_cancel, self._enrich_regenerate, self._enrich_save,
-                margin=(12, 0, 0, 0), sizing_mode="stretch_width", styles={"gap": "8px"},
+            pn.ui.Row(
+                pn.ui.HSpacer(), self._enrich_cancel, self._enrich_regenerate, self._enrich_save,
+                margin=(12, 0, 0, 0), sizing_mode="stretch_width", sx={"gap": "8px"},
             ),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "4px"},
+            margin=0, sizing_mode="stretch_width", sx={"gap": "4px"},
         )
         self._enrich_panel = pn.ui.Paper(
-            pn.Column(
+            pn.ui.Column(
                 self._enrich_title,
                 self._enrich_caption,
                 self._enrich_alert,
@@ -1109,6 +1134,10 @@ class CatalogSettings(Viewer):
         if row is None or self._detail is None or self._enrich_running:
             return False
         source = row["source"]
+        context = self.project.context or {}
+        # The rows are cached, and an explicit deny holds for admins too
+        if not can_access_table(source, table, context, app=self._app):
+            return False
         detail = self._detail
         self._enrich_running = True
         with pn.io.hold():
@@ -1124,7 +1153,9 @@ class CatalogSettings(Viewer):
 
         def work():
             try:
-                draft = enrich_table_sync(source, table, ref=ref, app=self._app, model=model, detail=detail)
+                draft = enrich_table_sync(
+                    source, table, ref=ref, app=self._app, model=model, detail=detail, context=context,
+                )
             except Exception as exc:
                 errors.append(safe_error(exc))
             else:
@@ -1136,7 +1167,7 @@ class CatalogSettings(Viewer):
                 return
             self._enrich_spinner.visible = False
             if errors:
-                self._enrich_alert.param.update(object=errors[0], visible=True)
+                self._enrich_alert.param.update(object=escape_markdown(errors[0]), visible=True)
                 self._enrich_form.visible = False
                 self._enrich_panel.visible = True
                 return
@@ -1166,7 +1197,9 @@ class CatalogSettings(Viewer):
                 ref, table, description, columns, source=source, app=self._app, origin=self._enrich_origin,
             )
         if problems:
-            self._enrich_alert.param.update(object="\n\n".join(p.message for p in problems), visible=True)
+            self._enrich_alert.param.update(
+                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
+            )
             return False
         if self._detail is not None:
             self._detail.description = description
@@ -1193,7 +1226,7 @@ class CatalogSettings(Viewer):
 
     def open_access_editor(self) -> bool:
         """Open the inline access rules editor for the selected table (admins only)."""
-        if not self.editable or self.selected is None or self._access_editor is None:
+        if not self.editable or self.selected is None:
             return False
         ref, table = self.selected
         row = self._row(ref, table)
@@ -1236,11 +1269,11 @@ class CatalogSettings(Viewer):
         )
         confirm.on_click(lambda _event: self.delete_upload())
         self._confirm_dialog = pn.ui.Dialog(
-            pn.Column(
+            pn.ui.Column(
                 self._confirm_text,
-                pn.Row(pn.layout.HSpacer(), cancel, confirm, margin=0, sizing_mode="stretch_width",
-                       styles={"gap": "8px"}),
-                margin=0, sizing_mode="stretch_width", styles={"gap": "16px"},
+                pn.ui.Row(pn.ui.HSpacer(), cancel, confirm, margin=0, sizing_mode="stretch_width",
+                       sx={"gap": "8px"}),
+                margin=0, sizing_mode="stretch_width", sx={"gap": "16px"},
             ),
             title="Delete upload?", open=False, show_close_button=True, width_option="sm",
         )
@@ -1391,9 +1424,9 @@ class CatalogSettings(Viewer):
             return
         source, detail = row["source"], self._detail
         info = row["info"]
-        self._drawer_title.object = table
+        self._drawer_title.object = escape_markdown(table)
         kind = "an uploaded" if row["upload"] is not None else f"a {_type_name(source)}"
-        self._drawer_subtitle.object = f"Table of {ref}, {kind} source"
+        self._drawer_subtitle.object = escape_markdown(f"Table of {ref}, {kind} source")
         actions = self.table_actions(row, drawer=True)
         self._drawer_menu.param.update(items=actions, visible=bool(actions))
         loaded = self._detail is not None
@@ -1403,7 +1436,7 @@ class CatalogSettings(Viewer):
             self._access_summary.object = effective_access_html(effective, compact=True)
             self._access_row.visible = True
             self._access_btn.param.update(
-                visible=self._access_editor is not None, icon="lock" if not effective.is_empty else "lock_open",
+                visible=True, icon="lock" if not effective.is_empty else "lock_open",
             )
         else:
             self._access_row.visible = False

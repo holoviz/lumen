@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import weakref
 
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps, OperationError
@@ -17,11 +17,10 @@ from panel_flowdash.auth import Identity, Permission
 from panel_flowdash.editor import _current
 
 from lumen.flowdash import (
-    CATALOG_KEY, COMPONENTS, METRICS_KEY, SOURCE_ALIASES_KEY, SOURCES_KEY,
-    Catalog, ProjectCatalog, attach_access, authorized_metrics,
-    authorized_sources, authorized_tables, can_access_metric,
-    can_access_source, can_access_table, check_source_config, check_sql_config,
-    check_table_config,
+    COMPONENTS, METRICS_KEY, SOURCES_KEY, Catalog, attach_access,
+    authorized_metrics, authorized_sources, authorized_tables,
+    can_access_metric, can_access_source, can_access_table,
+    check_source_config, check_sql_config, check_table_config,
 )
 from lumen.flowdash.access import (
     ADMIN_KEY, IDENTITY_KEY, bind_identity, can_access, file_reads,
@@ -35,106 +34,14 @@ from lumen.flowdash.choices import (
     source_presets, table_choices, table_presets,
 )
 from lumen.flowdash.data_section import DataPage
-from lumen.flowdash.metrics import ProjectMetrics, serves_lumen, shows_data
+from lumen.flowdash.metrics import serves_lumen, shows_data
 from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.nodes import add_legacy_tables
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project,
 )
 from lumen.sources.duckdb import DuckDBSource
-
-HR_TABLES = {
-    "employees": "SELECT * FROM (VALUES (1, 'Ada', 'eng'), (2, 'Bo', 'sales')) AS t(id, name, dept)",
-    "salaries": "SELECT * FROM (VALUES (1, 120000), (2, 95000)) AS t(id, salary)",
-}
-
-SALES_TABLES = {
-    "orders": "SELECT * FROM (VALUES (101, 50), (102, 75)) AS t(order_id, amount)",
-}
-
-PROJECT_YAML = """\
-catalog:
-  hr:
-    access:
-      allow_groups: [hr, finance]
-      deny_users: [contractor]
-    tables:
-      salaries:
-        assistant: false
-        access:
-          allow_groups: [hr]
-          deny_users: [blocked_admin]
-metrics:
-  headcount:
-    description: Number of employees.
-    source: hr
-    table: employees
-    measures:
-      total: COUNT(*)
-  payroll:
-    description: Total payroll.
-    source: hr
-    table: salaries
-    measures:
-      total_pay: SUM(salary)
-    parameters:
-      min_salary:
-        type: integer
-        default: 0
-        column: salary
-        op: ">="
-  orders_total:
-    description: Total order value.
-    source: sales
-    table: orders
-    access:
-      allow_groups: [sales]
-    measures:
-      revenue: SUM(amount)
-  public_orders:
-    description: Public order count.
-    source: sales
-    table: orders
-    measures:
-      n: COUNT(*)
-"""
-
-
-class FakeApp:
-    def __init__(self, user: str = "ana", groups: tuple[str, ...] = (), *, admin: bool = False):
-        self.identity = Identity(user=user, groups=frozenset(groups))
-        self.admin = admin
-        self.store = None
-        self.editor = None
-
-    @property
-    def is_admin(self) -> bool:
-        return self.admin
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def _authorize_admin(self, *, fresh: bool = False) -> bool:
-        return self.admin
-
-
-def _make_context(project_yaml: str = PROJECT_YAML, tmp_path=None, hr_tables=None):
-    hr = DuckDBSource(uri=":memory:", tables=hr_tables or HR_TABLES)
-    sales = DuckDBSource(uri=":memory:", tables=SALES_TABLES)
-    sources = {"hr": hr, "sales": sales}
-    context = {SOURCES_KEY: sources, SOURCE_ALIASES_KEY: {"people": "hr"}}
-    if tmp_path is not None:
-        path = tmp_path / PROJECT_FILE
-        path.write_text(project_yaml, encoding="utf-8")
-        project = load_project(path, context)
-    else:
-        project = parse_project(project_yaml, PROJECT_FILE, context)
-    context[CATALOG_KEY] = ProjectCatalog(project)
-    context[METRICS_KEY] = ProjectMetrics(project)
-    project.context.setdefault(CATALOG_KEY, context[CATALOG_KEY])
-    project.context.setdefault(METRICS_KEY, context[METRICS_KEY])
-    return project, context, hr, sales
-
+from lumen.tests.flowdash._access import HR_TABLES, FakeApp, _make_context
 
 # ---------------------------------------------------------------------------
 # Core permission evaluation and session helpers
@@ -240,6 +147,22 @@ def test_invalid_access_yaml_raises_project_error(bad_yaml, match):
 # Resource evaluators and inheritance
 
 
+def test_document_projects_require_confined_engines_even_without_catalog_rules():
+    from lumen.flowdash.project import DOCUMENT_SERVICE
+
+    source = DuckDBSource(tables=HR_TABLES)
+    context = {DOCUMENT_SERVICE: object(), SOURCES_KEY: {"hr": source}}
+    query = "SELECT * FROM employees"
+    files = "SELECT * FROM read_parquet('example.parquet')"
+    assert sql_access_denied(files, source, {}) is None
+    assert sql_access_denied(files, source, context)
+    assert not can_access_source(source, context)
+    source.lock_down([])
+    assert sql_access_denied(query, source, context) is None
+    assert sql_access_denied(files, source, context)
+    source.close()
+
+
 def test_resource_access_inheritance_and_aliases():
     _, context, hr, sales = _make_context()
     add_legacy_tables(hr, {"salaries_csv": "salaries"})
@@ -317,15 +240,20 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         saved = author.export_dashboard()
     finally:
         author.dispose()
+    absent = next(dict(item, instance_id="nope_tbl") for item in saved["items"] if item["instance_id"] == "sal_tbl")
+    absent["config"] = dict(absent["config"], table="nope")
+    absent.pop("uid", None)
+    saved["items"].append(absent)
 
     editor = FlowDash(components=COMPONENTS, notifications=False, history=False, context=dict(context))
     bind_identity(editor, sales_user)
     try:
         ops = DashboardOps(editor)
         # Sales user is refused at placement time for hr SourceNode and TableNode.
-        with pytest.raises(OperationError, match="permission"):
+        # A source the user may not read is reported like one that does not exist
+        with pytest.raises(OperationError, match="no source `hr`"):
             ops.add_node("Lumen/source", {"ref": "hr"}, name="hr_src")
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no source `hr`"):
             ops.add_node("Lumen/table", {"ref": "hr", "table": "employees"}, name="emp_tbl")
 
         # Opening the admin-saved dashboard referencing hr fails closed at runtime.
@@ -333,10 +261,11 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         nodes = ops.preview()["nodes"]
         for blocked in ("hr_src", "emp_tbl", "pay_m"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
-            assert "permission" in nodes[blocked]["message"].lower()
+        assert "permission" in nodes["hr_src"]["message"].lower()
+        assert "no metric `payroll`" in nodes["pay_m"]["message"]
 
         # Sales user cannot resolve headcount metric (inherits hr source) but can resolve orders_total.
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no metric `headcount`"):
             ops.add_node("Lumen/metric", {"metric": "headcount", "measures": ["total"]}, name="hc")
         ops.add_node("Lumen/metric", {"metric": "orders_total", "measures": ["revenue"]}, name="rev")
         nodes = ops.preview()["nodes"]
@@ -345,9 +274,10 @@ async def test_nodes_and_checks_enforce_per_resource_access():
 
         # Config checks refuse unauthorized sources and tables.
         with _current(weakref.ref(editor)):
-            assert "permission" in (check_source_config({"ref": "hr"}, {}) or "").lower()
+            missing = check_source_config({"ref": "nope"}, {})
+            assert check_source_config({"ref": "hr"}, {}) == missing.replace("nope", "hr")
             assert check_source_config({"ref": "sales"}, {}) is None
-            assert "permission" in (check_table_config({"ref": "hr", "table": "employees"}, {}) or "").lower()
+            assert check_table_config({"ref": "hr", "table": "employees"}, {}) == missing.replace("nope", "hr")
     finally:
         editor.dispose()
 
@@ -356,7 +286,7 @@ async def test_nodes_and_checks_enforce_per_resource_access():
     bind_identity(editor2, finance)
     try:
         ops = DashboardOps(editor2)
-        with pytest.raises(OperationError, match="permission"):
+        with pytest.raises(OperationError, match="no table 'salaries'"):
             ops.add_node("Lumen/table", {"ref": "hr", "table": "salaries"}, name="sal")
 
         editor2.import_dashboard(saved)
@@ -365,7 +295,12 @@ async def test_nodes_and_checks_enforce_per_resource_access():
         assert nodes["emp_tbl"]["status"] == "ok"
         for blocked in ("sal_tbl", "bad_sql", "pay_m"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
-            assert "permission" in nodes[blocked]["message"].lower()
+        assert "no table 'salaries'" in nodes["sal_tbl"]["message"]
+        # A table the session may not read is reported exactly like one the source lacks
+        assert "salaries" not in json.dumps(nodes["nope_tbl"])
+        assert json.dumps(nodes["sal_tbl"]).replace("salaries", "nope") == json.dumps(nodes["nope_tbl"])
+        assert "permission" in nodes["bad_sql"]["message"].lower()
+        assert "no metric `payroll`" in nodes["pay_m"]["message"]
         assert nodes["ok_sql"]["status"] == "ok"
         assert ops.node_output("ok_sql.value") == 2
 
@@ -467,7 +402,7 @@ def test_a_route_serving_no_app_is_served_as_it_is():
     from bokeh.document import Document
     from panel.io.document import set_curdoc
 
-    page = pn.pane.Markdown("Not invited")
+    page = pn.ui.Markdown("Not invited")
     uploads = SimpleNamespace(attach=lambda app: pytest.fail("a page that isn't an app got uploads"))
     marks = []
 
@@ -476,7 +411,7 @@ def test_a_route_serving_no_app_is_served_as_it_is():
         return page
 
     with set_curdoc(Document()):
-        assert _lumen_session(factory, uploads, data=True, default_title="Lumen")() is page
+        assert _lumen_session(factory, uploads, data=True)() is page
         assert marks == [(True, True)]
         assert (serves_lumen(), shows_data()) == (False, False)
 
@@ -499,9 +434,9 @@ def test_a_route_serving_an_app_marks_its_document(tmp_path, isolated_flowdash):
 def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch, isolated_flowdash):
     import panel as pn
 
-    users = pytest.importorskip("panel_flowdash.users")
-    if not hasattr(users, "NO_ACCESS_ROUTE"):
-        pytest.skip("panel-flowdash has no sign-in pages")
+    from bokeh.document import Document
+    from panel.io.document import set_curdoc
+    from panel_flowdash import users
     from panel_flowdash.app import FlowDashApp
 
     monkeypatch.chdir(tmp_path)
@@ -510,8 +445,15 @@ def test_build_routes_serves_flowdash_sign_in_pages(tmp_path, monkeypatch, isola
     project = tmp_path / "flowdash.yaml"
     project.write_text("users:\n  access: invited\n", encoding="utf-8")
     routes = build_routes([str(csv)], db_path=tmp_path / "dash.db", project=project)
-    for route in (users.NO_ACCESS_ROUTE, users.INVITE_ROUTE, f"{users.INVITE_ROUTE}/[^/]+"):
-        page = routes[route]()
+    # The app is served on every path below the root and reads the page from the URL.
+    assert list(routes) == ["/"]
+    for path in (users.NO_ACCESS_ROUTE, users.INVITE_ROUTE, f"{users.INVITE_ROUTE}/abc"):
+        doc = Document()
+        request = SimpleNamespace(app_path=path, path=path, cookies={}, headers={}, arguments={}, protocol="http", host="localhost")
+        context = SimpleNamespace(request=request, server_context=None)
+        doc._session_context = lambda context=context: context
+        with set_curdoc(doc):
+            page = routes["/"]()
         assert isinstance(page, pn.viewable.Viewable)
         assert not isinstance(page, FlowDashApp)
 
@@ -624,13 +566,14 @@ def test_alias_refs_and_derived_sources_are_checked_against_their_root():
     try:
         bind_identity(editor, Identity("sam", groups=frozenset({"sales"})))
         with _current(weakref.ref(editor)):
-            assert "permission" in check_source_config({"ref": "people"}, {}).lower()
-            assert "permission" in check_table_config({"ref": "people", "table": "employees"}, {}).lower()
+            assert "no source `people`" in check_source_config({"ref": "people"}, {})
+            assert "no source `people`" in check_table_config({"ref": "people", "table": "employees"}, {})
 
         bind_identity(editor, FINANCE)
         with _current(weakref.ref(editor)):
             assert check_source_config({"ref": "people"}, {}) is None
-            assert "permission" in check_table_config({"ref": "people", "table": "salaries"}, {}).lower()
+            denied = check_table_config({"ref": "people", "table": "salaries"}, {})
+            assert denied == check_table_config({"ref": "people", "table": "nope"}, {}).replace("nope", "salaries")
 
         ops = DashboardOps(editor)
         ops.add_node("Lumen/source", {"ref": "people"}, name="src")
@@ -724,6 +667,6 @@ def test_a_saved_sql_node_reading_a_metric_node_s_result_opens_again():
         assert nodes["scaled"]["status"] == "ok"
         for blocked in ("pay", "pay_sql"):
             assert nodes[blocked]["status"] in ("invalid", "failed")
-            assert "permission to access metric 'payroll'" in nodes[blocked]["message"]
+            assert "no metric `payroll`" in nodes[blocked]["message"]
     finally:
         editor.dispose()

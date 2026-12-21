@@ -14,14 +14,16 @@ assistant.
 from __future__ import annotations
 
 import asyncio
+import types
 import typing as t
 
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import panel as pn
 
 from panel.viewable import Viewer
+from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from .access import is_admin
 from .connectors import (
@@ -49,6 +51,16 @@ _PREVIEW_CSS = """
 .k .muted { color: var(--mui-palette-text-secondary); }
 .k .error-text { color: var(--mui-palette-error-main, #d32f2f); }
 """
+
+
+def _redacted_log(widget, msg: str, *args, level: str = "debug") -> None:
+    type(widget)._log(widget, msg, *("<redacted>" for _ in args), level=level)
+
+
+def _keep_out_of_log(widget: t.Any) -> t.Any:
+    """``widget``, with the values it receives left out of Panel's debug log, as they may be secrets."""
+    widget._log = types.MethodType(_redacted_log, widget)
+    return widget
 
 
 def file_size(size: float) -> str:
@@ -109,6 +121,8 @@ class AddDataDialog(Viewer):
         self._read_inputs: tuple | None = None
         # Bumped per preview, so the result of one superseded while it was read is dropped.
         self._run = 0
+        # Counts the files picked, so a sheet listing finished after a newer pick is dropped.
+        self._picked = 0
         self._limits = pn.ui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
         self._mode = pn.ui.RadioButtonGroup(
             options={"Upload a file": "upload", "Connect a source": "connect"}, value="upload",
@@ -133,10 +147,10 @@ class AddDataDialog(Viewer):
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-upload-sheet"],
         )
         self._sheet.param.watch(lambda _event: self._refresh_preview(), "value")
-        self._upload_pane = pn.Column(
-            pn.Row(self._file, self._chosen, margin=0, styles={"align-items": "center", "gap": "12px"}),
-            pn.Row(self._name, self._sheet, margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "16px"},
+        self._upload_pane = pn.ui.Column(
+            pn.ui.Row(self._file, self._chosen, margin=0, sx={"alignItems": "center", "gap": "12px"}),
+            pn.ui.Row(self._name, self._sheet, margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}),
+            margin=0, sizing_mode="stretch_width", sx={"gap": "16px"},
         )
         # Connect a source
         self._connector = pn.ui.Select(
@@ -144,10 +158,11 @@ class AddDataDialog(Viewer):
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-type"],
         )
         self._connector.param.watch(lambda _event: self._show_connector(), "value")
-        self._location = pn.ui.TextInput(
+        # A connection string may hold a password.
+        self._location = _keep_out_of_log(pn.ui.TextInput(
             label=LOCATION.fields[0].label, placeholder=LOCATION.fields[0].placeholder,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-connect-location"],
-        )
+        ))
         self._ref = pn.ui.TextInput(
             label="Source name", placeholder="e.g. windfarm", width=220, margin=0,
             css_classes=["flowdash-connect-name"],
@@ -158,34 +173,34 @@ class AddDataDialog(Viewer):
         self._read.on_click(lambda _event: self._refresh_preview())
         # Each connector's field widgets by field name, made the first time it is picked.
         self._fields: dict[str, dict[str, t.Any]] = {LOCATION.name: {"location": self._location}}
-        self._form = pn.Column(margin=0, sizing_mode="stretch_width", styles={"gap": "12px"},
-                               css_classes=["flowdash-connect-form"])
-        self._hint = pn.ui.Typography(
+        self._form = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": "12px"},
+                                  css_classes=["flowdash-connect-form"])
+        self._hint = text_typography(
             LOCATION.hint, variant="caption", margin=0, sx={"color": "text.secondary"}, styles={"flex": "1 1 auto"},
         )
-        self._connect_pane = pn.Column(
-            pn.Row(self._connector, self._ref, margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}),
+        self._connect_pane = pn.ui.Column(
+            pn.ui.Row(self._connector, self._ref, margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}),
             self._form,
-            pn.Row(
+            pn.ui.Row(
                 self._hint,
-                self._read, margin=0, sizing_mode="stretch_width", styles={"gap": "12px", "align-items": "center"},
+                self._read, margin=0, sizing_mode="stretch_width", sx={"gap": "12px", "alignItems": "center"},
             ),
-            margin=0, sizing_mode="stretch_width", styles={"gap": "12px"}, visible=False,
+            margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, visible=False,
         )
         self._previewing = pn.ui.LinearProgress(variant="indeterminate", visible=False, margin=0, sizing_mode="stretch_width")
-        self._preview_pane = pn.pane.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
-                                          css_classes=["flowdash-add-data-preview"])
+        self._preview_pane = pn.ui.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
+                                        css_classes=["flowdash-add-data-preview"])
         self._alert = pn.ui.Alert(object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0)
         self._assistant = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-add-data-assistant"])
-        assistant = pn.Row(
-            pn.Column(
+        assistant = pn.ui.Row(
+            pn.ui.Column(
                 pn.ui.Typography("The assistant can use it", variant="body1", margin=0),
                 pn.ui.Typography("Off keeps the assistant from listing, describing or querying it.", variant="caption",
                                 margin=0, sx={"color": "text.secondary"}),
                 margin=0, sizing_mode="stretch_width",
             ),
             self._assistant,
-            margin=0, sizing_mode="stretch_width", styles={"align-items": "center", "gap": "12px"},
+            margin=0, sizing_mode="stretch_width", sx={"alignItems": "center", "gap": "12px"},
         )
         self._note = pn.ui.Typography("", variant="caption", margin=0, sx={"color": "text.secondary"},
                                      styles={"flex": "1 1 auto", "min-width": "0"})
@@ -197,7 +212,7 @@ class AddDataDialog(Viewer):
         )
         self._submit.on_click(self._on_submit)
         self._dialog = pn.ui.Dialog(
-            pn.Column(
+            pn.ui.Column(
                 self._limits,
                 self._mode,
                 self._upload_pane,
@@ -206,9 +221,9 @@ class AddDataDialog(Viewer):
                 self._preview_pane,
                 self._alert,
                 assistant,
-                pn.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
-                       styles={"gap": "8px", "align-items": "center"}),
-                margin=0, sizing_mode="stretch_width", styles={"gap": "12px", "min-width": "min(560px, 80vw)"},
+                pn.ui.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
+                          sx={"gap": "8px", "alignItems": "center"}),
+                margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, styles={"min-width": "min(560px, 80vw)"},
                 css_classes=["flowdash-upload-dialog"],
             ),
             title="Add data", open=False, show_close_button=True, close_on_click=False, width_option="md",
@@ -239,10 +254,13 @@ class AddDataDialog(Viewer):
             widget.param.watch(lambda _event: self._sync_fields(), "value")
             return widget
         if field.multiline:
-            return pn.ui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
-                                      sizing_mode="stretch_width", margin=0, css_classes=css)
-        cls = pn.ui.PasswordInput if field.secret else pn.ui.TextInput
-        return cls(label=label, placeholder=field.placeholder, sizing_mode="stretch_width", margin=0, css_classes=css)
+            widget = pn.ui.TextAreaInput(label=label, placeholder=field.placeholder, rows=4,
+                                         sizing_mode="stretch_width", margin=0, css_classes=css)
+        else:
+            cls = pn.ui.PasswordInput if field.secret else pn.ui.TextInput
+            widget = cls(label=label, placeholder=field.placeholder, sizing_mode="stretch_width", margin=0,
+                         css_classes=css)
+        return _keep_out_of_log(widget) if field.secret else widget
 
     def _show_connector(self):
         """Show the picked connector's fields, its hint and, if it can't be used here, why."""
@@ -253,7 +271,7 @@ class AddDataDialog(Viewer):
                 widgets[field.name] = self._widget(field)
         with pn.io.hold():
             self._form[:] = [widgets[field.name] for field in connector.fields]
-            self._hint.object = connector.hint
+            self._hint.object = escape_markdown(connector.hint)
             self._preview, self._source = None, None
             self._preview_pane.object = ""
             missing = connector.missing()
@@ -291,7 +309,7 @@ class AddDataDialog(Viewer):
         self._limits.object = (
             "A database, a database file or a data file, as lumen serve takes them, or a warehouse such as "
             "Snowflake or BigQuery." if self.connecting
-            else f"{types}, up to {self.uploads.settings().max_mb} MB."
+            else f"{escape_markdown(types)}, up to {escape_markdown(self.uploads.settings().max_mb)} MB."
         )
 
     def _show_mode(self):
@@ -315,7 +333,8 @@ class AddDataDialog(Viewer):
             self._note.object = "Everyone who can open the app can read what you add in dashboards."
         else:
             self._note.object = (
-                f"Added as the source {preview.ref}. Everyone who can open the app can read it in dashboards."
+                f"Added as the source {escape_markdown(preview.ref)}. Everyone who can open the app can read it "
+                "in dashboards."
             )
 
     def open(
@@ -329,9 +348,14 @@ class AddDataDialog(Viewer):
         to enter a source's credentials again.
         """
         admin = is_admin(self._app)
+        # Whatever was still being listed or read belongs to the file chosen before.
+        self._picked += 1
+        self._run += 1
         with pn.io.hold():
             self._content, self._filename, self._preview, self._source = None, "", None, None
+            self._previewing.visible = False
             self._chosen.object = "No file chosen"
+            self._file.label = "Choose a file"
             self._name.value = ""
             self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
             self._location.value = location
@@ -360,6 +384,9 @@ class AddDataDialog(Viewer):
 
     def _forget(self):
         """Drop the file, the source read and every secret typed, including a location's password."""
+        self._picked += 1
+        self._run += 1
+        self._previewing.visible = False
         self._content = None
         self._source = None
         self._read_inputs = None
@@ -381,18 +408,39 @@ class AddDataDialog(Viewer):
                 widget.value_input = value
 
     def _fail(self, message: str):
-        self._alert.param.update(object=message, visible=True)
+        self._alert.param.update(object=escape_markdown(message), visible=True)
 
     # ------------------------------------------------------------------
     # Choosing and previewing
 
-    def choose(self, content: bytes, filename: str):
-        """Take ``content`` as the file ``filename`` to upload, filling in its table name and, for Excel, its sheets."""
-        self._content, self._filename = content, Path(filename).name
-        sheets = excel_sheets(content) if extension_of(self._filename) == "xlsx" else []
+    def choose(self, content: bytes, filename: str, sheets: list[str] | None = None):
+        """
+        Take ``content`` as the file ``filename`` to upload, filling in its
+        table name and, for Excel, its ``sheets``, listed here unless given.
+        A file the session may not upload is refused before anything reads it.
+        """
+        self._picked += 1
+        # Browsers send a bare name, but drop any directory part, / or \, the same on every OS.
+        filename = PureWindowsPath(filename).name
+        refusal = self.uploads.refusal(filename, len(content), self._app)
+        if refusal is not None:
+            self._run += 1
+            with pn.io.hold():
+                self._content, self._filename, self._preview, self._source = None, "", None, None
+                self._preview_pane.object = ""
+                self._previewing.visible = False
+                self._chosen.object = "No file chosen"
+                self._file.label = "Choose a file"
+                self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
+                self._sync_submit()
+                self._fail(refusal)
+            return
+        self._content, self._filename = content, filename
+        if sheets is None:
+            sheets = excel_sheets(content) if extension_of(filename) == "xlsx" else []
         with pn.io.hold():
             more = f", {len(sheets)} sheets" if len(sheets) > 1 else ""
-            self._chosen.object = f"{self._filename}, {file_size(len(content))}{more}"
+            self._chosen.object = escape_markdown(f"{self._filename}, {file_size(len(content))}{more}")
             self._file.label = f"Uploaded {self._filename}"
             self._sheet.param.update(
                 options={ALL_SHEETS: "", **{s: s for s in sheets}}, value="", visible=len(sheets) > 1,
@@ -403,11 +451,19 @@ class AddDataDialog(Viewer):
             else:
                 self._name.value = name
 
-    def _on_file(self, event):
+    async def _on_file(self, event):
         if event.new is None:
             return
-        self.choose(event.new, self._file.filename or "upload")
+        content, filename = event.new, Path(self._file.filename or "upload").name
         self._file.clear()
+        self._picked += 1
+        picked = self._picked
+        sheets = None
+        if extension_of(filename) == "xlsx" and self.uploads.refusal(filename, len(content), self._app) is None:
+            sheets = await asyncio.to_thread(excel_sheets, content)
+            if picked != self._picked:
+                return
+        self.choose(content, filename, sheets)
 
     def _refresh_preview(self):
         """Read what adding would add, off the event loop, and show it."""
@@ -539,10 +595,6 @@ class AddDataDialog(Viewer):
         return self._dialog
 
 
-# The dialog of #2427 that uploads a file, by the name it had.
-UploadDialog = AddDataDialog
-
-
 def _icon_only(editing: bool) -> list[str]:
     """
     The stylesheet that shows only the button's icon, with its name as a
@@ -564,13 +616,14 @@ class UploadButton(Viewer):
         super().__init__(**params)
         self.uploads = uploads
         self._app = app
-        self.dialog = AddDataDialog(uploads, app)
+        # Created on first open, so a session that may not upload has no file input to send bytes to.
+        self.dialog: AddDataDialog | None = None
         self.button = pn.ui.Button(
             label="Add data", icon="upload_file", variant="text", size="small", margin=(4, 2),
             description="Add data: upload a file as a table for everyone", css_classes=["flowdash-add-data"],
         )
         self.button.on_click(lambda _event: self.open())
-        self._layout = pn.Row(self.button, self.dialog, margin=0, visible=False, sizing_mode="fixed")
+        self._layout = pn.ui.Row(self.button, margin=0, visible=False, sizing_mode="fixed")
         editor = getattr(app, "editor", None)
         if editor is not None:
             editor.param.watch(lambda _event: self.sync(), "editable")
@@ -587,6 +640,9 @@ class UploadButton(Viewer):
         if not self.uploads.offered(self._app):
             self.sync()
             return
+        if self.dialog is None:
+            self.dialog = AddDataDialog(self.uploads, self._app)
+            self._layout.append(self.dialog)
         self.dialog.open()
 
     def __panel__(self):

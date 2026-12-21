@@ -21,14 +21,10 @@ from lumen.analysis import Analysis
 from lumen.flowdash import (
     ANALYSES_KEY, ANALYSIS_ID, COMPONENTS, SOURCES_KEY, TABLE_ID,
 )
-from lumen.flowdash.analysis import analysis_presets
-from lumen.flowdash.choices import palette_presets
+from lumen.flowdash.analysis import AnalysisNode
+from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.flowdash.test_analysis import Cells, LoadCells
-
-pytestmark = pytest.mark.skipif(
-    not palette_presets(analysis_presets), reason="panel-flowdash without palette_presets"
-)
+from lumen.tests.flowdash._analyses import Cells, LoadCells
 
 
 class TotalCard(Analysis):
@@ -37,15 +33,17 @@ class TotalCard(Analysis):
     columns = ["amount"]
 
     def __call__(self, pipeline, context):
-        return pn.pane.Markdown(f"Total amount: {pipeline.data['amount'].sum()}")
+        return pn.ui.Markdown(f"Total amount: {pipeline.data['amount'].sum()}")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
+def test_missing_analysis_shows_an_error_alert(page):
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
+    node = AnalysisNode(pipeline=Pipeline(source=source, table="sales"), analysis="Missing")
+    serve_component(page, node)
 
-    state.kill_all_servers()
+    alert = page.get_by_role("alert")
+    expect(alert).to_contain_text("The app provides no Lumen analyses", timeout=20000)
+    expect(alert).to_have_class(re.compile("MuiAlert-colorError"))
 
 
 def test_an_analysis_dragged_from_the_palette_shows_its_view(page):
@@ -149,7 +147,7 @@ class CountCells(Analysis):
     """Count the cells."""
 
     def __call__(self, cells: Cells, context):
-        return pn.pane.Markdown(f"Cell count: {cells.n_obs}")
+        return pn.ui.Markdown(f"Cell count: {cells.n_obs}")
 
 
 def _boxes(page, *locators, samples=5):

@@ -14,7 +14,7 @@ from lumen.agent.honesty import (
 from lumen.agent.labels import TOOL_LABELS, register_tool_labels
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_agent import BAR, BY_REGION, TABLES
+from ._helpers import BAR, BY_REGION, TABLES
 
 LIST = [ToolCallPart("list_tables", {})]
 
@@ -241,6 +241,14 @@ def test_the_instructions_explain_the_mentions_the_chat_writes():
 def test_the_instructions_ask_for_scopes_and_limitations_in_the_answer():
     assert "Meet every scope the request names" in assistant.INSTRUCTIONS
     assert "never in a text node, title or caption" in assistant.INSTRUCTIONS
+
+
+def test_reading_a_document_does_not_count_as_placing_a_query():
+    messages = [ModelResponse([
+        ToolCallPart("run_sql", {"sql": "SELECT 1"}), ToolCallPart("read_passage", {}),
+    ])]
+    assert assistant.answered_from_run_sql(messages)
+    assert {"list_documents", "search_documents", "read_passage", "quote_passage"} <= honesty.READING_TOOLS
 
 
 def test_lumen_tools_have_step_labels():

@@ -70,8 +70,8 @@ def _found(text, path="example.py"):
     'CSS = ".k { border-radius: 50%; margin: 0 auto; }"',
     'sx = {"p": 2, "mt": 0.5, "borderRadius": 2, "fontSize": "0.75rem"}',
     'styles = {"padding": "16px 24px 12px 24px", "gap": "12px"}',
-    "pn.Row(margin=(4, 0, 0, 24))",
-    "pn.Row(margin=0)",
+    "pn.ui.Row(margin=(4, 0, 0, 24))",
+    "pn.ui.Row(margin=0)",
     'CSS = "@media (max-width: 899.95px) { .k { display: none; } }"',
     'styles = {"max-width": "1280px"}',
     "x = 3  # padding: 7px",
@@ -87,7 +87,7 @@ def test_values_on_the_scales_and_outside_code_pass(text):
     ('CSS = ".k { padding: 6px 10px; }"', ("spacing", "padding: 6px 10px")),
     ('sx = {"pl": "21px"}', ("spacing", "pl: 21px")),
     ('sx = {"py": 0.75}', ("spacing", "py: 0.75")),
-    ("pn.Row(margin=(5, 2))", ("spacing", "margin=(5, 2)")),
+    ("pn.ui.Row(margin=(5, 2))", ("spacing", "margin=(5, 2)")),
     ('CSS = ".k { border-radius: 6px; }"', ("radius", "border-radius: 6px")),
     ('CSS = "@media (max-width: 1180px) { }"', ("breakpoint", "max-width: 1180px")),
     ('styles = {"max-width": "760px"}', ("page-width", "max-width: 760px")),
@@ -100,8 +100,7 @@ def test_the_lint_checks_against_flowdashs_own_scales():
     import panel_flowdash.ui
 
     from . import _design_lint
-    if "SPACE" not in getattr(panel_flowdash.ui, "__all__", ()):
-        pytest.skip("this panel-flowdash keeps its scales private")
+
     for name in ("SPACE", "MUI_SPACING_UNIT", "RADIUS"):
         assert getattr(_design_lint, name) is getattr(panel_flowdash.ui, name)
     assert _design_lint.FONT_REM == {

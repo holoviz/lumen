@@ -28,6 +28,7 @@ homepage = ["homepage"]
 # panel-flowdash comes from PyPI and needs these too. pixi only knows the PyPI names of
 # conda-forge packages, so from another channel each would be installed again from PyPI.
 bokeh = { version = ">=3.9.0", channel = "conda-forge" }
+h11 = ">=0.16"
 holoviews = ">=1.17.0"
 httpx = "*"
 hvplot = "*"
@@ -65,13 +66,12 @@ fastmcp = ">=3.3.0,<4.2.6"
 esbuild = "==0.28.1"
 
 [feature.flowdash.pypi-dependencies]
-# The one-output nodes need panel-flowdash's converters (panel-extensions/panel-flowdash#493) and the
-# view hooks of panel-extensions/panel-flowdash#550 (exact-target conversion, filterable columns of
-# aggregates, column labels), merged on main but not released yet. Pinned to a commit, not a branch:
-# FlowDash's tools are part of the dashboard agent, so the scenario cassettes in
-# tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
+# lumen serve needs FlowDash's subpath routing (panel-extensions/panel-flowdash#537) and the
+# linked selections need #579 and #582, merged on main after 0.1.0rc38 but not released yet.
+# Pinned to a commit, not a branch: FlowDash's tools are part of the dashboard agent, so the
+# scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "5431af7e6b52ec6a895c66c97839a2200ee565b5", extras = ["agent", "mcp"] }
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "54d5f0e77dea7fd768354ea8749b5ca5ab9f5620", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -153,9 +153,14 @@ pytest-github-actions-annotate-failures = "*"
 pytest-rerunfailures = "*"
 pytest-xdist = "*"
 pytest-asyncio = "*"
+pytest-timeout = "*"
 
 [feature.test-core.tasks]
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
+
+[feature.test.tasks]
+eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'
+benchmark-documents = 'python -m tests.evals.benchmark_documents 10000 && python -m tests.evals.benchmark_documents 100000'
 
 [feature.test.dependencies]
 datashader = "*"
@@ -166,13 +171,23 @@ matplotlib-base = ">=3.4" # Ubuntu + Python 3.9 installs old version matplotlib 
 msgpack-python = "*"
 toolz = "*"
 
+[feature.test.pypi-dependencies]
+pypdfium2 = ">=5"
+pypdf = ">=6.8"
+pdfplumber = ">=0.11.7,<0.12"
+
 [feature.test-ui.dependencies]
+nodejs = ">=22"
 playwright = "*"
 pytest-playwright = "*"
 
+[feature.test-ui.pypi-dependencies]
+# Exercise PDF ranges and highlights in Chromium before the first panel-pdf release.
+panel-pdf = { git = "https://github.com/panel-extensions/panel-pdf", rev = "3629699d0189a1c0f78dadd0c917bf37de953c1c" }
+
 [feature.test-ui.tasks]
 _install-ui = 'playwright install chromium'
-test-ui = { cmd = 'pytest lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
+test-ui = { cmd = 'pytest --ui lumen/tests/flowdash/test_ui_*.py --browser chromium -n logical --dist loadgroup --reruns 2 --reruns-delay 2 -rR --durations=20', depends-on = ['_install-ui'] }
 
 # =============================================
 # =================== DOCS ====================

@@ -20,7 +20,7 @@ from lumen.flowdash import (
 from lumen.flowdash.chart_design import OTHER
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_chart_design import EFFECTS
+from ._examples import EFFECTS
 
 ROWS = pd.DataFrame({"state": [f"S{i:02d}" for i in range(22)], "capacity_mw": [float(10 * i) for i in range(22)]})
 
@@ -52,14 +52,6 @@ MEAN_BAR = {
         "y": {"field": "effect", "aggregate": "mean", "type": "quantitative"},
     },
 }
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def _serve_chart(page, rows, spec):

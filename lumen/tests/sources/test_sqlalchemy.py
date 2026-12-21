@@ -3,6 +3,7 @@ import decimal
 import os
 import sqlite3
 
+from contextlib import closing
 from unittest.mock import PropertyMock, patch
 
 import pandas as pd
@@ -54,6 +55,53 @@ def memory_source(mixed_df):
     )
     yield source
     source.close()
+
+
+@pytest.mark.parametrize('url', ['sqlite://', 'sqlite:///:memory:'])
+def test_sqlite_memory_caches_are_connection_local(tmp_path, url):
+    for value in (1, 2):
+        source = SQLAlchemySource(url=url, name='same', tables=['t'], cache_dir=str(tmp_path))
+        try:
+            with source._engine.begin() as conn:
+                conn.execute(text(f'CREATE TABLE t AS SELECT {value} AS id'))
+            assert source.get('t')['id'].tolist() == [value]
+        finally:
+            source.close()
+
+
+@pytest.mark.parametrize('same_file', [True, False])
+def test_relative_sqlite_cache_tracks_the_database_file(tmp_path, monkeypatch, same_file):
+    params = dict(url='sqlite:///data.db', tables=['t'], root=tmp_path, cache_dir='cache')
+    for value in (1, 2):
+        directory = tmp_path / str(value)
+        directory.mkdir()
+        with closing(sqlite3.connect(directory / 'data.db')) as conn:
+            conn.execute(f'CREATE TABLE t AS SELECT {value} AS id')
+
+    monkeypatch.chdir(tmp_path / '1')
+    with closing(SQLAlchemySource(**params)) as first:
+        assert first.get('t')['id'].tolist() == [1]
+    if not same_file:
+        monkeypatch.chdir(tmp_path / '2')
+    with closing(SQLAlchemySource(**params)) as second:
+        if same_file:
+            with patch.object(second, 'execute', side_effect=AssertionError('unexpected query')):
+                assert second.get('t')['id'].tolist() == [1]
+        else:
+            assert second.get('t')['id'].tolist() == [2]
+
+
+def test_server_cache_reused_across_connections(tmp_path):
+    params = dict(url='postgresql://db.example.org/sales', tables=['t'], cache_dir=str(tmp_path))
+    rows = pd.DataFrame({'id': [1]})
+    with (
+        patch('lumen.sources.sqlalchemy.create_engine'),
+        patch.object(SQLAlchemySource, 'fetch', return_value=rows) as fetch,
+    ):
+        for _ in range(2):
+            with closing(SQLAlchemySource(**params)) as source:
+                pd.testing.assert_frame_equal(source.get('t'), rows)
+        fetch.assert_called_once()
 
 
 def test_sqlalchemy_resolve_module_type():
@@ -114,7 +162,8 @@ def test_sqlalchemy_get_schema_with_limit(sqlalchemy_source):
     assert source['C']['enum'] == ['foo1']
     assert source['__len__'] == 5  # Total count should still be 5
 
-    assert list(sqlalchemy_source._schema_cache.keys()) == ['test_sql']
+    assert not sqlalchemy_source._schema_cache
+    assert sqlalchemy_source.get_schema('test_sql')['A']['inclusiveMaximum'] == 4.0
 
 
 def test_sqlalchemy_get_schema_with_none(sqlalchemy_source):

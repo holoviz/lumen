@@ -13,7 +13,9 @@ import threading
 import warnings
 import weakref
 
+from collections import OrderedDict, defaultdict
 from concurrent import futures
+from contextvars import ContextVar
 from functools import wraps
 from itertools import product
 from os.path import basename
@@ -56,11 +58,12 @@ from ..validation import ValidationError, match_suggestion_message
 if TYPE_CHECKING:
     from dask.dataframe import DataFrame as dDataFrame, Series as dSeries
     from panel.viewable import Viewable
+    from pydantic_ai.models import Model
 
-    from ..ai.answer import Answer, Answers, Chat
-    from ..ai.checks import CheckResult
     from ..ai.llm import Llm
-    from ..ai.overview import Overview
+    from ..notebook.answer import Answer, Answers, Chat
+    from ..notebook.checks import CheckResult
+    from ..notebook.overview import Overview
 
     DataFrame = pd.DataFrame | dDataFrame
     Series = pd.Series | dSeries
@@ -74,43 +77,20 @@ if TYPE_CHECKING:
         DataFrameTypes = (pd.DataFrame,)
 
 
-def _to_enum_list(values: Any, has_nulls: bool) -> list:
-    """
-    Normalizes an array aggregate result into a list of distinct values.
+_SOURCE_ROOT: ContextVar[Path | None] = ContextVar('lumen_source_root', default=None)
 
-    Arguments
-    ---------
-    values: Any
-        The aggregate as the driver returned it: a list, an array, a JSON
-        string (snowflake) or NULL if the table was empty.
-    has_nulls: bool
-        Whether the column contained NULL. Dialects disagree on whether an
-        array aggregate retains NULLs, so it is reinstated here rather than
-        relied on, to match what SELECT DISTINCT would have returned.
-    """
-    if values is None:
-        values = []
-    elif isinstance(values, np.ndarray):
-        values = values.tolist()
-    elif isinstance(values, str):
-        # snowflake returns ARRAY columns as JSON strings
-        values = json.loads(values)
-    elif isinstance(values, (list, tuple, set)):
-        values = list(values)
-    elif pd.isna(values):
-        # an aggregate over zero rows yields NULL rather than an array
-        values = []
-    else:
-        values = list(values)
+# Keep locks off Source instances so they can still be copied and pickled.
+_SCHEMA_LOCKS = weakref.WeakKeyDictionary()
 
-    if has_nulls and not any(
-        value is None or (
-            not isinstance(value, (str, bytes, list, dict, tuple, np.ndarray))
-            and pd.isna(value)
-        ) for value in values
-    ):
-        values.append(None)
-    return values
+
+@contextlib.contextmanager
+def source_root(root: Path | None):
+    """Default cache root for sources a factory builds, including outside a Panel session."""
+    token = _SOURCE_ROOT.set(root)
+    try:
+        yield
+    finally:
+        _SOURCE_ROOT.reset(token)
 
 
 def cached(method, locks=None):
@@ -165,39 +145,47 @@ def cached(method, locks=None):
     return wrapped
 
 
-def cached_schema(method, locks=None):
+def _schema_locks(source):
+    locks = _SCHEMA_LOCKS.get(source)
     if locks is None:
-        locks = weakref.WeakKeyDictionary()
+        locks = _SCHEMA_LOCKS.setdefault(source, (threading.RLock(), defaultdict(threading.RLock)))
+    return locks
+
+
+def _schema_json_value(value):
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, (np.integer, np.bool_)):
+        return value.item()
+    return str(value)
+
+
+def cached_schema(method):
     @wraps(method)
     def wrapped(self, table: str | None = None, limit: int | None = None, shuffle: bool = False):
-        if self in locks:
-            main_lock = locks[self]['main']
-        else:
-            main_lock = threading.RLock()
-            locks[self] = {'main': main_lock}
-        with main_lock:
-            schema = self._get_schema_cache() or {}
-        tables = self.get_tables() if table is None else [table]
-        if all(table in schema for table in tables) and limit is None and not shuffle:
-            return schema if table is None else schema[table]
-        for missing in tables:
-            if missing in schema:
-                continue
-            with main_lock:
-                if missing in locks[self]:
-                    lock = locks[self][missing]
-                else:
-                    locks[self][missing] = lock = threading.RLock()
+        if table is None:
+            return {name: wrapped(self, name, limit, shuffle) for name in self.get_tables()}
+        if limit is not None or shuffle or not self.cache_schema:
+            return method(self, table, limit, shuffle)
+
+        lock, table_locks = _schema_locks(self)
+        with lock:
+            schema = self._get_schema_cache()
+            if table in schema:
+                return schema[table]
+            table_lock = table_locks[table]
+
+        # Serialize loads of the same table, but let different tables query in parallel.
+        with table_lock:
             with lock:
-                with main_lock:
-                    new_schema = self._get_schema_cache() or {}
-                if missing in new_schema and limit is None and not shuffle:
-                    schema[missing] = new_schema[missing]
-                else:
-                    schema[missing] = method(self, missing, limit, shuffle)
-            with main_lock:
-                self._set_schema_cache(schema)
-        return schema if table is None else schema[table]
+                if table in self._schema_cache:
+                    return self._schema_cache[table]
+                generation = self._schema_generation
+            entry = method(self, table, limit, shuffle)
+            with lock:
+                if generation == self._schema_generation:
+                    self._set_schema_cache({table: entry})
+            return entry
     return wrapped
 
 
@@ -257,36 +245,33 @@ def _merge_user_metadata(generated: dict, user: dict) -> None:
             generated[key] = value
 
 
-def cached_metadata(method, locks=None):
-    if locks is None:
-        locks = weakref.WeakKeyDictionary()
+def cached_metadata(method):
     @wraps(method)
     def wrapped(self, table: str | list[str] | None = None):
-        if self in locks:
-            main_lock = locks[self]['main']
-        else:
-            main_lock = threading.RLock()
-            locks[self] = {'main': main_lock}
-        with main_lock:
-            metadata = self._get_metadata_cache() or {}
         if table is None:
             tables = self.get_tables()
         elif isinstance(table, str):
             tables = [table]
         else:
             tables = table
-        if all(t in metadata for t in tables):
-            if isinstance(table, str):
+        lock, _ = _schema_locks(self)
+        with lock:
+            metadata = self._get_metadata_cache()
+            if isinstance(table, str) and table in metadata:
                 return metadata[table]
-            return {table: metadata[table] for table in tables}
-
-        missing_tables = [t for t in tables if t not in metadata]
-        metadata.update(method(self, missing_tables))
-        with main_lock:
-            self._set_metadata_cache(metadata)
+            generation = self._schema_generation
+            missing = [t for t in tables if t not in metadata]
+            result = {t: metadata[t] for t in tables if t in metadata}
+        if not missing:
+            return result
+        entries = method(self, missing)
+        with lock:
+            if generation == self._schema_generation:
+                self._set_metadata_cache(entries)
         if isinstance(table, str):
-            return metadata[table]
-        return {table: metadata[table] for table in tables}
+            return entries[table]
+        result.update(entries)
+        return {t: result[t] for t in tables}
     return wrapped
 
 
@@ -299,9 +284,8 @@ class Source(MultiTypeComponent):
     table in the form of a JSON schema accessible via the `.get_schema`
     method and lastly a `.get` method that allows filtering the data.
 
-    The Source base class also implements both in-memory and disk
-    caching which can be enabled if a `cache_dir` is provided. Data
-    cached to disk is stored as parquet files.
+    Sources cache results in memory. Sources with a stable data identity
+    can also reuse results across sessions through `cache_dir`.
     """
 
     cache_with_dask = param.Boolean(default=True, doc="""
@@ -311,7 +295,8 @@ class Source(MultiTypeComponent):
         Whether to query the whole dataset or individual queries.""")
 
     cache_dir = param.String(default=None, doc="""
-        Whether to enable local cache and write file to disk.""")
+        Directory for cached Parquet data and JSON schemas and metadata.
+        Sources tied to a single connection or instance only cache in memory.""")
 
     cache_data = param.Boolean(default=True, doc="""
         Whether to cache actual data.""")
@@ -362,11 +347,28 @@ class Source(MultiTypeComponent):
     # Specification configuration
     _internal_params: ClassVar[list[str]] = ['name', 'root']
 
+    # Only reuse a cache across instances when the parameters identify the data.
+    _cache_by_params: bool = False
+    _annotation_params: ClassVar[tuple[str, ...]] = ('descriptions', 'metadata', 'metadata_func')
+    _cache_neutral_params: ClassVar[tuple[str, ...]] = (
+        'name', 'cache_dir', 'cache_data', 'cache_schema', 'cache_metadata', 'shared',
+    )
+
     # Declare whether source supports SQL transforms
     _supports_sql: ClassVar[bool] = False
 
     # Valid keys incude all parameters (except _internal_params)
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
+
+    # Query results kept in memory; the least recently used is dropped first.
+    max_cached_queries: ClassVar[int] = 128
+
+    # Bumped on each instance when its data may have changed, so caches of query results refresh
+    _cache_generation: int = 0
+
+    # Whether every change made through Lumen to this source's data shows in
+    # _revision(); answers from other sources are never reused
+    _tracks_changes: ClassVar[bool] = False
 
     @property
     def _reload_params(self) -> list[str]:
@@ -457,130 +459,149 @@ class Source(MultiTypeComponent):
         return source_type(refs=refs, **resolved_spec)
 
     def __init__(self, **params):
-        params['root'] = Path(params.get('root', config.root))
+        root = params.get('root')
+        params['root'] = Path(root if root is not None else _SOURCE_ROOT.get() or config.root)
         super().__init__(**params)
+        self._cache_scope = None
         self.param.watch(self.clear_cache, self._reload_params)
-        self._cache = {}
+        self._cache: OrderedDict[str, DataFrame] = OrderedDict()
         self._schema_cache = {}
         self._metadata_cache = {}
+        # A load started before invalidation must not repopulate either cache.
+        self._schema_generation = 0
+        self._failed_evictions: set[str] = set()
         # Bumped when describe() changes the metadata, so caches of it refresh
         self._metadata_revision = 0
 
-    def _get_key(self, table: str, **query) -> str:
-        sha = hashlib.sha256()
-        sha.update(self._get_source_hash().encode('utf-8'))
-        sha.update(table.encode('utf-8'))
-        if 'sql_transforms' in query:
-            sha.update(_generate_hash([hash(t) for t in query.pop('sql_transforms')]))
-        sha.update(_generate_hash(query))
-        return sha.hexdigest()
+    @property
+    def _disk_cache_enabled(self) -> bool:
+        return bool(self.cache_dir) and (self._cache_by_params or self._cache_scope is not None)
 
-    def _get_source_hash(self):
-        sha = hashlib.sha256()
-        for k, v in self.param.values().items():
-            if k in ('root',):
-                continue
-            sha.update(k.encode('utf-8'))
-            sha.update(_generate_hash(v))
-        return sha.hexdigest()
+    def _get_data_hash(self) -> str:
+        params = {
+            k: v for k, v in self.param.values().items()
+            if k not in self._annotation_params and k not in self._cache_neutral_params
+        }
+        params['root'] = self.root.absolute()
+        cls = type(self)
+        identity = (cls.__module__, cls.__qualname__, self._cache_scope, params)
+        return hashlib.sha256(_generate_hash(identity)).hexdigest()
+
+    def _get_key(self, table: str, **query) -> str:
+        if 'sql_transforms' in query:
+            query['sql_transforms'] = [hash(t) for t in query['sql_transforms']]
+        digest = hashlib.sha256(_generate_hash((table, query))).hexdigest()
+        return f'{self._get_data_hash()}_{digest}'
+
+    def _get_source_hash(self, **overrides) -> str:
+        annotations = tuple(overrides.get(k, getattr(self, k)) for k in self._annotation_params)
+        return hashlib.sha256(_generate_hash((self._get_data_hash(), annotations))).hexdigest()
+
+    def _revision(self) -> tuple | None:
+        """
+        What changes whenever this source's data or metadata may have changed
+        through Lumen: a refresh, a parameter change, a mirror update, a write
+        or describe(). None when that cannot be told, e.g. for a source that
+        does not cache its data or whose writes Lumen does not track.
+        """
+        if not (self._tracks_changes and self.cache_data):
+            return None
+        return (self._cache_generation, self._metadata_revision)
+
+    def _schema_cache_path(self, kind: Literal['schema', 'metadata'], **annotations) -> Path:
+        key = self._get_source_hash(**annotations) if kind == 'metadata' else self._get_data_hash()
+        return self.root / self.cache_dir / f'{key}_{kind}.json'
 
     def _get_metadata_cache(self) -> dict[str, dict[str, Any]]:
-        metadata = self._metadata_cache if self._metadata_cache else None
-        sha = self._get_source_hash()
-        if self.cache_dir:
-            path = self.root / self.cache_dir / f'{self.name}_{sha}_metadata.json'
-            if not path.is_file():
-                return metadata
-            with open(path) as f:
-                json_metadata = json.load(f)
-            if metadata is None:
-                metadata = {}
-            for table, table_metadata in json_metadata.items():
-                if table not in metadata:
-                    metadata[table] = table_metadata
-        return metadata
+        if (
+            self._metadata_cache or not self.cache_metadata or
+            not self._disk_cache_enabled or 'metadata' in self._failed_evictions
+        ):
+            return self._metadata_cache
+        path = self._schema_cache_path('metadata')
+        if path.is_file():
+            with path.open() as f:
+                self._metadata_cache.update(json.load(f))
+        return self._metadata_cache
 
     def _get_schema_cache(self) -> dict[str, dict[str, Any]]:
-        schema = self._schema_cache if self._schema_cache else None
-        sha = self._get_source_hash()
-        if self.cache_dir:
-            path = self.root / self.cache_dir / f'{self.name}_{sha}.json'
-            if not path.is_file():
-                return schema
-            with open(path) as f:
-                json_schema = json.load(f)
-            if schema is None:
-                schema = {}
-            for table, tschema in json_schema.items():
-                if table in schema:
-                    continue
-                for cschema in tschema.values():
-                    if isinstance(cschema, int):
-                        continue
-                    if cschema.get('type') == 'string' and cschema.get('format') == 'datetime':
-                        cschema['inclusiveMinimum'] = pd.to_datetime(
-                            cschema['inclusiveMinimum']
-                        )
-                        cschema['inclusiveMaximum'] = pd.to_datetime(
-                            cschema['inclusiveMaximum']
-                        )
-                schema[table] = tschema
-        return schema
+        if (
+            self._schema_cache or not self.cache_schema or
+            not self._disk_cache_enabled or 'schema' in self._failed_evictions
+        ):
+            return self._schema_cache
+        path = self._schema_cache_path('schema')
+        if path.is_file():
+            with path.open() as f:
+                schema = json.load(f)
+            for tschema in schema.values():
+                for column in tschema.values():
+                    if isinstance(column, dict) and column.get('format') == 'datetime':
+                        for key in ('inclusiveMinimum', 'inclusiveMaximum'):
+                            if key in column:
+                                column[key] = pd.to_datetime(column[key])
+            self._schema_cache.update(schema)
+        return self._schema_cache
+
+    def _write_schema_cache(self, kind: Literal['schema', 'metadata'], entries: dict):
+        if not self._disk_cache_enabled:
+            return
+        try:
+            path = self._schema_cache_path(kind)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('w') as f:
+                json.dump(entries, f, default=_schema_json_value)
+            self._failed_evictions.discard(kind)
+        except (OSError, TypeError, ValueError) as e:
+            self.param.warning(f"Could not cache {kind} to disk: {e}")
 
     def _set_metadata_cache(self, metadata):
-        if not self.cache_metadata:
-            return
-        self._metadata_cache = metadata
-        if not self.cache_dir:
-            return
-        sha = self._get_source_hash()
-        path = self.root / self.cache_dir
-        path.mkdir(parents=True, exist_ok=True)
-        try:
-            with open(path / f'{self.name}_{sha}_metadata.json', 'w') as f:
-                json.dump(metadata, f, default=str)
-        except Exception as e:
-            self.param.warning(
-                f"Could not cache metadata to disk. Error while "
-                f"serializing metadata: {e}"
-            )
+        if self.cache_metadata:
+            self._metadata_cache.update(metadata)
+            self._write_schema_cache('metadata', self._metadata_cache)
 
     def _set_schema_cache(self, schema):
-        if not self.cache_schema:
+        if self.cache_schema:
+            self._schema_cache.update(schema)
+            self._write_schema_cache('schema', self._schema_cache)
+
+    def _unlink_schema_cache(self, kind: Literal['schema', 'metadata'], **annotations):
+        if not self._disk_cache_enabled:
             return
-        self._schema_cache = schema
-        if not self.cache_dir:
-            return
-        sha = self._get_source_hash()
-        path = self.root / self.cache_dir
-        path.mkdir(parents=True, exist_ok=True)
         try:
-            with open(path / f'{self.name}_{sha}.json', 'w') as f:
-                json.dump(schema, f, default=str)
-        except Exception as e:
-            self.param.warning(
-                f"Could not cache schema to disk. Error while "
-                f"serializing schema: {e}"
-            )
+            self._schema_cache_path(kind, **annotations).unlink(missing_ok=True)
+        except (OSError, TypeError, ValueError) as e:
+            # Don't read the stale file back on the next miss.
+            self._failed_evictions.add(kind)
+            self.param.warning(f"Could not remove {kind} cache from disk: {e}")
+
+    def _clear_schema_cache(self, table: str | None = None, *, metadata_only: bool = False):
+        """Evict schema and metadata without discarding cached query results."""
+        lock, _ = _schema_locks(self)
+        with lock:
+            self._schema_generation += 1
+            caches = {'metadata': self._metadata_cache}
+            if not metadata_only:
+                caches['schema'] = self._schema_cache
+            for cache in caches.values():
+                if table is None:
+                    cache.clear()
+                else:
+                    cache.pop(table, None)
+            for kind in caches:
+                self._unlink_schema_cache(kind)
 
     def _get_cache(self, table: str, **query) -> tuple[DataFrame | None, bool]:
         query.pop('__dask', None)
+        if not self.cache_data:
+            return None, not bool(query)
         key = self._get_key(table, **query)
-        if key in self._cache:
-            return self._cache[key], not bool(query)
-        elif self.cache_dir:
-            if self.cache_with_dask:
-                try:
-                    import dask.dataframe as dd
-                except Exception:
-                    dd = None
-            else:
-                dd = None
-            if query:
-                filename = f'{key}_{table}.parq'
-            else:
-                filename = f'{table}.parq'
-            path = self.root / self.cache_dir / filename
+        if (data := self._cache.get(key)) is not None:
+            with contextlib.suppress(KeyError):
+                self._cache.move_to_end(key)
+            return data, not bool(query)
+        elif self._disk_cache_enabled:
+            path = self.root / self.cache_dir / f'{key}.parq'
             if path.is_file():
                 # A sidecar records which dataframe library wrote the file, so
                 # a warm cache hands back the same kind of frame the cold path
@@ -600,10 +621,11 @@ class Source(MultiTypeComponent):
                         # rather than treating the cache as a miss.
                         pass
                 return pd.read_parquet(path), not bool(query)
-            if dd and path.is_dir():
-                return dd.read_parquet(path), not bool(query)
-            path = path.with_suffix('')
-            if dd and path.is_dir():
+            if self.cache_with_dask and path.is_dir():
+                try:
+                    import dask.dataframe as dd
+                except ImportError:
+                    return None, not bool(query)
                 return dd.read_parquet(path), not bool(query)
         return None, not bool(query)
 
@@ -615,24 +637,14 @@ class Source(MultiTypeComponent):
         query.pop('__dask', None)
         key = self._get_key(table, **query)
         self._cache[key] = data
-        if self.cache_dir and write_to_file:
-            if self.cache_with_dask:
-                try:
-                    import dask.dataframe as dd
-                except Exception:
-                    dd = None
-            else:
-                dd = None
-            path = self.root / self.cache_dir
-            path.mkdir(parents=True, exist_ok=True)
-            if query:
-                filename = f'{key}_{table}.parq'
-            else:
-                filename = f'{table}.parq'
-            filepath = path / filename
-            if dd:
-                if isinstance(data, dd.DataFrame):
-                    filepath = filepath.with_suffix('')
+        with contextlib.suppress(KeyError):
+            self._cache.move_to_end(key)
+            while len(self._cache) > self.max_cached_queries:
+                self._evicted(self._cache.popitem(last=False)[0])
+        self._cached(key, table)
+        if self._disk_cache_enabled and write_to_file:
+            filepath = self.root / self.cache_dir / f'{key}.parq'
+            filepath.parent.mkdir(parents=True, exist_ok=True)
             try:
                 narwhals_data = as_narwhals(data)
                 if is_narwhals(narwhals_data) and not isinstance(data, pd.DataFrame):
@@ -657,10 +669,17 @@ class Source(MultiTypeComponent):
                     filepath.unlink()
                 elif filepath.is_dir():
                     shutil.rmtree(filepath)
+                filepath.with_suffix('.backend').unlink(missing_ok=True)
                 self.param.warning(
                     f"Could not cache '{table}' to parquet file. "
                     f"Error during saving process: {e}"
                 )
+
+    def _cached(self, key: str, table: str) -> None:
+        """Called with the key of each result _set_cache keeps for table."""
+
+    def _evicted(self, key: str) -> None:
+        """Called with the key of each result _set_cache drops to stay within max_cached_queries."""
 
     def _get_table_metadata(self, tables: list[str]) -> dict:
         return {}
@@ -672,14 +691,35 @@ class Source(MultiTypeComponent):
         """
         Clears any cached data.
         """
-        self._cache = {}
-        self._schema_cache = {}
-        self._metadata_cache = {}
-        self._cache_generation = getattr(self, "_cache_generation", 0) + 1
-        if self.cache_dir:
-            path = self.root / self.cache_dir
-            if path.is_dir():
-                shutil.rmtree(path)
+        lock, _ = _schema_locks(self)
+        with lock:
+            if events and all(event.name in self._annotation_params for event in events):
+                # Param has already installed the new annotations. Evict both keys.
+                self._unlink_schema_cache('metadata', **{e.name: e.old for e in events})
+                self._clear_schema_cache(metadata_only=True)
+                self._metadata_revision += 1
+                return
+            self._cache = OrderedDict()
+            self._schema_cache.clear()
+            self._metadata_cache.clear()
+            self._schema_generation += 1
+            self._cache_generation = getattr(self, "_cache_generation", 0) + 1
+            self._failed_evictions.clear()
+            # A parameter change can select an existing cache. Only an
+            # explicit refresh should discard it.
+            if not self._disk_cache_enabled or (events and not any(e.type == 'triggered' for e in events)):
+                return
+            self._unlink_schema_cache('schema')
+            self._unlink_schema_cache('metadata')
+            directory = self.root / self.cache_dir
+            namespace = self._get_data_hash()
+            for path in directory.glob(f'{namespace}_*'):
+                if not re.fullmatch(r'[0-9a-f]{64}_[0-9a-f]{64}\.(parq|backend)', path.name):
+                    continue
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
 
     @property
     def panel(self) -> Viewable | None:
@@ -690,56 +730,54 @@ class Source(MultiTypeComponent):
         return None
 
     def ask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this source a question with Lumen AI and return the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.ask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import ask
-        return ask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import ask
+        return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this source a question with Lumen AI and await the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.aask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import aask
-        return await aask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import aask
+        return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this source several independent questions at once and return their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import ask_many
-        return ask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import ask_many
+        return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this source several independent questions at once and await their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import aask_many
-        return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import aask_many
+        return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def describe(self, table: str, description: str | None = None, columns: dict | None = None) -> Source:
         """
@@ -782,40 +820,42 @@ class Source(MultiTypeComponent):
         them when it is empty) without querying the source or validating
         against its schema, and bump ``_metadata_revision``.
         """
-        descriptions = dict(self.descriptions)
-        if described:
-            descriptions[table] = described
-        else:
-            descriptions.pop(table, None)
-        # A parameter, so specs and answer.code carry it. Without events: a
-        # parameter change otherwise clears the data cache, on disk too, for
-        # what is only a change of words.
-        with param.parameterized.discard_events(self):
-            self.descriptions = descriptions
-        self._metadata_cache = {}
-        self._metadata_revision += 1
+        lock, _ = _schema_locks(self)
+        with lock:
+            descriptions = dict(self.descriptions)
+            if described:
+                descriptions[table] = described
+            else:
+                descriptions.pop(table, None)
+            # Descriptions enter the disk key. Evict both the old file and
+            # any file left from a previous use of the new descriptions.
+            self._clear_schema_cache(metadata_only=True)
+            with param.parameterized.discard_events(self):  # Keep cached queries.
+                self.descriptions = descriptions
+            self._unlink_schema_cache('metadata')
+            self._metadata_revision += 1
 
-    def chat(self, *, llm: Llm | None = None, agents: list | None = None) -> Chat:
+    def chat(self, *, llm: Llm | Model | str | None = None, **options) -> Chat:
         """
         Start a conversation with this source, where each question can follow
-        up on the answers before it. See :func:`lumen.ai.answer.chat`.
+        up on the answers before it. See :func:`lumen.notebook.chat`.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import chat
-        return chat(self, llm=llm, agents=agents)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import chat
+        return chat(self, llm=llm, **options)
 
-    def overview(self, *, questions: bool = True, llm: Llm | None = None) -> Overview:
+    def overview(self, *, questions: bool = True, llm: Llm | Model | str | None = None, **options) -> Overview:
         """
         A first look at this source: each table's columns with their
         types, nulls and ranges, what looks wrong in the data, and five
         questions to ask it, as buttons in a notebook. questions=False
         skips the one LLM call that writes them.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.overview import overview
-        return overview(self, questions=questions, llm=llm)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.overview import overview
+        return overview(self, questions=questions, llm=llm, **options)
 
-    def check(self, rule: str, table: str | None = None, *, llm: Llm | None = None) -> CheckResult:
+    def check(self, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
         """
         Check a rule the data should keep and return the rows that break
         it. rule is a SELECT returning those rows, or a rule in plain
@@ -823,9 +863,9 @@ class Source(MultiTypeComponent):
         rows break the rule, so ``assert source.check(...)`` works in pytest
         and its message shows them.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.checks import check
-        return check(self, rule, table, llm=llm)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.checks import check
+        return check(self, rule, table, llm=llm, **options)
 
     def get_tables(self) -> list[str]:
         """
@@ -851,26 +891,26 @@ class Source(MultiTypeComponent):
             The name of the table to return the schema for. If None
             returns schema for all available tables.
         limit : int | None
-            Limits the number of rows considered for the schema calculation
+            Limits the number of rows considered for the schema calculation.
+        shuffle : bool
+            Whether to shuffle rows when sampling. Limited or shuffled
+            reads neither use nor populate the full schema cache.
 
         Returns
         -------
         dict
             JSON schema(s) for one or all the tables.
         """
-        schemas = {}
-        names = list(self.get_tables())
-        for name in names:
-            if table is not None and name != table:
-                continue
-            df = self.get(name, __dask=True)
-            schemas[name] = get_dataframe_schema(df)['items']['properties']
-        try:
-            return schemas if table is None else schemas[table]
-        except KeyError as e:
+        return self._load_schema(table, limit, shuffle)
+
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
+        """Load one table's schema without consulting the schema cache."""
+        names = self.get_tables()
+        if table not in names:
             msg = f"{type(self).name} does not contain '{table}'"
-            msg = match_suggestion_message(table or '', names, msg)
-            raise ValidationError(msg) from e
+            raise ValidationError(match_suggestion_message(table, names, msg))
+        df = self.get(table, __dask=True)
+        return get_dataframe_schema(df)['items']['properties']
 
     @cached_metadata
     def get_metadata(self, table: str | list[str] | None) -> dict:
@@ -989,6 +1029,8 @@ class RESTSource(Source):
 
     source_type: ClassVar[str] = 'rest'
 
+    _cache_by_params = True
+
     @cached_schema
     def get_schema(
         self, table: str | None = None, limit: int | None = None, shuffle: bool = False
@@ -1039,6 +1081,8 @@ class InMemorySource(Source):
 
     tables = param.Dict(default={})
 
+    _tracks_changes = True
+
     def get_tables(self) -> list[str]:
         return list(self.tables)
 
@@ -1060,6 +1104,7 @@ class InMemorySource(Source):
 
     def add_table(self, name, table):
         self.tables[name] = table
+        self._cache_generation += 1
 
 
 class FileSource(Source):
@@ -1117,6 +1162,9 @@ class FileSource(Source):
     _template_re = re.compile(r'(\$\{[\w.]+\})')
 
     source_type: ClassVar[str] = 'file'
+
+    _tracks_changes: ClassVar[bool] = True
+    _cache_by_params = True
 
     def __init__(self, **params):
         if 'files' in params:
@@ -1247,6 +1295,10 @@ class BaseSQLSource(Source):
     # Whether `execute_with_timeout` stops the statement in the engine when
     # it times out, rather than leaving it running in a worker thread.
     cancels_queries: ClassVar[bool] = False
+
+    # A column with more distinct values than this gets no `enum` in the
+    # full schema: the values are neither fetched nor listed.
+    max_enum_values: ClassVar[int] = 1000
 
     dataframe_backend = param.Selector(default=None, objects=[None, *DATAFRAME_BACKENDS], doc="""
         The dataframe library table data is returned as. Leave unset to get
@@ -1555,65 +1607,54 @@ class BaseSQLSource(Source):
         # instead would step around it.
         return to_backend(await self.execute_async(sql_expr), self.dataframe_backend)
 
-    @cached_schema
-    def get_schema(
-        self, table: str | None = None, limit: int | None = None, shuffle: bool = False
-    ) -> dict[str, dict[str, Any]] | dict[str, Any]:
-        if table is None:
-            tables = self.get_tables()
+    def _load_schema(self, table: str, limit: int | None, shuffle: bool) -> dict[str, Any]:
+        if not self.load_schema:
+            return {}
+        sql_expr = self.get_sql_expr(table)
+        params = self.table_params.get(table, [])
+        if shuffle:
+            transform = SQLSample(size=limit or 1, read=self.dialect)
         else:
-            tables = [table]
+            transform = SQLLimit(limit=limit or 1, read=self.dialect)
+        data = self.execute(transform.apply(sql_expr), params)
+        schema = get_dataframe_schema(data)['items']['properties']
+        if limit:
+            schema['__len__'] = self._get_count(sql_expr, params)
+            return schema
 
-        schemas = {}
-        sql_transforms = [SQLSample(size=limit or 1, read=self.dialect)] if shuffle else [SQLLimit(limit=limit or 1, read=self.dialect)]
-        for entry in tables:
-            if not self.load_schema:
-                schemas[entry] = {}
-                continue
-            sql_expr = self.get_sql_expr(entry)
-            params = self.table_params.get(entry, [])
-            data_sql_expr = sql_expr
-            for sql_transform in sql_transforms:
-                data_sql_expr = sql_transform.apply(data_sql_expr)
-            data = self.execute(data_sql_expr, params)
-            schemas[entry] = schema = get_dataframe_schema(data)['items']['properties']
+        # patch the min/max and enums from the full dataset
+        enums, min_maxes = [], []
+        for name, col_schema in schema.items():
+            if 'enum' in col_schema:
+                enums.append(name)
+            elif 'inclusiveMinimum' in col_schema:
+                min_maxes.append(name)
 
-            if limit:
-                # the min/max and enums will be computed on the limited dataset
-                schema['__len__'] = self._get_count(sql_expr, params)
-                continue
-
-            # patch the min/max and enums from the full dataset
-            enums, min_maxes = [], []
-            for name, col_schema in schema.items():
-                if 'enum' in col_schema:
-                    enums.append(name)
-                elif 'inclusiveMinimum' in col_schema:
-                    min_maxes.append(name)
-
-            count, enum_values, minmax_values = self._get_schema_stats(
-                sql_expr, params, enums, min_maxes
-            )
-            for col, values in enum_values.items():
+        count, enum_values, minmax_values = self._get_schema_stats(
+            sql_expr, params, enums, min_maxes
+        )
+        for col, values in enum_values.items():
+            if values is None:
+                schema[col].pop('enum', None)
+            else:
                 schema[col]['enum'] = values
 
-            schema['__len__'] = count
-            for col in min_maxes:
-                kind = data[col].dtype.kind
-                if kind in 'iu':
-                    cast = int
-                elif kind == 'f':
-                    cast = float
-                elif kind == 'M':
-                    cast = str
-                else:
-                    cast = lambda v: v
+        schema['__len__'] = count
+        for col in min_maxes:
+            kind = data[col].dtype.kind
+            if kind in 'iu':
+                cast = int
+            elif kind == 'f':
+                cast = float
+            elif kind == 'M':
+                cast = str
+            else:
+                cast = lambda v: v
 
-                min_data, max_data = minmax_values[col]
-                schema[col]['inclusiveMinimum'] = min_data if pd.isna(min_data) else cast(min_data)
-                schema[col]['inclusiveMaximum'] = max_data if pd.isna(max_data) else cast(max_data)
-
-        return schemas if table is None else schemas[table]
+            min_data, max_data = minmax_values[col]
+            schema[col]['inclusiveMinimum'] = min_data if pd.isna(min_data) else cast(min_data)
+            schema[col]['inclusiveMaximum'] = max_data if pd.isna(max_data) else cast(max_data)
+        return schema
 
     def _get_count(self, sql_expr: str, params: list | dict | None = None) -> int:
         """
@@ -1629,12 +1670,14 @@ class BaseSQLSource(Source):
     def _get_schema_stats(
         self, sql_expr: str, params: list | dict | None, enums: list[str],
         min_maxes: list[str], batch: bool | None = None
-    ) -> tuple[int, dict[str, list], dict[str, tuple[Any, Any]]]:
+    ) -> tuple[int, dict[str, list | None], dict[str, tuple[Any, Any]]]:
         """
         Computes the row count, distinct values and min/max of a table.
 
-        Uses a single aggregate query where the dialect supports an array
-        aggregate, otherwise one query per statistic.
+        The count and min/max come from a single aggregate query where the
+        dialect supports it, otherwise one query each; the distinct values
+        of each column come from a query that stops one row past
+        `max_enum_values`.
 
         Arguments
         ---------
@@ -1646,18 +1689,20 @@ class BaseSQLSource(Source):
         -------
         count: int
             The total number of rows.
-        enum_values: dict[str, list]
-            The distinct values of each column in `enums`.
+        enum_values: dict[str, list | None]
+            The distinct values of each column in `enums`, None for a
+            column with more than `max_enum_values` of them.
         minmax_values: dict[str, tuple]
             The (min, max) of each column in `min_maxes`.
         """
         if batch is None:
             batch = self.dialect in ARRAY_AGG_DISTINCT_DIALECTS
+        stats = None
         if batch:
+            # Only the count and ranges are batched: an array aggregate would
+            # collect every distinct value of a column before any cap applied
             try:
-                stats_expr = SQLSchemaStats(
-                    enum_columns=enums, minmax_columns=min_maxes, read=self.dialect
-                ).apply(sql_expr)
+                stats_expr = SQLSchemaStats(minmax_columns=min_maxes, read=self.dialect).apply(sql_expr)
                 stats_expr = ' '.join(stats_expr.splitlines())
                 stats_data = self.execute(stats_expr, params)
 
@@ -1668,16 +1713,8 @@ class BaseSQLSource(Source):
                     str(col).lower(): stats_data[col].iloc[0]
                     for col in stats_data.columns
                 }
-                count = int(row[SQLSchemaStats.count_alias])
-                return (
-                    count,
-                    {
-                        col: _to_enum_list(
-                            row[SQLSchemaStats.enum_alias(i)],
-                            int(row[SQLSchemaStats.nonnull_alias(i)]) < count
-                        )
-                        for i, col in enumerate(enums)
-                    },
+                stats = (
+                    int(row[SQLSchemaStats.count_alias]),
                     {
                         col: (
                             row[SQLSchemaStats.min_alias(i)],
@@ -1692,26 +1729,32 @@ class BaseSQLSource(Source):
                     f"falling back to one query per column: {e}"
                 )
 
-        count = self._get_count(sql_expr, params)
-        enum_values = {}
+        if stats is not None:
+            count, minmax_values = stats
+        else:
+            count = self._get_count(sql_expr, params)
+            minmax_values = {}
+            if min_maxes:
+                minmax_expr = SQLMinMax(columns=min_maxes, read=self.dialect).apply(sql_expr)
+                minmax_expr = ' '.join(minmax_expr.splitlines())
+                minmax_data = self.execute(minmax_expr, params)
+                for col in min_maxes:
+                    # some dialects, like snowflake output column names to UPPERCASE regardless of input case
+                    min_col = f'{col}_min' if f'{col}_min' in minmax_data else f'{col}_MIN'
+                    max_col = f'{col}_max' if f'{col}_max' in minmax_data else f'{col}_MAX'
+                    minmax_values[col] = (
+                        minmax_data[min_col].iloc[0], minmax_data[max_col].iloc[0]
+                    )
+
+        # NULL counts as one of the values, and one value past the cap
+        # is enough to know a column has too many
+        enum_values: dict[str, list | None] = {}
         for col in enums:
             distinct_expr = SQLDistinct(columns=[col], read=self.dialect).apply(sql_expr)
+            distinct_expr = SQLLimit(limit=self.max_enum_values + 1, read=self.dialect).apply(distinct_expr)
             distinct_expr = ' '.join(distinct_expr.splitlines())
-            distinct = self.execute(distinct_expr, params)
-            enum_values[col] = distinct[col].tolist()
-
-        minmax_values = {}
-        if min_maxes:
-            minmax_expr = SQLMinMax(columns=min_maxes, read=self.dialect).apply(sql_expr)
-            minmax_expr = ' '.join(minmax_expr.splitlines())
-            minmax_data = self.execute(minmax_expr, params)
-            for col in min_maxes:
-                # some dialects, like snowflake output column names to UPPERCASE regardless of input case
-                min_col = f'{col}_min' if f'{col}_min' in minmax_data else f'{col}_MIN'
-                max_col = f'{col}_max' if f'{col}_max' in minmax_data else f'{col}_MAX'
-                minmax_values[col] = (
-                    minmax_data[min_col].iloc[0], minmax_data[max_col].iloc[0]
-                )
+            values = self.execute(distinct_expr, params)[col].tolist()
+            enum_values[col] = None if len(values) > self.max_enum_values else values
         return count, enum_values, minmax_values
 
 
@@ -1744,6 +1787,9 @@ class JSONSource(FileSource):
     """)
 
     source_type: ClassVar[str] = 'json'
+
+    # Often a remote API, whose data changes without Lumen knowing
+    _tracks_changes: ClassVar[bool] = False
 
     def _resolve_template_vars(self, template: str) -> list[str]:
         template_vars = self._template_re.findall(template)
@@ -1788,6 +1834,8 @@ class WebsiteSource(Source):
     urls = param.List(doc="URLs of the websites to monitor.")
 
     source_type: ClassVar[str] = 'live'
+
+    _cache_by_params = True
 
     @cached_schema
     def get_schema(
@@ -1837,6 +1885,8 @@ class PanelSessionSource(Source):
     timeout = param.Parameter(default=5)
 
     source_type: ClassVar[str] = 'session_info'
+
+    _cache_by_params = True
 
     @cached_schema
     def get_schema(
@@ -1923,6 +1973,14 @@ class PanelSessionSource(Source):
         return pd.DataFrame(data, columns=list(self.get_schema(table)))
 
 
+def _combined_revision(own: tuple | None, sources) -> tuple | None:
+    """The revision of a source built from sources, None unless it and every one of them is tracked."""
+    if own is None:
+        return None
+    revisions = [source._revision() for source in sources]
+    return None if None in revisions else (*own, *revisions)
+
+
 class JoinedSource(Source):
     """
     `JoinedSource` performs a join on tables from one or more sources.
@@ -1977,6 +2035,8 @@ class JoinedSource(Source):
 
     source_type: ClassVar[str] = 'join'
 
+    _tracks_changes: ClassVar[bool] = True
+
     def get_tables(self) -> list[str]:
         return list(self.tables)
 
@@ -1992,7 +2052,7 @@ class JoinedSource(Source):
             schemas[name] = schema
             for spec in specs:
                 source, subtable = spec['source'], spec['table']
-                table_schema = self.sources[source].get_schema(subtable)
+                table_schema = self.sources[source].get_schema(subtable, limit=limit, shuffle=shuffle)
                 if not schema:
                     schema.update(table_schema)
                 else:
@@ -2035,6 +2095,9 @@ class JoinedSource(Source):
         super().clear_cache()
         for source in self.sources.values():
             source.clear_cache()
+
+    def _revision(self) -> tuple | None:
+        return _combined_revision(super()._revision(), self.sources.values())
 
 
 
@@ -2106,6 +2169,8 @@ class DerivedSource(Source):
 
     source_type: ClassVar[str] = 'derived'
 
+    _tracks_changes: ClassVar[bool] = True
+
     @classmethod
     def _validate_filters(cls, *args, **kwargs) -> list[dict[str, Any] | str]:  # type: ignore
         return cls._validate_list_subtypes('filters', Filter, *args, **kwargs)
@@ -2150,5 +2215,9 @@ class DerivedSource(Source):
                 spec['source'].clear_cache()
         else:
             self.source.clear_cache()
+
+    def _revision(self) -> tuple | None:
+        sources = [spec['source'] for spec in self.tables.values()] if self.tables else [self.source]
+        return _combined_revision(super()._revision(), sources)
 
 __all__ = [name for name, obj in locals().items() if isinstance(obj, type) and issubclass(obj, Source)]

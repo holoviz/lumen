@@ -21,9 +21,7 @@ from lumen.pipeline import Pipeline
 from lumen.pipeline_viewer import PipelineViewer, mimebundle, summarize
 from lumen.sources.base import InMemorySource
 from lumen.state import state
-from lumen.tests.flowdash.test_import_boundary import (
-    ROOT, _forbidden, _imported,
-)
+from lumen.tests.flowdash._imports import ROOT, _forbidden, _imported
 from lumen.tests.threads import collect
 from lumen.transforms.base import Columns, Transform
 from lumen.transforms.sql import SQLColumns, SQLLimit
@@ -232,7 +230,7 @@ def test_panel_of_a_pipeline_is_its_viewer(pipeline):
     viewer = pipeline.__panel__()
     assert isinstance(viewer, PipelineViewer) and viewer.controls
     layout = pn.panel(pipeline)
-    assert isinstance(layout, pn.Row) and not layout[0].visible
+    assert isinstance(layout, pn.ui.Row) and not layout[0].visible
     assert isinstance(layout[1], pn.ui.Column)
 
 
@@ -240,9 +238,9 @@ def test_panel_of_a_pipeline_with_controls_updates_on_request(source):
     limit = SQLLimit(limit=3, controls=["limit"])
     pipeline = Pipeline(source=source, table="sales", sql_transforms=[limit], auto_update=False)
     layout = pn.panel(pipeline)
-    assert isinstance(layout, pn.Row)
-    assert [list(pane._widgets) for pane in layout.select(pn.Param)] == [["_title", "limit"]]
-    assert "Apply update" in [w.name for w in layout.select(pn.widgets.Widget)]
+    assert isinstance(layout, pn.ui.Row)
+    assert [list(pane._widgets) for pane in layout.select(pn.ui.Param)] == [["_title", "limit"]]
+    assert _apply_button(layout).visible
     limit.limit = 1
     assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["3 rows · 3 columns"]
     pipeline.param.trigger("update")
@@ -278,13 +276,13 @@ def test_notebook_bundle_in_a_kernel_renders_the_pipeline_with_its_controls(sour
     with (
         patch.object(pv, "_in_kernel", return_value=True),
         patch.object(pv.pn, "extension") as extension,
-        patch.object(pn.layout.base.Panel, "_repr_mimebundle_", render),
+        patch.object(pn.ui.Row, "_repr_mimebundle_", render),
     ):
         assert mimebundle(pipeline) == ({"text/html": "live"}, {})
     assert extension.call_args_list in ([], [(("tabulator",),)])
     [layout] = rendered
-    assert isinstance(layout, pn.Row)
-    assert [pane.parameters for pane in layout.select(pn.Param)] == [["limit"]]
+    assert isinstance(layout, pn.ui.Row)
+    assert [pane.parameters for pane in layout.select(pn.ui.Param)] == [["limit"]]
     assert [o.object for o in _css_in(layout, "lumen-pipeline-shape")] == ["2 rows · 3 columns"]
 
 
@@ -292,7 +290,7 @@ def test_notebook_bundle_falls_back_when_panel_cannot_render(pipeline):
     with (
         patch.object(pv, "_in_kernel", return_value=True),
         patch.object(pv.pn, "extension"),
-        patch.object(pn.Row, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")) as render,
+        patch.object(pn.ui.Row, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")) as render,
     ):
         bundle = mimebundle(pipeline)
     render.assert_called_once()
@@ -386,8 +384,9 @@ def test_failing_preview_fetch_is_named_by_its_type_in_the_live_view(pipeline):
 
     with patch.object(Pipeline, "_to_frame", boom):
         viewer = PipelineViewer(pipeline=pipeline)
-    alerts = [a.object for a in viewer.__panel__().select(pn.ui.Alert)]
-    assert alerts == ["Could not load a preview (RuntimeError)."]
+    alert, = viewer.__panel__().select(pn.ui.Alert)
+    assert alert.object == "Could not load a preview (RuntimeError)."
+    assert alert.severity == "warning"
     assert not _css(viewer, "lumen-pipeline-preview")
 
 
@@ -538,7 +537,7 @@ def test_notebook_fallback_reuses_the_live_viewers_result():
     with (
         patch.object(pv, "_in_kernel", return_value=True),
         patch.object(pv.pn, "extension"),
-        patch.object(pn.Row, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")) as render,
+        patch.object(pn.ui.Row, "_repr_mimebundle_", side_effect=ImportError("jupyter_bokeh")) as render,
     ):
         bundle = mimebundle(pipeline)
     render.assert_called_once()
@@ -547,7 +546,7 @@ def test_notebook_fallback_reuses_the_live_viewers_result():
 
 
 def _limit_widget(layout):
-    return next(pane._widgets["limit"] for pane in layout.select(pn.Param) if "limit" in pane._widgets)
+    return next(pane._widgets["limit"] for pane in layout.select(pn.ui.Param) if "limit" in pane._widgets)
 
 
 @pytest.mark.parametrize("filtered", [False, True])

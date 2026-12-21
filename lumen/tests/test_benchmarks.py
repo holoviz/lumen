@@ -12,7 +12,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("polars")
 pytest.importorskip("psutil")
-pytest.importorskip("panel_flowdash")
 
 _BENCH_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "run_benchmarks.py"
 

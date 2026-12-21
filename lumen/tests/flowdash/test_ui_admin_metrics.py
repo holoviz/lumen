@@ -9,7 +9,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component, wait_until
 from panel_flowdash import AssetItem, AssetStore
@@ -43,14 +42,6 @@ metrics:
 """
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, dashboards=()):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text(
@@ -64,7 +55,7 @@ def _serve(page, tmp_path, monkeypatch, suffix="/data/metrics", metrics=FLEET, d
         store.save_asset(model)
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes, suffix=suffix)
+    serve_component(page, routes, suffix=suffix, subpaths=True)
 
 
 def _metrics(tmp_path):

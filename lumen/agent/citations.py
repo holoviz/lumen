@@ -1,0 +1,143 @@
+"""Validate the model's references against exact spans the current run showed it."""
+
+import re
+
+from dataclasses import dataclass, field
+
+from markdown_it import MarkdownIt
+from pydantic import (
+    BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
+)
+
+from ..documents import Anchor, DocumentError, DocumentLibrary
+from ..documents.retrieval import NUMBER, cuts_number, exact_extract
+from ..documents.text import TextEvidence
+
+_CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
+QUOTED = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
+
+
+@dataclass(frozen=True, slots=True)
+class Citation(Anchor):
+    """The verified filename and versioned PDF range of a numbered source."""
+
+    title: str
+
+    @classmethod
+    def from_anchor(cls, anchor: Anchor, title: str):
+        return cls(anchor.document_id, anchor.version, anchor.extraction_id, anchor.page,
+                   anchor.start, anchor.end, anchor.quote, anchor.quads, title, figure=anchor.figure,
+                   cell=anchor.cell, candidate_id=anchor.candidate_id,
+                   ocr_confidence=anchor.ocr_confidence)
+
+    async def verify(self, library: DocumentLibrary) -> bool:
+        try:
+            page = await library.read(self.document_id, self.page)
+            anchor = page.resolve(self.quote, start=self.start)
+        except (DocumentError, ValueError):
+            return False
+        return not cuts_number(page, anchor) and self == Citation.from_anchor(anchor, self.title)
+
+
+type Evidence = Citation | TextEvidence
+
+
+class _Extract(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    cell: int
+    marker: str
+    value: str = Field(min_length=1, max_length=512)
+
+
+_EXTRACTS = TypeAdapter(list[_Extract])
+_STATUS = {
+    'absent': 'Not found', 'not_indexed': 'Not indexed yet', 'failed': 'Read failed',
+    'budget': 'Context limit', 'incomplete': 'Incomplete search', 'unverified': 'No verified value',
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ComparisonCell:
+    text: str
+    number: int | None = None
+
+
+@dataclass
+class Comparison:
+    """The server owns the grid and the mapping from each cell to its issued markers."""
+
+    documents: dict[str, str]
+    topics: list[str]
+    statuses: dict[int, str] = field(default_factory=dict)
+    issued: dict[str, int] = field(default_factory=dict)
+    rows: list[list[ComparisonCell]] = field(default_factory=list)
+
+    def validate(self, output, evidence):
+        try:
+            extracts = _EXTRACTS.validate_json(output) if output.strip() != 'NO_ANSWER' else []
+        except ValidationError:
+            return None
+        values = {}
+        for item in extracts:
+            if item.cell in values or self.issued.get(item.marker) != item.cell:
+                return None
+            source = evidence[item.marker]
+            if not exact_extract(source.quote, item.value):
+                return None
+            values[item.cell] = item.value, source
+        return values
+
+    def render(self, values):
+        lines, citations = [], []
+        self.rows.clear()
+        index = 0
+        for title in self.documents.values():
+            row = []
+            self.rows.append(row)
+            for topic in self.topics:
+                index += 1
+                if index in values:
+                    value, source = values[index]
+                    citations.append(source)
+                    cell = ComparisonCell(value, len(citations))
+                else:
+                    cell = ComparisonCell(_STATUS[self.statuses[index]])
+                row.append(cell)
+                marker = f' [{cell.number}]' if cell.number else ''
+                lines.append(f'{title} · {topic}: {cell.text}{marker}')
+        return '\n'.join(lines), citations
+
+
+def quoted_literals(prompt: str) -> set[str]:
+    return {next(filter(None, match.groups())) for match in QUOTED.finditer(prompt)}
+
+
+def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[Evidence]] | None:
+    """One marked statement per line keeps each number and quotation tied to its source."""
+    # Stripping indentation first would turn a code sample into a claim. Links
+    # and images cannot be claims either: _CLAIM permits only the marker brackets.
+    if any(token.type in ('fence', 'code_block') for token in MarkdownIt().parse(output)):
+        return None
+    lines, citations = [], []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        match = _CLAIM.fullmatch(line.strip())
+        if not match or (source := evidence.get(match[2])) is None:
+            return None
+        claim = match[1].strip()
+        numbers = set(NUMBER.findall(source.quote))
+        image = claim.endswith('!') and match.end(1) == match.start(2)
+        if not claim or image or claim.endswith('\\') or not numbers.issuperset(NUMBER.findall(claim)):
+            return None
+        for quote in QUOTED.finditer(claim):
+            phrase = next(filter(None, quote.groups()))
+            start = source.quote.find(phrase)
+            if start < 0 or source.quote.find(phrase, start + 1) >= 0:
+                return None
+        if re.search(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''', QUOTED.sub('', claim)):
+            return None
+        if source not in citations:
+            citations.append(source)
+        lines.append(line.strip().replace(match[2], f'[{citations.index(source) + 1}]'))
+    return ('\n'.join(lines), citations) if lines else None

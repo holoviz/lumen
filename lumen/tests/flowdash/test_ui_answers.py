@@ -10,7 +10,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.agent.step_text")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
@@ -74,14 +73,6 @@ async def _stream(messages, info):
             yield {i: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args))}
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 @pytest.fixture
 def scripted(monkeypatch):
     model = FunctionModel(_respond, stream_function=_stream, model_name="scripted")
@@ -124,7 +115,7 @@ def _serve(page, tmp_path):
         agent_model="test",
     )
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes)
+    serve_component(page, routes, subpaths=True)
 
 
 def test_a_project_chat_shows_a_kpi(page, tmp_path, monkeypatch, scripted):
