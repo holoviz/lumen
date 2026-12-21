@@ -409,6 +409,28 @@ class TestDescribeData:
         assert "col1: 1" in result
         assert "col2: 3" in result
 
+    async def test_describe_small_data_with_datetimes(self):
+        df = pd.DataFrame({"day": pd.to_datetime(["2025-01-01", None]), "sales": [10, 20]})
+        result = yaml.load(await describe_data(df), yaml.SafeLoader)
+        assert result["records"][0]["day"] == "2025-01-01 00:00:00"
+        assert result["records"][1]["day"] is None
+
+    async def test_describe_small_data_with_timedeltas(self):
+        df = pd.DataFrame({"duration": pd.to_timedelta(["1 days 02:00:00", None])})
+        result = yaml.load(await describe_data(df), yaml.SafeLoader)
+        assert result["records"][0]["duration"] == "1 days 02:00:00"
+        assert result["records"][1]["duration"] is None
+
+    async def test_describe_small_data_with_timestamps_in_object_column(self):
+        df = pd.DataFrame({"t": pd.Series([pd.Timestamp("2025-01-15 18:42")], dtype=object)})
+        result = yaml.load(await describe_data(df), yaml.SafeLoader)
+        assert result["records"][0]["t"] == "2025-01-15 18:42:00"
+
+    async def test_describe_timedelta_data(self):
+        df = pd.DataFrame({"duration": pd.to_timedelta(range(400), unit="h"), "value": range(400)})
+        result = yaml.load(await describe_data(df), yaml.SafeLoader)
+        assert "duration" in result["stats"]
+
     async def test_describe_selects_relevant_columns(self):
         # Wide frame: many numerics, one low-cardinality categorical placed
         # last, and one near-unique id column. Relevance selection should
