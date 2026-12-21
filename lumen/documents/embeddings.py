@@ -112,6 +112,15 @@ def _load(root, profile):
     return fingerprint, encode
 
 
+def _resident_bytes():
+    # Linux keeps the peak RSS the parent had at fork across exec, so ru_maxrss would charge
+    # the worker for its parent's memory. Current RSS is the worker's own.
+    if sys.platform == 'linux':
+        with open('/proc/self/statm', 'rb') as stream:
+            return int(stream.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+
 def _worker(fd, root, tier):
     # macOS does not enforce RLIMIT_DATA, so it relies on the peak RSS check below.
     if sys.platform == 'linux':
@@ -125,8 +134,7 @@ def _worker(fd, root, tier):
         for line in requests:
             texts = json.loads(line)
             vectors = np.asarray(encode(texts), dtype='<f4')
-            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-            if rss * (1 if sys.platform == 'darwin' else 1024) > _WORKER_MEMORY:
+            if _resident_bytes() > _WORKER_MEMORY:
                 raise MemoryError
             if vectors.shape != (len(texts), profile.dimensions):
                 raise ValueError('Wrong encoder dimensions.')

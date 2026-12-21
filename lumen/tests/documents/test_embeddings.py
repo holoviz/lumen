@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import sys
 import threading
 
 from concurrent.futures import ThreadPoolExecutor
@@ -91,6 +92,19 @@ def test_local_worker_restarts_after_a_query_timeout(passages, collection, model
         assert semantic.backfill(passages.store) == 'ready'
         assert encoder.fingerprint == fingerprint
         assert passages.search('stream') == result
+    finally:
+        semantic.close()
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux carries the parent peak RSS across exec')
+def test_local_worker_ignores_the_parent_peak_memory(passages, collection, model_dir):
+    publish(passages, collection, 'River')
+    blob = bytearray(embeddings._WORKER_MEMORY + 256 * embeddings._MIB)
+    blob[::4096] = bytes(len(blob[::4096]))
+    del blob
+    semantic = passages.semantic = SemanticIndex(LocalEncoder(model_dir))
+    try:
+        assert semantic.backfill(passages.store) == 'ready'
     finally:
         semantic.close()
 
