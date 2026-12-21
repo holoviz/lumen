@@ -100,10 +100,9 @@ class Connector[Input, Output]:
     hosts: tuple[str, ...] = ()
     """The fields naming a host or URL it connects to, which ``outbound.check_host`` checks where people sign in."""
     group: str = "Other"
-    """Where the Add data dialog groups it: "Files and URLs", "Warehouses", "Databases", "Lakes and object storage",
-    "Semantic layers" or "Other"."""
+    """The heading its tile is under in the Add data dialog, e.g. "Warehouses"."""
     icon: str = ""
-    """The file name of its logo under ``lumen/flowdash/static/connectors/``; empty for the generic glyph."""
+    """The file name of its logo under ``lumen/flowdash/static/connectors``; empty for a generic glyph."""
 
     def available(self) -> bool:
         return all(_importable(*group.split("|")) for group in self.requires)
