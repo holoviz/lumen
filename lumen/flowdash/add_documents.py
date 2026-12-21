@@ -51,6 +51,9 @@ class DocumentDrop(JSComponent):
     count = param.Integer(default=MAX_FILES, doc="""
         Maximum number of files per drop.""")
 
+    label = param.String(default='Drop documents here or choose files', doc="""
+        Text shown in the drop zone.""")
+
     limit = param.Integer(doc="""
         Maximum bytes to read from each file.""")
 
@@ -63,7 +66,7 @@ class DocumentDrop(JSComponent):
       picker.hidden = true
       const zone = document.createElement('button')
       zone.type = 'button'
-      zone.textContent = 'Drop documents here or choose files'
+      zone.textContent = model.label
       zone.style.cssText = `width:100%;height:88px;border-radius:8px;border:2px dashed currentColor;
         background:transparent;color:inherit;font:inherit;cursor:pointer`
       zone.onclick = () => picker.click()
@@ -313,17 +316,21 @@ class ChatAttachments(AddDocuments):
             self.notice.object = 'Private to you. Sending text to a model requires separate consent.'
         grant = pn.ui.Checkbox(label=('Enable assistant access for this new private collection' if new else
                                      'Add the uploaded PDF to this chat'), margin=0)
-        source = self._input
-        source.count = 1
-        source.accept = '.pdf'
-        source.visible = grant.param.value
-        self.body[:] = [grant, source]
+        self._pdf_drop(grant)
+
+    def _pdf_drop(self, grant):
+        # A refused drop leaves the previous zone disabled, so it is replaced.
+        self._input = DocumentDrop(self._submit, count=1, accept='.pdf', limit=self._limit, height=92,
+                                   label='Drop a PDF here or choose a file', sizing_mode='stretch_width',
+                                   visible=grant.param.value)
+        self.body[:] = [grant, self._input]
 
     async def _submit(self, source, files):
         if (not self._active() or not self.dialog.open or source is not self._input or
                 len(files) != 1 or not self.body[0].value):
             return
         if mime_type(files[0][0]) != 'application/pdf':
+            self._pdf_drop(self.body[0])
             self.notice.object = 'Choose a PDF file.'
             return
         session, destination = self.chat.session, self._chosen

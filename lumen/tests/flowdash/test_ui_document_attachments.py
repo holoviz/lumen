@@ -157,7 +157,7 @@ def _open(page, label='Attach PDF'):
     dialog = page.get_by_role('dialog').filter(has_text='Attach a PDF to this chat')
     expect(dialog.get_by_text('New private collection', exact=True)).to_be_visible()
     dialog.get_by_role('checkbox').check()
-    return dialog.get_by_role('button', name='Drop documents here or choose files')
+    return dialog.get_by_role('button', name='Drop a PDF here or choose a file')
 
 
 def _pick(page, data, label='Attach PDF', filename='Baseline.pdf'):
@@ -166,6 +166,28 @@ def _pick(page, data, label='Attach PDF', filename='Baseline.pdf'):
         drop.press('Enter')
     picker.value.set_files({'name': filename, 'mimeType': 'application/pdf', 'buffer': data})
     expect(page.get_by_role('dialog').filter(has_text='Attach a PDF to this chat')).to_have_count(0)
+
+
+def _drop(zone, name, mime, data):
+    zone.evaluate('''(zone, [name, mime, data]) => {
+      const files = new DataTransfer()
+      const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0))
+      files.items.add(new File([bytes], name, {type: mime}))
+      zone.dispatchEvent(new DragEvent('drop', {dataTransfer: files, bubbles: true}))
+    }''', [name, mime, base64.b64encode(data).decode()])
+
+
+def test_refused_non_pdf_leaves_a_usable_drop_zone(page, chat):
+    serve, _, _, gate, _ = chat
+    draft = serve(page)
+    draft.fill('Compare the two reports.')
+    dialog = page.get_by_role('dialog').filter(has_text='Attach a PDF to this chat')
+    _drop(_open(page), 'notes.md', 'text/markdown', b'# notes')
+    expect(page.get_by_text('Choose a PDF file.')).to_be_visible()
+    _drop(dialog.get_by_role('button', name='Drop a PDF here or choose a file'), 'Baseline.pdf',
+          'application/pdf', make_pdf(line('Baseline 19.2')))
+    expect(page.get_by_text('Baseline.pdf · Queued')).to_be_visible()
+    gate.set()
 
 
 def test_drop_waits_for_publication_and_removal_keeps_the_file(page, chat):

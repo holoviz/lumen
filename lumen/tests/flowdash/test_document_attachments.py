@@ -212,9 +212,11 @@ async def test_attaching_a_non_pdf_is_refused_before_upload(uploading, name):
     uploading.dialog.open = True
     uploading.body[:] = [pn.ui.Checkbox(value=True)]
     await uploading._submit(source, [(name, b'text')])
+    assert uploading._input is not source and uploading.body[1] is uploading._input
+    assert uploading._input.accept == '.pdf' and uploading._input.count == 1
     chat.session.upload.assert_not_called()
     assert uploading.notice.object == 'Choose a PDF file.'
-    assert uploading._input is source and not uploading._pending
+    assert not uploading._pending
 
 
 @pytest.mark.parametrize(('text', 'limit', 'expected'), [
