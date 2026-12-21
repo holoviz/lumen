@@ -143,7 +143,7 @@ def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports, cl
     assert len(requests[-1][0]) == 1
     for messages, info in requests:
         assert {tool.name for tool in info.function_tools} == {
-            "list_documents", "read_passage", "quote_passage", "search_documents",
+            "list_documents", "read_passage", "search_documents", "quote_passage", "compare_documents",
         }
         assert reports.name not in repr(messages)
     wire = repr(frames)

@@ -487,7 +487,7 @@ def reader():
 
     def respond(messages, info):
         assert {tool.name for tool in info.function_tools} == {
-            "list_documents", "read_passage", "search_documents", "quote_passage",
+            "list_documents", "read_passage", "search_documents", "quote_passage", "compare_documents",
         }
         part = messages[-1].parts[-1]
         if isinstance(part, ToolReturnPart):
