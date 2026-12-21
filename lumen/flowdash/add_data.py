@@ -6,10 +6,10 @@ opening it (see ``lumen.flowdash.uploads`` for what it adds and who may).
 The dialog previews what it would add before adding it: the source's
 name, its tables and, for the first tables, each column's type and first
 values, read off the event loop. Someone the uploads settings let upload
-gets the upload alone; an admin can also connect a source, picking its
-connector from a tile per connector, grouped as ``Connector.group`` says,
-e.g. a database, a database file or a data file by its path, URL or
-connection string, as ``lumen serve`` takes them, or a warehouse. A
+gets the upload alone; an admin can also connect a source, picking a
+connector from tiles grouped by ``Connector.group``: a database, database
+file or data file by its path, URL or connection string, as ``lumen serve``
+takes them, or a warehouse. A
 connector whose driver is missing keeps its tile, muted, saying what to
 install. Either may keep the new tables from the assistant.
 """
@@ -201,6 +201,7 @@ class AddDataDialog(Viewer):
         self._preview: Preview | None = None
         self._source: t.Any = None
         self._read_inputs: tuple | None = None
+        self._registered: tuple = ()
         # Bumped per preview, so the result of one superseded while it was read is dropped.
         self._run = 0
         # Counts the files picked, so a sheet listing finished after a newer pick is dropped.
@@ -376,8 +377,9 @@ class AddDataDialog(Viewer):
     def _sync_tiles(self):
         """Make a tile per connector, again when connectors were registered since."""
         registered = connectors()
-        if tuple(registered) == tuple(self._tiles):
+        if tuple(registered.values()) == self._registered:
             return
+        self._registered = tuple(registered.values())
         self._tiles = {name: self._tile(connector) for name, connector in registered.items()}
         self._tile_groups = {}
         for group, members in _groups(registered.values()).items():
@@ -426,6 +428,9 @@ class AddDataDialog(Viewer):
 
     def _show_connector(self):
         """Show the tiles or the picked connector's fields, its hint and, if it can't be used here, why."""
+        # A read still running was for another connector, so its result is dropped.
+        self._run += 1
+        self._previewing.visible = False
         if self.picking:
             with pn.io.hold():
                 self._sync_tiles()
@@ -715,6 +720,8 @@ class AddDataDialog(Viewer):
 
     def _add(self) -> Upload | Connection:
         assistant = bool(self._assistant.value)
+        if self.connecting and self.picking:
+            raise UploadError("Pick a source to connect first.")
         if self.connecting:
             name = (self._ref.value_input or self._ref.value or "").strip() or None
             # The source read for the preview is kept only if nothing was changed since, so the
@@ -734,7 +741,7 @@ class AddDataDialog(Viewer):
 
     def submit(self) -> Upload | Connection | None:
         """Add the chosen file or source; show why if it is refused. Reads it, so prefer ``_on_submit`` on a server."""
-        if self._preview is None:
+        if self._preview is None or (self.connecting and self.picking):
             return None
         try:
             added = self._add()
@@ -745,7 +752,7 @@ class AddDataDialog(Viewer):
         return added
 
     async def _on_submit(self, _event=None):
-        if self._preview is None:
+        if self._preview is None or (self.connecting and self.picking):
             return
         self._submit.loading = True
         self._alert.visible = False

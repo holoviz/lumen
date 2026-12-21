@@ -15,7 +15,9 @@ pytest.importorskip("pytest_playwright")
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
+from lumen.flowdash.add_data import _groups
 from lumen.flowdash.app import build_routes
+from lumen.flowdash.connectors import connectors
 from lumen.flowdash.project import PROJECT_FILE
 
 # Panel warns of a model it already sent, which the test's warning filters would turn into an error.
@@ -51,7 +53,7 @@ def test_a_file_added_on_the_tables_page_shows_without_a_reload(data_page, tmp_p
 def _connect(page):
     page.locator(".lumen-data-add button").click()
     page.locator(".flowdash-add-data-mode").get_by_text("Connect a source").click()
-    expect(page.locator(".flowdash-connector-tile")).to_have_count(5)
+    expect(_tile(page, "location")).to_be_visible()
 
 
 def _tile(page, name):
@@ -61,7 +63,7 @@ def _tile(page, name):
 def test_connect_a_source_asks_for_the_fields_of_the_source_type(data_page):
     page = data_page
     _connect(page)
-    expect(page.locator(".flowdash-connect-group")).to_have_count(4)
+    expect(page.locator(".flowdash-connect-group")).to_have_count(len(_groups(connectors().values())))
     expect(page.locator(".flowdash-connect-location")).to_be_hidden()
 
     _tile(page, "snowflake").click()
@@ -69,7 +71,7 @@ def test_connect_a_source_asks_for_the_fields_of_the_source_type(data_page):
     expect(page.locator(".flowdash-connect-account input")).to_be_visible()
     expect(page.locator(".flowdash-connect-password input")).to_have_attribute("type", "password")
     expect(page.locator(".flowdash-connect-private-key")).to_be_hidden()
-    expect(page.locator(".flowdash-connector-tile")).to_have_count(5)
+    expect(page.locator(".flowdash-connector-tile")).to_have_count(len(connectors()))
     expect(page.locator(".flowdash-connector-tile").first).to_be_hidden()
 
     page.locator(".flowdash-connect-auth").get_by_role("combobox").click()

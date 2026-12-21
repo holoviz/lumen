@@ -1,6 +1,8 @@
 import json
 import logging
 
+from dataclasses import replace
+
 import param
 import pytest
 
@@ -12,9 +14,9 @@ from lumen.data.stats import (
     _ADAPTERS as STATS_ADAPTERS, BigQueryStatsAdapter, SnowflakeStatsAdapter,
     StatsAdapter, get_adapter, register_stats_adapter,
 )
-from lumen.flowdash import SOURCES_KEY, connectors as connectors_module
+from lumen.flowdash import SOURCES_KEY, connectors as connectors_module, nodes
 from lumen.flowdash.access import file_reads
-from lumen.flowdash.add_data import AddDataDialog
+from lumen.flowdash.add_data import AddDataDialog, _groups
 from lumen.flowdash.catalog import hidden_reads
 from lumen.flowdash.checks import check_query
 from lumen.flowdash.connectors import (
@@ -364,9 +366,61 @@ def test_connecting_shows_a_tile_per_connector_grouped(project):
     dialog.open("connect")
     assert dialog.picking and dialog._tiles_pane.visible and not dialog._form_pane.visible
     headings = [group[0].object for group in dialog._tiles_grid]
-    assert headings == ["Files and URLs", "Warehouses", "Databases", "Lakes and object storage"]
-    assert _tile_names(dialog) == [["location"], ["snowflake", "bigquery"], ["postgres"], ["s3"]]
+    expected = _groups(connectors().values())
+    assert headings == list(expected)
+    assert headings.index("Files and URLs") == 0
+    assert _tile_names(dialog) == [[c.name for c in members] for members in expected.values()]
+    assert {"snowflake", "bigquery"} <= set(_tile_names(dialog)[headings.index("Warehouses")])
     assert not dialog._filter.visible and dialog._submit.disabled
+
+
+def _read_while_picking_back(project, monkeypatch, back):
+    pending = []
+    monkeypatch.setattr(nodes, "in_background", lambda work, done, pool=None: pending.append((work, done)))
+    dialog = _dialog(project, "warehouse")
+    for name, value in VALUES.items():
+        dialog._fields["warehouse"][name].value = value
+    dialog._refresh_preview()
+    assert dialog._previewing.visible
+    back(dialog)
+    for work, done in pending:
+        work()
+        done()
+    return dialog
+
+
+@pytest.mark.parametrize("back", [
+    lambda dialog: dialog.pick(None),
+    lambda dialog: dialog.pick("location"),
+    lambda dialog: dialog.pick("postgres"),
+], ids=["tiles", "form", "other-tile"])
+def test_a_read_finishing_after_the_connector_changed_is_dropped(project, secret_key, warehouse, monkeypatch, back):
+    dialog = _read_while_picking_back(project, monkeypatch, back)
+    uploads = project.context[UPLOADS_KEY]
+    before = dict(uploads.sources)
+    assert dialog._preview is None and dialog._source is None and not dialog._preview_pane.object
+    assert dialog._submit.disabled and not dialog._previewing.visible
+    assert dialog.submit() is None and uploads.sources == before
+
+
+def test_adding_while_picking_a_connector_adds_nothing(project):
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    uploads = project.context[UPLOADS_KEY]
+    before = dict(uploads.sources)
+    dialog._preview = object()
+    with pytest.raises(UploadError, match="Pick a source"):
+        dialog._add()
+    assert dialog.submit() is None and uploads.sources == before
+
+
+def test_the_tiles_follow_a_connector_registered_again_under_the_same_name(project, monkeypatch):
+    monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    register_connector(replace(connectors()["postgres"], label="Postgres, renamed"))
+    dialog.pick(None)
+    assert "Postgres, renamed" in dialog._tiles["postgres"].object.object
 
 
 def test_picking_a_tile_shows_its_form_and_back_shows_the_tiles(project):
