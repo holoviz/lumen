@@ -22,7 +22,6 @@ try:
         LlamaCpp, Llm, LlmCli, Message, MistralAI, Ollama, OpenAI, OpenRouter,
         WebLLM, is_image_rejection,
     )
-    from lumen.ai.llm_dialog import DEFAULT_TEMPERATURE, LLMConfigDialog
 
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
@@ -1816,54 +1815,6 @@ def test_routing_prompt_names_the_requested_spec(routing_llm):
     for rather than inferring it from the user message alone."""
     llm = routing_llm
     assert "sql" in llm._routing_system_prompt("sql")
-
-
-def test_model_card_offers_user_supplied_select_models():
-    """select_models is user-settable at construction, so the dialog dropdown has
-    to read the instance rather than the provider class default."""
-    from lumen.ai.llm_dialog import LLMModelCard
-
-    llm = OpenAI(model_kwargs={"default": {"model": "m"}}, select_models=["my-model", "other"])
-    card = LLMModelCard(llm=llm, model_type="default", llm_choices=[], description="")
-    assert card._get_default_models() == ["m", "my-model", "other"]
-
-
-@pytest.mark.parametrize("action", ["_apply_changes", "_cancel_changes", "_reset_to_defaults"])
-def test_llm_dialog_keeps_omitted_temperature(action):
-    """An LLM with temperature=None omits it from requests (some models reject
-    any), so the placeholder the slider shows must not be written back."""
-    dialog = LLMConfigDialog(llm=OpenAI(temperature=None), provider_choices={"OpenAI": OpenAI})
-    assert dialog._temperature_slider.value == DEFAULT_TEMPERATURE
-
-    getattr(dialog, action)(None)
-
-    assert dialog.llm.temperature is None
-
-
-def test_llm_dialog_provider_change_keeps_omitted_temperature():
-    dialog = LLMConfigDialog(
-        llm=OpenAI(temperature=None), provider_choices={"OpenAI": OpenAI, "Mistral": MistralAI}
-    )
-
-    dialog._provider_select.value = MistralAI
-
-    assert isinstance(dialog.llm, MistralAI)
-    assert dialog.llm.temperature is None
-    assert dialog._temperature_slider.value == DEFAULT_TEMPERATURE
-
-
-@pytest.mark.parametrize("initial", [None, 0.2])
-def test_llm_dialog_applies_and_cancels_moved_temperature(initial):
-    dialog = LLMConfigDialog(llm=OpenAI(temperature=initial), provider_choices={"OpenAI": OpenAI})
-
-    dialog._temperature_slider.value = 0.5
-    dialog._apply_changes(None)
-    assert dialog.llm.temperature == 0.5
-
-    dialog._temperature_slider.value = 0.9
-    dialog._cancel_changes(None)
-    assert dialog.llm.temperature == 0.5
-    assert dialog._temperature_slider.value == 0.5
 
 
 # ---------------------------------------------------------------------------

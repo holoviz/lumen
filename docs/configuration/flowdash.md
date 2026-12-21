@@ -554,5 +554,5 @@ Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is 
 | `Pipeline.precache` | None. Source caching (`cache_dir`, `cache_per_query`) stays. |
 | Full-table downloads in a dashboard (`Download` in a layout, CSV, JSON, XLSX and Parquet) | A node's data preview downloads its rows as CSV; reports export to HTML, PDF, DOCX, Markdown and notebooks. |
 | The REST provider (`panel serve --rest-provider lumen`, `lumen.rest.publish`) | None. |
-| The `lumen-ai serve` command and its options (`--provider`, `--api-key`, `--model`, `--agents` and the rest) | `lumen serve` with `--agent-model`, or the project file's `ai:` section. |
+| The Lumen AI explorer: the `lumen-ai serve` command and its options (`--provider`, `--api-key`, `--model`, `--agents` and the rest), `ExplorerUI`, `ChatUI`, and the `lumen.ai` agents, coordinators, tools, source controls, reports, stories, embeddings and vector stores | Ask in the FlowDash app served by `lumen serve`, whose agent takes its models from `--agent-model` or the project file's `ai:` section, and the notebook API (`lumen.read(...).ask(...)`). |
 | `IntakeSource`, `IntakeSQLSource`, `IntakeDremioSource` and `IntakeDremioSQLSource` | None. Materialize the data to files or a database Lumen reads (DuckDB, SQLAlchemy, Snowflake, BigQuery). |
