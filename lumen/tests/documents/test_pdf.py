@@ -488,8 +488,9 @@ def test_pale_colours_are_checked_against_their_backdrop(color, box):
     assert pdf._extract(make_pdf(_VISIBLE + shown), 1)['text'] == expected
 
 
-def test_light_grey_text_on_a_white_page_is_kept():
-    shown = b'q 0.8 g BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q'
+@pytest.mark.parametrize('color', [b'0.8 g', b'1 1 0 rg', b'0.9 1 0 rg', b'0 0 1 0 k'], ids=['grey', 'yellow', 'yellow-green', 'cmyk-yellow'])
+def test_light_or_saturated_text_on_a_white_page_is_kept(color):
+    shown = b'q ' + color + b' BT /F 12 Tf 80 400 Td (Shown text) Tj ET Q'
     assert pdf._extract(make_pdf(_VISIBLE + shown), 1)['text'] == 'Visible\r\nShown text'
 
 

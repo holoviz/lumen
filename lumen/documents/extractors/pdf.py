@@ -51,6 +51,9 @@ _INVISIBLE_MODE = 3
 _CLIP_MODE = 7
 # Faint glyphs are visible where their paint differs from what is under it by at least this many grey levels.
 _CONTRAST = 40
+# Paint whose channels span at least this many levels is a strong colour that a reader sees even
+# when it renders close to white in grey, like pure yellow.
+_SATURATED = 128
 # Pixels at least this many grey levels (of 255) inside a glyph's outline count towards its contrast.
 _COVERED = 64
 # Bound the region rendered to compare a page with and without faint text, rendering the smallest
@@ -195,9 +198,14 @@ def _ink(raw, obj):
     if not colors:
         return 'clear'
     # Colours PDFium cannot report as RGB, like patterns, are treated as readable.
-    if any(c is None or (c[3] == 255 and _gray(c) <= 255 - _CONTRAST) for c in colors):
+    if any(c is None or (c[3] == 255 and not _pale(c)) for c in colors):
         return 'dark'
     return 'faint'
+
+
+def _pale(color):
+    """Whether a colour renders close to white in grey and isn't strongly saturated."""
+    return _gray(color) > 255 - _CONTRAST and max(color[:3]) - min(color[:3]) < _SATURATED
 
 
 def _gray(color):
