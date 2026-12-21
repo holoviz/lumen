@@ -48,13 +48,13 @@ import asyncio
 
 from contextlib import closing
 
-from lumen.agent import AgentSession
+from lumen.agent import DocumentAgentSession
 from lumen.documents import DocumentLibrary
 
 
 async def ask():
     with DocumentLibrary.from_folder("reports") as library, closing(
-        AgentSession(None, "ollama:gpt-oss:20b", documents=library, allow_document_text=True)
+        DocumentAgentSession("ollama:gpt-oss:20b", library, allow_document_text=True)
     ) as session:
         turn = await session.ask("What final value does the report give on page 8?")
         print(turn.error or turn.output)
@@ -65,7 +65,7 @@ async def ask():
 asyncio.run(ask())
 ```
 
-The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
+The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only, build no dashboard and do not record raw model traces.
 
 Direct search scans five pages at a time. Search ignores case, accents and ligature differences, but the citation quotes the extracted text. For two-column pages Lumen looks for a repeated gap between columns and reads down the left column first, restarting at headings that span the gap. Running headers, footers and page numbers remain on the page but don't contribute search hits when detected.
 
@@ -131,7 +131,7 @@ with LocalConnector("reports") as folder:
         print(asyncio.run(library.list()))
 ```
 
-Pass `library` to `AgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
+Pass `library` to `DocumentAgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
 
 If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages or sections commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
 
