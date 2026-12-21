@@ -2,7 +2,7 @@ name: zizmor
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "branch_2.0"]
   pull_request:
     branches: ["**"]
 
