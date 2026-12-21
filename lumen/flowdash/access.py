@@ -454,28 +454,47 @@ def access_badge(effective: EffectiveAccess) -> tuple[str, str]:
     return "Inherited", "primary"
 
 
+@dataclass(frozen=True)
+class SectionAccess:
+    """
+    The ``access:`` rules of a raw ``catalog:`` section, parsed once: a
+    view drawing a row per table passes this rather than the section, so
+    the rules are not parsed again for every row.
+    """
+
+    sources: Mapping[str, Permission] = field(default_factory=dict)
+    tables: Mapping[str, Mapping[str, Permission]] = field(default_factory=dict)
+
+
+def section_access(section: Mapping[str, t.Any] | SectionAccess | None) -> SectionAccess | None:
+    """The ``access:`` rules of the raw ``catalog:`` ``section``, parsed; None without a section."""
+    if section is None or isinstance(section, SectionAccess):
+        return section
+    source_access: dict[str, Permission] = {}
+    table_access: dict[str, dict[str, Permission]] = {}
+    for ref, spec in section.items():
+        if not isinstance(spec, Mapping):
+            continue
+        if "access" in spec:
+            perm = _raw_access_permission(spec.get("access"))
+            if not perm.is_empty:
+                source_access[str(ref)] = perm
+        tables = spec.get("tables")
+        if isinstance(tables, Mapping):
+            for tbl, settings in tables.items():
+                if isinstance(settings, Mapping) and "access" in settings:
+                    perm = _raw_access_permission(settings.get("access"))
+                    if not perm.is_empty:
+                        table_access.setdefault(str(ref), {})[str(tbl)] = perm
+    return SectionAccess(source_access, table_access)
+
+
 def _section_access_maps(
     context: Mapping[str, t.Any],
-    section: Mapping[str, t.Any] | None,
+    section: Mapping[str, t.Any] | SectionAccess | None,
 ) -> tuple[Mapping[str, Permission], Mapping[str, Mapping[str, Permission]]]:
-    if section is not None:
-        source_access: dict[str, Permission] = {}
-        table_access: dict[str, dict[str, Permission]] = {}
-        for ref, spec in section.items():
-            if not isinstance(spec, Mapping):
-                continue
-            if "access" in spec:
-                perm = _raw_access_permission(spec.get("access"))
-                if not perm.is_empty:
-                    source_access[str(ref)] = perm
-            tables = spec.get("tables")
-            if isinstance(tables, Mapping):
-                for tbl, settings in tables.items():
-                    if isinstance(settings, Mapping) and "access" in settings:
-                        perm = _raw_access_permission(settings.get("access"))
-                        if not perm.is_empty:
-                            table_access.setdefault(str(ref), {})[str(tbl)] = perm
-        return source_access, table_access
+    if (parsed := section_access(section)) is not None:
+        return parsed.sources, parsed.tables
     catalog = _catalog_of(context)
     return (
         getattr(catalog, "source_access", None) or {},
@@ -487,7 +506,7 @@ def effective_source_access(
     ref: str,
     context: Mapping[str, t.Any] | None = None,
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> EffectiveAccess:
     """The own and alias-inherited access rules applying to source ``ref``."""
     own = Permission()
@@ -506,7 +525,7 @@ def effective_table_access(
     table: str,
     context: Mapping[str, t.Any] | None = None,
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> EffectiveAccess:
     """The own and inherited access rules applying to ``table`` of source ``ref``."""
     from .nodes import _raw_source
@@ -515,6 +534,7 @@ def effective_table_access(
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
+    section = section_access(section)
     resolved = source if source is not None else _raw_source(ref, context)
     target_norm = table.strip().strip('"').lower()
     table_rules = _labelled_table_permissions(resolved, table, context, ref=ref, section=section)
@@ -545,7 +565,7 @@ def effective_metric_access(
     metric: t.Any,
     context: Mapping[str, t.Any] | None = None,
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> EffectiveAccess:
     """The own and inherited access rules applying to ``metric`` (a ``Metric``, ``MetricStatus`` or spec dict)."""
     from .data import metric_tables
@@ -555,6 +575,7 @@ def effective_metric_access(
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
+    section = section_access(section)
     target, own, source_ref = _metric_parts(metric)
     blocked_reason = _metric_file_read_reason(target, source_ref, context, section=section)
     inherited: list[InheritedRule] = []
@@ -751,7 +772,7 @@ def _labelled_source_permissions(
     context: Mapping[str, t.Any] | None = None,
     *,
     ref: str | None = None,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> list[tuple[str, Permission]]:
     """Every ``(ref, Permission)`` pair configured for ``source_or_ref`` in the catalog or ``section``."""
     from .nodes import _raw_source
@@ -789,7 +810,7 @@ def _labelled_table_permissions(
     context: Mapping[str, t.Any] | None = None,
     *,
     ref: str | None = None,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> list[tuple[str, str, Permission]]:
     """Every ``(ref, configured_table, Permission)`` tuple for ``table`` (or its legacy target) on ``source``."""
     from .nodes import _raw_source
@@ -987,7 +1008,7 @@ def _has_access_rules(
     source: Source,
     context: Mapping[str, t.Any],
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> bool:
     from .nodes import _raw_source
 
@@ -1145,7 +1166,7 @@ def _metric_file_read_reason(
     source_ref: str | None,
     context: Mapping[str, t.Any],
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> str | None:
     """Why a SQL metric is denied on a restricted source due to direct file reads or unparseable SQL."""
     from .nodes import _raw_source
@@ -1381,6 +1402,7 @@ __all__ = [
     "IDENTITY_KEY",
     "EffectiveAccess",
     "InheritedRule",
+    "SectionAccess",
     "access_badge",
     "access_denied_analysis",
     "access_denied_file_reads",
@@ -1414,6 +1436,7 @@ __all__ = [
     "parse_access_spec",
     "parse_analysis_access",
     "restricted_tables",
+    "section_access",
     "session_identity",
     "session_is_admin",
     "source_permissions",

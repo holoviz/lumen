@@ -33,6 +33,7 @@ from .chunking import (
     WORD, Section, Source, fold, source_windows,
 )
 from .coords import PageGeometry, Quad
+from .extractors.pdf import outdated_profile
 from .models import (
     DocumentError, LayoutSpan, OCRWord, Page, TableCandidate, TableCell,
     Version,
@@ -195,6 +196,15 @@ class Glyphs(Sequence):
         return f'Glyphs({self._length})'
 
 
+# Fields of the page geometry JSON array, in order. SQL readers address them by position.
+_GEOMETRY = ('media_box', 'crop_box', 'rotation', 'user_unit', 'page_count', 'status',
+             'layout', 'words', 'ocr_reason', 'tables', 'table_error')
+
+
+def geometry_path(field):
+    return f'$[{_GEOMETRY.index(field)}]'
+
+
 def _encode(build, source):
     geometry = glyphs = None
     headings = ()
@@ -204,19 +214,26 @@ def _encode(build, source):
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
         words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
         tables = [asdict(table) for table in source.tables]
-        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status,
-                               layout, words, source.ocr_reason, tables, source.table_error))
+        fields = dict(media_box=g.media_box, crop_box=g.crop_box, rotation=g.rotation, user_unit=g.user_unit,
+                      page_count=source.page_count, status=source.status, layout=layout, words=words,
+                      ocr_reason=source.ocr_reason, tables=tables, table_error=source.table_error)
+        geometry = json.dumps([fields[f] for f in _GEOMETRY])
         glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
         headings = source.headings
+        # Sections use the auxiliary column for source positions rather than PDF glyphs.
+        glyphs = json.dumps(dict(kind=source.kind, lines=source.lines, source_range=source.source_range,
+                                 path=source.path, raw_text=source.raw_text, position=source.position,
+                                 count=source.count, tables=[asdict(t) for t in source.tables]))
     blocks = json.dumps([(b.start, b.text) for b in source.blocks], ensure_ascii=False)
     return build, locator, blocks, json.dumps(headings), geometry, glyphs
 
 
 def _table(record):
     def cell(data):
-        data['quad'] = tuple(map(tuple, data['quad']))
+        if data['quad'] is not None:
+            data['quad'] = tuple(map(tuple, data['quad']))
         data['ranges'] = tuple(map(tuple, data['ranges']))
         data['warnings'] = tuple(data['warnings'])
         return TableCell(**data)
@@ -229,7 +246,7 @@ def _table(record):
 
 def ocr_count(db, build):
     return db.execute("""SELECT count(*) FROM passage_sources WHERE build=?
-                         AND json_extract(geometry, '$[5]')='needs_ocr'""", (build,)).fetchone()[0]
+                         AND json_extract(geometry, ?)='needs_ocr'""", (build, geometry_path('status'))).fetchone()[0]
 
 
 def _read(db, row, locator) -> Source:
@@ -240,7 +257,11 @@ def _read(db, row, locator) -> Source:
         raise DocumentError('invalid_page', 'No such page or section.')
     text = ''.join(line for _, line in json.loads(data['blocks']))
     if data['geometry'] is None:
-        return Section(locator, text, tuple(json.loads(data['headings'])))
+        metadata = json.loads(data['glyphs'] or '{}')
+        for key in ('lines', 'source_range'):
+            metadata[key] = tuple(metadata.get(key, ()))
+        metadata['tables'] = tuple(map(_table, metadata.get('tables', ())))
+        return Section(locator, text, tuple(json.loads(data['headings'])), **metadata)
     media, crop, rotation, unit, count, status, *annotations = json.loads(data['geometry'])
     # Each extraction feature appends its annotations to the page geometry.
     spans = annotations[0] if annotations else ()
@@ -289,6 +310,11 @@ def _rows(build, version, sources, max_chars=MAX_INDEXED_CHARS):
             if source.locator in locators:
                 raise ValueError('Section locators must be unique.')
             locators.add(source.locator)
+            for table in source.tables:
+                if ((table.document_id, table.version, table.extraction_id) != (
+                    version.document_id, version.version, version.extraction_id
+                ) or any(cell.locator != source.locator or cell.page is not None for row in table.rows for cell in row)):
+                    raise ValueError('Table does not belong to this section.')
 
         data = _encode(build, source)
         partial = isinstance(source, Page) and (source.status == 'needs_ocr' or source.table_error is not None)
@@ -437,6 +463,8 @@ class PassageIndex:
             ).fetchone()
             if not row:
                 raise unavailable()
+            if outdated_profile(row['parser_profile']):
+                raise DocumentError('changed', 'Reprocess this document with the installed parser before reading it.')
             result = _read(db, row, page)
         self.store.resolve(document_id, extraction_id=row['extraction_id'], assistant=True)
         return result
@@ -477,16 +505,23 @@ class PassageIndex:
             if not _installed(db):
                 return SearchResult('index_unavailable')
             self.store._search_scope(db, documents)
+            outdated = [
+                (row['extraction_id'],) for row in db.execute(
+                    'SELECT extraction_id, parser_profile FROM scope JOIN versions USING (extraction_id)'
+                ) if outdated_profile(row['parser_profile'])
+            ]
+            # Extractions by an earlier page reader wait for the next sync, so their absence is not a miss.
+            db.executemany('DELETE FROM scope WHERE extraction_id = ?', outdated)
             if not db.execute('SELECT 1 FROM scope LIMIT 1').fetchone():
                 # Never touch the shared postings without a readable document: their cost reveals other text.
-                return SearchResult('partial' if self._syncing(db, documents) else 'not_found')
+                return SearchResult('partial' if outdated or self._syncing(db, documents) else 'not_found')
             missing = db.execute('''
                 SELECT build FROM scope LEFT JOIN passage_builds USING (extraction_id)
                 WHERE build IS NULL OR partial LIMIT 1
             ''').fetchone()
             if documents and len(documents) == 1 and missing and missing['build'] is None:
                 return SearchResult('partial', not_indexed=True)
-            partial = len(words) > len(terms) or bool(missing) or self._syncing(db, documents)
+            partial = bool(outdated) or len(words) > len(terms) or bool(missing) or self._syncing(db, documents)
             result = ranked_passages(
                 _rank(db, phrase, terms), phrase, set(terms), budget, partial, lambda r: _read(db, r, r['locator']),
             )
