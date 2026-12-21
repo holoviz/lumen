@@ -61,7 +61,9 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     manifest = json.loads((tmp_path / "uploads" / "manifest.json").read_text())
     assert [u["ref"] for u in manifest["uploads"]] == ["regional_sales"]
 
-    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true")
+    # Without a view the editor switches to Layout once it has measured the window, which
+    # hides the Dataflow palette listing the sources; slow runners see only the switched view.
+    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true&view=dataflow")
     expect(page.get_by_text("regional_sales (source)")).to_be_visible(timeout=20000)
 
     page.goto(f"{base}/data")
