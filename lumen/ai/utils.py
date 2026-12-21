@@ -581,6 +581,15 @@ def _sample_for_summary(df: IntoFrame | Frame) -> tuple[pd.DataFrame, tuple[int,
     return normalize_object_dtypes(df), shape, sampled
 
 
+def _yaml_safe_value(value):
+    # yaml.dump writes pandas Timestamps and Timedeltas as python/object tags a model cannot read
+    if value is pd.NaT:
+        return None
+    if isinstance(value, (pd.Timestamp, pd.Timedelta)):
+        return str(value)
+    return value
+
+
 def describe_data_sync(
     df: IntoFrame | Frame,
     enum_limit: int = 3,
@@ -629,9 +638,10 @@ def describe_data_sync(
     size = shape[0] * shape[1]
     shape_header = {"data_shape": [int(shape[0]), int(shape[1])], "is_sampled": False}
     if shape[0] == 1 or size < 10 or (shape[1] > 8 and size < 100):
-        # yaml.dump writes pandas Timestamps as python/object tags a model cannot read
-        datetime_cols = [col for col in df.columns if pd.api.types.is_datetime64_any_dtype(df[col])]
-        records = df.astype({col: str for col in datetime_cols}).to_dict(orient='records')
+        records = [
+            {key: _yaml_safe_value(value) for key, value in row.items()}
+            for row in df.to_dict(orient='records')
+        ]
         result = {**shape_header, "records": records}
         return yaml.dump(result, default_flow_style=False, allow_unicode=True, sort_keys=False)
     if size < 100:
@@ -712,9 +722,9 @@ def describe_data_sync(
         if nulls > 0:
             df_describe_dict[col]["nulls"] = nulls
 
-    # select datetime64 columns (including tz-aware)
+    # select datetime64 (including tz-aware) and timedelta64 columns
     for col in df.columns:
-        if pd.api.types.is_datetime64_any_dtype(df[col]):
+        if pd.api.types.is_datetime64_any_dtype(df[col]) or pd.api.types.is_timedelta64_dtype(df[col]):
             for key in df_describe_dict[col]:
                 df_describe_dict[col][key] = str(df_describe_dict[col][key])
             df[col] = df[col].astype(str)  # shorten output
