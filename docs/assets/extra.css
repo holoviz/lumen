@@ -1,11 +1,883 @@
-:root {
-  --md-primary-fg-color: #1976D2;
-  --md-primary-fg-color--light: #42A5F5;
-  --md-primary-fg-color--dark: #1565C0;
+/* Lumen docs theme: the FlowDash app's look (Roboto, #0072B5, a white app bar,
+   MUI-style cards, tabs and alerts) on top of Zensical's modern variant. */
+
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #0072B5;
+  --md-primary-fg-color--light: #3A97CE;
+  --md-primary-fg-color--dark: #005A8F;
+  --md-primary-bg-color: #FFFFFF;
+  --md-accent-fg-color: #0072B5;
+  --md-accent-fg-color--transparent: rgba(0, 114, 181, .1);
+  --md-typeset-a-color: #0072B5;
+  --md-code-bg-color: #F5F7FA;
+  --lumen-link: #0072B5;
+  --lumen-surface: #F7F9FB;
+  --lumen-tint: rgba(0, 114, 181, .08);
+  --lumen-border: rgba(0, 0, 0, .12);
+  --lumen-elev: 0 4px 12px rgba(16, 24, 40, .10);
+  --lumen-radius: 8px;
+  --doc-symbol-function-fg-color: #0072B5;
+  --doc-symbol-method-fg-color: #0072B5;
+  --doc-symbol-class-fg-color: #0A7A3E;
+  --doc-symbol-module-fg-color: #8250DF;
 }
 
+[data-md-color-scheme="slate"] {
+  --md-accent-fg-color: #5DB3E8;
+  --md-accent-fg-color--transparent: rgba(93, 179, 232, .1);
+  --md-typeset-a-color: #5DB3E8;
+  --md-default-bg-color: #121212;
+  --md-code-bg-color: #1B1E23;
+  --lumen-link: #5DB3E8;
+  --lumen-surface: #1A1A1A;
+  --lumen-tint: rgba(93, 179, 232, .10);
+  --doc-symbol-function-fg-color: #5DB3E8;
+  --doc-symbol-method-fg-color: #5DB3E8;
+  --doc-symbol-class-fg-color: #7EE787;
+  --doc-symbol-module-fg-color: #D2A8FF;
+  --lumen-border: rgba(255, 255, 255, .12);
+  --lumen-elev: 0 6px 18px rgba(0, 0, 0, .55);
+}
+
+/* Header and tabs: white like the FlowDash app bar, not a coloured band */
+.md-header,
+.md-tabs {
+  background-color: var(--md-default-bg-color);
+  color: var(--md-default-fg-color);
+}
+
+.md-header {
+  border-bottom: 1px solid var(--lumen-border);
+  box-shadow: none;
+}
+
+.md-header--shadow {
+  box-shadow: none;
+}
+
+.md-header__topic:first-child {
+  font-weight: 500;
+}
+
+.md-tabs {
+  border-bottom: 1px solid var(--lumen-border);
+}
+
+.md-tabs__link {
+  font-size: .7rem;
+  font-weight: 500;
+  letter-spacing: .15px;
+  opacity: 1;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-tabs__item {
+  height: 2.4rem;
+}
+
+.md-tabs__item--active .md-tabs__link {
+  color: var(--lumen-link);
+}
+
+.md-tabs__item--active {
+  box-shadow: inset 0 -2px 0 var(--lumen-link);
+}
+
+.md-tabs__link:hover,
+.md-tabs__link:focus {
+  color: var(--lumen-link);
+}
+
+/* Navigation */
+.md-nav__link--active,
+.md-nav__item .md-nav__link--active {
+  color: var(--lumen-link);
+  font-weight: 500;
+}
+
+/* Typography */
+.md-typeset h1 {
+  font-weight: 400;
+  letter-spacing: -.2px;
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset h2,
+.md-typeset h3 {
+  font-weight: 500;
+}
+
+.md-typeset a {
+  color: var(--lumen-link);
+}
+
+/* Code blocks on a light surface with a 1px border */
+.md-typeset pre > code {
+  border: 1px solid var(--lumen-border);
+  border-radius: var(--lumen-radius);
+}
+
+/* Buttons as MUI contained and outlined buttons */
+.md-typeset .md-button {
+  border-radius: 4px;
+  border: 1px solid var(--lumen-link);
+  color: var(--lumen-link);
+  font-weight: 500;
+  letter-spacing: .3px;
+  padding: .5em 1.1em;
+}
+
+.md-typeset .md-button--primary,
+.md-typeset .md-button--primary:hover {
+  background-color: var(--md-primary-fg-color);
+  border-color: var(--md-primary-fg-color);
+  color: #fff;
+}
+
+.md-typeset .md-button .twemoji,
+.md-typeset .md-button svg {
+  vertical-align: -.2em;
+}
+
+/* Admonitions as MUI alerts: a tinted background, no left bar */
+.md-typeset .admonition,
+.md-typeset details {
+  border: 0;
+  border-radius: var(--lumen-radius);
+  background-color: var(--lumen-tint);
+  box-shadow: none;
+  font-size: .72rem;
+}
+
+.md-typeset .admonition-title,
+.md-typeset summary {
+  background-color: transparent;
+  font-weight: 500;
+}
+
+.md-typeset .admonition-title::before,
+.md-typeset summary::before {
+  background-color: var(--lumen-link);
+}
+
+.md-typeset :is(.note, .info, .abstract, .question, .example) {
+  background-color: var(--lumen-tint);
+}
+
+.md-typeset :is(.note, .info, .abstract, .question, .example) > .admonition-title::before {
+  background-color: var(--lumen-link);
+}
+
+.md-typeset .tip,
+.md-typeset .success {
+  background-color: rgba(46, 125, 50, .08);
+}
+
+.md-typeset .tip > .admonition-title::before,
+.md-typeset .success > .admonition-title::before {
+  background-color: #2E7D32;
+}
+
+.md-typeset .warning,
+.md-typeset .danger {
+  background-color: rgba(237, 108, 2, .08);
+}
+
+.md-typeset .warning > .admonition-title::before,
+.md-typeset .danger > .admonition-title::before {
+  background-color: #ED6C02;
+}
+
+/* Content tabs as MUI tabs */
+.md-typeset .tabbed-labels {
+  box-shadow: inset 0 -1px 0 var(--lumen-border);
+}
+
+.md-typeset .tabbed-labels > label {
+  font-size: .68rem;
+  font-weight: 500;
+  letter-spacing: .2px;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .tabbed-set > input:checked + label,
+.md-typeset .tabbed-labels > label:hover {
+  color: var(--lumen-link);
+}
+
+.md-typeset .tabbed-labels::before {
+  background: var(--lumen-link);
+}
+
+/* The card and tile rules set display on images, so restate the scheme switch */
+[data-md-color-scheme="default"] .md-typeset img[src$="#only-dark"],
+[data-md-color-scheme="slate"] .md-typeset img[src$="#only-light"] {
+  display: none !important;
+}
+
+/* Screenshots */
 .md-typeset img.lumen-shot {
-  border: 1px solid var(--md-default-fg-color--lightest);
-  border-radius: 8px;
-  box-shadow: 0 2px 12px rgb(0 0 0 / 8%);
+  border: 1px solid var(--lumen-border);
+  border-radius: var(--lumen-radius);
+  box-shadow: var(--lumen-elev);
+}
+
+/* Tutorial steps: `## Title { .step }` headings numbered by a counter */
+.md-content__inner {
+  counter-reset: step;
+}
+
+.md-typeset h2.step {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+}
+
+.md-typeset h2.step::before {
+  counter-increment: step;
+  content: counter(step);
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
+  font-size: .75rem;
+  font-weight: 500;
+  color: #fff;
+  background: var(--md-primary-fg-color);
+}
+
+/* Page chips: time, what you need, audience */
+.md-typeset .lumen-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+
+.md-typeset .lumen-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  padding: .15rem .6rem;
+  border-radius: 1rem;
+  border: 1px solid var(--lumen-border);
+  background: var(--lumen-surface);
+  font-size: .65rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .lumen-chip--primary {
+  border-color: transparent;
+  background: var(--lumen-tint);
+  color: var(--lumen-link);
+  font-weight: 500;
+}
+
+/* Links that leave for FlowDash's docs get an outward arrow */
+.md-typeset a[href^="https://panel-extensions.github.io/panel-flowdash"]::after {
+  content: "\2197";
+  margin-left: .15em;
+  font-size: .85em;
+}
+
+.md-typeset .doc-signature {
+  border-left: 3px solid var(--md-primary-fg-color);
+  border-radius: 0 var(--lumen-radius) var(--lumen-radius) 0;
+}
+
+.md-typeset .doc-heading code {
+  font-weight: 500;
+}
+
+.md-typeset .doc-symbol {
+  border-radius: 4px;
+}
+
+/* ------------------------------------------------------------------
+   Landing page and gallery
+   ------------------------------------------------------------------ */
+
+.md-main__inner:has(.lumen-landing) {
+  max-width: none;
+  margin: 0;
+}
+
+.md-content:has(.lumen-landing) .md-content__inner {
+  margin: 0;
+  padding: 0;
+}
+
+.md-content:has(.lumen-landing) .md-content__button {
+  display: none;
+}
+
+.md-content:has(.lumen-landing) .md-content__inner::before {
+  display: none;
+}
+
+.md-typeset .lumen-landing {
+  --lumen-gutter: max(1.6rem, calc((100% - 58rem) / 2));
+}
+
+.md-typeset .lumen-landing section {
+  padding: 2.4rem var(--lumen-gutter);
+}
+
+.md-typeset .lumen-landing section + section:not(.lumen-hero + section) {
+  padding-top: .4rem;
+}
+
+.md-typeset .lumen-landing h2 {
+  margin: 0 0 .3rem;
+  font-size: 1.3rem;
+  font-weight: 400;
+  letter-spacing: -.2px;
+}
+
+.md-typeset .lumen-sub {
+  margin: 0 0 1.2rem;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Hero: a full-bleed datashaded map under a scrim. The capture has a dark
+   basemap, so the hero is dark in both schemes. */
+.md-typeset .lumen-landing .lumen-hero {
+  position: relative;
+  min-height: 30.5rem;
+  padding: 3.4rem var(--lumen-gutter) 6rem;
+  overflow: hidden;
+  background: #0B0D10;
+  color: #fff;
+}
+
+.md-typeset .lumen-hero > p:first-child {
+  margin: 0;
+}
+
+.md-typeset .lumen-hero img.lumen-hero__map {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 80%;
+}
+
+.md-typeset .lumen-hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background:
+    linear-gradient(90deg, rgba(8, 10, 14, .94) 0%, rgba(8, 10, 14, .82) 30%, rgba(8, 10, 14, .25) 56%, rgba(8, 10, 14, 0) 70%),
+    linear-gradient(0deg, rgba(8, 10, 14, .55), rgba(8, 10, 14, 0) 30%);
+}
+
+.md-typeset .lumen-hero__copy {
+  position: relative;
+  z-index: 2;
+  max-width: 27rem;
+}
+
+.md-typeset .lumen-eyebrow {
+  margin: 0 0 .7rem;
+  font-size: .62rem;
+  font-weight: 500;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #5DB3E8;
+}
+
+.md-typeset .lumen-hero h1 {
+  margin: 0 0 .9rem;
+  font-size: 2.4rem;
+  line-height: 1.08;
+  letter-spacing: -.8px;
+  color: #fff;
+}
+
+.md-typeset .lumen-hero h1 strong {
+  font-weight: 500;
+  color: #5DB3E8;
+}
+
+.md-typeset .lumen-hero h1 .headerlink {
+  display: none;
+}
+
+.md-typeset .lumen-hero__copy > p:not(.lumen-eyebrow) {
+  font-size: .88rem;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, .78);
+}
+
+.md-typeset .lumen-hero .md-button {
+  margin: 0 .5rem .4rem 0;
+}
+
+.md-typeset .lumen-hero .md-button:not(.md-button--primary) {
+  border-color: rgba(255, 255, 255, .55);
+  color: #fff;
+}
+
+.md-typeset .lumen-hero .highlight {
+  display: inline-block;
+  margin: .6rem 0 0;
+}
+
+.md-typeset .lumen-hero .highlight pre {
+  margin: 0;
+}
+
+.md-typeset .lumen-hero .highlight pre > code {
+  padding: .5rem 2.6rem .5rem .8rem;
+  border-color: rgba(255, 255, 255, .18);
+  background: rgba(255, 255, 255, .08);
+  color: #fff;
+  font-size: .7rem;
+}
+
+.md-typeset .lumen-hero .highlight code * {
+  color: #fff;
+}
+
+.md-typeset .lumen-hero .md-code__nav,
+.md-typeset .lumen-hero .md-code__button,
+.md-typeset .lumen-hero .md-clipboard {
+  background: transparent;
+  color: rgba(255, 255, 255, .6);
+}
+
+.md-typeset .lumen-hero__stats {
+  position: absolute;
+  z-index: 2;
+  left: var(--lumen-gutter);
+  bottom: 1.3rem;
+  display: flex;
+  gap: 1.4rem;
+  font-size: .6rem;
+  letter-spacing: .3px;
+  color: rgba(255, 255, 255, .6);
+}
+
+.md-typeset .lumen-hero__stats b {
+  display: block;
+  font-size: 1.3rem;
+  font-weight: 400;
+  letter-spacing: -.3px;
+  color: #fff;
+}
+
+.md-typeset .lumen-hero__caption {
+  position: absolute;
+  z-index: 2;
+  right: 1.3rem;
+  bottom: 1.2rem;
+  max-width: 21.5rem;
+  padding: .7rem .8rem;
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 10px;
+  background: rgba(12, 14, 18, .72);
+  backdrop-filter: blur(6px);
+  font-size: .62rem;
+  line-height: 1.5;
+  color: rgba(255, 255, 255, .66);
+}
+
+.md-typeset .lumen-hero__caption b {
+  display: block;
+  margin-bottom: .2rem;
+  font-size: .75rem;
+  font-weight: 500;
+  color: #fff;
+}
+
+.md-typeset .lumen-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem .6rem;
+  margin-top: .5rem;
+  color: rgba(255, 255, 255, .8);
+}
+
+.md-typeset .lumen-legend i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 5px;
+  border-radius: 50%;
+}
+
+/* Cards */
+.md-typeset .lumen-features,
+.md-typeset .lumen-tasks,
+.md-typeset .lumen-gallery {
+  display: grid;
+  gap: .8rem;
+}
+
+.md-typeset .lumen-features {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.md-typeset .lumen-tasks,
+.md-typeset .lumen-gallery {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.md-typeset .lumen-card {
+  position: relative;
+  padding: .9rem .9rem .8rem;
+  border: 1px solid var(--lumen-border);
+  border-radius: var(--lumen-radius);
+  background: var(--md-default-bg-color);
+  font-size: .7rem;
+  line-height: 1.5;
+  color: var(--md-default-fg-color--light);
+  transition: box-shadow .15s;
+}
+
+.md-typeset .lumen-card > p,
+.md-typeset .lumen-card > div > p {
+  margin: 0 0 .4rem;
+}
+
+.md-typeset .lumen-features .lumen-card:hover {
+  box-shadow: var(--lumen-elev);
+}
+
+.md-typeset .lumen-card img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  margin-bottom: .7rem;
+  object-fit: cover;
+  object-position: top left;
+  border: 1px solid var(--lumen-border);
+  border-radius: var(--lumen-radius);
+}
+
+[data-md-color-scheme="slate"] .md-typeset img.lumen-shot--dim {
+  filter: brightness(.7);
+}
+
+.md-typeset .lumen-card--wide {
+  grid-column: span 2;
+  display: grid;
+  grid-template-columns: 1.5fr 1fr;
+  gap: 1.1rem;
+  align-items: center;
+}
+
+.md-typeset .lumen-card--wide > p {
+  margin: 0;
+}
+
+.md-typeset .lumen-card--wide img {
+  margin: 0;
+  aspect-ratio: 16 / 9.4;
+}
+
+.md-typeset .lumen-card__title {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  font-size: .8rem;
+  font-weight: 500;
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset .lumen-card .lumen-card__title a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.md-typeset .lumen-landing .md-button,
+.md-typeset .lumen-card__links a,
+.md-typeset .lumen-tile__link a {
+  text-decoration: none;
+}
+
+/* The title link covers the whole feature card */
+.md-typeset .lumen-features .lumen-card__title a::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.md-typeset .lumen-card__icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  border-radius: var(--lumen-radius);
+  background: var(--lumen-tint);
+  color: var(--lumen-link);
+}
+
+.md-typeset .lumen-card__icon .twemoji svg {
+  width: 1.05rem;
+  height: 1.05rem;
+}
+
+.md-typeset .lumen-card__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .2rem .7rem;
+  margin-top: .5rem;
+}
+
+.md-typeset .lumen-tasks .lumen-card {
+  background: var(--lumen-surface);
+}
+
+.md-typeset .lumen-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: .5rem .8rem;
+  margin-top: .7rem;
+  font-size: .6rem;
+  color: var(--md-default-fg-color--lighter);
+}
+
+.md-typeset .lumen-stats b {
+  display: block;
+  font-size: 1.1rem;
+  font-weight: 400;
+  color: var(--md-default-fg-color);
+}
+
+/* Gallery tiles: a capture fading into the dark tile, with the text over it */
+.md-typeset .lumen-tile {
+  position: relative;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  aspect-ratio: 4 / 5;
+  overflow: hidden;
+  border: 1px solid var(--lumen-border);
+  border-radius: 10px;
+  background: #06080C;
+  font-size: .65rem;
+  line-height: 1.4;
+  color: rgba(255, 255, 255, .75);
+}
+
+.md-typeset .lumen-tile > * {
+  grid-area: 1 / 1;
+  min-height: 0;
+  margin: 0;
+}
+
+.md-typeset .lumen-tile > p:first-child {
+  height: 100%;
+}
+
+.md-typeset .lumen-tile img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  -webkit-mask-image: linear-gradient(0deg, rgba(0, 0, 0, .06) 0%, rgba(0, 0, 0, .4) 34%, #000 58%);
+  mask-image: linear-gradient(0deg, rgba(0, 0, 0, .06) 0%, rgba(0, 0, 0, .4) 34%, #000 58%);
+}
+
+.md-typeset .lumen-tile__body {
+  align-self: end;
+  padding: .8rem;
+}
+
+.md-typeset .lumen-tile__body p {
+  margin: 0;
+}
+
+.md-typeset .lumen-tile__kicker {
+  font-size: .55rem;
+  font-weight: 500;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: #5DB3E8;
+}
+
+.md-typeset .lumen-tile .lumen-tile__title {
+  margin: .15rem 0 .2rem;
+  font-size: .85rem;
+  font-weight: 500;
+  line-height: 1.25;
+  color: #fff;
+}
+
+.md-typeset .lumen-tile .lumen-tile__link {
+  margin-top: .5rem;
+  font-weight: 500;
+}
+
+.md-typeset .lumen-tile__link a {
+  color: #8FCBF0;
+}
+
+.md-typeset .lumen-tile__link code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}
+
+/* The link covers the whole tile */
+.md-typeset .lumen-tile__link a::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.md-typeset .lumen-tile__link a:not([href^="http"])::after {
+  content: " \2192";
+}
+
+.md-typeset .lumen-tile > p:has(.lumen-tile__badge) {
+  align-self: start;
+  justify-self: start;
+  margin: .6rem;
+}
+
+.md-typeset .lumen-tile__badge {
+  display: inline-block;
+  padding: .15rem .4rem;
+  border: 1px solid rgba(255, 255, 255, .18);
+  border-radius: .5rem;
+  background: rgba(12, 14, 18, .7);
+  font-size: .55rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, .85);
+}
+
+.md-typeset .lumen-gallery--examples {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* Quickstart: text and the 1.x note beside the provider tabs */
+.md-typeset .lumen-quickstart {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.6rem;
+  align-items: start;
+}
+
+.md-typeset .lumen-quickstart .tabbed-set {
+  margin-top: 0;
+}
+
+/* Built on FlowDash */
+.md-typeset .lumen-landing .lumen-flowdash {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 1.2rem;
+  align-items: center;
+  margin: .4rem var(--lumen-gutter) 2.8rem;
+  padding: 1.3rem 1.5rem;
+  border: 1px solid var(--lumen-border);
+  border-radius: 12px;
+  background: var(--lumen-surface);
+  font-size: .72rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .lumen-flowdash .lumen-card__title {
+  margin: 0 0 .2rem;
+  font-size: .85rem;
+}
+
+.md-typeset .lumen-flowdash p {
+  margin: 0;
+}
+
+.md-typeset .lumen-flowdash .md-button::after {
+  content: none;
+}
+
+.md-typeset .lumen-layers {
+  display: grid;
+  gap: .3rem;
+  width: 11.5rem;
+  font-size: .62rem;
+}
+
+.md-typeset .lumen-layers div {
+  display: flex;
+  justify-content: space-between;
+  padding: .35rem .6rem;
+  border: 1px solid var(--lumen-border);
+  border-radius: 6px;
+  background: var(--md-default-bg-color);
+}
+
+.md-typeset .lumen-layers b {
+  font-weight: 500;
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset .lumen-layers .lumen-layers__lumen {
+  border-color: var(--md-primary-fg-color);
+  background: var(--lumen-tint);
+}
+
+@media screen and (max-width: 76.25em) {
+  .md-typeset .lumen-features,
+  .md-typeset .lumen-tasks,
+  .md-typeset .lumen-gallery {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .md-typeset .lumen-quickstart {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media screen and (max-width: 44.9375em) {
+  .md-typeset .lumen-features,
+  .md-typeset .lumen-tasks,
+  .md-typeset .lumen-gallery,
+  .md-typeset .lumen-gallery--examples {
+    grid-template-columns: 1fr;
+  }
+
+  .md-typeset .lumen-card--wide {
+    grid-column: auto;
+    grid-template-columns: 1fr;
+  }
+
+  .md-typeset .lumen-landing .lumen-hero {
+    padding-bottom: 2rem;
+  }
+
+  .md-typeset .lumen-hero h1 {
+    font-size: 1.8rem;
+  }
+
+  .md-typeset .lumen-hero__stats {
+    flex-wrap: wrap;
+  }
+
+  .md-typeset .lumen-hero__stats > div {
+    white-space: nowrap;
+  }
+
+  .md-typeset .lumen-hero__stats,
+  .md-typeset .lumen-hero__caption {
+    position: relative;
+    inset: auto;
+    margin-top: 1.2rem;
+  }
+
+  .md-typeset .lumen-landing .lumen-flowdash {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* mask-image on the tile image creates a stacking context that would paint over the overlays */
+.md-typeset .lumen-tile > p:has(.lumen-tile__badge),
+.md-typeset .lumen-tile__body {
+  position: relative;
+  z-index: 1;
 }

@@ -5,10 +5,6 @@ import panel as pn
 
 from ..analysis import Analysis
 from ..sources.data import read
-from .answer import (
-    Answer, Answers, Chat, aask, aask_many, ask, ask_many, chat, clear_cache,
-    configure,
-)
 
 if TYPE_CHECKING:
     from . import (
@@ -23,7 +19,7 @@ if TYPE_CHECKING:
     from .vector_store import DuckDBVectorStore, NumpyVectorStore
 
 
-# Keep the classic UI importable without loading its agents for notebook calls.
+# Keep the classic UI importable without loading its agents on import.
 def __getattr__(name):
     if name in ("actor", "agents", "embeddings", "llm"):
         return import_module(f".{name}", __name__)
@@ -40,11 +36,10 @@ def __getattr__(name):
 
 # Declared so type checkers treat these as public now that lumen ships py.typed
 __all__ = [
-    "Analysis", "Answer", "Answers", "Chat", "ChatUI", "Choice", "Coordinator",
-    "DecisionModel", "DecisionResult", "DependencyResolver", "DuckDBVectorStore",
-    "ExplorerUI", "Jev", "Noul", "NumpyVectorStore", "OpenRouterDecisionModel",
-    "Planner", "Score", "aask", "aask_many", "actor", "agents", "ask", "ask_many", "chat", "clear_cache", "configure",
-    "embeddings", "llm", "read",
+    "Analysis", "ChatUI", "Choice", "Coordinator", "DecisionModel", "DecisionResult",
+    "DependencyResolver", "DuckDBVectorStore", "ExplorerUI", "Jev", "Noul",
+    "NumpyVectorStore", "OpenRouterDecisionModel", "Planner", "Score", "actor",
+    "agents", "embeddings", "llm", "read",
 ]
 
 pn.chat.message.DEFAULT_AVATARS.update({
