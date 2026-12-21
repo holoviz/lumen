@@ -2655,3 +2655,63 @@ def test_a_frame_whose_attrs_cannot_be_copied_is_kept_live_and_refused_by_the_ca
         pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
         pipeline.param.update(data=frame)
         assert snapshot_pipeline(pipeline).data is frame
+
+
+async def test_an_unchanged_filtered_pipeline_keeps_its_copy_and_hits_the_answer_cache(monkeypatch):
+    from lumen.filters.base import ConstantFilter
+
+    monkeypatch.setitem(answer_module._settings, "cache", True)
+    pipeline = Pipeline(
+        source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders",
+        filters=[ConstantFilter(field="region", value="north")],
+    )
+    model = Scripted(DESCRIBE, *total_turn("North.", "a"))
+    try:
+        first = await aask(pipeline, "Total?", llm=model.model)
+        copy = pipeline._ask_source[1]
+        revision = copy._revision()
+        again = await aask(pipeline, "Total?", llm=model.model)
+    finally:
+        answer_module.clear_cache()
+    assert not first.cached and again.cached
+    assert pipeline._ask_source[1] is copy and copy._revision() == revision
+
+
+async def test_asking_does_not_apply_a_pending_change_to_an_auto_update_false_pipeline():
+    from lumen.filters.base import ConstantFilter
+
+    region = ConstantFilter(field="region", value="north")
+    pipeline = Pipeline(
+        source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders", filters=[region], auto_update=False,
+    )
+    shown = pipeline.data.copy()
+    region.value = "south"
+    model = Scripted(DESCRIBE, *total_turn("x", "a"))
+    await aask(pipeline, "Total?", llm=model.model)
+    assert pipeline.data.equals(shown)
+
+
+@pytest.mark.parametrize("wrap", ["plain", "fallback", "instrumented"])
+def test_a_document_follow_up_refuses_only_when_permission_was_given_to_another_model(wrap, library):
+    from pydantic_ai.models.fallback import FallbackModel
+    from pydantic_ai.models.instrumented import InstrumentedModel
+
+    from lumen.ai.answer import _document_backend
+
+    inner = FunctionModel(lambda messages, info: ModelResponse([TextPart("x")]), model_name="scripted")
+    model = {"plain": inner, "fallback": FallbackModel(inner), "instrumented": InstrumentedModel(inner)}[wrap]
+    backend = AgentBackend(model, None, documents=library, allow_document_text=True)
+    assert _document_backend(backend, model) is backend
+    other = FunctionModel(lambda messages, info: ModelResponse([TextPart("y")]), model_name="other")
+    if wrap == "plain":
+        with pytest.raises(ValueError, match="changed since document text was allowed"):
+            _document_backend(backend, other)
+    else:
+        assert _document_backend(backend, other).model is other
+
+
+def test_an_unknown_part_is_found_in_a_state_wherever_it_is_and_only_there():
+    from lumen.ai.answer import _state_key, _UnknownPart
+
+    assert _state_key(("a", (1, _UnknownPart()))) is None
+    assert _state_key(("_UnknownPart()", b"x")) is not None

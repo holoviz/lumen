@@ -269,6 +269,11 @@ def _unseen(seen: list[dict[str, str]], messages: list[dict[str, str]]) -> list[
     return messages[min(common, len(messages) - 1):]
 
 
+def identity_level(identity: tuple) -> str:
+    """The sharing level of an identity (see AgentBackend.identity), the part it ends with."""
+    return identity[-1]
+
+
 class AgentBackend:
     """
     Answers with Lumen's FlowDash agent on a pydantic-ai model. Each answer
@@ -457,7 +462,7 @@ class AgentBackend:
             # another sharing level, and the user's own messages can hold the data too: only this
             # turn's request goes
             messages, state = messages[len(state.seen):] or messages[-1:], None
-        with held_policy(identity[-1]) as policy:
+        with held_policy(identity_level(identity)) as policy:
             if self.document_access is not None:
                 context, parts, shown = await self._document_turn(state, messages, identity)
             else:
@@ -557,7 +562,7 @@ class AgentBackend:
         name = getattr(returns, "__name__", repr(returns))
         state = getattr(answer, "_context", None)
         # The level the answer was made under; None when it changed during that turn
-        level = sharing_level() if not isinstance(state, AgentState) else None if state.scope is None else state.scope[-1]
+        level = sharing_level() if not isinstance(state, AgentState) else None if state.scope is None else identity_level(state.scope)
         try:
             if level is None:
                 raise PolicyChanged("The data sharing settings changed while Lumen was answering. Ask again.")

@@ -60,6 +60,7 @@ from sqlglot import exp
 from .. import __version__
 from ..config import SOURCE_TABLE_SEPARATOR, config
 from ..data.utils import format_error
+from ..model_identity import model_identity
 from ..pipeline import Pipeline
 from ..serializers import Serializer
 from ..sources import Source
@@ -74,7 +75,7 @@ from ..util import (
 from ..views import VegaLiteView, View, hvPlotView
 from ..views.base import GRIDDED_KINDS, hvPlotBaseView, hvPlotUIView
 from ._agent_backend import (
-    AgentBackend, AgentState, Same, held_policy, model_identity,
+    AgentBackend, AgentState, Same, held_policy, identity_level,
     policy_changes, sharing_level,
 )
 from ._text import (
@@ -710,8 +711,10 @@ def _data_state(data: Source | Pipeline) -> tuple:
 
 def _state_key(state: tuple) -> str | None:
     """state as a cache key part; None when a part of it is unknown, so nothing is cached under it."""
-    text = repr(state)
-    return None if "_UnknownPart()" in text else hashlib.sha256(text.encode()).hexdigest()
+    def unknown(part: Any) -> bool:
+        return isinstance(part, _UnknownPart) or (isinstance(part, tuple) and any(unknown(p) for p in part))
+
+    return None if unknown(state) else hashlib.sha256(repr(state).encode()).hexdigest()
 
 
 def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
@@ -723,25 +726,29 @@ def _resolve(data: DataT | Pipeline) -> tuple[Source, set[str] | None]:
     # The rows the pipeline selects have to be what gets queried. The copy
     # follows the pipeline's updates, so one per pipeline and table is
     # enough, and it is freed with the pipeline.
-    table, source = data.__dict__.get("_ask_source", (None, None))
-    # Each question recomputes the rows from the root pipeline down. A frame held from before, by
-    # this pipeline or one it chains from, may predate a change no event reported (a filter
-    # pointed at another table, a redefined source table), so none is reused. The session
-    # identity is the copy and the pipeline's state (see _data_state), never how often the copy
-    # re-ingested, so recomputing the same rows keeps a conversation going.
-    chain = []
-    pipeline = data
-    while pipeline is not None:
-        chain.append(pipeline)
-        pipeline = pipeline.pipeline
-    for pipeline in reversed(chain):
-        pipeline._update_data(force=True)
-    if source is None or table != data.table:
-        if source is not None:
-            # The old table's copy keeps what it holds for earlier answers but stops following
-            source.stop_mirroring()
-        source = read({data.table: data})
-    data._ask_source = (data.table, source)
+    table, source, recorded = data.__dict__.get("_ask_source", (None, None, None))
+    # The rows are recomputed, from the root pipeline down, only when the pipeline's state (see
+    # _data_state) differs from the one the copy was made under: a frame held from before may
+    # predate a change no event reported (a filter pointed at another table, a redefined source
+    # table), and all of those move the state. Unchanged, the copy is kept, so the session, the
+    # answer cache and the catalog stay valid. A pipeline with auto_update=False shows the rows
+    # its user applied, which asking must not replace.
+    state = _data_state(data)
+    if source is None or table != data.table or state != recorded:
+        chain = []
+        pipeline = data
+        while pipeline is not None:
+            chain.append(pipeline)
+            pipeline = pipeline.pipeline
+        for pipeline in reversed(chain):
+            if pipeline.auto_update:
+                pipeline._update_data(force=True)
+        if source is None or table != data.table:
+            if source is not None:
+                # The old table's copy keeps what it holds for earlier answers but stops following
+                source.stop_mirroring()
+            source = read({data.table: data})
+    data._ask_source = (data.table, source, state)
     return source, None
 
 
@@ -1116,7 +1123,7 @@ def _document_backend(backend: AgentBackend, llm: Llm | Model | str | None) -> A
     pass it on to another model, account or endpoint.
     """
     model = _answer_model(llm)
-    if backend.allow_document_text and not backend.document_access.approves(model):
+    if backend.document_access is not None and backend.document_access.granted and not backend.document_access.approves(model):
         raise ValueError(
             "The model, the account it acts as or its endpoint changed since document text was allowed for this "
             "question. Ask again, with allow_document_text=True, to let it read the documents."
@@ -2140,7 +2147,7 @@ class Answer(param.Parameterized):
             require_row_sharing()
             backend = self._followup_backend()
             identity = backend.identity()
-            if identity[-1] != policy.level:
+            if identity_level(identity) != policy.level:
                 policy.changed = True
             carries = self._carries_over(identity)
             if supplied is None and not carries:

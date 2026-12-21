@@ -154,6 +154,11 @@ class DocumentAccess:
         self._endpoint = model.system, model.model_name, model.base_url
         self._account = _account(model)
 
+    @property
+    def granted(self) -> bool:
+        """Whether permission to read document text was given to any model."""
+        return self._approved is not None
+
     def approves(self, model) -> bool:
         """Whether model is the one approved, still acting as the same account at the same endpoint."""
         return (
