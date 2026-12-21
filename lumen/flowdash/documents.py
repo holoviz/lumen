@@ -915,16 +915,21 @@ class ProjectDocuments:
                             due.add(key)
         return config, due
 
+    def _history_assets(self):
+        # Kept out of _tick so its long-lived frame never holds a session.
+        for session in list(self._sessions):
+            if session.chat and session.chat.history:
+                return session._app.store
+        return None
+
     async def _tick(self):
         sweep = time.monotonic() + 300
         while not self._closed:
             try:
                 if time.monotonic() >= sweep:
                     expired = await asyncio.to_thread(self._store.cleanup)
-                    for session in list(self._sessions):
-                        if session.chat and session.chat.history:
-                            await asyncio.to_thread(saved_turns.expire_orphans, self._store, session._app.store)
-                            break
+                    if (assets := self._history_assets()) is not None:
+                        await asyncio.to_thread(saved_turns.expire_orphans, self._store, assets)
                     sweep = time.monotonic() + 300
                     if expired:
                         self._notify()

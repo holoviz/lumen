@@ -659,7 +659,7 @@ async def test_classifying_a_metric_result_derives_no_source(ctx, monkeypatch):
     await list_tables(ctx)
     await add_metric(ctx, "pivot_pay", "pivot_metric")
     pipeline = _graph.output(ctx.deps.ops, "pivot_metric", "pipeline")
-    nodes._RESULT_SOURCES[pipeline][1] = None
+    nodes._result_entry(pipeline)[1] = None
 
     def derive(*args, **kwargs):
         raise AssertionError("derived a source to classify a result")
