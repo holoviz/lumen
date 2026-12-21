@@ -14,13 +14,13 @@ from pydantic_ai.models.function import FunctionModel
 from lumen.ai.agents import SQLAgent
 from lumen.ai.agents.sql import execute_distinct_values
 from lumen.ai.agents.vega_lite import VegaLiteAgent
-from lumen.ai.answer import aask, configure
 from lumen.ai.editors import VegaLiteEditor
 from lumen.ai.sharing import MASK, looks_like_pii, sharing
 from lumen.ai.table_stats import (
     EXACT, ColumnStats, TableStats, render_column,
 )
 from lumen.ai.utils import describe_data_sync, get_schema
+from lumen.notebook.answer import aask, configure
 from lumen.sources.data import read
 from lumen.tests.ai.conftest import MockLLM
 

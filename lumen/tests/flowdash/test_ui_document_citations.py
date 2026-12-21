@@ -24,8 +24,8 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.ai import ask
 from lumen.documents import DocumentLibrary
+from lumen.notebook import ask
 from lumen.tests.documents.pdfs import line, make_pdf
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
