@@ -1937,10 +1937,9 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
     add_table(ctx, "firms", "firms_table")
     calls = []
-    for method in ("_fetch_df", "_execute_resolving_tables"):
-        original = getattr(DuckDBSource, method)
-        monkeypatch.setattr(DuckDBSource, method, lambda self, cursor, sql, *a, _o=original, **k: (
-            calls.append(sql) if "sum(salary)" in sql.lower() else None, _o(self, cursor, sql, *a, **k))[1])
+    original = DuckDBSource._fetch_df
+    monkeypatch.setattr(DuckDBSource, "_fetch_df", lambda self, cursor, sql, *a, **k: (
+        calls.append(sql) if "sum(salary)" in sql.lower() else None, original(self, cursor, sql, *a, **k))[1])
     # A cold metric under the stored dashboard's node name, which nothing has computed
     ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
                  name="rows")

@@ -24,9 +24,7 @@ from ..config import config
 from ..pipeline import Pipeline
 from ..serializers import Serializer
 from ..transforms import Filter
-from ..transforms.sql import (
-    SQLCount, SQLFilter, SQLLimit, SQLSelectFrom,
-)
+from ..transforms.sql import SQLCount, SQLFilter, SQLLimit
 from ..util import (
     as_pandas, detect_file_encoding, geometry_columns, log,
     normalize_table_name, try_import,
@@ -1198,7 +1196,7 @@ class DuckDBSource(BaseSQLSource):
                     # Existing tables, file paths and plain table names are read as they are
                     continue
                 with source._statement(f'SELECT * FROM {_quote_ident(name)}') as (cursor, sql):
-                    relation = cursor.sql(sql, params=params.get(table))
+                    relation = cursor.sql(sql)
                     if not all(_snapshot_safe(dtype) for dtype in relation.types):
                         # Arrow would change a column's type, so the table stays logical
                         continue
@@ -1209,28 +1207,6 @@ class DuckDBSource(BaseSQLSource):
         # any new file-based tables detected during __init__
         source._file_based_tables = {**self._file_based_tables, **source._file_based_tables}
         return source
-
-    def _execute_resolving_tables(self, cursor, sql_expr: str, params: list | dict | None = None):
-        """Execute `sql_expr`, inlining the definition of each table the
-        connection cannot resolve by name, one per CatalogException, so a
-        join across several such tables resolves all of them.
-        """
-        original = None
-        resolved: set[str] = set()
-        while True:
-            try:
-                with self._writing(sql_expr, cursor):
-                    return cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
-            except duckdb.CatalogException as e:
-                original = original or e
-                name = self.missing_table(e)
-                tables = self.tables if isinstance(self.tables, dict) else {}
-                if name not in tables or name in resolved:
-                    if e is original:
-                        raise
-                    raise original from e
-                resolved.add(name)
-                sql_expr = SQLSelectFrom(sql_expr=self.sql_expr, tables={name: tables[name]}).apply(sql_expr)
 
     def _fetch_df(
         self, cursor, sql_expr: str, params: list | dict | None = None,

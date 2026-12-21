@@ -914,6 +914,7 @@ def test_blocking_analysis_coroutine_leaves_other_coroutines_running():
         with pytest.raises(TimeoutError):
             _run_coroutine_sync(blocking(), 0.2)
         begin = time.monotonic()
+        assert _run_coroutine_sync(quick(), 1) == 1
         assert run_sync(quick(), 1) == 1
         assert time.monotonic() - begin < 0.5
     finally:

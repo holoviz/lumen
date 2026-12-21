@@ -1657,11 +1657,11 @@ async def test_a_chat_switched_to_another_model_runs_every_call_on_it(source):
 SECRET = "dummy-secret-0123456789"
 
 
-@pytest.mark.parametrize("path", ["initializer", "execute", "polars", "resolving tables"])
+@pytest.mark.parametrize("path", ["initializer", "execute", "polars"])
 def test_sql_creating_a_secret_is_never_logged(caplog, path):
     import logging
 
-    name = f"probe_{path.replace(' ', '_')}"
+    name = f"probe_{path}"
     statement = f"CREATE SECRET {name} (TYPE s3, KEY_ID 'id', SECRET '{SECRET}')"
     caplog.set_level(logging.DEBUG)
     if path == "initializer":
@@ -1669,11 +1669,7 @@ def test_sql_creating_a_secret_is_never_logged(caplog, path):
     else:
         source = DuckDBSource(uri=":memory:", tables=TABLES, dataframe_backend="polars" if path == "polars" else "pandas")
         before = source._revision()
-        if path == "resolving tables":
-            with source._connection.cursor() as cursor:
-                source._execute_resolving_tables(cursor, statement)
-        else:
-            source.execute(statement)
+        source.execute(statement)
         assert source._revision() != before
     assert source._connection.execute("SELECT count(*) FROM duckdb_secrets() WHERE name = ?", [name]).fetchone()[0] == 1
     assert SECRET not in caplog.text

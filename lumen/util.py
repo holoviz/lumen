@@ -1374,8 +1374,8 @@ class _LoopThread:
 
     def run(self, coro, timeout: float | None = None):
         if threading.current_thread() is self._thread:
-            # A coroutine on this loop calling back into synchronous code would wait on itself
-            # A timeout leaves its thread running rather than waiting for it, which would stall the loop
+            # Re-entered from this loop's own thread, so run on a fresh thread and loop; a timeout
+            # leaves that thread running instead of stalling this loop
             pool = ThreadPoolExecutor(1)
             try:
                 return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result(timeout)
@@ -1410,11 +1410,9 @@ class _LoopThread:
 # Separate loops, so work that overruns or blocks one cannot delay the others:
 _LOOPS: dict[str, _LoopThread] = {
     # SQL queries
-    "sql": _LoopThread("lumen-sql", 8),
+    "sql": _LoopThread("lumen-sql", 32),
     # Pipelines computing their rows in Python, whose threads a timeout cannot stop
     "compute": _LoopThread("lumen-compute", 8),
-    # User analysis coroutines, which may block the loop itself
-    "analysis": _LoopThread("lumen-analysis", 8),
     # Lumen's own background coroutines (metadata enrichment, dbt conversion)
     "tasks": _LoopThread("lumen-tasks", 8),
 }

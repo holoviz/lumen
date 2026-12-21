@@ -739,6 +739,20 @@ class TestQueryHashCaching:
         v1.to_frame()
         assert len(calls) == 2
 
+    @pytest.mark.parametrize("materialize", [True, False])
+    def test_native_types_of_a_derived_table(self, materialize):
+        pytest.importorskip("duckdb")
+        from lumen.data.queryable import _source_sql_column_types
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(
+            uri=":memory:", tables={"events": "SELECT * FROM raw"},
+            initializers=["CREATE TABLE raw AS SELECT DATE '2025-01-01' AS day, 10.0::DOUBLE AS mw"],
+        )
+        derived = src.create_sql_expr_source({"daily": "SELECT day, mw FROM events"}, materialize=materialize)
+        derived = derived.create_sql_expr_source({"top": "SELECT * FROM daily"}, materialize=materialize)
+        assert _source_sql_column_types(derived, "top", "duckdb") == {"day": "DATE", "mw": "DOUBLE"}
+
     def test_base_column_meta_is_cached_across_sql_compilations(self, monkeypatch):
         """Base-column native type lookup runs at most once until schema invalidation."""
         pytest.importorskip("duckdb")

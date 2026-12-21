@@ -2077,15 +2077,6 @@ def test_sql_expr_source_joins_table_functions_by_name(table_function_source):
     assert derived.get("joined").values.tolist() == [[1, 5], [3, 7]]
 
 
-def test_missing_tables_are_inlined_across_a_join(table_function_source):
-    table_function_source._connection.execute("DROP VIEW orders")
-    table_function_source._connection.execute("DROP VIEW refunds")
-    sql = "SELECT o.order_id, r.refund FROM orders o JOIN refunds r USING (order_id) ORDER BY o.order_id"
-    with table_function_source._connection.cursor() as cursor:
-        rows = table_function_source._execute_resolving_tables(cursor, sql).fetchall()
-    assert rows == [(1, 5), (3, 7)]
-
-
 def test_missing_table_outside_the_source_raises_original_error(table_function_source):
     with pytest.raises(duckdb.CatalogException, match="nope"):
         table_function_source.create_sql_expr_source({"bad": "SELECT * FROM nope JOIN orders USING (order_id)"})
