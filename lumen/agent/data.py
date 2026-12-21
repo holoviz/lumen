@@ -51,6 +51,7 @@ from ..flowdash.access import (
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
+from ..flowdash.documents_tables import DENIED, document_project, document_read
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import (
@@ -60,6 +61,7 @@ from ..flowdash.results import expand, merge, results_of
 from ..flowdash.transforms import (
     COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
 )
+from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
@@ -95,6 +97,7 @@ REQUIRE_LOOKING = True
 # attribute. The metaset's catalog entries hold the source, so a WeakKeyDictionary keyed
 # by the source would never drop the entry and keep every source and its connection alive.
 _METASET = "_agent_metaset"
+_RESULT_SAMPLES: weakref.WeakKeyDictionary[Pipeline, Samples] = weakref.WeakKeyDictionary()
 
 
 def invalidate_metaset(source: Source) -> None:
@@ -120,6 +123,11 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     scope = scope_of(ops)
     found: dict[str, tuple[str | None, Source | None]] = {}
     for name in _graph.nodes(ops, SOURCE_ID):
+        if document_project(context):
+            ref = _graph.config_of(ops, name).get("ref")
+            bound = lookup_source(ref, context)
+            if bound is None or document_read(bound):
+                continue
         try:
             value = _graph.output(ops, name, "source")
         except OperationError:
@@ -132,6 +140,8 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     shown = {id(value) for _, value in found.values() if value is not None}
     aliases = _graph.host_aliases(ops)
     for ref, value in authorized_sources(context).items():
+        if document_read(value):
+            continue
         if scope is not None and not scope.allows_source(value):
             continue
         if id(value) not in shown:
@@ -146,11 +156,13 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     if source in found:
         name = source
     elif source is not None and (value := lookup_source(_graph.host_ref(deps.ops, source), context)) is not None:
+        if document_read(value):
+            raise ModelRetry(DENIED)
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
         found.setdefault(name, (None, value))
-    elif source is not None and _HOST_ALIAS.fullmatch(source):
+    elif source is not None and (_HOST_ALIAS.fullmatch(source) or document_project(context)):
         raise ModelRetry(f"No source {source!r}. The sources are: {', '.join(found) or 'none'}.")
     else:
         named = list(found)
@@ -182,6 +194,8 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     node, value = found[name]
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"Source {name!r} has no SQL source yet.")
+    if document_read(value):
+        raise ModelRetry(DENIED)
     if not can_access_source(value, context):
         raise ModelRetry(refused(access_denied_source(name), "access", name, source=value, context=context))
     if (scope := scope_of(deps.ops)) is not None and not scope.allows_source(value):
@@ -242,8 +256,10 @@ def allow_host_sources(ops) -> None:
         return
 
     def allow_source(component: str, config: dict) -> bool:
-        if component == SOURCE_ID and set(config) == {"ref"} and config["ref"] in bound_sources(ops.editor):
-            return True
+        if component == SOURCE_ID and set(config) == {"ref"}:
+            source = bound_sources(ops.editor).get(config["ref"])
+            if source is not None:
+                return not document_read(source)
         return allow(component, config)
 
     allow_source.host_sources = True
@@ -256,6 +272,8 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
     listed table by default, computed once per source, set of tables and
     metadata revision.
     """
+    if document_read(source):
+        raise PermissionError(DENIED)
     tables_key = tuple(listed_tables(source) if tables is None else tables)
     revision = source._metadata_revision
     cached = getattr(source, _METASET, None)
@@ -379,42 +397,24 @@ def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
         return source, sql
 
 
-_RESULT_SAMPLES: dict[int, tuple[weakref.ref, Samples]] = {}
-
-
-def _remember_samples(frame, samples: Samples | None) -> None:
-    """Keep ``samples`` with ``frame``, the result they classified, while it lives; a new result is classified anew."""
-    if frame is None or not samples:
-        return
-    key = id(frame)
-    try:
-        ref = weakref.ref(frame, lambda _, key=key: _RESULT_SAMPLES.pop(key, None))
-    except TypeError:
-        return
-    _RESULT_SAMPLES[key] = (ref, samples)
-
-
-def _samples_for(frame) -> Samples | None:
-    """The samples :func:`shown_of` classified ``frame`` with, None when it was not classified by sampling."""
-    held = _RESULT_SAMPLES.get(id(frame))
-    return held[1] if held is not None and held[0]() is frame else None
-
-
-def shown_of(source: BaseSQLSource, sql: str, frame, samples: Samples | None = None) -> Disclosure:
+def shown_of(
+    source: BaseSQLSource, sql: str, frame, samples: Samples | None = None, *, pipeline: Pipeline | None = None,
+) -> Disclosure:
     """
     What the model may read of ``frame``, the result of ``sql`` on
     ``source``, the source or earlier result it runs on: the query is
     expanded onto the root source, so a column renamed in an earlier
     result is traced to the column it reads. ``samples`` are what
-    :func:`prepare_shown` found of the tables it reads; they are kept with
-    ``frame`` for later reads of the same result, and without them a
-    result is classified by what was kept with it.
+    :func:`prepare_shown` found of the tables it reads. Each read gets a
+    fresh frame, so keep the samples with the pipeline until the node
+    replaces it.
     """
     root, statement = _expanded(source, sql)
-    if samples is None:
-        samples = _samples_for(frame)
-    else:
-        _remember_samples(frame, samples)
+    if pipeline is not None:
+        if samples is None:
+            samples = _RESULT_SAMPLES.get(pipeline)
+        elif samples:
+            _RESULT_SAMPLES[pipeline] = samples
     return disclosure(frame, statement, root, samples)
 
 
@@ -491,7 +491,7 @@ def metric_shown(metric: Metric, frame, pipeline=None, samples: Samples | None =
     if not shown.labels:
         return shown
     if (query := result_query(pipeline)) is not None:
-        return shown_of(*query, frame, samples)
+        return shown_of(*query, frame, samples, pipeline=pipeline)
     if metric.sql:
         shown = disclosure(frame, metric.sql)
         if shown.labels and shown.values and sharing.mask_pii:
@@ -548,8 +548,9 @@ def node_shown(ops, name: str, frame, depth: int = 0, samples: Samples | None = 
         component = _graph.component_of(ops, name)
         if component in (SQL_ID, METRIC_ID):
             # The query the node registered its result with; deriving its source again would read on the loop
-            if (query := result_query(_graph.output(ops, name, "pipeline"))) is not None:
-                return shown_of(*query, frame, samples)
+            pipeline = _graph.output(ops, name, "pipeline")
+            if (query := result_query(pipeline)) is not None:
+                return shown_of(*query, frame, samples, pipeline=pipeline)
             metric = _graph.metrics(ops).get(_graph.config_of(ops, name).get("metric"))
             if component == SQL_ID or metric is None:
                 # Without its query or definition nothing tells where the columns and values come from
@@ -699,6 +700,8 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
         raise ModelRetry(str(exc)) from exc
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"SQL node {name!r} has no result yet.")
+    if document_read(value):
+        raise ModelRetry(DENIED)
     return name, value
 
 
@@ -808,6 +811,8 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     dashboard without nodes. The widgets keep their values; only what the
     model reads changes.
     """
+    if document_project(ops.editor.context):
+        return {}
     if not _restricted() or not isinstance(doc, dict):
         return doc
     doc = copy.deepcopy(doc)
@@ -936,6 +941,8 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
     else FlowDash would not read as a dashboard, e.g. one whose nodes or
     edges are not mappings, is withheld whole.
     """
+    if document_project(ops.editor.context):
+        return UNREADABLE_DASHBOARD
     if not _restricted() or not isinstance(text, str):
         return text
     if _DASHBOARD_STATUS.fullmatch(text.strip()):
@@ -973,12 +980,12 @@ class WithheldDashboard(AbstractCapability[FlowDashDeps]):
     shows_data = frozenset({"preview_dashboard", "view_dashboard"})
 
     async def prepare_tools(self, ctx, tool_defs):
-        if not _restricted():
+        if not _restricted() and not document_project(ctx.deps.ops.editor.context):
             return tool_defs
         return [tool_def for tool_def in tool_defs if tool_def.name not in self.shows_data]
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
-        if _restricted() and tool_def.name in self.shows_data:
+        if tool_def.name in self.shows_data and (_restricted() or document_project(ctx.deps.ops.editor.context)):
             return (f"Refused: data sharing keeps the dashboard's data from you, which {tool_def.name} shows; "
                     "read the dashboard with get_dashboard and the results with list_tables.")
         if _restricted() and WITHHELD in json.dumps(args, default=str):
@@ -1033,6 +1040,8 @@ def earlier_results(ops) -> str | None:
     source. Their columns come from the results, not from the catalog of
     the source's tables.
     """
+    if document_project(ops.editor.context):
+        return None
     names = [n["name"] for n in reversed(ops.nodes()) if n["component"] in (SQL_ID, METRIC_ID)][:NODES_SHOWN]
     lines = [line for name in names if (line := _result_line(ops, name)) is not None]
     if not lines:
@@ -1041,6 +1050,8 @@ def earlier_results(ops) -> str | None:
 
 
 def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
+    if document_project(ops.editor.context):
+        return None
     line = _describe_node(ops, name, sql_chars)
     if line is None or _graph.component_of(ops, name) == METRIC_ID:
         return line
@@ -1276,6 +1287,8 @@ def placed_nodes(ops) -> str | None:
     did not place itself. At most ``NODES_SHOWN`` are listed, followed by
     how many more there are.
     """
+    if document_project(ops.editor.context):
+        return None
     limit = NODES_SHOWN
     names = [n for n in reversed(_graph.nodes(ops)) if listed(_graph.component_of(ops, n))]
     lines = [_node_line(ops, name, NODE_SQL_CHARS) for name in names[:limit]]
@@ -1347,6 +1360,8 @@ def read_refusal(src: Source, sql: str, name: str | None, context=None, scope=No
     the assistant, files and table functions may not be read either, as a
     kept table may be defined by one. Raises what ``expand`` raises.
     """
+    if document_read(src):
+        return DENIED
     root, statement = expand(sql, src)
     for source, query in [(src, sql), *([(root, statement)] if root is not src else [])]:
         hidden = frozenset()
@@ -1379,6 +1394,8 @@ def table_refusal(ops, name: str, src: Source, table: str) -> str | None:
     it off or the chat's scope leaves it out.
     """
     context, scope = ops.editor.context, scope_of(ops)
+    if document_read(src):
+        return DENIED
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
     if table in hidden_tables(src, context):
@@ -1395,6 +1412,8 @@ def lineage_refusal(ops, node: str) -> str | None:
     from the assistant.
     """
     context, scope = ops.editor.context, scope_of(ops)
+    if document_project(context):
+        return DENIED
     edges = _graph._edges(ops)
     seen: set[str] = set()
     todo = [node]
@@ -1452,7 +1471,7 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
         text += "Nodes on the dashboard, most recent first:\n" + placed + "\n\n"
     found = _sources_by_name(ctx.deps)
     scope = scope_of(ops)
-    if scope is not None:
+    if scope is not None and not document_project(ops.editor.context):
         text += f"This chat is limited to this data: {scope.describe()}.\n\n"
     if source is None and len(found) > 1:
         lines = [

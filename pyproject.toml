@@ -31,6 +31,7 @@ dependencies = [
     "duckdb >=1.2.0",
     "lxml",
     "griffe <2",
+    "h11 >=0.16",
     "holoviews >=1.17.0",
     "httpx",
     "hvplot",
@@ -46,7 +47,8 @@ dependencies = [
     "packaging",
     "pandas",
     "panel >=1.11.3a0",
-    "panel-flowdash[agent] >=0.1.0rc36",
+    # lumen serve needs panel_flowdash.routing, new after rc38: raise to >=0.1.0rc39 once it is out.
+    "panel-flowdash[agent] >=0.1.0rc38",
     "panel-graphic-walker[kernel] >=0.6.4",
     "panel-splitjs >=0.4.0",
     "param >=2.5.0",
@@ -73,6 +75,7 @@ HoloViz = "https://holoviz.org/"
 
 [project.optional-dependencies]
 docs = ['pypdfium2>=5', 'pypdf>=6.8']
+docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',
@@ -129,6 +132,7 @@ addopts = [
     "--doctest-ignore-import-errors",
 ]
 markers = [
+    "ui: FlowDash browser tests (require --ui)",
     "xdist_group: mark tests to run in the same xdist worker group",
 ]
 asyncio_mode = "auto"

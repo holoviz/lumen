@@ -60,6 +60,17 @@ from lumen.flowdash.app import build_routes
 pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
 ```
 
+You can also [ask from a notebook](https://github.com/holoviz/lumen/blob/branch_2.0/docs/getting_started/lumen_in_notebooks.md). The same FlowDash agent uses a pydantic-ai model and records its tool calls in the answer:
+
+```python
+import lumen
+
+source = lumen.read("penguins.csv")
+answer = source.ask("Which species is heaviest on average?", llm="openai:gpt-6-luna")
+print(answer.sql)
+answer
+```
+
 ## A closer look
 
 <table>
@@ -75,7 +86,7 @@ pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
 
 ## Learn more
 
-- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [tutorials](https://lumen.holoviz.org/en/docs/latest/examples/tutorials/)
+- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [examples](https://lumen.holoviz.org/en/docs/latest/examples/)
 - [The FlowDash app](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/flowdash.md): options, sources, metrics and nodes
 - [Running with local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/local_models.md) through Ollama
 - Questions and ideas on [Discourse](https://discourse.holoviz.org/c/lumen/) and [Discord](https://discord.com/invite/rb6gPXbdAr)

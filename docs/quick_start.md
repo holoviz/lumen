@@ -14,6 +14,18 @@ Using Anthropic, Gemini, Mistral, OpenRouter, a local model or a coding CLI you 
 !!! tip "No API key?"
     Skip the `export` and add `--provider kilo` to the command below. Kilo's free tier works without an account.
 
+## Ask in a notebook
+
+```python
+import lumen
+
+source = lumen.read("https://datasets.holoviz.org/penguins/v1/penguins.csv")
+answer = source.ask("Which species is heaviest on average?", llm="openai:gpt-6-luna")
+answer
+```
+
+Open Steps to see which tools the FlowDash agent used. You can also pass a pydantic-ai model or use `llm=Kilo()` from `lumen.ai.llm` without an account. See [Lumen in notebooks](getting_started/lumen_in_notebooks.md) for installation and examples.
+
 ## Start Chatting with Data
 
 === "Command Line"
@@ -165,7 +177,7 @@ This means you can:
 
 ## Next Steps
 
-- **[Navigating the UI](getting_started/navigating_the_ui.md)** - Learn the chat interface
-- **[Using Lumen AI](getting_started/using_lumen_ai.md)** - Master natural language queries
-- **[Examples](examples/tutorials/index.md)** - Step-by-step tutorials
+- **[Navigating the UI](https://lumen.holoviz.org/en/docs/1.4.0/getting_started/navigating_the_ui/)** - Learn the chat interface (Lumen 1.x)
+- **[Using Lumen AI](https://lumen.holoviz.org/en/docs/1.4.0/getting_started/using_lumen_ai/)** - Master natural language queries (Lumen 1.x)
+- **[Examples](examples/index.md)** - Example projects
 - **[Configure LLM Providers](configuration/llm_providers.md)** - Customize your AI model

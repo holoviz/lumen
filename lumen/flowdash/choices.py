@@ -14,7 +14,6 @@ inspector stays on the node runs no query.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import re
 import threading
 import weakref
@@ -23,13 +22,14 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from typing import Any
 
-from panel_flowdash import Choices, current_dashboard, register
+from panel_flowdash import Choices, current_dashboard
 from panel_flowdash.util import is_failure
 
 from ..pipeline import Pipeline
 from ..sources.base import Source
 from ..transforms.sql import SQLDistinct, SQLLimit
 from .checks import pipeline_columns
+from .documents_tables import require_access
 
 IGNORED_REF = "ignored while a source is connected"
 
@@ -266,8 +266,10 @@ def metric_presets(context: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def palette_presets(hook: Callable[[Mapping[str, Any]], list[dict[str, Any]]]) -> dict[str, Any]:
-    """``register`` arguments offering ``hook``'s presets, where panel-flowdash supports them."""
-    return {"palette_presets": hook} if "palette_presets" in inspect.signature(register).parameters else {}
+    """Keep the keyword wrapper until the registrations in nodes.py pass the hook directly."""
+    return {"palette_presets": hook}
+
+
 def _distinct_sql(pipeline: Pipeline, field: str, limit: int) -> str | None:
     """
     The statement reading at most ``limit`` distinct values of ``field`` of
@@ -382,14 +384,16 @@ async def filter_choices(config: dict[str, Any], inputs: dict[str, Any]) -> dict
     dashboard file cannot hold as literals, and fields with more than
     ``DISTINCT_LIMIT`` values offer none.
     """
-    choices = metric_field_choices(config, inputs)
     pipeline, field = inputs.get("pipeline"), config.get("field")
+    require_access(pipeline)
+    choices = metric_field_choices(config, inputs)
     if not field or not isinstance(pipeline, Pipeline) or is_failure(pipeline):
         return choices
     from .nodes import row_ceiling
 
     future = _distinct_future(pipeline, field, row_ceiling(current_dashboard()))
     values = await asyncio.shield(asyncio.wrap_future(future))
+    require_access(pipeline)
     if values:
         choices["value"] = Choices(values, restrict=False)
     return choices

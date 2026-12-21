@@ -8,7 +8,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
 from panel_flowdash import MemoryAssetStore
@@ -86,14 +85,6 @@ metrics:
 """
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_dbt_metrics_appear_marked_and_readonly_in_app(page, tmp_path, monkeypatch):
     from lumen.flowdash import dbt_metrics
 
@@ -105,8 +96,7 @@ def test_dbt_metrics_appear_marked_and_readonly_in_app(page, tmp_path, monkeypat
 
     routes = build_routes(["orders.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1440, "height": 900})
-    suffix = "/data/metrics" if "/data" in routes else "/admin/metrics"
-    serve_component(page, routes, suffix=suffix)
+    serve_component(page, routes, suffix="/data/metrics", subpaths=True)
 
     local_row = page.locator(".flowdash-admin-row-local-orders")
     expect(local_row).to_contain_text("Valid", timeout=20000)
@@ -128,16 +118,10 @@ def test_dbt_metrics_appear_marked_and_readonly_in_app(page, tmp_path, monkeypat
     expect(local_row).to_have_count(0)
 
     dbt_row.locator(".fd-cell-name").click()
-    if suffix == "/data/metrics":
-        # In the Data section a metric opens its page, read-only for dbt metrics.
-        expect(page.locator(".lumen-metric-head")).to_contain_text("Read-only", timeout=10000)
-        expect(page.locator(".lumen-metric-edit")).to_have_count(0)
-        expect(page.locator(".lumen-metric-access-edit")).to_have_count(0)
-    else:
-        # In Admin it opens the drawer read-only, closed with Done rather than Cancel.
-        expect(page.get_by_role("button", name="Done")).to_be_visible(timeout=10000)
-        expect(page.locator(".flowdash-metric-save")).to_be_hidden()
-        expect(page.locator(".flowdash-metric-preview-run")).to_be_hidden()
+    # In the Data section a metric opens its page, read-only for dbt metrics.
+    expect(page.locator(".lumen-metric-head")).to_contain_text("Read-only", timeout=10000)
+    expect(page.locator(".lumen-metric-edit")).to_have_count(0)
+    expect(page.locator(".lumen-metric-access-edit")).to_have_count(0)
 
 
 def test_dbt_metric_page_is_readonly_and_runs_try_it(page, tmp_path):

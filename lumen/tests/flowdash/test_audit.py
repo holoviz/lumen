@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from bokeh.document import Document
 from panel.io.document import set_curdoc
@@ -48,7 +47,9 @@ JOIN = (
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    yield source
+    source.close()
 
 
 @pytest.fixture

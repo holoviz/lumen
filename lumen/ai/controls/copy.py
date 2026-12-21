@@ -9,11 +9,15 @@ from panel.ui import IconButton, Row
 from panel.viewable import Viewer
 
 
-def _drop_callback(callback: Callback):
-    if (source := callback.source) is not None:
-        links = Callback.registry.get(source, [])
-        if callback in links:
-            links.remove(callback)
+def _drop_callback(button_ref: weakref.ref, callback: Callback):
+    # Runs as a finalizer, at any allocation on any thread, so it only reads a
+    # weakref and the registry dict. Callback.unwatch() is avoided because
+    # Panel guards it with a non-reentrant lock the collecting thread may hold.
+    if (button := button_ref()) is None:
+        return
+    links = Callback.registry.get(button)
+    if links and any(link is callback for link in links):
+        Callback.registry[button] = [link for link in links if link is not callback]
 
 
 class CopyControls(Viewer):
@@ -56,7 +60,7 @@ class CopyControls(Viewer):
             args={"code_editor": weakref.proxy(editor)},
             code="navigator.clipboard.writeText(code_editor.code);",
         )
-        weakref.finalize(editor, _drop_callback, callback)
+        weakref.finalize(editor, _drop_callback, weakref.ref(copy_icon), callback)
         self._row = Row(copy_icon, **self.layout_kwargs)
 
     def __panel__(self):

@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from typing import (
-    TYPE_CHECKING, Any, ClassVar, Literal, get_args,
+    TYPE_CHECKING, Any, ClassVar, Literal,
 )
 
 import narwhals as nw
@@ -45,10 +45,11 @@ from .validation import ValidationError, match_suggestion_message
 
 if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta, Predicate, UnappliedFilter
+    from pydantic_ai.models import Model
 
-    from .ai.answer import Answer, Answers
     from .ai.llm import Llm
     from .data.predicates import ColumnType, SQLPredicate
+    from .notebook.answer import Answer, Answers
 
 
 
@@ -366,56 +367,54 @@ class Pipeline(Viewer, Component):
         self._update_data()
 
     def ask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this pipeline's table a question with Lumen AI and return the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.ask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import ask
-        return ask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import ask
+        return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
-        self, question: str, *, llm: Llm | None = None, agents: list | None = None, confirm: bool = False,
-        returns: Any = None,
+        self, question: str, *, llm: Llm | Model | str | None = None,
+        returns: Any = None, **options,
     ) -> Answer:
         """
         Ask this pipeline's table a question with Lumen AI and await the Answer.
 
-        ``llm`` defaults to the first provider with an API key set, and
-        ``agents`` to the ones :func:`lumen.ai.answer.aask` picks for the data.
+        ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import aask
-        return await aask(self, question, llm=llm, agents=agents, confirm=confirm, returns=returns)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import aask
+        return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this pipeline's table several independent questions at once and return their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import ask_many
-        return ask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import ask_many
+        return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
-        self, questions: list[str], *, llm: Llm | None = None, agents: list | None = None,
-        returns: Any = None, concurrency: int = 4,
+        self, questions: list[str], *, llm: Llm | Model | str | None = None,
+        returns: Any = None, concurrency: int = 4, **options,
     ) -> Answers:
         """
         Ask this pipeline's table several independent questions at once and await their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import aask_many
-        return await aask_many(self, questions, llm=llm, agents=agents, returns=returns, concurrency=concurrency)
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import aask_many
+        return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def __panel__(self) -> Viewer:
         """
@@ -779,12 +778,13 @@ class Pipeline(Viewer, Component):
                     unapplied += dropped
             if index == until:
                 return sql, unapplied
-            sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, dropped = Q.apply_prefilter_predicates(
-                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                    sql, transform, pending, dialect, col_types, output_names
                 )
                 unapplied += dropped
+            else:
+                sql = transform.apply(sql)
         if until is not None:
             return None, unapplied
 
@@ -864,10 +864,8 @@ class Pipeline(Viewer, Component):
 
     def predicate_ops(self) -> set[str]:
         """Only SQL pipelines can evaluate a lasso without loading the input rows."""
-        from panel_flowdash.queryable import PredicateOp
-
         ops = {"eq", "ne", "lt", "le", "gt", "ge", "in", "not_in", "range", "contains", "is_null", "is_not_null"}
-        if "within" in get_args(PredicateOp) and self._is_lean_sql():
+        if self._is_lean_sql():
             ops.add("within")
         return ops
 
@@ -1146,11 +1144,12 @@ class Pipeline(Viewer, Component):
                     sql, _ = P.push_predicates_into_sql(
                         sql, before, dialect=dialect, column_types=col_types,
                     )
-            sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, _ = Q.apply_prefilter_predicates(
-                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                    sql, transform, pending, dialect, col_types, output_names
                 )
+            else:
+                sql = transform.apply(sql)
         remaining: list[SQLPredicate] = []
         if pending:
             groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)

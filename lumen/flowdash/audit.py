@@ -18,7 +18,7 @@ from typing import Any
 
 import panel as pn
 
-from panel_flowdash.audit import record_data_access
+from panel_flowdash.audit import record_data_access, trail_for
 
 from .data import sql_tables
 
@@ -90,6 +90,13 @@ def source_name(source: Any, context: Mapping[str, Any] | None = None) -> str:
     except Exception:
         pass
     return getattr(root, "name", None) or type(root).__name__
+
+
+def record_document(project, action: str, resource_id: str | None = None) -> None:
+    """Keep names, paths, policy and the open asset's title out of document events."""
+    trail_for(project.directory).record(
+        "data_access", person=None, source="documents", action=action, resource_id=resource_id,
+    )
 
 
 def record_query(

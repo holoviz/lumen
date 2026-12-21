@@ -12,7 +12,6 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel.tests.util import serve_component
 from panel_flowdash import AssetStore
@@ -25,14 +24,6 @@ from lumen.flowdash.project import PROJECT_FILE, load_project
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
@@ -42,7 +33,7 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     dashboard = store.create_asset(getpass.getuser(), "Sales")
     routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes, suffix="/admin/uploads")
+    serve_component(page, routes, suffix="/admin/uploads", subpaths=True)
     base = "{0.scheme}://{0.netloc}".format(urlsplit(page.url))
 
     expect(page.locator(".flowdash-admin-content")).to_contain_text("Let people upload data")
@@ -62,7 +53,9 @@ def test_an_admin_turns_uploads_on_and_a_file_becomes_a_table(page, tmp_path, mo
     manifest = json.loads((tmp_path / "uploads" / "manifest.json").read_text())
     assert [u["ref"] for u in manifest["uploads"]] == ["regional_sales"]
 
-    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true")
+    # Without a view the editor switches to Layout once it has measured the window, which
+    # hides the Dataflow palette listing the sources; slow runners see only the switched view.
+    page.goto(f"{base}/asset/{dashboard.asset_id}?edit=true&view=dataflow")
     expect(page.get_by_text("regional_sales (source)")).to_be_visible(timeout=20000)
 
     page.goto(f"{base}/data")

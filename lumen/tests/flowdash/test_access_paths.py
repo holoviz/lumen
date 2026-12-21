@@ -5,7 +5,6 @@ from __future__ import annotations
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash")
 
 from panel_flowdash.auth import Identity
 
@@ -15,7 +14,7 @@ from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
 
-from .test_access import PROJECT_YAML, FakeApp, _make_context
+from ._access import PROJECT_YAML, FakeApp, _make_context
 
 
 def _shown(editor) -> str:

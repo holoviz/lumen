@@ -37,6 +37,7 @@ from lumen.agent.scenarios.fixtures import (
     penguins, quakes, states, turbines,
 )
 from lumen.flowdash import FILTER_ID, VIEW_ID
+from lumen.flowdash.nodes import QueryablePipeline
 
 BASELINE_DIR = Path(__file__).parent / "scenarios"
 BASELINE = BASELINE_DIR / "baseline.json"
@@ -204,7 +205,8 @@ async def test_kpis_of_a_multi_column_summary_read_the_value_through_the_edge_tr
         wired = {e["to"].split(".")[0]: e for e in state.edges if e["to"].endswith(".value")}
         assert sorted(wired) == sorted(names)
         assert all(e["from"] == "totals.result" and e["transform"] for e in wired.values())
-        assert all(isinstance(state.edge_input(e), pd.DataFrame) for e in wired.values())
+        # The transform reads the query through Lumen's pipeline, so it is pushed down to SQL.
+        assert all(isinstance(state.edge_input(e), QueryablePipeline) for e in wired.values())
         assert state.kpi_value("kpi_turbines") == state.reference("SELECT COUNT(*) FROM turbines").iloc[0, 0]
         assert kpis(3).run(state) == (True, "")
         assert kpi_values(TURBINES, PROJECTS, CAPACITY_MW).run(state) == (True, "")
@@ -778,13 +780,7 @@ def test_most_recorded_replays_run():
 
 
 # Replays that send the model something other than the recording, by scenario, each with why.
-_CHART_HEIGHT = "FlowDash's chart view sizes its tile 380px high, where Lumen's former chart view sized it to its content"
-ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
-    "kpis_to_top": ([{"request": 2, "kind": "tool_return", "tool": "arrange_tiles"}], _CHART_HEIGHT),
-    "penguin_batch": ([{"request": 10, "kind": "tool_return", "tool": "arrange_tiles"},
-                       {"request": 12, "kind": "tool_return", "tool": "arrange_tiles"}], _CHART_HEIGHT),
-    "wind_build": ([{"request": 10, "kind": "tool_return", "tool": "arrange_tiles"}], _CHART_HEIGHT),
-}
+ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
 
 # Divergences that only some platforms see, by scenario, each with why. An entry leaves out the
 # request number, which moves whenever the scenario is recorded again.

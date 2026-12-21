@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import json
 import math
 
@@ -11,7 +10,7 @@ from typing import Any, Literal
 
 import sqlglot
 
-from panel_flowdash.agent import DashboardOps, FlowDashDeps, OperationError
+from panel_flowdash.agent import ExplorationOps, FlowDashDeps, OperationError
 from panel_flowdash.views.chart_design import derived_title, has_title
 from panel_flowdash.views.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
@@ -25,8 +24,8 @@ from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
     ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_ID,
     TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query, check_sql_config,
-    effective_limit, fetch, pipeline_columns, primed_result, result_sql,
-    row_ceiling, selection_warnings,
+    effective_limit, fetch, pipeline_columns, primed_result, row_ceiling,
+    selection_warnings,
 )
 from ..flowdash.access import access_denied_source, can_access_source
 from ..flowdash.analysis import (
@@ -35,7 +34,9 @@ from ..flowdash.analysis import (
 from ..flowdash.chart_design import chart_notes
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
-from ..flowdash.nodes import default_table, metric_query, result_table
+from ..flowdash.nodes import (
+    default_table, metric_query, result_table, sql_node_statement,
+)
 from ..flowdash.results import expand, merge
 from ..pipeline import Pipeline
 from ..sources.base import Source
@@ -56,11 +57,6 @@ from .edits import (
 )
 from .facts import answer_notes
 from .notices import refused
-
-try:
-    from panel_flowdash.agent import ExplorationOps
-except ImportError:
-    ExplorationOps = None
 
 
 def _place(ops, component: str, name: str, config: dict[str, Any], source: str, target: str) -> None:
@@ -147,7 +143,7 @@ async def _test_run(
     if ops is not None and (review := await review_once(ops, root, statement)):
         raise ModelRetry(review)
     try:
-        statement = result_sql(root, statement, limit)
+        statement = sql_node_statement(root, statement, limit)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         raise ModelRetry(format_error(exc)) from exc
     try:
@@ -225,6 +221,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     try:
         await _graph.settled(ops, name)
         frame = _graph.output(ops, name, "data")
+        pipeline = _graph.output(ops, name, "pipeline")
         notes = "".join([await _capped_note(ops, src, upstream) for upstream in upstreams])
     except OperationError as exc:
         ops.remove_node(name)
@@ -232,7 +229,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     read = " and ".join(repr(upstream) for upstream in upstreams)
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
         f"{preview(frame, shown)}"
@@ -330,6 +327,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         try:
             await _graph.settled(ops, name)
             frame = _graph.output(ops, name, "data")
+            pipeline = _graph.output(ops, name, "pipeline")
         except OperationError as exc:
             ops.remove_node(name)
             raise ModelRetry(str(exc)) from exc
@@ -339,7 +337,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
         raise
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
             + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
 
@@ -412,6 +410,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
             target = _graph.edited(ops, name, existing)
         await _graph.settled(ops, target)
         frame = _graph.output(ops, target, "data")
+        pipeline = _graph.output(ops, target, "pipeline")
     except (OperationError, ValueError) as exc:
         if target in _graph.nodes(ops):
             ops.set_config(target, {"sql": before.get("sql", "")})
@@ -421,7 +420,7 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
         raise ModelRetry(str(exc)) from exc
     capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
     samples = await prepare_shown(ops, src, sql)
-    shown = shown_of(src, sql, frame, samples)
+    shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
             f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
@@ -675,8 +674,7 @@ async def add_analysis(
 
     verb = "Changed" if change else "Placed"
     if view is not None:
-        explore = ExplorationOps is not None and isinstance(ops, ExplorationOps)
-        if not explore and hasattr(ops, "place_tile"):
+        if not isinstance(ops, ExplorationOps):
             try:
                 ops.place_tile(target, visible=True)
             except OperationError:
@@ -872,9 +870,6 @@ def _upstream_port(deps: FlowDashDeps, data: str) -> str:
 
 
 TEXT_IDS = {"heading": HEADING_ID, "markdown": MARKDOWN_ID, "divider": DIVIDER_ID}
-# FlowDash releases before place_tile took before and after cannot put a tile beside another,
-# nor keep a title placed at the top in front of the tiles added after it.
-PLACES_BESIDE = "before" in inspect.signature(DashboardOps.place_tile).parameters
 # The most characters each text field may hold; prose longer than this belongs in several tiles.
 TEXT_LIMITS = {
     (HEADING_ID, "text"): 200, (HEADING_ID, "subtitle"): 400,
@@ -929,7 +924,7 @@ def add_text(
     if kind != "divider" and not text.strip():
         raise ModelRetry(f"Write the {kind}'s text.")
     # Explore shows each answer in its feed, which has no layout to place text in.
-    explore = ExplorationOps is not None and isinstance(ops, ExplorationOps)
+    explore = isinstance(ops, ExplorationOps)
     if not explore and any(p is not None for p in (position, before, after)):
         _check_placement(ops, kind, position, before, after)
     config: dict[str, Any] = {TEXT_FIELDS[component]: text} if text else {}
@@ -971,8 +966,7 @@ def add_text(
             placed += f" at the {position}"
     except OperationError as exc:
         placed += f", but not moved: {exc}"
-    describe = getattr(ops, "describe_layout", None)
-    return f"{placed}." + (f"\nLayout now:\n{describe()}" if describe is not None else "")
+    return f"{placed}.\nLayout now:\n{ops.describe_layout()}"
 
 
 def _check_placement(ops, kind: str, position: str | None, before: str | None, after: str | None) -> None:
@@ -982,9 +976,7 @@ def _check_placement(ops, kind: str, position: str | None, before: str | None, a
     for other in (before, after):
         if other is not None and other not in _graph.nodes(ops):
             raise ModelRetry(f"No node {other!r} to place the {kind} beside.")
-    if (before is not None or after is not None) and not PLACES_BESIDE:
-        raise ModelRetry("This FlowDash version cannot place text beside a tile; use position.")
-    hidden = ops.hidden_tiles() if hasattr(ops, "hidden_tiles") else []
+    hidden = ops.hidden_tiles()
     for other in (before, after):
         if other in hidden:
             raise ModelRetry(
@@ -1250,13 +1242,14 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
         target = _graph.edited(ops, name, placed)
         try:
             frame = _graph.output(ops, target, "data")
+            pipeline = _graph.output(ops, target, "pipeline")
         except OperationError as exc:
             ops.set_config(target, {key: before[key] for key in config if key in before})
             copied = f" The change went to {target!r}, a copy of {name!r}, which is back as it was." if target != name else ""
             raise ModelRetry(f"{exc}{copied}") from exc
         capped = f" (capped at {limit} rows)" if len(frame) >= limit else ""
         samples = await prepare_shown(ops, src, sql)
-        shown = shown_of(src, sql, frame, samples)
+        shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
         text = f"\n\nResult{capped}: {preview(frame, shown)}"
         text += _notes(await result_notes(src, sql, frame, shown))
         text += "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))

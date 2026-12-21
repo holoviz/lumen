@@ -1,8 +1,7 @@
 """
 The catalog's view: the sources the app serves and their tables, and which
-of them Lumen's assistant may use. The Data section shows it, and so does
-panel-flowdash's admin view as its Catalog section where there are no
-sidebar sections.
+of them Lumen's assistant may use. The admin view shows the Catalog
+when the app has no Data section.
 
 The table lists every table of every source with its row and column
 counts, read off the event loop; its switch turns a table off or on for
@@ -34,6 +33,7 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, DataTable, chip as ui_chip, column_icon_html,
     column_type, style_chip,
 )
+from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
@@ -276,9 +276,9 @@ class CatalogSettings(Viewer):
         self._chips: dict[str, pn.ui.Chip] = {}
         self._chip_row = pn.ui.Row(margin=0, sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"})
         self.uploads = (project.context or {}).get(UPLOADS_KEY)
-        self._upload_dialog = (
-            AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded) if self.uploads is not None else None
-        )
+        # Created when someone who may add data opens it, so other sessions have no file input to send bytes to.
+        self._upload_dialog: AddDataDialog | None = None
+        self.upload_slot = pn.ui.Column(margin=0)
         self._upload = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0,
             visible=show_add and self.may_add(), css_classes=["flowdash-catalog-upload"],
@@ -329,7 +329,7 @@ class CatalogSettings(Viewer):
             self._table,
             self._drawer,
             self._confirm_dialog,
-            *([self._upload_dialog] if self._upload_dialog is not None else []),
+            self.upload_slot,
             margin=0,
             sizing_mode="stretch_width",
             css_classes=["flowdash-admin-catalog-section"],
@@ -348,10 +348,19 @@ class CatalogSettings(Viewer):
             return False
         return self.editable or self.uploads.offered(self._app)
 
+    def upload_dialog(self) -> AddDataDialog | None:
+        """The Add data dialog, created and mounted on first use, or None if this session may not add data."""
+        if not self.may_add():
+            return None
+        if self._upload_dialog is None:
+            self._upload_dialog = AddDataDialog(self.uploads, self._app, on_added=self._on_uploaded)
+            self.upload_slot.append(self._upload_dialog)
+        return self._upload_dialog
+
     def add_data(self, mode: str = "upload"):
         """Open the Add data dialog."""
-        if self._upload_dialog is not None and self.may_add():
-            self._upload_dialog.open(mode)
+        if (dialog := self.upload_dialog()) is not None:
+            dialog.open(mode)
 
     def usage(self) -> tuple[dict[tuple[str, str], list[t.Any]], dict[tuple[str, str], list[str]]]:
         """
@@ -436,7 +445,9 @@ class CatalogSettings(Viewer):
         return [row for row in self.rows() if self._passes(row)]
 
     def _show_problems(self, problems: Sequence[Problem]):
-        self._alert.param.update(object="\n\n".join(p.message for p in problems), visible=bool(problems))
+        self._alert.param.update(
+            object="\n\n".join(escape_markdown(p.message) for p in problems), visible=bool(problems),
+        )
 
     # ------------------------------------------------------------------
     # Reading the tables' metadata
@@ -794,8 +805,7 @@ class CatalogSettings(Viewer):
                 items.append(enrich)
             if not drawer:
                 items.append({"label": "Edit descriptions", "icon": "edit", "action": "describe"})
-                if self._access_editor is not None:
-                    items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
+                items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
         if self.uploads is not None and self.uploads.may_delete(row["upload"], self._app):
             items.append({"label": "Delete upload", "icon": "delete", "action": "delete"})
         return items
@@ -884,7 +894,7 @@ class CatalogSettings(Viewer):
         )
         self._access_btn = pn.ui.Button(
             label="Access", icon="lock_open", variant="outlined", size="small", margin=0,
-            visible=self.editable and self._access_editor is not None, css_classes=["flowdash-catalog-access"],
+            visible=self.editable, css_classes=["flowdash-catalog-access"],
         )
         self._access_btn.on_click(lambda _event: self.open_access_editor())
         self._drawer_actions = pn.ui.Row(
@@ -1157,7 +1167,7 @@ class CatalogSettings(Viewer):
                 return
             self._enrich_spinner.visible = False
             if errors:
-                self._enrich_alert.param.update(object=errors[0], visible=True)
+                self._enrich_alert.param.update(object=escape_markdown(errors[0]), visible=True)
                 self._enrich_form.visible = False
                 self._enrich_panel.visible = True
                 return
@@ -1187,7 +1197,9 @@ class CatalogSettings(Viewer):
                 ref, table, description, columns, source=source, app=self._app, origin=self._enrich_origin,
             )
         if problems:
-            self._enrich_alert.param.update(object="\n\n".join(p.message for p in problems), visible=True)
+            self._enrich_alert.param.update(
+                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
+            )
             return False
         if self._detail is not None:
             self._detail.description = description
@@ -1214,7 +1226,7 @@ class CatalogSettings(Viewer):
 
     def open_access_editor(self) -> bool:
         """Open the inline access rules editor for the selected table (admins only)."""
-        if not self.editable or self.selected is None or self._access_editor is None:
+        if not self.editable or self.selected is None:
             return False
         ref, table = self.selected
         row = self._row(ref, table)
@@ -1412,9 +1424,9 @@ class CatalogSettings(Viewer):
             return
         source, detail = row["source"], self._detail
         info = row["info"]
-        self._drawer_title.object = table
+        self._drawer_title.object = escape_markdown(table)
         kind = "an uploaded" if row["upload"] is not None else f"a {_type_name(source)}"
-        self._drawer_subtitle.object = f"Table of {ref}, {kind} source"
+        self._drawer_subtitle.object = escape_markdown(f"Table of {ref}, {kind} source")
         actions = self.table_actions(row, drawer=True)
         self._drawer_menu.param.update(items=actions, visible=bool(actions))
         loaded = self._detail is not None
@@ -1424,7 +1436,7 @@ class CatalogSettings(Viewer):
             self._access_summary.object = effective_access_html(effective, compact=True)
             self._access_row.visible = True
             self._access_btn.param.update(
-                visible=self._access_editor is not None, icon="lock" if not effective.is_empty else "lock_open",
+                visible=True, icon="lock" if not effective.is_empty else "lock_open",
             )
         else:
             self._access_row.visible = False

@@ -9,8 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
+import datetime
+import decimal
+import enum
 import os
 import re
+import time
+import uuid
 
 from collections.abc import (
     Callable, Iterable, Iterator, Mapping, Sequence,
@@ -18,6 +24,9 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+
+import numpy as np
+import pandas as pd
 
 from panel_agents import events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner, ModelTraceRecorder
@@ -32,9 +41,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
-from ..ai.tool_trace import ToolCall
-from ..ai.usage import Usage, UsageCollector
+from ..data.sql import Disclosure
 from ..documents import DocumentError, DocumentLibrary
+from ..documents.text import TextLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
     SOURCE_ID, SQL_ID, VIEW_ID, bind_source, host_analyses, unbind_source,
@@ -42,15 +51,17 @@ from ..flowdash import (
 from ..flowdash.access import parse_analysis_access
 from ..pipeline import Pipeline
 from ..sources.base import Source
+from ..usage import ToolCall, Usage, UsageCollector
 from . import _graph
 from ._graph import node_sql
 from .assistant import create_agent, create_document_agent
-from .citations import Citation
+from .citations import Evidence
+from .data import node_shown, prepare_node
 from .documents import (
     DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
     DocumentTurn,
 )
-from .history import document_prompt
+from .history import ComparisonHistory, document_prompt
 from .local import resolve_model
 
 _GENERATED_NAME = re.compile(r"^[A-Za-z]*Source\d+$")
@@ -116,6 +127,15 @@ class Meter(WrapperModel):
                 self.responses.append(stream.get())
 
 
+def _error_text(error: BaseException) -> str:
+    """``error`` as ``Type: message``, with credentials it quotes (URL passwords, keys, tokens) masked."""
+    from panel_flowdash.value_text import redact_secrets
+
+    from ..data.utils import format_tool_error
+
+    return redact_secrets(format_tool_error(error))
+
+
 @dataclass
 class TurnResult:
     """What one turn did: its final text, the dashboard after it and the nodes it added or changed."""
@@ -134,8 +154,9 @@ class TurnResult:
     tool_errors: list[str] = field(default_factory=list)
     """The ids of the tool calls whose result was an error or a refusal, e.g. a retry the model was asked to fix."""
     error: str | None = None
-    citations: list[Citation] = field(default_factory=list)
+    citations: list[Evidence] = field(default_factory=list)
     """Verified passages in order of their numbered references in the text."""
+    tool_seconds: dict[str, float] = field(default_factory=dict)
 
 
 class AgentSession:
@@ -146,12 +167,12 @@ class AgentSession:
     Parameters
     ----------
     source
-        The Lumen source the source node is bound to, or None for a PDF folder.
+        The Lumen source the source node is bound to, or None for a document library.
     documents
         A caller-owned library for a read-only session without a source or custom agent.
         Raw traces, messages and tool arguments and results are withheld in this mode.
     allow_document_text
-        Permit this model to see PDF titles and passages while data sharing allows it.
+        Permit this model to see titles and passages while data sharing allows it.
     model
         The pydantic-ai model of every run, e.g. a ``Cassette`` to play a recording back.
     agent
@@ -181,7 +202,7 @@ class AgentSession:
     """
 
     def __init__(self, source: Source | None, model: Any, *, agent: Any = None, instructions: str = "",
-                 documents: DocumentLibrary | None = None, allow_document_text: bool = False,
+                 documents: DocumentLibrary | TextLibrary | None = None, allow_document_text: bool = False,
                  model_settings: dict[str, Any] | None = None,
                  trace: str | os.PathLike | None = None, metrics: Mapping[str, Any] | None = None,
                  analyses: Mapping[str, Any] | Sequence[Any] | None = None,
@@ -194,7 +215,7 @@ class AgentSession:
         self.source = source
         self.model = Meter(streamable(resolve_model(model) if documents is not None else model))
         self._documents = None
-        self._previous: tuple[str, list[Citation]] = ("", [])
+        self._previous: tuple[str, list[Evidence] | ComparisonHistory] = ("", [])
         if documents is not None:
             self._documents = DocumentAccess(documents, self.model, allow_document_text)
             agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
@@ -225,11 +246,18 @@ class AgentSession:
         self.approve = approve
         self._results: dict[str, str] = {}
         self._errors: list[str] = []
+        self._started: dict[str, float] = {}
+        self._seconds: dict[str, float] = {}
         self._unsubscribe = self.runner.state.subscribe(self._on_event)
         self.recorder = ModelTraceRecorder(self.runner, trace) if trace is not None else None
 
     def _on_event(self, event: ev.Event):
+        if isinstance(event, ev.ToolCallEnd):
+            # ToolCallEnd marks the end of argument streaming, before execution.
+            self._started[event.tool_call_id] = time.monotonic()
         if isinstance(event, ev.ToolCallResult):
+            if (start := self._started.pop(event.tool_call_id, None)) is not None:
+                self._seconds[event.tool_call_id] = time.monotonic() - start
             if self._documents is not None:
                 self._results[event.tool_call_id] = "[withheld]"
             else:
@@ -262,7 +290,7 @@ class AgentSession:
         return dashboard_to_yaml(self.editor)
 
     async def ask(
-        self, prompt: str, *, previous: tuple[str, list[Citation]] | None = None,
+        self, prompt: str, *, previous: tuple[str, list[Evidence]] | None = None,
     ) -> TurnResult:
         """Continue the conversation, optionally branching from a prior document turn.
 
@@ -275,6 +303,7 @@ class AgentSession:
             raise ValueError("Only document sessions accept prior citations.")
         before = self._configs()
         self._results, self._errors = {}, []
+        self._started, self._seconds = {}, {}
         history = len(self.runner.messages)
         metered = len(self.model.responses)
         self.deps.start_request()
@@ -296,7 +325,8 @@ class AgentSession:
             responses=self.model.responses[metered:],
             tool_results=dict(self._results),
             tool_errors=list(self._errors),
-            error=f"{type(error).__name__}: {error}" if error is not None else None,
+            tool_seconds=self._seconds,
+            error=_error_text(error) if error is not None else None,
         )
 
     def _document_steps(self, turn: DocumentTurn, result: TurnResult):
@@ -312,13 +342,16 @@ class AgentSession:
                 status = turn.outcomes.get(part.tool_call_id, "[withheld]")
                 if part.tool_call_id in self._results:
                     result.tool_results[call.tool_call_id] = status
+                    if part.tool_call_id in self._seconds:
+                        result.tool_seconds[call.tool_call_id] = self._seconds[part.tool_call_id]
                 if status == "error" or part.tool_call_id in self._errors:
                     result.tool_errors.append(call.tool_call_id)
             result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
 
-    async def _ask_documents(self, prompt: str, prior: tuple[str, list[Citation]] | None) -> TurnResult:
+    async def _ask_documents(self, prompt: str, prior: tuple[str, list[Evidence]] | None) -> TurnResult:
         if DOCUMENTS_KEY in self.editor.context:
             raise RuntimeError("Wait for the current document question to finish.")
+        self.model.responses.clear()
         previous, sources = prior or self._previous
         self._previous = ("", [])
         result = TurnResult(prompt, None, self.graph(), [])
@@ -346,7 +379,7 @@ class AgentSession:
             else:
                 result.output = output
                 result.citations = turn.citations
-                self._previous = (prompt, turn.citations.copy())
+                self._previous = (prompt, turn.history())
             self._document_steps(turn, result)
             return result
         finally:
@@ -354,9 +387,14 @@ class AgentSession:
             self.editor.context.pop(DOCUMENTS_KEY, None)
             self.runner.clear()
             self.runner.state.reset()
-            self.model.responses.clear()
+            # A cancelled turn has no TurnResult. Keep only its metering data for the caller.
+            self.model.responses[:] = [
+                ModelResponse([], usage=r.usage, model_name=r.model_name) for r in self.model.responses
+            ]
             self._results.clear()
             self._errors.clear()
+            self._started.clear()
+            self._seconds.clear()
 
     def close(self):
         self._previous = ("", [])
@@ -420,8 +458,8 @@ def _result_text(result: Any) -> str:
 
 def tool_calls(messages: list[Any], returned: dict[str, str] | None = None, limit: int | None = None) -> list[ToolCall]:
     """
-    Each tool call of ``messages`` with its arguments and result, as the Lumen
-    subject records them. ``returned`` results by tool call id take precedence over the
+    Each tool call of ``messages`` with its arguments and result.
+    ``returned`` results by tool call id take precedence over the
     history, which may hold shortened results; ``limit`` cuts each result to that many characters.
     """
     calls = []
@@ -443,6 +481,7 @@ class TurnStep:
     ``"success"``; ``"error"`` when the tool refused or the model was asked to
     retry it; or ``"interrupted"`` when the run failed before the call returned.
     """
+    seconds: float | None = None
 
 
 def _turn_steps(turn: TurnResult) -> list[TurnStep]:
@@ -470,22 +509,27 @@ def _turn_steps(turn: TurnResult) -> list[TurnStep]:
                 steps.append(TurnStep(part.tool_name, part.args_as_dict(), "", "interrupted"))
                 continue
             failed = part.tool_call_id in errors or isinstance(result, RetryPromptPart)
-            steps.append(TurnStep(part.tool_name, part.args_as_dict(), content, "error" if failed else "success"))
+            steps.append(TurnStep(
+                part.tool_name, part.args_as_dict(), content, "error" if failed else "success",
+                turn.tool_seconds.get(part.tool_call_id),
+            ))
     return steps
 
 
-def _response_usage(response: ModelResponse) -> Usage:
-    """
-    The tokens of one model response as a Lumen ``Usage``, priced by
-    ``genai-prices`` when it knows the model, else without a cost.
-    """
+def response_tokens(response: ModelResponse, cost: float | None = None) -> Usage:
+    """The tokens of one model response as a Lumen ``Usage`` request record, with ``cost`` if given."""
     tokens = response.usage
+    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
+                 cost, tokens.cache_write_tokens)
+
+
+def _response_usage(response: ModelResponse) -> Usage:
+    """``response_tokens`` priced by ``genai-prices`` when it knows the model, else without a cost."""
     try:
         cost = float(response.cost().total_price)
     except (LookupError, ValueError):
         cost = None
-    return Usage(response.model_name or "", tokens.input_tokens, tokens.output_tokens, tokens.cache_read_tokens,
-                 cost, tokens.cache_write_tokens)
+    return response_tokens(response, cost)
 
 
 def _turn_usage(responses: Iterable[ModelResponse]) -> UsageCollector:
@@ -561,15 +605,173 @@ class AnswerParts:
     """The tokens and, where priced, cost of every model request of the turn, failed runs included."""
     steps: list[TurnStep]
     """The turn's tool calls."""
-    citations: list[Citation] = field(default_factory=list)
+    citations: list[Evidence] = field(default_factory=list)
     """The exact, versioned passages behind the answer's numbered references."""
+    node: str | None = None
+    """The name of the node that answers the turn, see ``answer_shown``."""
 
 
-def _copy_step(step: Any) -> Any:
-    """A new filter or transform like ``step``, so a pipeline clone doesn't follow changes to ``step``."""
-    values = {name: copy.copy(value) if isinstance(value, (list, dict)) else value
-              for name, value in step.param.values().items() if name != "name"}
-    return type(step)(**values)
+# Values that cannot be changed in place, so every copy may share them
+_IMMUTABLE_VALUES = (
+    str, bytes, int, float, complex, bool, type(None), type, decimal.Decimal, datetime.date,
+    datetime.time, datetime.timedelta, datetime.tzinfo, uuid.UUID, enum.Enum, range,
+    np.number, np.bool_, np.datetime64, np.timedelta64,
+)
+
+
+def plain_copy(value: Any, strict: bool = False) -> Any:
+    """
+    ``value`` with its lists, tuples, dicts, sets, bytearrays, arrays and
+    frozen dataclasses rebuilt at every depth, so it shares nothing that
+    can be changed in place. Anything else, e.g. a Source, is shared, or
+    with ``strict`` raises TypeError.
+    """
+    kind = type(value)
+    if isinstance(value, _IMMUTABLE_VALUES):
+        return value
+    if kind is dict:
+        return {plain_copy(key, strict): plain_copy(item, strict) for key, item in value.items()}
+    if kind in (list, tuple, set, frozenset):
+        return kind(plain_copy(item, strict) for item in value)
+    if issubclass(kind, tuple) and hasattr(kind, "_make"):
+        return kind._make(plain_copy(item, strict) for item in value)
+    if kind is bytearray:
+        return bytearray(value)
+    if kind is np.ndarray:
+        if not value.dtype.hasobject:
+            return value.copy()
+        if value.dtype != object:
+            # e.g. a structured array with an object field
+            return deep_copy(value, strict)
+        # e.g. the values of a LIST column in a schema's enum
+        copied = np.empty(value.shape, dtype=object)
+        for index, item in np.ndenumerate(value):
+            copied[index] = plain_copy(item, strict)
+        return copied
+    if dataclasses.is_dataclass(value) and kind.__dataclass_params__.frozen:
+        fields = dataclasses.fields(value)
+        if all(f.init for f in fields):
+            return dataclasses.replace(value, **{f.name: plain_copy(getattr(value, f.name), strict) for f in fields})
+    if strict:
+        raise TypeError(f"Cannot copy a {kind.__qualname__}.")
+    return value
+
+
+def deep_copy(value: Any, strict: bool = False) -> Any:
+    """
+    ``copy.deepcopy`` of ``value``; one it cannot copy, e.g. a lock, is
+    shared, or with ``strict`` raises TypeError.
+    """
+    try:
+        return copy.deepcopy(value)
+    except Exception as e:
+        if strict:
+            raise TypeError(f"Cannot copy a {type(value).__qualname__}: {e}") from e
+        return value
+
+
+def copy_component(component: Any, strict: bool = False, **overrides) -> Any:
+    """
+    A new Lumen filter, transform or view with the settings of ``component``,
+    copied by ``plain_copy``, so it follows no later change to ``component``.
+    A None the parameter cannot take is left out, so it gets its default.
+    """
+    values = {
+        name: plain_copy(value, strict) for name, value in component.param.values().items()
+        if name != "name" and (value is not None or component.param[name].allow_None)
+    }
+    return type(component)(**{**values, **overrides})
+
+
+_IMMUTABLE_CELLS = (str, bytes, int, float, bool, type(None))
+
+
+def _immutable_frame(data: Any) -> bool:
+    module = type(data).__module__.split(".")[0]
+    return data is None or (module == "pyarrow" and type(data).__name__ in ("Table", "RecordBatch", "ChunkedArray"))
+
+
+def copy_frame(data: Any, strict: bool = False) -> Any:
+    """
+    ``data`` with its own rows: a pandas frame copied down to the lists,
+    dicts and arrays in its cells, e.g. a DuckDB LIST or STRUCT column,
+    which ``DataFrame.copy`` shares, a polars frame cloned, and an arrow
+    table, which cannot be changed in place, as is. Any other kind of
+    data, and a frame whose attrs cannot be copied, is returned as is, and
+    a cell that cannot be copied, e.g. one holding a lock, is shared; with
+    ``strict`` each of these raises TypeError.
+    """
+    if not isinstance(data, pd.DataFrame | pd.Series):
+        if type(data).__module__.split(".")[0] == "polars" and type(data).__name__ in ("DataFrame", "Series"):
+            return data.clone()
+        if strict and not _immutable_frame(data):
+            raise TypeError(f"Cannot copy the rows of a {type(data).__qualname__}.")
+        return data
+    try:
+        copied = data.copy()
+    except Exception as e:
+        # pandas copies attrs deeply, so one holding e.g. a lock cannot be copied
+        if strict:
+            raise TypeError(f"Cannot copy the {type(data).__qualname__}: {e}") from e
+        return data
+    is_series = isinstance(copied, pd.Series)
+    # By position: a frame may have two columns with one label
+    for position in range(1 if is_series else copied.shape[1]):
+        column = copied if is_series else copied.iloc[:, position]
+        if column.dtype != object:
+            continue
+        cells = pd.Series(
+            [_copy_cell(cell, strict) for cell in column], index=column.index, dtype=object,
+        )
+        if is_series:
+            copied = cells.rename(copied.name)
+        else:
+            copied.isetitem(position, cells)
+    return copied
+
+
+def _copy_cell(cell: Any, strict: bool) -> Any:
+    if isinstance(cell, _IMMUTABLE_CELLS):
+        return cell
+    try:
+        return copy.deepcopy(cell)
+    except Exception as e:
+        if strict:
+            raise TypeError(f"Cannot copy a {type(cell).__qualname__} in the rows: {e}") from e
+        return cell
+
+
+_PIPELINE_STEPS = ("filters", "transforms", "sql_transforms")
+
+
+def own_pipeline_params(params: dict[str, Any], strict: bool = False) -> dict[str, Any]:
+    """
+    A pipeline's parameters, but its name, source and upstream pipeline,
+    with their own copy of its rows and steps and a deep copy of every other
+    value, e.g. its schema. With ``strict``, rows or settings that cannot be
+    copied raise TypeError, see ``copy_frame``, ``plain_copy`` and ``deep_copy``.
+    """
+    return {
+        name: copy_frame(value, strict=strict) if name == "data"
+        else [copy_component(step, strict) for step in value] if name in _PIPELINE_STEPS
+        # The pipeline wraps a plain dict in its own schema type again
+        else deep_copy(dict(value), strict) if name == "schema" and isinstance(value, dict)
+        else deep_copy(value, strict)
+        for name, value in params.items() if name not in ("name", "source", "pipeline")
+    }
+
+
+def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
+    """
+    A clone of ``pipeline`` with its own copies of its rows, down to the
+    values in them where they can be copied, its schema, filters and
+    transforms and any pipeline it is chained to, so a change to either
+    reaches no other.
+    """
+    return pipeline.clone(
+        pipeline=None if pipeline.pipeline is None else snapshot_pipeline(pipeline.pipeline),
+        **own_pipeline_params(pipeline.param.values()),
+    )
 
 
 def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
@@ -581,10 +783,7 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
     reading = read_turn(session, turn)
     pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None
     if pipeline is not None:
-        pipeline = pipeline.clone(**{
-            steps: [_copy_step(step) for step in getattr(pipeline, steps)]
-            for steps in ("filters", "transforms", "sql_transforms")
-        })
+        pipeline = snapshot_pipeline(pipeline)
     spec = copy.deepcopy(reading.specs[-1]) if reading.specs and reading.specs[-1] else None
     return AnswerParts(
         status="error" if reading.errors else "success",
@@ -596,4 +795,23 @@ def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
         usage=_turn_usage(turn.responses),
         steps=_turn_steps(turn),
         citations=list(turn.citations),
+        node=reading.data,
     )
+
+
+async def answer_shown(session: AgentSession, parts: AnswerParts) -> Disclosure | None:
+    """
+    What data sharing lets a model read of the rows of the node answering
+    ``parts``' turn, traced through the session's dashboard to the tables
+    they come from, so a column an earlier node renamed from personal data
+    stays masked. None without an answering node. Call it before
+    ``session.close()``.
+    """
+    if parts.node is None:
+        return None
+    ops = session.ops
+    try:
+        samples = await prepare_node(ops, parts.node)
+        return node_shown(ops, parts.node, _graph.output(ops, parts.node, "data"), samples=samples)
+    except Exception:
+        return Disclosure(labels=False, values=False)

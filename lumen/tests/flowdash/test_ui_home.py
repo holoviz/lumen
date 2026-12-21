@@ -11,24 +11,16 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
-pytest.importorskip("panel_flowdash.home")
 
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.project import PROJECT_FILE
+from lumen.sources.duckdb import DuckDBSource
 
 # Panel warns of a model it already sent, which the test's warning filters would turn into an error.
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
-
-
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
 
 
 def _serve(page, tmp_path, **params):
@@ -41,7 +33,7 @@ def _serve(page, tmp_path, **params):
         ["turbines.csv", "readings.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE, **params
     )
     page.set_viewport_size({"width": 1400, "height": 900})
-    serve_component(page, routes)
+    serve_component(page, routes, subpaths=True)
 
 
 def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
@@ -92,6 +84,19 @@ def test_lumen_opens_on_ask_with_its_data_chips(page, tmp_path, monkeypatch):
     assert urlsplit(page.url).path == "/data"
 
 
+def test_your_data_shows_counts_after_suggestions_sample_the_tables(page, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(DuckDBSource, "description", "Wind fleet warehouse", raising=False)
+    _serve(page, tmp_path, agent_model="test")
+    expect(page.locator(".flowdash-home-suggestions")).to_contain_text("P cap over time in turbines", timeout=20000)
+
+    page.reload()
+    card = page.locator(".lumen-home-overview")
+    expect(card).to_contain_text("3 rows · 4 columns", timeout=20000)
+    expect(card).to_contain_text("2 rows · 2 columns")
+    expect(card).not_to_contain_text("Wind fleet warehouse")
+
+
 def test_lumen_without_a_model_opens_on_browse(page, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _serve(page, tmp_path)
@@ -124,7 +129,7 @@ def test_your_data_fits_its_card(page, tmp_path, monkeypatch, width, theme):
         lambda source, table: catalog.TableInfo(rows=1_234_567, columns=["gene", "tpm"], description=about),
     )
     page.set_viewport_size({"width": width, "height": 900})
-    serve_component(page, routes, suffix=f"/?theme={theme}")
+    serve_component(page, routes, suffix=f"/?theme={theme}", subpaths=True)
 
     data = page.locator(".flowdash-home-data")
     expect(data).to_contain_text("11 Parquet files", timeout=20000)

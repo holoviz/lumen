@@ -12,11 +12,11 @@ import param
 from panel_flowdash.ai import ModelEntry
 from panel_flowdash.secret_store import SecretError
 
+from lumen import decision_models
 from lumen.agent.decisions import (
     Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
     Score, decide_rows, decision_model, pending_rows, row_key,
 )
-from lumen.ai import decisions as ai_decisions
 
 
 class ScriptedDecisions(DecisionModel):
@@ -102,6 +102,35 @@ async def test_decide_rows_only_asks_about_rows_the_cache_has_not_seen():
     json.dumps(cache)
 
 
+async def test_decide_rows_keeps_hits_and_new_answers_when_the_cache_is_cleared():
+    model = ScriptedDecisions(gene_answers)
+    cache = {}
+    await decide_rows(model, GENES.iloc[[2]], QUESTIONS, cache=cache)
+    data = GENES.iloc[[0, 2, 1, 0, 2]]
+
+    result = await decide_rows(model, data, QUESTIONS, cache=cache, on_call=lambda usage: cache.clear())
+
+    assert (result.calls, result.cached) == (2, 3)
+    assert result.usage == {"input_tokens": 20, "cost": 0.002}
+    assert list(result.frame.index) == [0, 2, 1, 0, 2]
+    assert list(result.frame["relevant"]) == [0.95, 0.4, 0.95, 0.95, 0.4]
+
+
+async def test_frame_aligns_sparse_probabilities_with_the_original_index():
+    def answer(state):
+        choice = gene_answers(state)["tractable"]
+        choice["probabilities"] = {choice["choice"]: 1.0}
+        return {"tractable": choice}
+
+    data = GENES.iloc[[2, 0, 2]]
+    result = await decide_rows(ScriptedDecisions(answer), data, {"tractable": TRACTABLE})
+
+    expected = pd.DataFrame({
+        "tractable_p_antibody": [1.0, None, 1.0], "tractable_p_small_molecule": [None, 1.0, None],
+    }, index=data.index)
+    pd.testing.assert_frame_equal(result.frame[expected.columns], expected)
+
+
 async def test_decide_rows_asks_once_for_identical_rows():
     model = ScriptedDecisions(gene_answers)
     data = pd.concat([GENES.iloc[:1]] * 3, ignore_index=True)
@@ -136,6 +165,18 @@ def test_a_row_key_changes_with_the_question_and_the_model():
     }))
 
 
+@pytest.mark.parametrize("provider", [Jev, OpenRouterDecisionModel])
+def test_row_keys_distinguish_endpoints_but_ignore_credentials(provider):
+    def key(url, api_key):
+        model = provider(base_url=url, api_key=api_key)
+        return row_key({"gene": "EGFR"}, QUESTIONS, model)
+
+    first = key("https://first.example/api", "first")
+    assert first != key("https://second.example/api", "first")
+    assert first != key("https://first.example/other", "first")
+    assert first == key("https://user:pass@first.example/api?key=value#fragment", "rotated")
+
+
 async def test_decide_rows_keeps_the_answers_of_calls_in_flight_when_a_row_fails():
     class Slow(ScriptedDecisions):
         async def invoke(self, state, questions, *, model_spec=None):
@@ -155,6 +196,10 @@ async def test_decide_rows_keeps_the_answers_of_calls_in_flight_when_a_row_fails
 
     assert len(cache) == 2
     assert pending_rows(model, GENES, QUESTIONS, cache=cache) == 1
+    model.answer = gene_answers
+    result = await decide_rows(model, GENES, QUESTIONS, cache=cache)
+    assert (result.calls, result.cached) == (1, 2)
+    assert model.calls[-1][0]["gene"] == "KRAS"
 
 
 async def test_a_failing_provider_is_not_called_for_every_remaining_row():
@@ -279,11 +324,30 @@ def decisions_endpoint(monkeypatch):
         })
 
     client_class = httpx.AsyncClient
-    monkeypatch.setattr(ai_decisions.httpx, "AsyncClient", lambda **kwargs: client_class(
+    monkeypatch.setattr(decision_models.httpx, "AsyncClient", lambda **kwargs: client_class(
         transport=httpx.MockTransport(handler), **kwargs
     ))
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     return requests
+
+
+async def test_openrouter_prepares_the_question_once_for_all_rows(decisions_endpoint, monkeypatch):
+    dumps = []
+    dump = Noul.model_dump
+
+    def record_dump(self, **kwargs):
+        dumps.append(self)
+        return dump(self, **kwargs)
+
+    monkeypatch.setattr(Noul, "model_dump", record_dump)
+    model = OpenRouterDecisionModel(api_key="test-key")
+    cache = {}
+    await decide_rows(model, GENES, {"relevant": RELEVANT}, cache=cache)
+    await model.aclose()
+
+    assert len(decisions_endpoint) == 3
+    assert dumps == [RELEVANT]
+    assert row_key(GENES.iloc[0].to_dict(), {"relevant": RELEVANT}, model) in cache
 
 
 async def test_a_configured_openrouter_model_decides_rows(decisions_endpoint, monkeypatch):
@@ -316,3 +380,29 @@ async def test_a_flowdash_model_entry_sends_none_of_its_chat_settings(decisions_
 
     assert set(json.loads(decisions_endpoint[0].content)) == {"model", "state", "questions"}
     assert model.timeout == 30
+
+
+@pytest.mark.parametrize("share", ["schema", "none"])
+async def test_decide_rows_sends_nothing_at_a_sharing_level_without_values(monkeypatch, share):
+    from lumen.data.sharing import sharing
+
+    monkeypatch.setattr(sharing, "share", share)
+    model = ScriptedDecisions(gene_answers)
+    with pytest.raises(PermissionError, match="sharing level"):
+        await decide_rows(model, GENES, {"relevant": RELEVANT})
+    assert model.calls == []
+
+
+async def test_decide_rows_masks_personal_data_in_the_rows_it_sends(monkeypatch):
+    from lumen.data.sharing import MASK, sharing
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    model = ScriptedDecisions(lambda state: {"relevant": {"type": "noul", "noul": 0.5}})
+    data = GENES.assign(contact=["ada@example.com", "bo@example.com", "cy@example.com"])
+    cache = {}
+    result = await decide_rows(model, data, {"relevant": RELEVANT}, cache=cache)
+    assert {state["contact"] for state, _, _ in model.calls} == {MASK}
+    assert [state["gene"] for state, _, _ in model.calls] == list(GENES["gene"])
+    # The answers stay with the rows as given, and the estimate counts the rows as sent
+    assert list(result.frame["contact"]) == list(data["contact"])
+    assert pending_rows(model, data, {"relevant": RELEVANT}, cache=cache) == 0

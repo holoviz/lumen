@@ -471,6 +471,9 @@ class TestBackgroundScheduling:
         store = TableStatsStore(cache_dir=None, concurrency=2)
         running, peak = 0, 0
         lock = threading.Lock()
+        loop = asyncio.get_running_loop()
+        busy = asyncio.Event()
+        release = threading.Event()
         original = store.profiler.profile
 
         def slow(*args, **kwargs):
@@ -478,19 +481,25 @@ class TestBackgroundScheduling:
             with lock:
                 running += 1
                 peak = max(peak, running)
-            time.sleep(0.2)
+                if running == 2:
+                    loop.call_soon_threadsafe(busy.set)
+            release.wait(5)
             with lock:
                 running -= 1
             return original(*args, **kwargs)
 
-        with patch.object(store.profiler, "profile", side_effect=slow):
-            futures = store.schedule(source, tables)
-            start = time.monotonic()
-            await asyncio.to_thread(lambda: None)
-            assert time.monotonic() - start < 0.5
-            await asyncio.wait(futures, timeout=30)
-        assert peak <= 2
-        source.close()
+        try:
+            with patch.object(store.profiler, "profile", side_effect=slow):
+                futures = store.schedule(source, tables)
+                try:
+                    await asyncio.wait_for(busy.wait(), timeout=5)
+                    await asyncio.wait_for(asyncio.to_thread(lambda: None), timeout=2)
+                finally:
+                    release.set()
+                    await asyncio.gather(*futures)
+            assert peak == 2
+        finally:
+            source.close()
 
 
 class TestStatementTimeouts:

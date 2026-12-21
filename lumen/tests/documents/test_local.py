@@ -21,6 +21,42 @@ def test_non_posix_fails_closed(monkeypatch, tmp_path):
 
 
 @requires_posix
+async def test_subfolder_globs_resume_across_pages(tmp_path):
+    folder = tmp_path / 'reports'
+    folder.mkdir()
+    (tmp_path / 'a.pdf').touch()
+    for name in ('a.pdf', 'b.pdf', 'c.pdf', 'd.PDF', 'e.txt'):
+        (folder / name).touch()
+    options = dict(subfolder='reports', globs=('[ac]*.pdf', '*.PDF'))
+    with local.LocalConnector(tmp_path, **options) as source:
+        first = await source.list_page(None, 1)
+        assert [item.label for item in first.items] == ['a.pdf']
+    with local.LocalConnector(tmp_path, **options) as reopened:
+        last = await reopened.list_page(first.cursor, 2)
+        assert last.complete and [item.label for item in last.items] == ['c.pdf', 'd.PDF']
+        folder.rename(tmp_path / 'original')
+        folder.mkdir()
+        with pytest.raises(DocumentError, match='selected folder changed'):
+            reopened.check_mount()
+
+
+@requires_posix
+def test_subfolder_rejects_a_nested_mount(tmp_path, monkeypatch):
+    folder = tmp_path / 'reports'
+    folder.mkdir()
+    inode = folder.stat().st_ino
+    stat = os.fstat
+
+    def mounted(fd):
+        info = stat(fd)
+        return SimpleNamespace(st_dev=info.st_dev + 1) if info.st_ino == inode else info
+
+    monkeypatch.setattr(local.os, 'fstat', mounted)
+    with pytest.raises(DocumentError, match='nested mounts'):
+        local.LocalConnector(tmp_path, subfolder='reports')
+
+
+@requires_posix
 async def test_cold_discovery_is_private_and_needs_no_parser(tmp_path, monkeypatch):
     for folder in ('draft', 'final'):
         directory = tmp_path / folder

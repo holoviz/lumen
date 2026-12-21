@@ -204,9 +204,6 @@ jobs:
           else
             pixi run -e "${ENV}" playwright install chromium
           fi
-      - name: Test linked selections with panel-flowdash#582
-        if: runner.os == 'Linux'
-        run: pixi run -e test-selections test-selections
       - name: Test UI
         run: |
           pixi run -e "${ENV}" test-ui --screenshot only-on-failure --full-page-screenshot --output ui_screenshots --tracing retain-on-failure
