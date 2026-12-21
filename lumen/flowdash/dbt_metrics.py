@@ -278,12 +278,13 @@ def _declares_filter(obj: Any) -> bool:
     return any(getattr(obj, name, None) for name in ("filter", "type_params", "offset_window", "offset_to_grain"))
 
 
-def _clean_query(sql: Any, what: str) -> str:
+def _clean_query(sql: Any, what: str, dialect: str | None) -> str:
+    """``sql`` from dbt's compile_sql, without a trailing semicolon, checked to be one query in the source's ``dialect``."""
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError(f"dbt compile_sql returned no SQL for {what}.")
     cleaned = sql.strip().rstrip(";").strip()
     try:
-        parsed = sqlglot.parse_one(cleaned)
+        parsed = sqlglot.parse_one(cleaned, read=dialect)
     except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"dbt compile_sql returned unparseable SQL for {what}: {exc}") from None
     if not isinstance(parsed, exp.Query):
@@ -397,7 +398,7 @@ class _Converter:
             kwargs["group_by"] = group_by
         async with self._limit:
             sql = await _call_maybe_async(compile_fn, **kwargs)
-        return _clean_query(sql, f"metric {name!r}")
+        return _clean_query(sql, f"metric {name!r}", self.dialect)
 
     async def convert(self, dbt_metric: Any) -> Metric:
         name = _text(dbt_metric, "name")
