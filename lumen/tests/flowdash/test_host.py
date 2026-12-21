@@ -56,12 +56,6 @@ def query_dashboard(editor):
     return ops
 
 
-async def settle(seconds=0.5):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.01)
-
-
 async def ran(panel, timeout=10):
     """Wait until the code panel's run is done, however busy the machine."""
     deadline = time.monotonic() + timeout

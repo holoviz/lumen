@@ -12,6 +12,9 @@ from urllib.parse import urlsplit
 import panel as pn
 import pytest
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
+
 pytest.importorskip("pytest_playwright")
 
 from panel.tests.util import serve_component, wait_until
@@ -23,7 +26,7 @@ from pydantic_ai.models.function import FunctionModel
 
 from lumen.ai import ask
 from lumen.documents import DocumentLibrary
-from lumen.tests.documents.test_pdf import line, make_pdf
+from lumen.tests.documents.pdfs import line, make_pdf
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
 

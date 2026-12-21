@@ -310,6 +310,20 @@ The search tool reports `hybrid` when it combines lexical and cosine ranks for t
 
 Both encoders returned passages for every unanswerable question in the [offline evaluation](https://github.com/holoviz/lumen/blob/branch_2.0/tests/evals/README.md#optional-local-semantic-search). Check questions with no answer in your own documents before enabling this option.
 
+#### Compare reports
+
+Select the reports and ask, for example, “Compare guidance and capex in Q1, Q2 and Q3.” FlowDash searches each report separately. Choose up to eight reports and eight short topics per question. All cells share the turn's context budget and a 30-second search deadline, with at most four reads at once.
+
+![Quarterly reports with guidance in all three rows and no capex match for Q3](../assets/flowdash/comparison.png)
+
+Each value is an exact extract. Focus its numbered button to preview the passage, then press Enter to inspect the source.
+
+![Source 4 shows the Q2 capex on page 2 in the inspector](../assets/flowdash/inspector.png)
+
+**Not found** means the search found no match for that term. **Not indexed yet**, **Read failed**, **Incomplete search** and **Context limit** mean the search could not establish that. **No verified value** means a passage matched but the answer supplied no supported value. None of these means zero.
+
+Ask “Compare only their guidance” to narrow the last comparison without changing the selected files. Put identifiers such as “ITS-09/b” in quotes to preserve case, even if you omit the quotes in a follow-up. FlowDash checks access again and searches for the requested fields rather than sending the previous matrix back to the model. Check the passages for differences in units or reporting periods. The comparison doesn't calculate totals.
+
 #### Share and remove files
 
 Only current admins with read access can change sharing or manage assistant access. An owner who loses the admin role keeps their stored read grant but can no longer change these settings. Select a collection or open a file, then choose **Collection access**. Enter one exact sign-in ID per line. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.

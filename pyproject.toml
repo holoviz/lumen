@@ -134,6 +134,7 @@ addopts = [
     "--doctest-ignore-import-errors",
 ]
 markers = [
+    "ui: FlowDash browser tests (require --ui)",
     "xdist_group: mark tests to run in the same xdist worker group",
 ]
 asyncio_mode = "auto"

@@ -1,4 +1,3 @@
-import asyncio
 import os
 import tempfile
 
@@ -20,6 +19,10 @@ from lumen.tests.project_dir import (  # noqa: F401
 from lumen.tests.threads import collect_unreachable_threads  # noqa: F401
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.util import try_import
+
+
+def pytest_addoption(parser):
+    parser.addoption("--ui", action="store_true", help="Include FlowDash browser tests")
 
 
 def pytest_configure():
@@ -183,12 +186,3 @@ def penguins_file(tmp_path):
     """
     fn.write_text(penguins)
     return fn
-
-
-@pytest.fixture
-def asyncio_loop():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(asyncio.new_event_loop())
-    yield
-    loop.stop()
-    loop.close()

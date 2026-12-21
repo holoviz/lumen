@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import sqlite3
 import unicodedata
 
 from dataclasses import dataclass, field
@@ -45,6 +46,14 @@ def _trim(cuts, start, end):
 
 def cuts_number(page: Page, anchor: Anchor) -> bool:
     return _trim(_number_cuts(page.text), anchor.start, anchor.end) != (anchor.start, anchor.end)
+
+
+def exact_extract(quote: str, value: str) -> bool:
+    """An extract may not cut the sign, exponent or digits off a number."""
+    if not value.strip() or value not in quote:
+        return False
+    cuts = _number_cuts(quote)
+    return any(_trim(cuts, *match.span()) == match.span() for match in re.finditer(re.escape(value), quote))
 
 
 def _visible(page: Page, start: int, end: int):
@@ -112,6 +121,7 @@ class SearchResult:
     hits: tuple[Anchor | SectionAnchor, ...] = ()
     offsets: tuple[tuple[tuple[int, int], ...], ...] = ()
     strategy: str = 'lexical'
+    not_indexed: bool = False
 
 
 def _ranges(text, start, phrase, terms, cuts):
@@ -285,6 +295,102 @@ class IndexedLibrary(DocumentLibrary):
         result = await asyncio.to_thread(self.index.search, query, documents)
         self._check_open()
         return result
+
+
+@dataclass
+class CellSearch:
+    status: str = 'incomplete'
+    hits: list[Anchor | TextEvidence] = field(default_factory=list)
+
+
+async def _lookup(library, key, topic, exact):
+    try:
+        if isinstance(library, IndexedLibrary):
+            result = await library.search(topic, (key,))
+            if result.not_indexed:
+                return CellSearch('not_indexed')
+            if result.status == 'index_unavailable':
+                return CellSearch('failed')
+            hits = result.hits
+            partial = result.status == 'partial'
+        else:
+            search = Search(topic, (key,))
+            hits = await search.scan(library)
+            partial = bool(search.errors)
+    except (DocumentError, sqlite3.Error, OSError):
+        return CellSearch('failed')
+    if any(not isinstance(hit, (Anchor, TextEvidence)) or hit.document_id != key for hit in hits):
+        return CellSearch('failed')
+    # The index also ranks individual terms and heading matches. Those alone
+    # cannot support a literal, or prove that it is absent from a long file.
+    matches = [hit for hit in hits if (
+        topic in hit.quote if exact else fold(topic) in fold(hit.quote).replace('\r\n', ' ')
+    )]
+    if partial or (hits and not matches):
+        return CellSearch('incomplete', matches[:3])
+    return CellSearch('ok' if matches else 'absent', matches[:3])
+
+
+async def comparison_hits(library, documents, topics, *, exact=(), timeout=30):
+    """Give every report its own ranking. Scan direct PDFs once for all topics.
+
+    Limit individual reads, not whole files: the fifth file shouldn't have
+    to wait for a long scan to finish. Cancellation stops the async tasks,
+    but an index search already running in a worker thread may finish later.
+    """
+    slots = asyncio.Semaphore(4)
+    results = {key: [CellSearch() for _ in topics] for key in documents}
+    versions = {}
+
+    async def lookup(key, column, topic):
+        async with slots:
+            results[key][column] = await _lookup(library, key, topic, topic in exact)
+
+    async def scan(key, cells):
+        number = 1
+        incomplete = False
+        while True:
+            try:
+                async with slots:
+                    page = await library.read(key, number)
+            except (DocumentError, sqlite3.Error, OSError):
+                results[key] = [CellSearch('failed') for _ in topics]
+                return
+            if page.document_id != key or versions.setdefault(key, page.version) != page.version:
+                raise DocumentError('comparison_changed', 'PDF changed during comparison.')
+            incomplete |= page.status == 'needs_ocr'
+            for topic, cell in zip(topics, cells, strict=True):
+                if len(cell.hits) == 3:
+                    continue
+                for hit in _matches(page, topic):
+                    if topic in exact and topic not in hit.quote:
+                        continue
+                    cell.hits.append(hit)
+                    if len(cell.hits) == 3:
+                        break
+            if number == page.page_count or all(len(cell.hits) == 3 for cell in cells):
+                break
+            number += 1
+            await asyncio.sleep(0)
+        for cell in cells:
+            cell.status = 'incomplete' if incomplete else 'ok' if cell.hits else 'absent'
+
+    # Schedule the first topic for every report before the second topic.
+    try:
+        async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:
+            if isinstance(library, (IndexedLibrary, TextLibrary)):
+                for column, topic in enumerate(topics):
+                    for key in documents:
+                        group.create_task(lookup(key, column, topic))
+            else:
+                for key, cells in results.items():
+                    group.create_task(scan(key, cells))
+    except* DocumentError as errors:
+        raise errors.exceptions[0] from None
+    except* TimeoutError:
+        # Unfinished cells stay incomplete, never an assertion of absence.
+        pass
+    return results, versions
 
 
 @dataclass

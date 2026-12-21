@@ -7,7 +7,45 @@ import panel as pn
 import pytest
 import yaml
 
-TABLES = {"sales": "SELECT * FROM (VALUES ('A', 10), ('B', 20), ('A', 5)) AS t(category, amount)"}
+# Define TABLES to share a connection within the module. Never write to that connection.
+from lumen.tests.data._fixtures import (  # noqa: F401
+    duckdb_source, read_only_source,
+)
+
+
+def pytest_ignore_collect(collection_path, config):
+    if collection_path.match("test_ui_*.py") and not config.getoption("--ui"):
+        return True
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if item.path.match("flowdash/test_ui_*.py"):
+            item.add_marker(pytest.mark.ui)
+            # Explicit file arguments bypass pytest_ignore_collect.
+            if not config.getoption("--ui"):
+                item.add_marker(pytest.mark.skip(reason="Pass --ui to run browser tests"))
+
+
+@pytest.fixture(autouse=True)
+def stop_servers(request):
+    yield
+    if request.node.get_closest_marker("ui"):
+        pn.state.kill_all_servers()
+
+
+@pytest.fixture
+def secret_key(monkeypatch):
+    from panel_flowdash.secret_store import (
+        KEY_ENV, encryption_available, fernet_key,
+    )
+
+    if not encryption_available():
+        pytest.skip("needs cryptography")
+    key = fernet_key()
+    monkeypatch.setenv(KEY_ENV, key)
+    return key
 
 
 @pytest.fixture
@@ -26,12 +64,6 @@ def executed(monkeypatch):
 
 
 @pytest.fixture
-def source():
-    duckdb_source = pytest.importorskip("lumen.sources.duckdb")
-    return duckdb_source.DuckDBSource(uri=":memory:", tables=TABLES)
-
-
-@pytest.fixture
 def reports(tmp_path, monkeypatch):
     from panel_flowdash.auth import Identity
 
@@ -42,7 +74,7 @@ def reports(tmp_path, monkeypatch):
     from lumen.flowdash.app import build_project_routes
     from lumen.flowdash.documents import ProjectDocuments
     from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
-    from lumen.tests.documents.test_index import page as pdf_page
+    from lumen.tests.documents._helpers import page as pdf_page
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pn.config, "authorize_callback", None)

@@ -744,7 +744,7 @@ def _value(value: Any) -> Any:
 def agree(current: Any, metric: Any) -> bool | None:
     """Whether two numbers agree to about six significant digits; None if either is not a number."""
     numbers = (int, float)
-    if not isinstance(current, numbers) or not isinstance(metric, numbers) or isinstance(current, bool):
+    if any(not isinstance(value, numbers) or isinstance(value, bool) for value in (current, metric)):
         return None
     scale = max(abs(current), abs(metric), 1e-12)
     return abs(current - metric) / scale < 1e-6

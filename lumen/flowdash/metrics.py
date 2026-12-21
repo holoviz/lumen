@@ -1558,9 +1558,11 @@ class ProjectMetrics(MetricSet):
             if data is not self._data:
                 raw = data.get(SECTION)
                 changed = self._raw is _UNREAD or raw != self._raw
+                # Published only once read: a thread that finds ``data is self._data`` uses the snapshot.
+                metrics = self._read(log=True) if changed else None
                 self._data, self._raw = data, copy.deepcopy(raw)
-                if changed:
-                    return self._read(log=True)
+                if metrics is not None:
+                    return metrics
             if self._failed_at is not None and time.monotonic() - self._failed_at >= self.retry:
                 return self._read(log=False)
             if self._dbt_stale(time.monotonic()):
@@ -1600,8 +1602,12 @@ class ProjectMetrics(MetricSet):
     def _recheck(self) -> MetricSet:
         """The snapshot with the metrics left out checked again, e.g. once their source is back."""
         current = self._snapshot
+        # A dbt metric that failed to convert is a placeholder without SQL, reported at ``dbt``: only fetching
+        # dbt again retries it. A converted dbt metric that failed its check is retried like any other.
+        dbt_failures = {name: f for name, f in current.failures.items() if f.path == (DBT_KEY,)}
         retried, _ = check_metrics(
-            MetricSet({name: failure.metric for name, failure in current.failures.items()}), self.project.context,
+            MetricSet({name: f.metric for name, f in current.failures.items() if name not in dbt_failures}),
+            self.project.context,
         )
         self._checked_at = time.monotonic()
         if not retried:
@@ -1612,7 +1618,7 @@ class ProjectMetrics(MetricSet):
         order = [name for name in (self._raw if isinstance(self._raw, dict) else {}) if name in metrics]
         order += [name for name in metrics if name not in order]
         self._snapshot = MetricSet(
-            {name: metrics[name] for name in order}, current.section, retried.failures,
+            {name: metrics[name] for name in order}, current.section, {**dbt_failures, **retried.failures},
             dbt_config=current.dbt_config, dbt_error=current.dbt_error,
         )
         return self._snapshot
