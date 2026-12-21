@@ -96,6 +96,9 @@ _WHOLE_PARQUET_RE = re.compile(
 )
 _FILE_ARG_RE = re.compile(r"""read_\w+\s*\(\s*\[?\s*['"]([^'"]+)['"]""", re.IGNORECASE)
 
+#: Marks a part of a table StatsAdapter.pin() left to be read live.
+_UNPINNED = object()
+
 
 @dataclass
 class ColumnStats:
@@ -378,6 +381,7 @@ class StatsAdapter:
     def __init__(self, source: Source):
         self.source = source
         self.dialect = getattr(source, "dialect", None)
+        self._pins: dict[str, tuple] = {}
 
     # Identity ---------------------------------------------------------------
 
@@ -385,48 +389,51 @@ class StatsAdapter:
         """A string identifying the database, or None when not stable across processes."""
         return None
 
-    def pin(self, table: str) -> bool:
+    def pin(self, table: str, relation: bool = True) -> bool:
         """
         Fix the definition, relation and bindings of `table` this adapter
         reads to their current values, so a change to the source while the
         table is profiled cannot mix two versions of it. Returns False when
         the source changed while it was read, so the pin may be inconsistent.
+        Unless `relation`, only the definition and bindings are pinned, which
+        is all a cache key needs, and the relation is read live.
         """
-        def read():
+        def bindings():
+            params = self.params(table)
             try:
-                relation = self.relation(table)
-            except Exception as e:
-                relation = e
-            params, uncopyable = self.params(table), None
-            try:
-                params = copy.deepcopy(params)
+                return copy.deepcopy(params), None
             except Exception:
                 # Uncopyable bindings may change in place: an object that
                 # differs between the two reads makes the pin inconsistent,
                 # while the driver still receives the bindings themselves.
-                uncopyable = object()
-            return self.definition(table), self.bare_name(table), relation, params, uncopyable
+                return params, object()
 
-        def comparable(pin):
-            definition, bare, relation, params, uncopyable = pin
-            relation = repr(relation) if isinstance(relation, Exception) else relation
-            return definition, bare, relation, params, uncopyable
-
-        self._pins = getattr(self, "_pins", {})
         self._pins.pop(table, None)
-        first, second = read(), read()
-        self._pins[table] = first[:4]
+        definition, (params, uncopyable) = self.definition(table), bindings()
+        if relation:
+            # Read once between the two reads of what they derive from, so
+            # they match the pinned definition whenever those reads agree.
+            bare = self.bare_name(table)
+            try:
+                rel = self.relation(table)
+            except Exception as e:
+                rel = e
+        else:
+            bare = rel = _UNPINNED
+        again, (params_again, uncopyable_again) = self.definition(table), bindings()
+        self._pins[table] = (definition, bare, rel, params)
         try:
-            return bool(comparable(first) == comparable(second))
+            return bool((definition, params, uncopyable) == (again, params_again, uncopyable_again))
         except Exception:
             return False
 
-    def _pinned(self, table: str):
-        return getattr(self, "_pins", {}).get(table)
+    def _pinned(self, table: str, field: int):
+        pinned = self._pins.get(table)
+        return _UNPINNED if pinned is None else pinned[field]
 
     def definition(self, table: str) -> str:
-        if (pinned := self._pinned(table)) is not None:
-            return pinned[0]
+        if (pinned := self._pinned(table, 0)) is not _UNPINNED:
+            return pinned
         tables = getattr(self.source, "tables", None)
         # Non-SQL sources may map names to DataFrames, whose repr is no definition.
         if isinstance(tables, dict) and isinstance(tables.get(table), str):
@@ -458,8 +465,8 @@ class StatsAdapter:
 
     def bare_name(self, table: str) -> str | None:
         """The physical table name if `table` is not defined by an expression."""
-        if (pinned := self._pinned(table)) is not None:
-            return pinned[1]
+        if (pinned := self._pinned(table, 1)) is not _UNPINNED:
+            return pinned
         tables = getattr(self.source, "tables", None)
         definition = tables[table] if isinstance(tables, dict) and table in tables else table
         if not isinstance(definition, str):
@@ -472,17 +479,17 @@ class StatsAdapter:
 
     def relation(self, table: str) -> str:
         """A FROM-clause item for `table`."""
-        if (pinned := self._pinned(table)) is not None:
-            if isinstance(pinned[2], Exception):
-                raise pinned[2]
-            return pinned[2]
+        if (pinned := self._pinned(table, 2)) is not _UNPINNED:
+            if isinstance(pinned, Exception):
+                raise pinned
+            return pinned
         if name := self.bare_name(table):
             return _quote_qualified(name, self.dialect)
         return f"({self.source.get_sql_expr(table)}) {self.alias('lumen_t')}"
 
     def params(self, table: str):
-        if (pinned := self._pinned(table)) is not None:
-            return pinned[3]
+        if (pinned := self._pinned(table, 3)) is not _UNPINNED:
+            return pinned
         return (getattr(self.source, "table_params", None) or {}).get(table) or None
 
     # Dialect -------------------------------------------------------------------
@@ -2184,7 +2191,7 @@ class _Pending(Future):
         self.set_running_or_notify_cancel()
 
     def follow(self, future: Future) -> _Pending:
-        def copy(done: Future):
+        def relay(done: Future):
             if done.cancelled():
                 self.set_exception(CancelledError())
             elif (error := done.exception()) is not None:
@@ -2192,7 +2199,7 @@ class _Pending(Future):
             else:
                 self.set_result(done.result())
 
-        future.add_done_callback(copy)
+        future.add_done_callback(relay)
         return self
 
 
@@ -2398,13 +2405,15 @@ class TableStatsStore(param.Parameterized):
             for slots in list(self._async_slots.values()):
                 slots.pop(identity, None)
 
-    def _snapshot(self, source: Source, table: str) -> _Snapshot:
+    def _snapshot(self, source: Source, table: str, key_only: bool = False) -> _Snapshot:
         """
         The key of `table` and an adapter pinned to the definition and
         bindings the key was built from, which every later step reads.
+        A `key_only` snapshot leaves the relation unpinned, which spares
+        lookups that never profile its cost (sqlglot for expressions).
         """
         adapter = self._adapter(source)
-        consistent = adapter.pin(table)
+        consistent = adapter.pin(table, relation=not key_only)
         key = (self._identity(source, adapter), table, adapter.definition(table))
         # The key holds no bound values, so statistics of a bound query, or
         # of a table that changed while it was read, are neither cached nor shared.
@@ -2428,7 +2437,7 @@ class TableStatsStore(param.Parameterized):
         if request is None:
             return False
         try:
-            snapshot = self._snapshot(source, table)
+            snapshot = self._snapshot(source, table, key_only=True)
             return bool(self._request(snapshot, self._generation(snapshot.key)) == request)
         except Exception:
             return False
@@ -2591,7 +2600,7 @@ class TableStatsStore(param.Parameterized):
         remote engines, so it is safe to call from the event loop.
         """
         try:
-            snapshot = self._snapshot(source, table)
+            snapshot = self._snapshot(source, table, key_only=True)
         except Exception:
             return None
         if snapshot.bound:
@@ -2722,7 +2731,7 @@ class TableStatsStore(param.Parameterized):
             if table in stats:
                 continue
             try:
-                snapshot = self._snapshot(source, table)
+                snapshot = self._snapshot(source, table, key_only=True)
             except Exception:
                 continue
             if not snapshot.bound and snapshot.key[2] == definition:

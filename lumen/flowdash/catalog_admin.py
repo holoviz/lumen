@@ -1422,6 +1422,8 @@ class CatalogSettings(Viewer):
                 stats = pending.result()
             except Exception:
                 return
+            # Read off the loop only to skip table_detail's schema and
+            # sample queries for a stale result; done() decides on the loop.
             if not current():
                 return
             # The awaited result is shown as is: a bound query's statistics

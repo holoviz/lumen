@@ -196,6 +196,7 @@ class _FakePostgres:
 def test_postgres_pg_stats_fill_estimates():
     adapter = SQLAlchemyStatsAdapter.__new__(SQLAlchemyStatsAdapter)
     adapter.source, adapter.dialect, adapter.local = _FakePostgres(), "postgresql", False
+    adapter._pins = {}
     pg_stats = pd.DataFrame([
         {"attname": "kind", "null_frac": 0.1, "n_distinct": 3.0, "mcv": "{click,view,buy}", "mcf": "{0.6,0.3,0.1}", "hist": None},
         {"attname": "value", "null_frac": 0.0, "n_distinct": -0.5, "mcv": None, "mcf": None, "hist": "{1,5,90}"},
@@ -1218,21 +1219,36 @@ def test_refresh_between_check_and_replace_wins(sqlite_path, tmp_path):
 async def test_cancelled_ensure_leaves_the_table_computable(duckdb_source):
     store = TableStatsStore(cache_dir=None)
     original = store.profiler.profile
+    entered, release = threading.Event(), threading.Event()
 
-    def slow(*args, **kwargs):
-        time.sleep(0.3)
+    def gated(*args, **kwargs):
+        entered.set()
+        release.wait(10)
         return original(*args, **kwargs)
 
-    with patch.object(store.profiler, "profile", side_effect=slow):
+    with patch.object(store.profiler, "profile", side_effect=gated):
         waiting = asyncio.ensure_future(store.ensure(duckdb_source, ["orders"], timeout=10))
-        await asyncio.sleep(0.05)
-        for task in store._tasks.values():
-            task.cancel()
-        waiting.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await waiting
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            for task in store._tasks.values():
+                task.cancel()
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        finally:
+            release.set()
     result = await store.ensure(duckdb_source, ["orders"], timeout=10)
     assert result["orders"].rows == 4
+
+
+def test_get_does_not_build_the_relation(duckdb_source):
+    duckdb_source.tables = {**duckdb_source.tables, "paid": "SELECT * FROM orders WHERE status = 'paid'"}
+    store = TableStatsStore(cache_dir=None)
+    store.compute(duckdb_source, "paid")
+    with patch.object(duckdb_source, "get_sql_expr", wraps=duckdb_source.get_sql_expr) as get_sql_expr:
+        for _ in range(3):
+            assert store.get(duckdb_source, "paid").rows == 3
+    assert get_sql_expr.call_count == 0
 
 
 def _file_duckdb(tmp_path):
