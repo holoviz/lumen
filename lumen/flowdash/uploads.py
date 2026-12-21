@@ -709,23 +709,36 @@ class Uploads:
     def max_bytes(self) -> int:
         return self.settings().max_mb * 2**20
 
-    def offered(self, app: t.Any) -> bool:
-        """Whether ``app``'s session gets the Add data button: uploads are on and it is an admin or in the groups."""
+    def offered(self, app: t.Any, *, admin: bool | None = None) -> bool:
+        """
+        Whether ``app``'s session gets the Add data button: uploads are on
+        and it is an admin or in the groups. A view drawing the button passes
+        the session's ``admin`` status it has; without it the project file is
+        read again, as an upload does.
+        """
         settings = self.settings()
         if not settings.enabled or app is None:
             return False
-        if not settings.groups or is_admin(app):
+        if not settings.groups or (is_admin(app) if admin is None else admin):
             return True
         identity = getattr(app, "identity", None)
         return identity is not None and identity.in_groups(settings.groups)
 
     def may_upload(self, app: t.Any) -> bool:
         """Whether ``app``'s session may upload: an admin always, anyone else as ``offered`` says."""
-        return is_admin(app) or self.offered(app)
+        admin = is_admin(app)
+        return admin or self.offered(app, admin=admin)
 
-    def may_delete(self, upload: Upload | None, app: t.Any) -> bool:
-        """Whether ``app``'s session may delete ``upload``: an admin always, or whoever uploaded it, themself."""
-        return upload is not None and (is_admin(app) or _is_uploader(app, upload))
+    def may_delete(self, upload: Upload | None, app: t.Any, *, admin: bool | None = None) -> bool:
+        """
+        Whether ``app``'s session may delete ``upload``: an admin always, or
+        whoever uploaded it, themself. A view drawing a row per upload passes
+        the session's ``admin`` status it has; ``delete`` reads the project
+        file again.
+        """
+        if upload is None:
+            return False
+        return (is_admin(app) if admin is None else admin) or _is_uploader(app, upload)
 
     # ------------------------------------------------------------------
     # The uploads
