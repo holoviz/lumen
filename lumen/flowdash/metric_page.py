@@ -174,6 +174,12 @@ def _values(text: str, kind: str) -> t.Any:
     return text
 
 
+def _typed(widget: t.Any) -> str:
+    """What a text field shows: what was last typed, even an emptied field, else its value."""
+    text = widget.value_input if widget.value_input is not None else widget.value
+    return text or ""
+
+
 class MetricPage(Viewer):
     """
     The page of one metric, a ``data.MetricStatus``. ``controller`` is the
@@ -573,14 +579,14 @@ class MetricPage(Viewer):
         from .metrics import Query
 
         metric = self.metric
-        values = {name: _values(widget.value_input or widget.value or "", kind)
+        values = {name: _values(_typed(widget), kind)
                   for name, (widget, kind) in self._inputs.items()}
         dimension = self._group.value if self._group is not None else ""
-        if self._filter.visible and (given := _values(self._filter.value_input or self._filter.value or "", "")):
+        if self._filter.visible and (given := _values(_typed(self._filter), "")):
             values[dimension] = given
         if metric.form == "sql":
             return Query(parameters={k: v for k, v in values.items() if v is not None})
-        order = [p.strip() for p in (self._order.value_input or self._order.value or "").split(",") if p.strip()] \
+        order = [p.strip() for p in _typed(self._order).split(",") if p.strip()] \
             if self._order is not None else []
         dimensions = [dimension] if dimension else []
         grain = None

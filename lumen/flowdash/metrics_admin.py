@@ -1134,7 +1134,7 @@ class MetricsSettings(Viewer):
             n += 1
             copy_name = f"{name}_copy_{n}"
         self.open_metric(None, copy.deepcopy(section[name]), title=f"Duplicate {name}")
-        self._editor._name.value = copy_name
+        _set_text(self._editor._name, copy_name)
 
     # ------------------------------------------------------------------
     # Deleting

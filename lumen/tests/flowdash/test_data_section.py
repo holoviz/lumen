@@ -464,6 +464,16 @@ def test_the_metric_page_shows_the_definition_and_runs_try_it(project):
     assert "LIMIT" in result.sql and metric._sql_card.visible
 
 
+def test_a_cleared_field_of_the_metric_page_asks_for_nothing(project):
+    metric = page(project, "metrics/paid").metric
+    assert metric.query().order_by == ["-amount"]
+    metric._order._process_events({"value_input": ""})
+    metric._inputs["since"][0]._process_events({"value_input": ""})
+    assert metric._order.value == "-amount"
+    query = metric.query()
+    assert query.order_by == [] and "since" not in query.parameters
+
+
 def test_the_metric_page_shows_the_type_of_each_measure_and_dimension(project):
     view = page(project, "metrics/paid")
     text = _text(view)

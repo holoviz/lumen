@@ -748,6 +748,11 @@ def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret():
         S3.build({"paths": "s3://bucket/data.json"})
 
 
+def test_s3_files_of_one_name_are_numbered_in_turn():
+    source = S3.build({"paths": "s3://a/orders.parquet s3://b/orders.parquet s3://c/orders.parquet"})
+    assert list(source.tables) == ["orders", "orders_2", "orders_3"]
+
+
 def test_s3_wants_the_access_key_id_and_its_secret_together():
     together = ["Access key ID and Secret access key go together: give both or neither."]
     assert S3.problems({"paths": "s3://a/x.parquet", "access_key_id": "AKIA123"}) == together

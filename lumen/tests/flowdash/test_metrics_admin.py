@@ -567,6 +567,14 @@ def _settings(project, *dashboards):
     return view, lambda name: _set_text(view._editor._name, name)
 
 
+def test_a_duplicate_saves_under_its_copy_name(project):
+    view, _ = _settings(project)
+    view.duplicate("fleet")
+    assert view._editor.metric_name == "fleet_copy"
+    assert view.save()
+    assert list(raw_section(project)) == ["fleet", "fleet_copy"]
+
+
 def test_renaming_a_metric_dashboards_use_asks_first(project):
     view, rename = _settings(project, ("Fleet overview", "fleet"), ("Other", "capacity"))
     view.open_metric("fleet")
