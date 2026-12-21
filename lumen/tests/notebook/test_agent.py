@@ -16,6 +16,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pydantic_ai")
 
+import duckdb
 import pydantic
 
 from pydantic_ai.messages import (
@@ -1303,7 +1304,8 @@ def _orders_file(path):
 @pytest.mark.parametrize("via", ["replaced view", "another source on the file", "an initializer on the file"])
 async def test_a_change_through_another_lumen_source_misses_the_cache(tmp_path, cached, via):
     if via == "replaced view":
-        source = DuckDBSource(uri=":memory:", tables=TABLES)
+        # A source with a definition of its own keeps reading it, so this one reads the connection's view
+        source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW orders AS {TABLES['orders']}"])
     else:
         source = _orders_file(tmp_path / "orders.duckdb")
     model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
@@ -1373,7 +1375,8 @@ async def test_replacing_a_table_with_a_mirror_misses_the_cache(writable, cached
     if kind == "table":
         source = writable
     elif kind == "view":
-        source = DuckDBSource(uri=":memory:", tables=TABLES)
+        # A source with a definition of its own keeps reading it, so this one reads the connection's view
+        source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW orders AS {TABLES['orders']}"])
     else:
         upstream = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
         source = DuckDBSource(uri=":memory:", mirrors={"orders": upstream})
@@ -2068,3 +2071,112 @@ def test_a_frame_whose_attrs_cannot_be_copied_is_kept_live_and_refused_by_the_ca
         pipeline = Pipeline(source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders")
         pipeline.param.update(data=frame)
         assert snapshot_pipeline(pipeline).data is frame
+
+
+EAST = "SELECT 'east' AS region, 900 AS amount"
+
+ORDERS = pd.DataFrame({"region": ["north", "south", "north"], "amount": [10, 20, 5]})
+
+# Each shape a definition of orders takes, reading a total of 900 rather than the parent's 35
+DEFINITION_SHAPES = {
+    "select": EAST,
+    "cte": f"WITH r AS ({EAST}) SELECT * FROM r",
+    "alias": "new_data",
+    "select-prefixed alias": "selected_data",
+    "from-first": "FROM selected_data",
+    "comment-prefixed": "-- c\nSELECT * FROM selected_data",
+    "table function": "read_csv('{csv}')",
+}
+
+
+def _parent(kind):
+    tables = [f"CREATE TABLE {name} AS {EAST}" for name in ("new_data", "selected_data")]
+    if kind == "select":
+        return DuckDBSource(uri=":memory:", tables=TABLES, initializers=tables)
+    elif kind == "from_df":
+        parent = DuckDBSource.from_df({"orders": ORDERS})
+        for statement in tables:
+            parent.connection.execute(statement)
+        return parent
+    return DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW orders AS {TABLES['orders']}", *tables])
+
+
+async def _chat_total(source):
+    model = Scripted(DESCRIBE, *total_turn("Done.", "a"))
+    return (await chat(source, llm=model.model).aask("Total?")).pipeline.data["total"].tolist()[0]
+
+
+async def _totals(source):
+    return [
+        source.get("orders")["amount"].sum(),
+        source.execute(TOTAL)["total"][0],
+        (await source.execute_with_timeout(TOTAL, 10))["total"][0],
+        await _chat_total(source),
+    ]
+
+
+def _show_tables(source):
+    with source.connection.cursor() as cursor:
+        return sorted(name for (name,) in cursor.execute("SHOW TABLES").fetchall())
+
+
+@pytest.mark.parametrize("owner", ["own", "own in place", "derived from select", "derived from from_df", "derived from initializer view"])
+@pytest.mark.parametrize("shape", list(DEFINITION_SHAPES))
+async def test_a_table_reads_its_current_definition_and_never_its_parents(owner, shape, tmp_path):
+    csv = tmp_path / "east.csv"
+    csv.write_text("region,amount\neast,900\n")
+    definition = DEFINITION_SHAPES[shape].format(csv=csv)
+    parent = _parent(owner.removeprefix("derived from ") if owner.startswith("derived") else "select")
+    assert await _totals(parent) == [35] * 4
+    catalog = _show_tables(parent)
+    if owner == "own":
+        parent.tables = {"orders": definition}
+        parent.clear_cache()
+        reader = parent
+    elif owner == "own in place":
+        parent.tables["orders"] = definition
+        parent.clear_cache()
+        reader = parent
+    else:
+        reader = parent.create_sql_expr_source({"orders": definition}, materialize=False)
+    assert await _totals(reader) == [900] * 4
+    if reader is not parent:
+        if shape in ("select", "table function") and owner != "derived from select":
+            # The derived SELECT replaces the connection's view, as on branch_2.0, and
+            # a parent without a definition of its own reads it from then on
+            assert parent.execute(TOTAL)["total"][0] == 900
+        else:
+            assert await _totals(parent) == [35] * 4
+        assert _show_tables(parent) == catalog
+        assert await _totals(reader) == [900] * 4
+
+
+def test_a_query_replacing_a_physical_table_shadows_it():
+    source = DuckDBSource(
+        uri=":memory:", initializers=[f"CREATE TABLE orders AS {TABLES['orders']}"], tables={"orders": EAST},
+    )
+    assert source.get("orders")["amount"].sum() == source.execute(TOTAL)["total"][0] == 900
+    with source.connection.cursor() as cursor:
+        assert cursor.execute(TOTAL).fetchone()[0] == 35
+
+
+def test_a_definition_reading_itself_over_its_previous_view_raises(source):
+    assert source.execute(TOTAL)["total"][0] == 35
+    source.tables = {"orders": "SELECT * FROM orders"}
+    source.clear_cache()
+    for read in (lambda: source.get("orders"), lambda: source.execute(TOTAL)):
+        with pytest.raises(duckdb.BinderException, match="'orders' cannot be read through its current definition"):
+            read()
+
+
+def test_a_definition_sqlglot_cannot_parse_is_read_as_on_its_own():
+    # REVOKE is a keyword to sqlglot, so it cannot tell this definition reads itself
+    source = DuckDBSource.from_df({"revoke": ORDERS})
+    assert source.get("revoke")["amount"].sum() == source.execute("SELECT SUM(amount) AS total FROM revoke")["total"][0] == 35
+
+
+def test_a_derived_definition_reading_itself_raises_and_leaves_its_parent_alone(source):
+    child = source.create_sql_expr_source({"orders": "SELECT * FROM orders WHERE region = 'north'"}, materialize=False)
+    with pytest.raises(duckdb.BinderException, match="'orders' cannot be read through its current definition"):
+        child.execute(TOTAL)
+    assert source.get("orders")["amount"].sum() == source.execute(TOTAL)["total"][0] == 35
