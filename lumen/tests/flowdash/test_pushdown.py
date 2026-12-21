@@ -31,9 +31,11 @@ from lumen.flowdash.transforms import (
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.data._fixtures import SALES_TABLES
 from lumen.tests.flowdash.util import data_queries, read_output
 from lumen.tests.threads import collect
 
+TABLES = SALES_TABLES
 SPEC = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
 
 

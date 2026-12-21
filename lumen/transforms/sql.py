@@ -978,6 +978,14 @@ class SQLPreFilter(SQLFilterBase):
         """
         return {}
 
+    def prefilter_where(self, table: str) -> Expression | None:
+        """
+        The condition this transform's own filters put on the rows of
+        ``table``, one of ``prefilter_tables``, which a filter pushed into
+        the same table is combined with.
+        """
+        return None
+
     @staticmethod
     def _parse_conditions(conditions: list) -> list:
         return [
@@ -1013,13 +1021,15 @@ class SQLPreFilter(SQLFilterBase):
             # Use transform() to replace Table nodes with filtered subqueries.
             # replace_tables() cannot handle Subquery replacements, so we walk
             # the AST directly instead.
+            # Imported here: importing ``lumen.data`` loads ``lumen.sources.base``, which imports this module.
+            from ..data.relations import filtered_relation
+
             def _replace_matching_tables(node):
                 if isinstance(node, Table):
                     name = str(node.this).strip('"\'')
                     if name in table_conditions:
-                        return self._create_filtered_subquery(
-                            name, table_conditions[name], node.alias
-                        )
+                        filters = self._build_filter_conditions(table_conditions[name])
+                        return filtered_relation(node, and_(*filters) if filters else None)
                 return node
 
             replaced_expression = expression.transform(_replace_matching_tables)
@@ -1029,38 +1039,6 @@ class SQLPreFilter(SQLFilterBase):
             # If transformation fails, return original SQL
             self.param.warning(f"SQLPreFilter failed to apply: {e}")
             return sql_in
-
-    def _create_filtered_subquery(self, table_name: str, filter_conditions: list, alias: str | None = None) -> Table:
-        """
-        Create a filtered subquery for a table.
-
-        Parameters
-        ----------
-        table_name : str
-            Name of the table to filter
-        filter_conditions : list
-            List of (column, value) tuples for filtering
-        alias : str, optional
-            Alias for the table
-
-        Returns
-        -------
-        Table
-            Subquery expression that can replace the original table
-        """
-
-        # Start with SELECT * FROM table_name
-        base_table = Table(this=Identifier(this=table_name, quoted=True))
-        subquery = select("*").from_(base_table)
-
-        # Build WHERE conditions using the shared filtering logic
-        filters = self._build_filter_conditions(filter_conditions)
-
-        if filters:
-            subquery = subquery.where(and_(*filters))
-
-        # Return as a subquery that can replace the original table
-        return subquery.subquery(alias=alias or table_name)
 
 
 class SQLOverride(SQLTransform):

@@ -77,7 +77,9 @@ def jev(monkeypatch):
 
 @pytest.fixture
 def duck():
-    return DuckDBSource(uri=":memory:", tables={"genes": GENES})
+    source = DuckDBSource(uri=":memory:", tables={"genes": GENES})
+    yield source
+    source.close()
 
 
 def _structured(calls):

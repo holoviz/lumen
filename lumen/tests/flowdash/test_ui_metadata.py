@@ -8,16 +8,12 @@ from __future__ import annotations
 
 import json
 
-from types import SimpleNamespace
-
 import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
 from panel.tests.util import serve_component
-from panel_flowdash import MemoryAssetStore
-from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -27,8 +23,11 @@ from lumen.flowdash import DESCRIPTIONS_KEY, SOURCES_KEY
 from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.metadata import DESCRIPTIONS_FILE
 from lumen.flowdash.project import PROJECT_FILE, load_project
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.flowdash.uploads import UPLOADS_KEY
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import (
+    MetadataSession as _Session, make_project,
+)
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
@@ -60,37 +59,6 @@ def _fake_model():
     return FunctionModel(respond)
 
 
-class AgentSession:
-    def __init__(self, model):
-        self.runner = SimpleNamespace(model=model, agent=None, run_kwargs={})
-        self.ledger = None
-
-    def plan_request(self, target):
-        return None, {}, None
-
-
-class _Session:
-    def __init__(self, project, *, admin: bool = True, user: str = "ana", agent_model=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = Identity(user)
-        self.agent_session = AgentSession(agent_model) if agent_model is not None else None
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self) -> bool:
-        return False
-
-    def notify(self, severity: str, message: str, duration: int = 3000):
-        pass
-
-
 def _make_project(tmp_path):
     source = DuckDBSource(
         uri=":memory:",
@@ -99,12 +67,8 @@ def _make_project(tmp_path):
         },
         name="shop",
     )
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text("general:\n  admins: [ana]\n")
-    project = load_project(path, {SOURCES_KEY: sources})
-    uploads = project.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=project)
-    project.context[DESCRIPTIONS_KEY] = uploads.descriptions
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
     return project, source
 
 

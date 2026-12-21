@@ -9,13 +9,11 @@ from __future__ import annotations
 import json
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import MemoryAssetStore
 from panel_flowdash.admin import using_app
 from panel_flowdash.auth import AuthConfig, Identity
 from pydantic_ai.messages import ModelResponse, ToolCallPart
@@ -37,9 +35,12 @@ from lumen.flowdash.metadata import (
     refresh_source, refresh_table,
 )
 from lumen.flowdash.nodes import _SCHEMAS_READ, _read_schemas
-from lumen.flowdash.project import PROJECT_FILE, load_project
-from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+from lumen.flowdash.project import PROJECT_FILE
+from lumen.flowdash.uploads import UPLOADS_KEY
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._helpers import (
+    MetadataSession as Session, make_project,
+)
 
 TABLES = {
     "orders": (
@@ -76,40 +77,6 @@ def _fake_model(description: str = "Customer orders with payment status and amou
     return FunctionModel(respond)
 
 
-class AgentSession:
-    """The parts of panel-flowdash's AgentSession that model resolution reads, without a model policy."""
-
-    def __init__(self, model):
-        self.runner = SimpleNamespace(model=model, agent=None, run_kwargs={})
-        self.ledger = None
-
-    def plan_request(self, target):
-        return None, {}, None
-
-
-class Session:
-    def __init__(self, project, *, admin: bool = True, user: str = "ana", agent_model=None):
-        self.project = project
-        self.is_admin = self.admin = admin
-        self.store = MemoryAssetStore()
-        self.identity = Identity(user)
-        self.agent_session = AgentSession(agent_model) if agent_model is not None else None
-        self.notified: list[tuple[str, str]] = []
-
-    def still_admin(self) -> bool:
-        return self.admin
-
-    def settings_project(self):
-        return self.project
-
-    @property
-    def default_allow(self) -> bool:
-        return False
-
-    def notify(self, severity: str, message: str, duration: int = 3000):
-        self.notified.append((severity, message))
-
-
 @pytest.fixture(autouse=True)
 def isolated_stats_store(tmp_path):
     """Keep TableStatsStore isolated per test so disk caches never leak across tests."""
@@ -121,18 +88,16 @@ def isolated_stats_store(tmp_path):
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=dict(TABLES), name="shop")
+    source = DuckDBSource(uri=":memory:", tables=dict(TABLES), name="shop")
+    yield source
+    source.close()
 
 
 @pytest.fixture
 def project(tmp_path, source):
-    sources = {"shop": source}
-    path = tmp_path / PROJECT_FILE
-    path.write_text("general:\n  admins: [ana]\n")
-    proj = load_project(path, {SOURCES_KEY: sources})
-    uploads = proj.context[UPLOADS_KEY] = Uploads(tmp_path / "uploads", sources, project=proj)
-    proj.context[DESCRIPTIONS_KEY] = uploads.descriptions
-    return proj
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
+    return project
 
 
 @pytest.fixture

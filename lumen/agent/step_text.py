@@ -237,6 +237,9 @@ DOCUMENT_STEPS = {
     "read_passage": StepText(
         "Read a page", running="Reading a page", summary="read a page", failed="Couldn't read a page",
     ),
+    "compare_documents": StepText(
+        "Compared documents", running="Comparing documents", summary="compared documents", failed="Couldn't compare documents",
+    ),
     "quote_passage": StepText(
         "Checked a quote", running="Checking a quote", summary="checked a quote", failed="Couldn't check a quote",
     ),

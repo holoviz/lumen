@@ -13,6 +13,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
+
 from lumen.documents import (
     DocumentError, DocumentLibrary, PageGeometry, worker,
 )
@@ -21,11 +24,10 @@ from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.policy import Policy
 from lumen.documents.retrieval import IndexedLibrary
 from lumen.documents.sync import SyncJob, run_ocr
-from lumen.tests.documents.test_layout import bounds, iou
-from lumen.tests.documents.test_pdf import (
+from lumen.tests.documents._helpers import Folder, bounds, iou
+from lumen.tests.documents.pdfs import (
     RectangleObject, _serialize, line, make_pdf, pypdf,
 )
-from lumen.tests.documents.test_sync import Folder
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires POSIX parser helpers')
 

@@ -145,9 +145,18 @@ class DbtConfig:
     def table_map(self) -> dict[str, str]:
         return dict(self.tables)
 
-    def cache_key(self) -> str:
+    def cache_key(self, source: Any = None) -> str:
+        """
+        The key of a fetch for this configuration converted against
+        ``source``: whether a SQL source is attached and its dialect decide
+        which metrics convert, so a fetch made before the source was there
+        is not reused once it is.
+        """
+        sql_source = isinstance(source, BaseSQLSource)
+        dialect = source.dialect if sql_source else None
         return json.dumps(
-            [self.source, self.environment_id, self.host, self.auth_token, self.tables, self.metrics],
+            [self.source, self.environment_id, self.host, self.auth_token, self.tables, self.metrics,
+             sql_source, dialect],
             sort_keys=True, default=str,
         )
 
@@ -278,12 +287,13 @@ def _declares_filter(obj: Any) -> bool:
     return any(getattr(obj, name, None) for name in ("filter", "type_params", "offset_window", "offset_to_grain"))
 
 
-def _clean_query(sql: Any, what: str) -> str:
+def _clean_query(sql: Any, what: str, dialect: str | None) -> str:
+    """``sql`` from dbt's compile_sql, without a trailing semicolon, checked to be one query in the source's ``dialect``."""
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError(f"dbt compile_sql returned no SQL for {what}.")
     cleaned = sql.strip().rstrip(";").strip()
     try:
-        parsed = sqlglot.parse_one(cleaned)
+        parsed = sqlglot.parse_one(cleaned, read=dialect)
     except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"dbt compile_sql returned unparseable SQL for {what}: {exc}") from None
     if not isinstance(parsed, exp.Query):
@@ -397,7 +407,7 @@ class _Converter:
             kwargs["group_by"] = group_by
         async with self._limit:
             sql = await _call_maybe_async(compile_fn, **kwargs)
-        return _clean_query(sql, f"metric {name!r}")
+        return _clean_query(sql, f"metric {name!r}", self.dialect)
 
     async def convert(self, dbt_metric: Any) -> Metric:
         name = _text(dbt_metric, "name")
@@ -513,10 +523,23 @@ def clear_dbt_cache() -> None:
         _cache.clear()
 
 
-def cached_dbt_metrics(config: DbtConfig) -> dict[str, Metric] | None:
-    """The metrics of the last successful fetch for ``config`` if it has not expired, without asking dbt."""
+def _config_source(config: DbtConfig, context: Mapping[str, Any]) -> Any:
+    from .nodes import SOURCES_KEY, lookup_source
+
+    return lookup_source(config.source, context) if SOURCES_KEY in context else None
+
+
+def cached_dbt_metrics(config: DbtConfig, context: Mapping[str, Any]) -> dict[str, Metric] | None:
+    """
+    The metrics of the last successful fetch for ``config`` against the
+    source it names in ``context`` if it has not expired, without asking dbt.
+    """
+    return _cached(config.cache_key(_config_source(config, context)))
+
+
+def _cached(key: str) -> dict[str, Metric] | None:
     with _cache_lock:
-        entry = _cache.get(config.cache_key())
+        entry = _cache.get(key)
     if entry is None or time.monotonic() - entry[0] >= CACHE_TTL:
         return None
     return entry[1]
@@ -537,13 +560,10 @@ def load_dbt_metrics(
     """
     from panel_flowdash.value_text import redact_secrets
 
-    from .nodes import SOURCES_KEY, lookup_source
-
-    if (cached := cached_dbt_metrics(config)) is not None:
-        return dict(cached), {}, None
-
     context = section.context or {}
-    source = lookup_source(config.source, context) if SOURCES_KEY in context else None
+    source = _config_source(config, context)
+    if (cached := _cached(config.cache_key(source))) is not None:
+        return dict(cached), {}, None
     source_tables: set[str] | None = None
     dialect: str | None = None
     schema_cache: dict[str, Mapping[str, Any] | None] = {}
@@ -588,9 +608,10 @@ def load_dbt_metrics(
         report((DBT_KEY,), msg)
         return {}, {}, msg
 
-    if not failures:
+    # A source that could not list its tables converts fewer metrics: that fetch is not kept for later.
+    if not failures and (source_tables is not None or not isinstance(source, BaseSQLSource)):
         with _cache_lock:
-            _cache[config.cache_key()] = (time.monotonic(), dict(metrics))
+            _cache[config.cache_key(source)] = (time.monotonic(), dict(metrics))
     for name, failure in failures.items():
         report((DBT_KEY,), f"dbt metric {name!r} is left out: {failure.message}")
     return metrics, failures, None
