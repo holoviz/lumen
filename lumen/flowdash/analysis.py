@@ -338,7 +338,7 @@ def build_analysis(
 def _run_coroutine_sync(coro: Any, timeout: float = ANALYSIS_TIMEOUT) -> Any:
     """Run ``coro`` to completion from synchronous code without blocking an active loop."""
     try:
-        return run_sync(coro, timeout)
+        return run_sync(coro, timeout, loop="analysis")
     except FutureTimeout:
         raise TimeoutError(f"Analysis did not finish within {timeout} seconds.") from None
 

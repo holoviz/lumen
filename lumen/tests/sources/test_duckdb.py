@@ -2,6 +2,7 @@ import asyncio
 import datetime as dt
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -2439,7 +2440,7 @@ def test_execute_with_deadline_interrupts_in_the_calling_thread(timeout):
     source = DuckDBSource(uri=":memory:")
     started = threading.active_count()
     begin = time.monotonic()
-    with pytest.raises(QueryTimeoutError, match=f"{timeout} seconds"):
+    with pytest.raises(QueryTimeoutError, match=re.escape(f"{timeout} seconds")):
         source.execute_with_deadline(SLOW_DUCKDB_QUERY, timeout)
     assert time.monotonic() - begin < 1
     # One interrupt thread for the process at most, none per query
@@ -2478,3 +2479,54 @@ async def test_cancelling_execute_with_timeout_interrupts_the_query():
     # The worker returns soon after, freeing its thread and cursor
     assert (await source.execute_with_timeout("SELECT 1 AS n", 1))["n"].tolist() == [1]
     assert time.monotonic() - begin < 1
+
+
+@pytest.mark.parametrize("dtype, value, snapshot", [
+    ("INTEGER", "1", True),
+    ("DECIMAL(10,2)", "1.5", True),
+    ("TIMESTAMP WITH TIME ZONE", "'2020-01-01'", True),
+    ("INTERVAL", "'1 day'", True),
+    ("STRUCT(x INTEGER, y VARCHAR[])", "{'x': 1, 'y': ['a']}", True),
+    ("INTEGER[2]", "[1, 2]", True),
+    ("MAP(VARCHAR, INTEGER)", "MAP {'k': 1}", True),
+    ("HUGEINT", "1", False),
+    ("UUID", "'00000000-0000-0000-0000-000000000001'", False),
+    ("JSON", "'{}'", False),
+    ("ENUM('b', 'a')", "'a'", False),
+    ("TIME WITH TIME ZONE", "'10:00:00+01'", False),
+    ("BIT", "'101'", False),
+    ("STRUCT(x HUGEINT)", "{'x': 1}", False),
+])
+def test_materialized_result_keeps_column_types(dtype, value, snapshot):
+    source = DuckDBSource(uri=":memory:")
+    derived = source.create_sql_expr_source({"answer": f"SELECT {value}::{dtype} AS c"})
+    # A type Arrow would change leaves the table read from its query
+    assert ("answer" in derived._snapshots) is snapshot
+    expected = source.execute(f"SELECT typeof({value}::{dtype}) AS t")["t"].tolist()
+    assert derived.execute("SELECT typeof(c) AS t FROM answer")["t"].tolist() == expected
+
+
+def test_materialized_geometry_result_stays_a_geodataframe():
+    source, gpd = _spatial_source()
+    derived = source.create_sql_expr_source({"answer": "SELECT name, geometry FROM geo_tbl WHERE pop > 1"})
+    assert derived.execute("SELECT typeof(geometry) AS t FROM answer")["t"].str.startswith("GEOMETRY").all()
+    assert isinstance(derived.get("answer"), gpd.GeoDataFrame)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_relation_reads_derived_tables(materialize):
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    first = source.create_sql_expr_source({"big": "SELECT id FROM orders WHERE id > 4"}, materialize=materialize)
+    second = first.create_sql_expr_source({"bigger": "SELECT id FROM big WHERE id > 7"}, materialize=materialize)
+    for derived, table, expected in [(first, "big", [5, 6, 7, 8, 9]), (second, "bigger", [8, 9]), (second, "big", [5, 6, 7, 8, 9])]:
+        relation = derived.relation(derived.get_sql_expr(table))
+        assert sorted(relation.df()["id"].tolist()) == expected
+    assert _views_on(source) == ["orders"]
+
+
+def test_graphic_walker_reads_a_materialized_derived_table():
+    from lumen.views.base import GraphicWalker
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    derived = source.create_sql_expr_source({"answer": "SELECT id FROM orders WHERE id > 7"})
+    view = GraphicWalker(pipeline=Pipeline(source=derived, table="answer"))
+    assert sorted(view._get_params()["object"].df()["id"].tolist()) == [8, 9]

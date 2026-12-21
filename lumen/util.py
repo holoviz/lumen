@@ -1375,8 +1375,12 @@ class _LoopThread:
     def run(self, coro, timeout: float | None = None):
         if threading.current_thread() is self._thread:
             # A coroutine on this loop calling back into synchronous code would wait on itself
-            with ThreadPoolExecutor(1) as pool:
+            # A timeout leaves its thread running rather than waiting for it, which would stall the loop
+            pool = ThreadPoolExecutor(1)
+            try:
                 return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result(timeout)
+            finally:
+                pool.shutdown(wait=False)
         loop = self._start()
         result: Future = Future()
         tasks: list[asyncio.Task] = []
@@ -1403,9 +1407,15 @@ class _LoopThread:
             raise
 
 
+# Separate loops, so work that overruns or blocks one cannot delay the others:
 _LOOPS: dict[str, _LoopThread] = {
-    # Queries, so a slow task never delays one
+    # SQL queries
     "sql": _LoopThread("lumen-sql", 8),
+    # Pipelines computing their rows in Python, whose threads a timeout cannot stop
+    "compute": _LoopThread("lumen-compute", 8),
+    # User analysis coroutines, which may block the loop itself
+    "analysis": _LoopThread("lumen-analysis", 8),
+    # Lumen's own background coroutines (metadata enrichment, dbt conversion)
     "tasks": _LoopThread("lumen-tasks", 8),
 }
 
@@ -1413,7 +1423,7 @@ _LOOPS: dict[str, _LoopThread] = {
 def run_sync(coro, timeout: float | None = None, *, loop: str = "tasks"):
     """
     Run ``coro`` from synchronous code on a persistent event loop, ``loop``
-    (``"sql"`` or ``"tasks"``), in the caller's context, and return its
+    (a key of ``_LOOPS``), in the caller's context, and return its
     result. Raises ``concurrent.futures.TimeoutError`` and cancels the
     coroutine when ``timeout`` seconds pass first.
     """

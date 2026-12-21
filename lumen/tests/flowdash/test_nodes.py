@@ -1089,7 +1089,7 @@ def test_execute_returns_at_the_deadline_of_a_source_that_cannot_cancel():
     source = _SleepingSQLSource()
     for _ in range(3):
         begin = time.monotonic()
-        with pytest.raises(QueryTimeoutError, match="0.01 seconds"):
+        with pytest.raises(QueryTimeoutError, match=re.escape("0.01 seconds")):
             flowdash_nodes.execute(source, "SELECT 1", 0.01)
         assert time.monotonic() - begin < 0.15
 
@@ -1116,6 +1116,24 @@ def test_execute_deadline_covers_time_queued_behind_abandoned_queries(monkeypatc
     assert time.monotonic() - begin < 0.5
     time.sleep(1.2)
     assert flowdash_nodes.execute(_SleepingSQLSource(delay=0), "SELECT 1", 1)["value"].tolist() == [None]
+
+
+def test_abandoned_computes_leave_sql_queries_their_workers(monkeypatch):
+    from types import SimpleNamespace
+
+    from lumen import util
+    monkeypatch.setitem(util._LOOPS, "sql", util._LoopThread("lumen-sql-test", 2))
+    monkeypatch.setitem(util._LOOPS, "compute", util._LoopThread("lumen-compute-test", 2))
+    release = threading.Event()
+    stuck = SimpleNamespace(_compute_data=lambda: release.wait(5))
+    try:
+        # More timed-out computes than workers of either loop, each still holding its thread
+        for _ in range(4):
+            with pytest.raises(TimeoutError):
+                flowdash_nodes._compute(stuck, 0.01)
+        assert flowdash_nodes.execute(_SleepingSQLSource(delay=0), "SELECT 1", 1)["value"].tolist() == [None]
+    finally:
+        release.set()
 
 
 def test_execute_on_duckdb_starts_no_thread_per_query():

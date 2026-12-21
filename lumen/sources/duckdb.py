@@ -161,6 +161,32 @@ def _table_body(sql_expr: str) -> str | None:
     return None
 
 
+# Types an Arrow snapshot returns unchanged on every supported DuckDB.
+# Aliases (JSON, GEOMETRY before DuckDB 2) report a base id but name
+# themselves differently, so only types named by their id qualify.
+_SNAPSHOT_TYPES = frozenset({
+    'boolean', 'tinyint', 'smallint', 'integer', 'bigint', 'utinyint',
+    'usmallint', 'uinteger', 'ubigint', 'float', 'double', 'decimal',
+    'varchar', 'blob', 'date', 'time', 'timestamp', 'timestamp with time zone',
+    'timestamp_s', 'timestamp_ms', 'timestamp_ns', 'interval',
+})
+_NESTED_SNAPSHOT_TYPES = frozenset({'list', 'array', 'struct', 'map'})
+
+
+def _snapshot_safe(dtype) -> bool:
+    """Whether a column of DuckDB type ``dtype`` keeps its type through an Arrow snapshot."""
+    if dtype.id in _NESTED_SNAPSHOT_TYPES:
+        # An ARRAY also lists its size, which is not a type
+        children = [child for _, child in dtype.children if hasattr(child, 'id')]
+        return bool(children) and all(_snapshot_safe(child) for child in children)
+    return dtype.id in _SNAPSHOT_TYPES and (dtype.id == 'decimal' or str(dtype).lower() == dtype.id)
+
+
+def _mentions(sql: str, name: str) -> bool:
+    """Whether case-folded ``sql`` contains the folded identifier ``name`` as a whole word."""
+    return re.search(rf'(?<![\w$]){re.escape(name)}(?![\w$])', sql) is not None
+
+
 class _Watch:
     """The deadline of one statement and the cursor running it."""
 
@@ -345,6 +371,9 @@ class DuckDBSource(BaseSQLSource):
         # The results materialized for this source, by folded table name, as
         # (name, Arrow table); the cursors reading them see them, nothing else does
         self._snapshots: dict[str, tuple[str, Any]] = dict(snapshots or {})
+        # The cursor relation() registers snapshots on, opened on first use
+        self._reader = None
+        self._reader_lock = threading.Lock()
         # The tables added by create_sql_expr_source, here or on the sources this
         # one derives from, which only exist in the queries reading them
         self._logical: frozenset[str] = frozenset(
@@ -637,7 +666,8 @@ class DuckDBSource(BaseSQLSource):
         snapshots the statement reads, to register on its cursor.
         """
         folded = _fold_ident(sql)
-        if (logical := self._logical_tables()) and any(_fold_ident(name) in folded for name in logical):
+        # Parsing and inlining costs more than the check, so only SQL naming a logical table pays it
+        if (logical := self._logical_tables()) and any(_mentions(folded, _fold_ident(name)) for name in logical):
             from ..data.sql import inline_tables
             try:
                 sql = inline_tables(sql, logical, self.dialect)
@@ -645,8 +675,27 @@ class DuckDBSource(BaseSQLSource):
                 # DuckDB reports what it cannot parse or resolve better than sqlglot
                 pass
             folded = _fold_ident(sql)
-        snapshots = [snapshot for key, snapshot in self._snapshots.items() if key in folded]
+        snapshots = [snapshot for key, snapshot in self._snapshots.items() if _mentions(folded, key)]
         return sql, snapshots
+
+    def relation(self, sql: str) -> duckdb.DuckDBPyRelation:
+        """
+        A lazy DuckDB relation for ``sql`` read as this source reads it,
+        with its logical tables inlined and its snapshots visible, which
+        stays readable after this call returns, for consumers such as
+        GraphicWalker that take a relation rather than a DataFrame.
+        """
+        sql, snapshots = self._resolve(sql)
+        if not snapshots:
+            return self._connection.query(sql)
+        # A relation reads through the cursor it came from, so the snapshots
+        # are registered on one this source keeps open rather than one per statement
+        with self._reader_lock:
+            if self._reader is None:
+                self._reader = self._connection.cursor()
+            for name, table in snapshots:
+                self._reader.register(name, table)
+            return self._reader.query(sql)
 
     @contextmanager
     def _statement(self, sql: str):
@@ -1027,8 +1076,12 @@ class DuckDBSource(BaseSQLSource):
         materialize: bool
             Whether to materialize new tables: each is computed once and
             read from that snapshot, which the new source owns, rather than
-            from its query. Either way nothing is added to the connection,
-            so sources derived from one source never see each other's tables.
+            from its query. A table with a column whose type an Arrow
+            snapshot would change (GEOMETRY, JSON, ENUM, UUID, HUGEINT,
+            BIT, UNION, TIME WITH TIME ZONE and other extension types) is
+            not materialized and is read from its query instead. Either way
+            nothing is added to the connection, so sources derived from one
+            source never see each other's tables.
         params: dict[str, list | dict] | None
             Optional mapping from table name to parameters:
             - list: Positional parameters for ? placeholders
@@ -1100,7 +1153,11 @@ class DuckDBSource(BaseSQLSource):
                     # Existing tables, file paths and plain table names are read as they are
                     continue
                 with source._statement(f'SELECT * FROM {_quote_ident(name)}') as (cursor, sql):
-                    snapshot = cursor.sql(sql, params=params.get(table)).to_arrow_table()
+                    relation = cursor.sql(sql, params=params.get(table))
+                    if not all(_snapshot_safe(dtype) for dtype in relation.types):
+                        # Arrow would change a column's type, so the table stays logical
+                        continue
+                    snapshot = relation.to_arrow_table()
                 source._snapshots[_fold_ident(name)] = (name, snapshot)
 
         # Preserve file-based metadata from parent source and merge with
@@ -1314,6 +1371,12 @@ class DuckDBSource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up server-side resources.
         """
+        if self._reader is not None:
+            try:
+                self._reader.close()
+            except duckdb.Error:
+                pass
+            self._reader = None
         if self._connection is not None and self._owns_connection:
             # Every mirror on the connection ends with it, whichever source still reads it
             lock, exposed = self._views

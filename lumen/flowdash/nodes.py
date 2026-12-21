@@ -1699,7 +1699,7 @@ def forget(pipeline: Any) -> None:
 def _compute(pipeline: Pipeline, timeout: float) -> Any:
     # Pipeline offers no public way to compute its rows that raises on failure.
     try:
-        return run_sync(asyncio.to_thread(pipeline._compute_data), timeout, loop="sql")
+        return run_sync(asyncio.to_thread(pipeline._compute_data), timeout, loop="compute")
     except FutureTimeout:
         raise TimeoutError(f"Fetching the rows did not finish within {timeout} seconds.") from None
 
