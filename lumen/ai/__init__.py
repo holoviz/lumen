@@ -7,10 +7,7 @@ from ..analysis import Analysis
 from ..sources.data import read
 
 if TYPE_CHECKING:
-    from . import (
-        actor, agents, embeddings, llm,
-    )
-    from .coordinator import Coordinator, DependencyResolver, Planner
+    from . import embeddings, llm
     from .decisions import (
         Choice, DecisionModel, DecisionResult, Jev, Noul,
         OpenRouterDecisionModel, Score,
@@ -19,13 +16,12 @@ if TYPE_CHECKING:
     from .vector_store import DuckDBVectorStore, NumpyVectorStore
 
 
-# Keep the classic UI importable without loading its agents on import.
+# Keep the classic UI importable without loading it on import.
 def __getattr__(name):
-    if name in ("actor", "agents", "embeddings", "llm"):
+    if name in ("embeddings", "llm"):
         return import_module(f".{name}", __name__)
     for module, exports in {
         "decisions": ("Choice", "DecisionModel", "DecisionResult", "Jev", "Noul", "OpenRouterDecisionModel", "Score"),
-        "coordinator": ("Coordinator", "DependencyResolver", "Planner"),
         "ui": ("ChatUI", "ExplorerUI"),
         "vector_store": ("DuckDBVectorStore", "NumpyVectorStore"),
     }.items():
@@ -36,10 +32,9 @@ def __getattr__(name):
 
 # Declared so type checkers treat these as public now that lumen ships py.typed
 __all__ = [
-    "Analysis", "ChatUI", "Choice", "Coordinator", "DecisionModel", "DecisionResult",
-    "DependencyResolver", "DuckDBVectorStore", "ExplorerUI", "Jev", "Noul",
-    "NumpyVectorStore", "OpenRouterDecisionModel", "Planner", "Score", "actor",
-    "agents", "embeddings", "llm", "read",
+    "Analysis", "ChatUI", "Choice", "DecisionModel", "DecisionResult",
+    "DuckDBVectorStore", "ExplorerUI", "Jev", "Noul", "NumpyVectorStore",
+    "OpenRouterDecisionModel", "Score", "embeddings", "llm", "read",
 ]
 
 pn.chat.message.DEFAULT_AVATARS.update({

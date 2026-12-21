@@ -1,4 +1,3 @@
-from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
@@ -11,10 +10,6 @@ except ModuleNotFoundError:
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.ai.agents import SQLAgent
-from lumen.ai.agents.sql import execute_distinct_values
-from lumen.ai.agents.vega_lite import VegaLiteAgent
-from lumen.ai.editors import VegaLiteEditor
 from lumen.ai.sharing import MASK, looks_like_pii, sharing
 from lumen.ai.table_stats import (
     EXACT, ColumnStats, TableStats, render_column,
@@ -22,7 +17,6 @@ from lumen.ai.table_stats import (
 from lumen.ai.utils import describe_data_sync, get_schema
 from lumen.notebook.answer import aask, configure
 from lumen.sources.data import read
-from lumen.tests.ai.conftest import MockLLM
 
 # Values no prompt may contain unless sharing allows it
 SECRET_CITY, SECRET_AMOUNT = "Zanzibar", 98765.4321
@@ -100,31 +94,6 @@ def test_table_stats_lines_follow_the_sharing_level():
     assert render_column(city, stats) == "city"
 
 
-def test_sql_tools_that_return_rows_are_left_out():
-    agent = SQLAgent()
-    assert {"distinct_values", "run_exploration_sql"} <= {t.name for t in agent._sql_tools({}, None)}
-    configure(share="schema")
-    assert not {"distinct_values", "run_exploration_sql"} & {t.name for t in agent._sql_tools({}, None)}
-
-
-async def test_distinct_values_of_personal_data_are_withheld(frame):
-    source = read({"t": frame})
-    configure(mask_pii=True)
-    sources = {(source.name, "t"): source}
-    assert "withheld" in await execute_distinct_values("t", "email", sources=sources)
-    assert SECRET_CITY in await execute_distinct_values("t", "city", sources=sources)
-
-
-def test_chart_image_is_not_sent_without_values():
-    agent = VegaLiteAgent()
-    agent.llm = MockLLM()
-    agent.llm._supports_vision = True
-    configure(share="schema")
-    with patch.object(VegaLiteAgent, "_export_plot_image", side_effect=AssertionError("rendered")):
-        messages = agent._prepare_vision_messages([], object(), "Polish it")
-    assert messages == [{"role": "user", "content": "Polish it"}]
-
-
 async def _prompts_for_a_question(
     frame, query="SELECT city, SUM(amount) AS total FROM sales GROUP BY city"
 ) -> str:
@@ -175,25 +144,6 @@ async def test_prompts_mask_a_renamed_personal_column_by_its_values(frame):
     assert f"| {MASK} | {SECRET_CITY} |" in prompts
 
 
-def test_masking_leaves_out_the_exploration_tool_but_keeps_distinct_values():
-    configure(mask_pii=True)
-    names = {t.name for t in SQLAgent()._sql_tools({}, None)}
-    assert "distinct_values" in names and "run_exploration_sql" not in names
-
-
-async def test_distinct_values_like_does_not_reveal_a_personal_column(frame):
-    source = read({"t": frame})
-    configure(mask_pii=True)
-    sources = {(source.name, "t"): source}
-    # Hidden by the column's values, not by what `like` matches
-    renamed = pd.DataFrame({"contact": frame["email"]})
-    other = read({"c": renamed})
-    both = {(other.name, "c"): other}
-    assert "withheld" in await execute_distinct_values("c", "contact", like="zzz", sources=both)
-    assert "withheld" in await execute_distinct_values("c", "contact", like="ann", sources=both)
-    assert SECRET_CITY in await execute_distinct_values("t", "city", like="Zan", sources=sources)
-
-
 def test_mask_frame_masks_string_dtype_columns():
     from lumen.ai.sharing import mask_frame
 
@@ -201,17 +151,6 @@ def test_mask_frame_masks_string_dtype_columns():
     df = pd.DataFrame({"contact": pd.Series(["a@b.com", "c@d.org"], dtype="string"), "n": [1, 2]})
     masked = mask_frame(df)
     assert masked["contact"].tolist() == [MASK, MASK] and masked["n"].tolist() == [1, 2]
-
-
-def test_chart_image_is_not_sent_when_masking_personal_data():
-    agent = VegaLiteAgent()
-    agent.llm = MockLLM()
-    agent.llm._supports_vision = True
-    configure(mask_pii=True)
-    out = MagicMock(spec=VegaLiteEditor)
-    with patch.object(VegaLiteAgent, "_export_plot_image", side_effect=AssertionError("rendered")):
-        messages = agent._prepare_vision_messages([], out, "Polish it")
-    assert messages == [{"role": "user", "content": "Polish it"}]
 
 
 @pytest.mark.parametrize("env, expected", [("Schema", "schema"), (" NONE ", "none"), ("", "sample")])
@@ -236,8 +175,3 @@ def test_mask_pii_env_accepts_usual_spellings(monkeypatch, env, expected):
 
     monkeypatch.setenv("LUMEN_AI_MASK_PII", env)
     assert _env_mask_pii() is expected
-
-
-def test_configure_refuses_classic_agents():
-    with pytest.raises(TypeError, match="FlowDash agent"):
-        configure(agents=[SQLAgent()])

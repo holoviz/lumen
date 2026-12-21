@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Any, Literal, NotRequired, TypedDict,
+    Any, Literal, NotRequired, TypedDict,
 )
 from urllib.parse import urlsplit
 
@@ -53,9 +53,6 @@ from .utils import (
     format_unknown_name, log_debug, truncate_string,
 )
 
-if TYPE_CHECKING:
-    from .tools import FunctionTool
-    from .tools.mcp import MCPTool
 
 class Message(TypedDict):
     role: Literal["system", "user", "assistant", "tool"]
@@ -422,7 +419,7 @@ class Llm(param.Parameterized):
         Default tools that are always available to this LLM instance.
         These are combined with any tools passed directly to invoke()
         or stream() calls. Accepts the same types as the tools argument
-        on those methods (dicts, FunctionTool, or MCPTool instances).""")
+        on those methods (dicts or tool objects).""")
 
     logfire_tags = param.List(default=None, doc="""
         Whether to log LLM calls and responses to logfire.
@@ -851,7 +848,7 @@ class Llm(param.Parameterized):
         response_model: type[BaseModel] | None = None,
         allow_partial: bool = False,
         model_spec: str | dict = "default",
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None = None,
+        tools: list[Any] | None = None,
         submit_tool: SubmitTool | None = None,
         **input_kwargs,
     ) -> BaseModel | str:
@@ -869,8 +866,8 @@ class Llm(param.Parameterized):
         allow_partial: bool
             Whether to allow the LLM to only partially fill
             the provided response_model.
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None
-            Tool definitions, FunctionTool, or MCPTool instances to pass through.
+        tools: list[Any] | None
+            Tool definitions or tool objects to pass through.
             When ``response_model`` is also given, the client runs tool calls in a loop
             until none are requested, then requests the structured response (tools may be unused).
             Tool errors, unknown tools and invalid arguments are returned to the model as
@@ -1062,7 +1059,7 @@ class Llm(param.Parameterized):
 
     async def _run_tool_round(
         self,
-        tool_instances: dict[str, FunctionTool | MCPTool],
+        tool_instances: dict[str, Any],
         tool_calls: list[Any],
         tool_contexts: dict[str, Any],
         messages: list[Message],
@@ -1108,8 +1105,8 @@ class Llm(param.Parameterized):
 
     def _combine_tools(
         self,
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None,
-    ) -> list[dict[str, Any] | FunctionTool | MCPTool] | None:
+        tools: list[Any] | None,
+    ) -> list[Any] | None:
         """Combine instance-level ``self.tools`` with per-call *tools*.
 
         ``tools=None`` means "use instance tools"; an explicit empty list opts
@@ -1127,9 +1124,9 @@ class Llm(param.Parameterized):
     @classmethod
     def _normalize_tools(
         cls,
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None,
-    ) -> tuple[list[dict[str, Any]] | None, dict[str, FunctionTool | MCPTool], dict[str, Any]]:
-        tool_instances: dict[str, FunctionTool | MCPTool] = {}
+        tools: list[Any] | None,
+    ) -> tuple[list[dict[str, Any]] | None, dict[str, Any], dict[str, Any]]:
+        tool_instances: dict[str, Any] = {}
         tool_contexts: dict[str, Any] = {}
         if not tools:
             return None, tool_instances, tool_contexts
@@ -1140,10 +1137,6 @@ class Llm(param.Parameterized):
                 tool = tool.get("tool")
             else:
                 tool_context = None
-            if callable(tool) and hasattr(tool, "__lumen_tool_annotations__"):
-                # Deferred: .tools -> .tools.base -> .actor -> .llm is a cycle.
-                from .tools import FunctionTool
-                tool = FunctionTool(tool)
             if hasattr(tool, "_model"):
                 tool_instances[tool.name] = tool  # type: ignore[assignment]
                 if tool_context is not None:
@@ -1154,7 +1147,7 @@ class Llm(param.Parameterized):
         return tool_specs, tool_instances, tool_contexts
 
     @classmethod
-    def _tool_spec_from_tool(cls, tool: FunctionTool | MCPTool) -> dict[str, Any]:
+    def _tool_spec_from_tool(cls, tool: Any) -> dict[str, Any]:
         schema = tool._model.model_json_schema()
         description = tool.purpose or schema.get("description") or ""
         return {
@@ -1347,7 +1340,7 @@ class Llm(param.Parameterized):
         return name, args or {}, call_id, error
 
     @staticmethod
-    def _describe_tool_parameters(tool: FunctionTool | MCPTool) -> str:
+    def _describe_tool_parameters(tool: Any) -> str:
         schema = tool._model.model_json_schema()
         required = set(schema.get("required", []))
         params = [
@@ -1357,7 +1350,7 @@ class Llm(param.Parameterized):
         return ", ".join(params) or "none"
 
     @classmethod
-    def _validate_tool_arguments(cls, tool: FunctionTool | MCPTool, arguments: dict[str, Any]) -> str | None:
+    def _validate_tool_arguments(cls, tool: Any, arguments: dict[str, Any]) -> str | None:
         """Check model-supplied arguments against the tool's pydantic model before running it."""
         model = getattr(tool, "_model", None)
         if model is None:
@@ -1404,20 +1397,18 @@ class Llm(param.Parameterized):
         state.answer = answer
         return None
 
-    async def _execute_tool(self, tool: FunctionTool | MCPTool, arguments: dict[str, Any]) -> Any:
-        # Deferred: .tools -> .tools.base -> .actor -> .llm is a cycle.
-        from .tools import FunctionTool, MCPTool
-        if isinstance(tool, MCPTool):
-            return await tool.execute(**arguments)
-        if isinstance(tool, FunctionTool):
-            if inspect.iscoroutinefunction(tool.function):
-                return await tool.function(**arguments)
-            return await asyncio.to_thread(tool.function, **arguments)
+    async def _execute_tool(self, tool: Any, arguments: dict[str, Any]) -> Any:
+        if (execute := getattr(tool, "execute", None)) is not None:
+            return await execute(**arguments)
+        if (function := getattr(tool, "function", None)) is not None:
+            if inspect.iscoroutinefunction(function):
+                return await function(**arguments)
+            return await asyncio.to_thread(function, **arguments)
         raise TypeError(f"Unsupported tool type for {tool.name!r}: {type(tool)!r}")
 
     async def _run_tool_calls(
         self,
-        tool_instances: dict[str, FunctionTool | MCPTool],
+        tool_instances: dict[str, Any],
         tool_calls: list[Any],
         tool_contexts: dict[str, Any],
         messages: list[Message],
@@ -1558,7 +1549,7 @@ class Llm(param.Parameterized):
         response_model: type[BaseModel] | None = None,
         field: str | None = None,
         model_spec: str | dict = "default",
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None = None,
+        tools: list[Any] | None = None,
         **kwargs,
     ):
         """
@@ -1574,8 +1565,8 @@ class Llm(param.Parameterized):
             A Pydantic model that the LLM should materialize.
         field: str
             The field in the response_model to stream.
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None
-            Tool definitions, FunctionTool, or MCPTool instances to pass through.
+        tools: list[Any] | None
+            Tool definitions or tool objects to pass through.
         model: Literal['default' | 'reasoning' | 'sql']
             The model as listed in the model_kwargs parameter
             to invoke to answer the query.
