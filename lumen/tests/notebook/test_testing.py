@@ -7,6 +7,8 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import TextPart
 from pydantic_ai.models.test import TestModel as OfflineModel
 
+pytest.importorskip("duckdb")
+
 from lumen.notebook.testing import (
     MissingRecording, ReplayModel, _normalize, cassette, record,
 )

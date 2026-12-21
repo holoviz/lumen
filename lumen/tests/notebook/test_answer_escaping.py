@@ -9,6 +9,8 @@ import pytest
 
 from panel.config import panel_extension
 
+pytest.importorskip("duckdb")
+
 from lumen.notebook._card import _image_width
 from lumen.notebook._text import code_block
 from lumen.notebook.answer import Answer, Answers, chat

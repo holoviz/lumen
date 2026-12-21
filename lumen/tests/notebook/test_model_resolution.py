@@ -3,6 +3,8 @@ import pytest
 
 from pydantic_ai.models.test import TestModel as OfflineModel
 
+pytest.importorskip("duckdb")
+
 import lumen.notebook.answer as answer_module
 
 from lumen.ai import llm as L
