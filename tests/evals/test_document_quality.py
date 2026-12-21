@@ -16,10 +16,10 @@ from pydantic_ai.models.function import FunctionModel
 from lumen.agent.citations import Citation
 from lumen.agent.documents import UNVERIFIED
 from lumen.agent.evals import FlowDashSubject
-from lumen.ai.evals.harness import Inputs
 from lumen.documents.evals import (
     PDF, fixture_library, rank, references, retrieval_metrics,
 )
+from lumen.evals.cases import Inputs
 
 pytest.importorskip('pypdfium2', reason='The PDF quality checks require the lumen[docs] extra.')
 pytest.importorskip('pypdf', reason='The PDF fixtures require pypdf.')

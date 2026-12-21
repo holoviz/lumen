@@ -2,9 +2,7 @@
 lumen.agent must not depend on the legacy lumen.ai agent stack: its LLM
 wrappers, actors, agents, coordinator, tools, UI, editors, controls, reports,
 stories, vector stores or embeddings, nor on the lumen.ai helpers that moved
-to lumen.data.
-
-Only the eval and session replay modules still use the eval harness.
+to lumen.data. The eval contracts it implements live in lumen.evals.
 """
 import ast
 import subprocess
@@ -19,7 +17,7 @@ ROOT = Path(__file__).parents[2] / "agent"
 
 
 def _blocked(name):
-    return name == "lumen.ai" or (name.startswith("lumen.ai.") and name != "lumen.ai.evals.harness")
+    return name == "lumen.ai" or name.startswith("lumen.ai.")
 
 
 def _module_name(path, root):
@@ -41,8 +39,6 @@ def _imported_names(path, root):
                 target = ".".join([*base, node.module] if node.module else base)
             else:
                 target = node.module
-            if target == "lumen.ai.evals.harness":
-                continue
             if target != "lumen.ai" and _blocked(target):
                 yield node.lineno, target
                 continue
