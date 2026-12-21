@@ -165,11 +165,9 @@ def _follow_config_theme() -> None:
     # config.theme is a property over per-session overrides, so no Parameter
     # event fires when it changes. Panel does pass every assignment, in a
     # session or not, through config._theme_hook before the value lands.
-    previous = getattr(pn.config, '_theme_hook', None)
-
+    # That hook is private to Panel, which has no public way to observe
+    # config.theme changes; drop this once it does.
     def _theme_hook(value):
-        if previous is not None:
-            value = previous(value)
         _theme_views_changed()
         return value
 

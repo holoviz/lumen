@@ -940,7 +940,10 @@ _FENCE_MARKER = re.compile(r"<(?=\s*/?\s*data-)", re.IGNORECASE)
 
 
 def _fence(what: str, note: str, text: str) -> str:
-    """Fence ``text`` as FlowDash's get_dashboard does, escaping any marker in it."""
+    """
+    Fence ``text`` as FlowDash's get_dashboard does, escaping any marker in it.
+    ``panel_flowdash.agent.tools._fenced`` is the source of truth for the format.
+    """
     text = _FENCE_MARKER.sub(r"<\\", text.rstrip())
     nonce = hashlib.sha256(f"{what}\0{text}".encode()).hexdigest()[:32]
     return f"{what} is between <data-{nonce}> and </data-{nonce}>. {note}\n<data-{nonce}>\n{text}\n</data-{nonce}>"
