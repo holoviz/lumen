@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .models import (
-    Block, Page, TableCandidate, TableCell, line_blocks,
+    HIDDEN, Block, Page, TableCandidate, TableCell, line_blocks,
 )
 
 # Offline estimate: up to three ASCII letters or two digits per token. Count
@@ -50,6 +50,41 @@ class Section:
     locator: str
     text: str = field(repr=False)
     headings: tuple[str, ...] = ()
+    kind: str = 'paragraph'
+    lines: tuple[int, ...] = ()
+    source_range: tuple[int, ...] = ()
+    path: str = ''
+    raw_text: str | None = field(default=None, repr=False)
+    tables: tuple[TableCandidate, ...] = ()
+    position: int = 1
+    count: int = 1
+
+    def raw_range(self, start: int, end: int) -> tuple[int, int]:
+        """Map a quote back to the extracted block before newline and visibility normalization."""
+        if not 0 <= start < end <= len(self.text):
+            raise ValueError('Invalid quote range.')
+        if self.raw_text is None:
+            return start, end
+        offsets = [m.span() for m in re.finditer(r'\r\n|.', self.raw_text, re.S) if ord(m[0][0]) not in HIDDEN]
+        return offsets[start][0], offsets[end - 1][1]
+
+    def search_ranges(self):
+        for table in self.tables:
+            for row in table.rows:
+                for cell in row:
+                    yield from cell.ranges
+
+    def anchor(self, document_id, version, extraction_id, start, end):
+        if not 0 <= start < end <= len(self.text):
+            raise ValueError('Invalid section offsets.')
+        table_id = cell = None
+        if self.tables:
+            table_id, cell = next(((t.candidate_id, c) for t in self.tables for row in t.rows for c in row
+                                   if any(a <= start and end <= b for a, b in c.ranges)), (None, None))
+            if cell is None:
+                raise ValueError('Quote must stay within one cell.')
+        return SectionAnchor(document_id, version, extraction_id, self.locator, start, end, self.text[start:end],
+                             headings=self.headings, cell=cell, candidate_id=table_id, position=self.position)
 
     @property
     def blocks(self) -> tuple[Block, ...]:
@@ -75,10 +110,12 @@ class RowGroup:
     oversized: bool = False
 
 
-def row_groups(page: Page, table: TableCandidate, *, cap: int = 600) -> Iterator[RowGroup]:
+def row_groups(page: Source, table: TableCandidate, *, cap: int = 600) -> Iterator[RowGroup]:
     if type(cap) is not int or cap < 1:
         raise ValueError('Specify a positive token budget.')
-    if (page.document_id, page.version, page.extraction_id) != (table.document_id, table.version, table.extraction_id):
+    if isinstance(page, Page) and (page.document_id, page.version, page.extraction_id) != (
+        table.document_id, table.version, table.extraction_id
+    ):
         raise ValueError('Table does not belong to this extraction.')
     heading = ' '.join(table.headers)
     cost = len(_TOKEN.findall(heading)) + 1
@@ -87,8 +124,9 @@ def row_groups(page: Page, table: TableCandidate, *, cap: int = 600) -> Iterator
         heading, cost = '', 0
     group = []
     remaining = limit = cap - cost
+    number = page.page if isinstance(page, Page) else None
     for row in table.rows:
-        refs = [CellRef(cell, a, b) for cell in row if cell.page == page.page for a, b in cell.ranges]
+        refs = [CellRef(cell, a, b) for cell in row if cell.page == number for a, b in cell.ranges]
         if not refs:
             continue
         size = sum(len(_TOKEN.findall(page.text[r.start:r.end])) + 1 for r in refs) - 1
@@ -107,7 +145,7 @@ def row_groups(page: Page, table: TableCandidate, *, cap: int = 600) -> Iterator
         yield RowGroup(heading, tuple(group))
 
 
-def table_windows(page: Page):
+def table_windows(page: Source):
     """A group's bounding offsets identify it even on a column-major page."""
     for table in page.tables:
         for group in row_groups(page, table):
@@ -119,18 +157,16 @@ def source_windows(source: Source):
         ranges = source.search_ranges(include_cells=False)
         headings = ()
     else:
-        ranges = [(0, len(source.text))]
+        ranges = [] if source.tables else [(0, len(source.text))]
         headings = source.headings
     for first, last in ranges:
         text = source.text[first:last]
         if text.strip():
             for start, end in windows(text):
                 yield first + start, first + end, text[start:end], headings
-    if not isinstance(source, Page):
-        return
     for (start, end), group in table_windows(source):
         literal = ' '.join(source.text[r.start:r.end] for r in group.refs)
-        yield start, end, literal, (group.heading,)
+        yield start, end, literal, (*headings, group.heading)
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,3 +178,7 @@ class SectionAnchor:
     start: int
     end: int
     quote: str = field(repr=False)
+    position: int = field(default=1, kw_only=True)
+    headings: tuple[str, ...] = field(default=(), kw_only=True)
+    cell: TableCell | None = field(default=None, kw_only=True)
+    candidate_id: str | None = field(default=None, kw_only=True)

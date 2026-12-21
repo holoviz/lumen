@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from .chunking import (
-    WORD, SectionAnchor, fold, table_windows,
+    WORD, Section, SectionAnchor, fold, table_windows,
 )
 from .library import DocumentLibrary
 from .models import Anchor, DocumentError, Page
@@ -44,7 +44,7 @@ def _trim(cuts, start, end):
     return start, cuts[end][0] if end in cuts else end
 
 
-def cuts_number(page: Page, anchor: Anchor) -> bool:
+def cuts_number(page: Page | Section, anchor: Anchor | SectionAnchor) -> bool:
     return _trim(_number_cuts(page.text), anchor.start, anchor.end) != (anchor.start, anchor.end)
 
 
@@ -164,7 +164,7 @@ def _candidates(rows, read, sources, phrase, terms):
                 return
             source = read(row)
             sources[key] = source, _number_cuts(source.text), {}
-            groups[key] = dict(table_windows(source)) if isinstance(source, Page) else {}
+            groups[key] = dict(table_windows(source))
         source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
         group = groups[key].get((a, b))
@@ -228,7 +228,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
             continue
         lo, hi = 0, len(text)
-        if isinstance(source, Page) and (source.layout or source.tables):
+        if source.tables or (isinstance(source, Page) and source.layout):
             bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)
             if bounds is None:
                 partial = True
@@ -267,7 +267,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if isinstance(source, Page):
             hit = source.resolve(quote, start=start)
         else:
-            hit = SectionAnchor(row['document_id'], row['version'], row['extraction_id'], source.locator, start, end, quote)
+            hit = source.anchor(row['document_id'], row['version'], row['extraction_id'], start, end)
         hits.append(hit)
         matches = ranges.get((start, end))
         offsets.append(matches if matches is not None else _ranges(quote, start, phrase, terms, cuts))
@@ -276,7 +276,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
 
 
 class IndexedLibrary(DocumentLibrary):
-    """Async adapter for a PDF project. Use a session-bound PassageIndex."""
+    """Async adapter for a document project. Use a session-bound PassageIndex."""
 
     def __init__(self, index: 'PassageIndex'):
         super().__init__(index.store)
@@ -289,6 +289,16 @@ class IndexedLibrary(DocumentLibrary):
         source = await asyncio.to_thread(self.index.read, document_id, page)
         self._check_open()
         return source
+
+    async def verify_section(self, evidence: TextEvidence) -> bool:
+        self._check_open()
+        source = await asyncio.to_thread(self.index.read, evidence.document_id, evidence.locator)
+        if not isinstance(source, Section):
+            return False
+        current = await asyncio.to_thread(self.index.store.resolve, evidence.document_id, assistant=True)
+        self._check_open()
+        anchor = source.anchor(current.document_id, current.version, current.extraction_id, evidence.start, evidence.end)
+        return TextEvidence.from_anchor(anchor, evidence.title) == evidence and not cuts_number(source, anchor)
 
     async def search(self, query, documents):
         self._check_open()
@@ -410,7 +420,7 @@ class Search:
     def more(self):
         return self.index < len(self.documents)
 
-    async def scan(self, library: DocumentLibrary | TextLibrary) -> list[Anchor | TextEvidence]:
+    async def scan(self, library: DocumentLibrary | TextLibrary) -> list[Anchor | SectionAnchor]:
         if not self.more:
             return []
         if isinstance(library, TextLibrary):
@@ -426,9 +436,7 @@ class Search:
             self.strategy = result.strategy
             if result.status in ('partial', 'index_unavailable'):
                 self.errors.add(result.status)
-            if any(not isinstance(hit, Anchor) for hit in result.hits):
-                raise DocumentError('unsupported', 'This library requires PDF pages.')
-            self.versions.update((hit.document_id, hit.version) for hit in result.hits)
+            self.versions.update((hit.document_id, hit.version) for hit in result.hits if isinstance(hit, Anchor))
             self.matched = bool(result.hits)
             return list(result.hits)
         hits = []

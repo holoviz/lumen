@@ -11,6 +11,9 @@ from io import BytesIO
 from uuid import uuid4
 
 from .. import blobs
+from ..extractors.base import (
+    READERS, mime_type, profile_for, text_reader,
+)
 from ..index import PassageIndex
 from ..jobs import JobQueue
 from ..library import pdf_pages
@@ -22,8 +25,6 @@ from ..sync import _Parser
 MAX_FILES = 10
 MAX_BATCH = 8 * 1024**2
 MAX_FILE = 4 * 1024**2
-# The hosted parser image currently supplies only the PDF reader.
-FORMATS = {'.pdf': ('application/pdf', b'%PDF-')}
 
 
 @dataclass(frozen=True, repr=False)
@@ -61,21 +62,22 @@ def display_name(name):
 
 
 def sniff(name, data):
-    for suffix, (mime, magic) in FORMATS.items():
-        if name.lower().endswith(suffix) and data.startswith(magic):
-            return mime
-    return None
+    mime = mime_type(name)
+    if (mime == 'application/pdf') != data.startswith(b'%PDF-'):
+        return None
+    return mime
 
 
 class UploadQueue(JobQueue):
     """One receipt per request slot, even across a lost acknowledgement or restart."""
 
-    def __init__(self, store, launcher, policy, scheduled):
+    def __init__(self, store, launcher, policy, scheduled, *, new_assistant=False):
         super().__init__(store, lease_seconds=max(30, launcher.limits.seconds * 2))
         self.launcher = launcher
         self.limit = min(MAX_FILE, policy.max_bytes, launcher.limits.max_bytes)
         self.quota = policy.quota_bytes
         self.scheduled = scheduled
+        self.new_assistant = new_assistant
 
     @staticmethod
     def initialize(db):
@@ -114,18 +116,18 @@ class UploadQueue(JobQueue):
         if previous and previous['destination'] != (destination.collection if destination else ''):
             raise unavailable()
         if destination or previous:
-            expected = destination or Destination(previous['collection_id'], 1, False, False)
+            expected = destination or Destination(previous['collection_id'], 1, False, self.new_assistant)
             key = expected.collection
             if self.destinations(db, key).get(key) != expected:
                 raise unavailable()
-            return key
+            return key, False
         key = uuid4().hex
         db.execute('INSERT INTO collections(collection_id, project, owner, policy) VALUES (?,?,?,?)',
-                   (key, self.store.project, self.owner, _encode(Policy())))
-        return key
+                   (key, self.store.project, self.owner, _encode(Policy(assistant=self.new_assistant))))
+        return key, True
 
     def _stage(self, db, staged, title, request, slot, destination, replace):
-        key = self._destination(db, request, destination)
+        key, created = self._destination(db, request, destination)
         old = db.execute('SELECT job FROM upload_receipts WHERE owner=? AND request=? AND slot=?',
                          (self.owner, request, slot)).fetchone()
         external, version = uuid4().hex, None
@@ -142,7 +144,7 @@ class UploadQueue(JobQueue):
             if (job['digest'] != staged.digest or job['title'] != title or
                     job['expected'] != version or (replace and job['external_id'] != external)):
                 raise unavailable()
-            return old[0]
+            return old[0], None
         target = self.store._prepare(db, key, external)
         if db.execute('SELECT 1 FROM jobs WHERE collection_id=? AND external_id=? AND blob_key IS NOT NULL',
                       (key, external)).fetchone():
@@ -156,12 +158,13 @@ class UploadQueue(JobQueue):
         )''', args).fetchone()[0]
         if used + staged.size > self.quota:
             raise DocumentError('quota', 'Storage quota exceeded.')
-        job = self._insert(db, target, staged, title, 'upload', self.launcher.profile, False, 0)
+        profile = profile_for(self.launcher.profile, mime_type(title))
+        job = self._insert(db, target, staged, title, 'upload', profile, False, 0)
         db.execute('INSERT INTO upload_receipts VALUES (?,?,?,?,?)',
                    (self.owner, request, slot, key if destination else '', job))
-        return job
+        return job, key if created else None
 
-    def submit(self, request, files, destination=None, replace=None):
+    def submit(self, request, files, destination=None, replace=None, *, on_create=None):
         if (not isinstance(request, str) or not re.fullmatch('[a-f0-9]{32}', request) or
                 not 1 <= len(files) <= MAX_FILES or (replace is not None and (not destination or len(files) != 1))):
             raise unavailable()
@@ -182,12 +185,15 @@ class UploadQueue(JobQueue):
             try:
                 with blobs.stage(self.store._directory, BytesIO(data), self.limit) as staged:
                     with self.store.transaction(write=True) as db:
-                        job = self._stage(db, staged, title, request, slot, destination, replace)
-                results.append(Receipt(title, job))
+                        job, created = self._stage(db, staged, title, request, slot, destination, replace)
             except DocumentError as exc:
                 results.append(Receipt(title, error=exc.code))
             except (OSError, sqlite3.Error):
                 results.append(Receipt(title, error='failed'))
+            else:
+                if created and on_create:
+                    on_create(created)
+                results.append(Receipt(title, job))
         return results
 
     def _target(self, db, row):
@@ -204,13 +210,17 @@ class UploadQueue(JobQueue):
             data = self.read(lease, self.limit)
 
             def extract():
+                if text_reader(candidate.parser_profile):
+                    return parser.text(self.launcher, data, candidate)
                 count = asyncio.run(parser.call(self.launcher.validate, data))
                 return pdf_pages(candidate, lambda: data, partial(parser.call, self.launcher.read_page), {},
                                  partial(self.heartbeat, lease), count=count)
 
             return PassageIndex(self.store)._stage(candidate, extract, check)
 
-        self._complete(lease, contained_profile=self.launcher.profile, stage_index=stage_index)
+        if lease.profile not in {profile_for(self.launcher.profile, mime) for mime in READERS}:
+            raise DocumentError('containment_required', 'Upload requires the matching parser image.')
+        self._complete(lease, contained_profile=lease.profile, stage_index=stage_index)
 
     async def process(self):
         lease = await asyncio.to_thread(self.claim, 'upload')
