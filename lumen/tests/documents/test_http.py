@@ -24,13 +24,13 @@ from lumen.flowdash.documents_ui import _ScanCard
 from lumen.tests.documents.test_transport import (
     CDN, ORIGIN, PUBLIC, Wire,
 )
-from lumen.tests.flowdash import test_document_connections, test_documents
-from lumen.tests.flowdash.test_documents import app
+from lumen.tests.flowdash import test_document_connections
+from lumen.tests.flowdash._documents import (  # noqa: F401 (pytest fixtures)
+    app, document_project, document_spec,
+)
 
 indexing = test_document_connections.indexing
 setup = test_document_connections.setup
-project = test_documents.project
-spec = test_documents.spec
 
 URL = ORIGIN + '/download?signature=private-canary'
 PDF = 'Content-Type: application/pdf\r\n'
