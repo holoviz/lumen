@@ -2008,7 +2008,8 @@ class _DocumentChat:
             if (prior.run.chat_id == asset.asset_id and prior.run.surface == 'explore' and
                     saved_turns.inputs(prior.documents) <= saved_turns.inputs(files or ())):
                 # Access checks only need run, documents, generation and current(), not a live view or caption.
-                access.selection = replace(prior, run=run, documents=files)
+                # Dropping the saved-turn link makes access check the live, larger selection.
+                access.selection = replace(prior, run=run, documents=files, reference=None, parent=None)
                 self.previous = previous
 
     def begin(self, run):
