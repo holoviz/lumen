@@ -582,6 +582,16 @@ def test_the_dialog_previews_saves_and_points_the_node(ops, project_file):
     assert output(ops, "total_capacity", "value") == CAPACITY
 
 
+def test_the_dialog_previews_only_tables_the_session_may_read(ops, monkeypatch):
+    from lumen.flowdash import access
+
+    dialog = SaveMetricDialog(ctx_of(ops, ad_hoc_kpi(ops)), derive_draft(ctx_of(ops, "total_capacity")))
+    monkeypatch.setattr(access, "can_access_table", lambda *args, **kwargs: False)
+    dialog.definition = yaml.safe_dump({"source": ops.ref, "table": "turbines", "measures": {"c": "SUM(p_cap)"}})
+    assert not dialog.run_preview().ok
+    assert "You may not read the table 'turbines'." in dialog._message.object
+
+
 def test_the_dialog_refuses_to_save_for_someone_no_longer_admin(ops, project_file, admin):
     dialog = SaveMetricDialog(ctx_of(ops, ad_hoc_kpi(ops)), derive_draft(ctx_of(ops, "total_capacity")))
     admin["value"] = False

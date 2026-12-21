@@ -1,4 +1,6 @@
 """The admin view's Metrics section and the setup wizard's Key numbers step, without a browser."""
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -166,6 +168,44 @@ def test_a_metric_that_failed_its_check_is_probed_again(project, probes):
     assert check_metric(project, "broken", spec)
     assert check_metric(project, "broken", spec)
     assert probes == [("broken", False), ("broken", False)]
+
+
+def test_a_failing_metric_is_not_probed_again_under_the_write_lock(tmp_path, source, probes):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(YAML + "  bad:\n    source: turbines\n    table: turbines\n    measures:\n      x: SUM(t_cap)\n")
+    project = load_project(path, {SOURCES_KEY: {"turbines": source}})
+    # Valid as read, failing on the engine, so the file keeps it and every load probes it.
+    path.write_text(path.read_text().replace("SUM(t_cap)", "SUM(nope)"))
+    probes.clear()
+    assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
+    assert ("capacity", False) in probes and ("bad", False) in probes
+    assert all(not locked for _, locked in probes)
+
+
+def test_a_metric_is_probed_again_after_its_sources_cache_is_cleared(project, source, probes, monkeypatch):
+    from lumen.flowdash import nodes
+
+    # A cleared cache is freed, and a later one may get its address: here every object has the same id.
+    monkeypatch.setattr(nodes, "id", lambda obj: 0, raising=False)
+    assert check_metric(project, "capacity", CAPACITY) == []
+    source.clear_cache()
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 2
+
+
+def test_saving_to_a_project_file_that_does_not_read_gives_problems(project):
+    Path(project.path).write_text("metrics: [unclosed\n")
+    problems = save_metric(project, "capacity", CAPACITY, app=Admin())
+    assert problems and all(isinstance(p, Problem) for p in problems)
+
+
+def test_the_preview_does_not_read_the_schema_of_a_denied_table(project, monkeypatch):
+    from lumen.flowdash import access
+
+    monkeypatch.setattr(access, "can_access_table", lambda *args, **kwargs: False)
+    problems, results = preview_metric(project, "x", {**FLEET, "measures": {"x": "SUM(t_ca)"}}, app=Admin())
+    assert [p.message for p in problems] == ["You may not read the table 'turbines'."]
+    assert results == []
 
 
 def test_renaming_keeps_the_metric_in_its_place(project):

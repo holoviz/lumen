@@ -255,11 +255,7 @@ def save_metric(
     """
     if not is_admin(app):
         return [Problem(NOT_ADMIN)]
-    # The probes run before the write lock is taken, which every reader and writer of the file waits on.
-    if problems := check_metric(project, name, spec, original):
-        return problems
-    # Loading the section again under the lock then finds every metric's check cached.
-    load_metrics(project, replace_metric(raw_section(project), original, name, spec))
+    from .metrics import reusing_failures
 
     def change(current: dict[str, t.Any]) -> dict[str, t.Any] | list[Problem]:
         if not is_admin(app):
@@ -282,7 +278,17 @@ def save_metric(
                 return [_problem(name, ("access",), reason)]
         return replace_metric(current, original, name, spec)
 
-    problems = _update(project, change)
+    with reusing_failures():
+        # The probes run before the write lock is taken, which every reader and writer of the file waits on.
+        try:
+            current = raw_section(project)
+        except ProjectError as exc:
+            return masked(exc.problems)
+        if problems := check_metric(project, name, spec, original, current):
+            return problems
+        # Loading the section again under the lock then finds every metric's outcome kept.
+        load_metrics(project, replace_metric(current, original, name, spec))
+        problems = _update(project, change)
     if not problems:
         logger.info("Admin: %s saved metric %r.", _who(app), name)
         from .nodes import metrics_changed
@@ -464,6 +470,10 @@ def preview_metric(
         return [_problem(name, ("source",), f"{type(source).__name__} does not run SQL.")], []
     if app is not None and not can_access_source(source, project.context, app=app):
         return [_problem(name, ("source",), f"You may not read the source {metric.source!r}.")], []
+    # Before the check, which reads the table's schema and names its columns in what it reports.
+    if (app is not None and metric.form != "sql"
+            and not can_access_table(source, metric.table, project.context, app=app)):
+        return [_problem(name, ("table",), f"You may not read the table {metric.table!r}.")], []
     try:
         check_on_source(metric, source, probe=False)
     except MetricCheckError as exc:
@@ -480,8 +490,6 @@ def preview_metric(
         except Exception as exc:
             result.error = _safe(exc)
         return [], [result]
-    if app is not None and not can_access_table(source, metric.table, project.context, app=app):
-        return [_problem(name, ("table",), f"You may not read the table {metric.table!r}.")], []
     if query is None:
         queries = preview_queries(metric, dimension)
     else:

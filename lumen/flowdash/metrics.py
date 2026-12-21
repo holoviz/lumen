@@ -50,6 +50,8 @@ room for them.
 from __future__ import annotations
 
 import collections
+import contextlib
+import contextvars
 import copy
 import dataclasses
 import datetime as dt
@@ -1397,8 +1399,44 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
 # cache are unchanged: saving one metric loads the whole section again, which would probe every metric.
 CHECK_TTL = 300.0
 _CHECK_CACHE_SIZE = 512
-_CHECKED: weakref.WeakKeyDictionary[Source, collections.OrderedDict[tuple, float]] = weakref.WeakKeyDictionary()
+# By the metric and the source's generations and tables: when it passed, and the source's data caches then.
+_CHECKED: weakref.WeakKeyDictionary[Source, collections.OrderedDict[tuple, tuple[float, tuple]]] = (
+    weakref.WeakKeyDictionary()
+)
 _CHECKED_LOCK = threading.Lock()
+# Within ``reusing_failures``: the checks that failed, by source and key, with the error and the caches then.
+_FAILED: contextvars.ContextVar[dict[tuple, tuple[Exception, tuple]] | None] = contextvars.ContextVar(
+    "_FAILED", default=None,
+)
+
+
+@contextlib.contextmanager
+def reusing_failures() -> Iterator[None]:
+    """
+    Within the block, a metric that failed its check on a source fails
+    again without a probe while the source is unchanged: saving a metric
+    reads the section before the project file's lock and again under it.
+    """
+    reset = _FAILED.set({})
+    try:
+        yield
+    finally:
+        _FAILED.reset(reset)
+
+
+def _cache_refs(caches: tuple) -> tuple | None:
+    """Weak references to the data caches ``caches``, None when one cannot be referenced weakly."""
+    try:
+        return tuple(None if cache is None else weakref.ref(cache) for cache in caches)
+    except TypeError:
+        return None
+
+
+def _same_caches(refs: tuple, caches: tuple) -> bool:
+    # By identity: a source whose cache was cleared has a new one, and an old one's id may be reused.
+    return len(refs) == len(caches) and all(
+        (cache is None) if ref is None else ref() is cache for ref, cache in zip(refs, caches, strict=True)
+    )
 
 
 def _check_once(metric: Metric, source: Source) -> None:
@@ -1409,24 +1447,34 @@ def _check_once(metric: Metric, source: Source) -> None:
     """
     from .nodes import source_token
 
-    token = source_token(source)
-    key = None if token is None else (repr(metric), token)
-    try:
-        hash(key)
-    except TypeError:
-        key = None
+    state = source_token(source)
+    key = refs = None
+    if state is not None and (refs := _cache_refs(state[1])) is not None:
+        key = (repr(metric), state[0])
+        try:
+            hash(key)
+        except TypeError:
+            key = None
+    failed = _FAILED.get()
     if key is not None:
+        if failed is not None and (hit := failed.get((id(source), key))) and _same_caches(hit[1], state[1]):
+            raise hit[0]
         with _CHECKED_LOCK:
             checked = _CHECKED.get(source)
-            at = checked.get(key) if checked is not None else None
-            if at is not None and time.monotonic() - at < CHECK_TTL:
+            entry = checked.get(key) if checked is not None else None
+            if entry is not None and time.monotonic() - entry[0] < CHECK_TTL and _same_caches(entry[1], state[1]):
                 checked.move_to_end(key)
                 return
-    check_metric(metric, source)
+    try:
+        check_metric(metric, source)
+    except Exception as exc:
+        if key is not None and failed is not None:
+            failed[(id(source), key)] = (exc, refs)
+        raise
     if key is not None:
         with _CHECKED_LOCK:
             checked = _CHECKED.setdefault(source, collections.OrderedDict())
-            checked[key] = time.monotonic()
+            checked[key] = (time.monotonic(), refs)
             checked.move_to_end(key)
             while len(checked) > _CHECK_CACHE_SIZE:
                 checked.popitem(last=False)

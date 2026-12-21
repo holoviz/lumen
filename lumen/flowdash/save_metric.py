@@ -665,13 +665,16 @@ class MetricPreview:
 
 
 def preview_metric(name: str, definition: Mapping[str, Any], context: Mapping[str, Any],
-                   measure: str | None = None, dimensions: list[str] | None = None) -> MetricPreview:
+                   measure: str | None = None, dimensions: list[str] | None = None, *,
+                   app: Any = None) -> MetricPreview:
     """
     What the metric ``name`` of ``definition`` gives for ``measure`` (all
     measures when None) grouped by ``dimensions``, the SQL it runs and,
     for one row, the number to compare: one query, after the checks a save
     makes short of asking the engine to plan it (see
-    ``metrics_edit.preview_metric``). A problem is reported, never raised.
+    ``metrics_edit.preview_metric``). With ``app``, its session must be
+    allowed to read the metric's source and table. A problem is reported,
+    never raised.
     """
     from . import metrics_edit
     from .nodes import NODE_TIMEOUT, lookup_source
@@ -681,7 +684,7 @@ def preview_metric(name: str, definition: Mapping[str, Any], context: Mapping[st
     query = Query(measures=[measure] if measure else [], dimensions=list(dimensions or []))
     problems, results = metrics_edit.preview_metric(
         Project(None, {}, {}, context), name, dict(definition), limit=PREVIEW_ROWS, timeout=NODE_TIMEOUT,
-        query=query,
+        query=query, app=app,
     )
     if problems:
         return MetricPreview(problems=[p.message for p in problems])
@@ -730,6 +733,10 @@ class _Admin:
         self._ctx = ctx
         # The person saving, so the save is attributed to them and an access: rule cannot lock them out.
         self.identity = session_identity(dict(ctx.context))
+
+    @property
+    def is_admin(self) -> bool:
+        return self._ctx.is_admin()
 
     def still_admin(self) -> bool:
         return self._ctx.is_admin()
@@ -977,12 +984,13 @@ class SaveMetricDialog(Viewer):
             self._fail(str(exc))
             return MetricPreview(problems=[str(exc)])
         name, context, run = self.metric_name, self.ctx.context, self._runs + 1
+        app = _Admin(self.ctx)
         self._runs = run
         result: list[MetricPreview] = []
         self._preview_button.loading = True
 
         def work():
-            result.append(preview_metric(name, definition, context, self.draft.measure, self.draft.dimensions))
+            result.append(preview_metric(name, definition, context, self.draft.measure, self.draft.dimensions, app=app))
 
         def done():
             self._preview_button.loading = False
