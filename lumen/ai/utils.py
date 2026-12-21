@@ -1381,7 +1381,7 @@ def sanitize_column_names(df: pd.DataFrame) -> pd.DataFrame:
     pd.DataFrame
         The DataFrame with sanitized column names, leaving the caller's alone
     """
-    return df.rename(columns=lambda col: re.sub(r'[^\w]', '', col.replace(' ', '_')))
+    return df.rename(columns=lambda col: re.sub(r'[^\w]', '', str(col).replace(' ', '_')))
 
 
 def result_to_dataframe(result) -> pd.DataFrame | None:

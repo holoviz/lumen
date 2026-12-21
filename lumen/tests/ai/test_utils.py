@@ -999,6 +999,13 @@ def test_sanitize_column_names(columns, expected):
     assert sanitized.values.tolist() == df.values.tolist()
 
 
+def test_sanitize_column_names_accepts_numeric_labels():
+    df = pd.DataFrame([[1, 2]], columns=[2026, "region name"])
+    sanitized = sanitize_column_names(df)
+    assert list(sanitized.columns) == ["2026", "region_name"]
+    assert list(df.columns) == [2026, "region name"]
+
+
 def test_sanitize_column_names_leaves_the_caller_alone():
     """The DeckGL agent renames a frame it does not own, so writing to the
     result must not reach back into the pipeline's cached data."""
