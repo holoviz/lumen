@@ -243,6 +243,17 @@ def _cache_state(source: Any) -> tuple | None:
     return tuple((_GENERATIONS.get(s, 0), getattr(s, "_cache", None), _tables_token(s)) for s in lineage)
 
 
+def source_token(source: Any) -> tuple | None:
+    """
+    ``_cache_state`` of ``source`` as a hashable token, which changes when
+    its tables change or its shared entries are dropped; None when it has
+    caching off.
+    """
+    with _SOURCE_CACHE_LOCK:
+        state = _cache_state(source)
+    return None if state is None else tuple((generation, id(cache), tables) for generation, cache, tables in state)
+
+
 def _same_state(a: tuple | None, b: tuple | None) -> bool:
     if a is None or b is None or len(a) != len(b):
         return False

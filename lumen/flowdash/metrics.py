@@ -49,6 +49,7 @@ room for them.
 """
 from __future__ import annotations
 
+import collections
 import copy
 import dataclasses
 import datetime as dt
@@ -1379,7 +1380,7 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
                  f"Metric {name!r} is left out: the app serves no source {metric.source!r}; its sources are: {refs}.")
             continue
         try:
-            check_metric(metric, source)
+            _check_once(metric, source)
         except MetricCheckError as exc:
             fail(name, exc.path, str(exc))
             continue
@@ -1390,6 +1391,51 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
     return MetricSet(
         kept, metrics.section, failures, dbt_config=metrics.dbt_config, dbt_error=metrics.dbt_error,
     ), warnings
+
+
+# How long a metric that passed its check on a source counts as passing, while the source's tables and
+# cache are unchanged: saving one metric loads the whole section again, which would probe every metric.
+CHECK_TTL = 300.0
+_CHECK_CACHE_SIZE = 512
+_CHECKED: weakref.WeakKeyDictionary[Source, collections.OrderedDict[tuple, float]] = weakref.WeakKeyDictionary()
+_CHECKED_LOCK = threading.Lock()
+
+
+def _check_once(metric: Metric, source: Source) -> None:
+    """
+    ``check_metric``, skipped for a definition that passed it on ``source``
+    less than ``CHECK_TTL`` seconds ago, before the source's tables changed
+    or its cache was cleared, e.g. by a dashboard's refresh.
+    """
+    from .nodes import source_token
+
+    token = source_token(source)
+    key = None if token is None else (repr(metric), token)
+    try:
+        hash(key)
+    except TypeError:
+        key = None
+    if key is not None:
+        with _CHECKED_LOCK:
+            checked = _CHECKED.get(source)
+            at = checked.get(key) if checked is not None else None
+            if at is not None and time.monotonic() - at < CHECK_TTL:
+                checked.move_to_end(key)
+                return
+    check_metric(metric, source)
+    if key is not None:
+        with _CHECKED_LOCK:
+            checked = _CHECKED.setdefault(source, collections.OrderedDict())
+            checked[key] = time.monotonic()
+            checked.move_to_end(key)
+            while len(checked) > _CHECK_CACHE_SIZE:
+                checked.popitem(last=False)
+
+
+def forget_checks() -> None:
+    """Forget every metric that passed its check, so each is probed again."""
+    with _CHECKED_LOCK:
+        _CHECKED.clear()
 
 
 class MetricCheckError(ValueError):
@@ -1403,8 +1449,12 @@ def _columns(source: Source, table: str) -> dict[str, Any]:
     return {column: spec for column, spec in schema.items() if column != "__len__"}
 
 
-def check_metric(metric: Metric, source: Source) -> None:
-    """Raise ``MetricCheckError``, with the path of the key at fault, unless ``metric`` works on ``source``."""
+def check_metric(metric: Metric, source: Source, probe: bool = True) -> None:
+    """
+    Raise ``MetricCheckError``, with the path of the key at fault, unless
+    ``metric`` works on ``source``. Without ``probe`` the engine is not
+    asked to plan its queries, e.g. for a preview that runs one anyway.
+    """
     from .checks import check_query
 
     if not isinstance(source, BaseSQLSource):
@@ -1417,7 +1467,8 @@ def check_metric(metric: Metric, source: Source) -> None:
             check_query(sql, source)
         except (ValueError, sqlglot.errors.SqlglotError) as exc:
             raise MetricCheckError(f"Metric {metric.name!r}: {exc}", ("sql",)) from None
-        _probe(source, sql, metric, ("sql",))
+        if probe:
+            _probe(source, sql, metric, ("sql",))
     else:
         tables = source.get_tables()
         if metric.table not in tables:
@@ -1465,7 +1516,7 @@ def check_metric(metric: Metric, source: Source) -> None:
                 except (ValueError, sqlglot.errors.SqlglotError) as exc:
                     raise MetricCheckError(f"Metric {metric.name!r}: {exc}") from None
                 sqls.append(sql)
-            if sqls:
+            if sqls and probe:
                 _probe(source, _union_all(sqls, dialect), metric)
 
 

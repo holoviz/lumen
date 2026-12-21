@@ -495,6 +495,16 @@ def test_an_admin_edits_a_metric_from_its_page(project):
     assert view.opened == ["/data/metrics"] and "paid" not in load_project(project.path).raw("metrics")
 
 
+def test_an_admins_metric_page_builds_only_the_editor_not_the_metrics_table(project, monkeypatch):
+    from lumen.flowdash import metrics_admin
+
+    built = []
+    monkeypatch.setattr(metrics_admin.MetricsSettings, "refresh", lambda self: built.append(self))
+    controller = page(project, "metrics/paid", admin=True).metric.controller
+    assert isinstance(controller, metrics_admin.MetricDrawer) and built == []
+    assert not hasattr(controller, "_table")
+
+
 def test_the_metrics_count_only_the_dashboards_the_session_may_open(project):
     store = MemoryAssetStore()
     for owner in ("ana", "bo"):

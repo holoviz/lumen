@@ -120,6 +120,54 @@ def test_an_admin_saves_a_metric_and_keeps_the_others(project):
     assert list(read_metrics(project)) == ["fleet", "capacity"]
 
 
+@pytest.fixture
+def probes(monkeypatch):
+    """The metrics probed on their source, by name, and whether the project file's write lock was held."""
+    from panel_flowdash.project import FILE_LOCK
+
+    from lumen.flowdash import metrics
+
+    checked = metrics.check_metric
+    calls = []
+
+    def probe(metric, source):
+        calls.append((metric.name, FILE_LOCK._is_owned()))
+        return checked(metric, source)
+
+    monkeypatch.setattr(metrics, "check_metric", probe)
+    return calls
+
+
+def test_saving_a_metric_probes_only_it_and_never_under_the_write_lock(project, probes):
+    for i in range(5):
+        assert save_metric(project, f"extra_{i}", {**FLEET, "measures": {"n": f"COUNT(*) + {i}"}}, app=Admin()) == []
+    probes.clear()
+    assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
+    assert probes == [("capacity", False)]
+    assert list(read_metrics(project)) == ["fleet", *(f"extra_{i}" for i in range(5)), "capacity"]
+
+
+def test_checking_a_metric_probes_only_it(project, probes):
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert probes == [("capacity", False)]
+
+
+def test_a_metric_that_passed_is_probed_again_once_its_source_changes(project, source, probes):
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 1
+    source.tables = {**source.tables, "other": "SELECT 1 AS x"}
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 2
+
+
+def test_a_metric_that_failed_its_check_is_probed_again(project, probes):
+    spec = {**FLEET, "measures": {"x": "SUM(nope)"}}
+    assert check_metric(project, "broken", spec)
+    assert check_metric(project, "broken", spec)
+    assert probes == [("broken", False), ("broken", False)]
+
+
 def test_renaming_keeps_the_metric_in_its_place(project):
     assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
     base = raw_section(project)["fleet"]
@@ -364,6 +412,8 @@ def source_down(monkeypatch):
         raise RuntimeError(f"could not connect to {SECRET_URL}")
 
     monkeypatch.setattr(metrics, "check_metric", fail)
+    # The project's fixture checked the metrics on the source before it went down.
+    metrics.forget_checks()
     return calls
 
 

@@ -385,6 +385,26 @@ def test_the_preview_of_the_derived_metric_agrees_with_the_node(ops):
     assert 'SUM("p_cap")' in preview.sql and "turbines" in preview.sql
 
 
+@pytest.mark.parametrize("definition", [
+    {"sql": CAPACITY_SQL},
+    {"table": "turbines", "measures": {"mw": "SUM(p_cap)"}, "dimensions": {"state": "t_state"}},
+], ids=["sql", "structured"])
+def test_the_preview_runs_one_query(ops, duck, monkeypatch, definition):
+    duck.get_schema("turbines")
+    statements = []
+    run = duck.execute_with_timeout
+
+    async def counted(sql, *args, **kwargs):
+        statements.append(sql)
+        return await run(sql, *args, **kwargs)
+
+    monkeypatch.setattr(duck, "execute_with_timeout", counted)
+    monkeypatch.setattr(duck, "execute", lambda sql, *args, **kwargs: pytest.fail(f"ran {sql}"))
+    preview = preview_metric("capacity", {"source": ops.ref, **definition}, ops.editor.context, None, ["state"])
+    assert preview.ok, preview.problems
+    assert len(statements) == 1 and "LIMIT" not in preview.sql
+
+
 def test_the_preview_of_a_corrected_metric_shows_the_right_number(ops):
     preview = preview_metric("capacity", {"source": ops.ref, "sql": CAPACITY_SQL}, ops.editor.context, "p_cap")
     assert preview.ok and preview.column == "capacity" and preview.value == CAPACITY
