@@ -672,7 +672,7 @@ class TestAggregationAndMetricPushdown:
     def test_blocked_column_past_raw_sql_aggregation_reports_unapplied(self):
         p_raw = _make_duckdb_pipeline()
         agg_src = p_raw.source.create_sql_expr_source(
-            {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}
+            {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}, materialize=False
         )
         p = Pipeline(source=agg_src, table="by_state")
 

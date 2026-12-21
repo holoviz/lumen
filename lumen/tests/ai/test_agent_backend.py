@@ -1305,7 +1305,7 @@ async def test_a_change_through_another_lumen_source_misses_the_cache(tmp_path, 
     first = await aask(source, "Total?", llm=model.model)
     if via == "replaced view":
         twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
-        source.create_sql_expr_source({"orders": twos}, materialize=False)
+        DuckDBSource(_connection=source._connection, tables={"orders": twos})
     elif via == "another source on the file":
         DuckDBSource(uri=source.uri, read_only=False, tables=["orders"]).execute("UPDATE orders SET amount = 2")
     else:
@@ -1686,11 +1686,11 @@ async def test_replacing_a_view_in_any_spelling_misses_the_cache(cached, made, f
         source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW {first} AS {TABLES['orders']}"])
     else:
         source = DuckDBSource(uri=":memory:", tables=["orders"])
-        source.create_sql_expr_source({first: TABLES["orders"]}, materialize=False)
+        DuckDBSource(_connection=source._connection, tables={first: TABLES["orders"]})
     model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
     before = await aask(source, "Total?", llm=model.model)
     twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
-    source.create_sql_expr_source({second: twos}, materialize=False)
+    DuckDBSource(_connection=source._connection, tables={second: twos})
     answer = await aask(source, "Total?", llm=model.model)
     assert before.pipeline.data["total"][0] == 35
     assert not answer.cached and answer.pipeline.data["total"][0] == 6

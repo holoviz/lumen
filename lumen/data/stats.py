@@ -543,16 +543,13 @@ class DuckDBStatsAdapter(StatsAdapter):
         return sorted(names)
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
-        # A cursor per statement so interrupt() only stops this one.
-        cursor = self.source._connection.cursor()
+        # A cursor per statement so interrupt() only stops this one, the
+        # source's own, which reads its derived tables and snapshots.
+        with self.source._statement(sql) as (cursor, statement):
+            def run():
+                return (cursor.execute(statement, params) if params else cursor.execute(statement)).fetch_df()
 
-        def run():
-            return (cursor.execute(sql, params) if params else cursor.execute(sql)).fetch_df()
-
-        try:
             return _run_interruptible(run, timeout, cursor.interrupt)
-        finally:
-            cursor.close()
 
     def columns(self, table, relation, timeout):
         df = self.execute(f"DESCRIBE SELECT * FROM {relation}", self.params(table), timeout)
