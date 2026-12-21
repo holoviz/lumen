@@ -479,6 +479,7 @@ def test_a_read_during_the_first_load_waits_for_its_metrics(project, monkeypatch
     reader = threading.Thread(target=lambda: second.append(list(metrics.snapshot())))
     reader.start()
     reader.join(0.2)
+    assert reader.is_alive()
     release.set()
     loader.join(10)
     reader.join(10)
@@ -519,6 +520,7 @@ def test_an_edit_another_process_makes_meanwhile_is_kept(project):
         saving = threading.Thread(target=lambda: saved.append(save_metric(project, "capacity", CAPACITY, app=Admin())))
         saving.start()
         saving.join(0.5)
+        assert saving.is_alive()
         other.stdin.write("\n")
         other.stdin.flush()
         assert other.wait(30) == 0

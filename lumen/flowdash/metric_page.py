@@ -175,9 +175,8 @@ def _values(text: str, kind: str) -> t.Any:
 
 
 def _typed(widget: t.Any) -> str:
-    """What a text field shows: what was last typed, even an emptied field, else its value."""
-    text = widget.value_input if widget.value_input is not None else widget.value
-    return text or ""
+    """What a text field shows: what was last typed, even an emptied field."""
+    return widget.value_input or ""
 
 
 class MetricPage(Viewer):

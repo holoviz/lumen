@@ -409,6 +409,20 @@ def test_a_recheck_keeps_why_a_dbt_metric_did_not_convert(warehouse, tmp_path):
     assert rechecked.failures == {"broken": before}
 
 
+def test_a_recheck_retries_a_converted_dbt_metric_once_its_source_is_back(warehouse, tmp_path):
+    client = FakeSemanticLayer([_revenue()], {"revenue": "SELECT SUM(amount) AS revenue FROM orders"})
+    path = tmp_path / PROJECT_FILE
+    path.write_text("metrics:\n  dbt:\n    source: warehouse\n    environment_id: 11\n")
+    project = load_project(path, {SOURCES_KEY: {}, DBT_CLIENT_KEY: client})
+    pm = ProjectMetrics(project)
+    failure = pm.snapshot().failures["revenue"]
+    assert failure.metric.origin == DBT_ORIGIN and failure.metric.sql and failure.path == ("source",)
+
+    project.context[SOURCES_KEY]["warehouse"] = warehouse
+    rechecked = pm._recheck()
+    assert "revenue" in rechecked and not rechecked.failures
+
+
 def test_metric_statuses_without_project_metrics_never_asks_dbt(warehouse, tmp_path):
     client = FakeSemanticLayer([_revenue()], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue")})
     path = tmp_path / PROJECT_FILE

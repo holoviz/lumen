@@ -1602,8 +1602,9 @@ class ProjectMetrics(MetricSet):
     def _recheck(self) -> MetricSet:
         """The snapshot with the metrics left out checked again, e.g. once their source is back."""
         current = self._snapshot
-        # A dbt metric that failed to convert is a placeholder without SQL: only fetching dbt again retries it.
-        dbt_failures = {name: f for name, f in current.failures.items() if f.metric.origin == DBT_ORIGIN}
+        # A dbt metric that failed to convert is a placeholder without SQL, reported at ``dbt``: only fetching
+        # dbt again retries it. A converted dbt metric that failed its check is retried like any other.
+        dbt_failures = {name: f for name, f in current.failures.items() if f.path == (DBT_KEY,)}
         retried, _ = check_metrics(
             MetricSet({name: f.metric for name, f in current.failures.items() if name not in dbt_failures}),
             self.project.context,

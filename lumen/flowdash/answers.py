@@ -79,8 +79,10 @@ def _column_entries(source: t.Any, skip: t.Collection[str] = ()) -> t.Iterator[t
     """
     Each described column of ``source`` with its catalog entry, leaving out
     the tables in ``skip``. A column the set descriptions describe is not
-    given again from the source's metadata: an admin's description replaces
-    the source's own.
+    given again from the source's metadata: an admin's entry replaces the
+    source's whole entry, not field by field as ``Source._apply_descriptions``
+    merges them, as a ``label`` kept from the metadata would win over the
+    admin's new description.
     """
     skipped = {str(table).lower() for table in skip}
     seen: set[tuple[str, str]] = set()
