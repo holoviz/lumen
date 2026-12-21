@@ -195,6 +195,15 @@ class Glyphs(Sequence):
         return f'Glyphs({self._length})'
 
 
+# Fields of the page geometry JSON array, in order. SQL readers address them by position.
+_GEOMETRY = ('media_box', 'crop_box', 'rotation', 'user_unit', 'page_count', 'status',
+             'layout', 'words', 'ocr_reason', 'tables', 'table_error')
+
+
+def geometry_path(field):
+    return f'$[{_GEOMETRY.index(field)}]'
+
+
 def _encode(build, source):
     geometry = glyphs = None
     headings = ()
@@ -204,8 +213,10 @@ def _encode(build, source):
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
         words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
         tables = [asdict(table) for table in source.tables]
-        geometry = json.dumps((g.media_box, g.crop_box, g.rotation, g.user_unit, source.page_count, source.status,
-                               layout, words, source.ocr_reason, tables, source.table_error))
+        fields = dict(media_box=g.media_box, crop_box=g.crop_box, rotation=g.rotation, user_unit=g.user_unit,
+                      page_count=source.page_count, status=source.status, layout=layout, words=words,
+                      ocr_reason=source.ocr_reason, tables=tables, table_error=source.table_error)
+        geometry = json.dumps([fields[f] for f in _GEOMETRY])
         glyphs = Glyphs.pack(source.quads)
     else:
         locator = source.locator
@@ -229,7 +240,7 @@ def _table(record):
 
 def ocr_count(db, build):
     return db.execute("""SELECT count(*) FROM passage_sources WHERE build=?
-                         AND json_extract(geometry, '$[5]')='needs_ocr'""", (build,)).fetchone()[0]
+                         AND json_extract(geometry, ?)='needs_ocr'""", (build, geometry_path('status'))).fetchone()[0]
 
 
 def _read(db, row, locator) -> Source:

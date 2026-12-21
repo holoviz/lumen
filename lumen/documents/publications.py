@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
@@ -12,8 +13,11 @@ from uuid import uuid4
 
 import duckdb
 import pyarrow.parquet as pq
+import sqlglot
 
-from .index import _installed, _table
+from sqlglot import exp
+
+from .index import _installed, _table, geometry_path
 from .jobs import PDFTables
 from .models import DocumentError, TableCandidate
 from .policy import unavailable
@@ -36,7 +40,7 @@ class Publication:
     document_id: str
     version: str
     candidate_id: str
-    revision: int
+    revision: str
 
 
 def _identifier(label, keywords):
@@ -45,9 +49,22 @@ def _identifier(label, keywords):
     name = re.sub('[^a-z0-9]+', '_', label.lower()).strip('_')
     if not name or len(name) > 60:
         raise ValueError('Use a name with 1 to 60 ASCII letters, digits or separators.')
-    if name[0].isdigit() or name in keywords:
+    if name[0].isdigit() or name in keywords or not _plain(name):
         name = f't_{name}'
     return name
+
+
+@cache
+def _plain(name):
+    """Whether the SQL node's parser (sqlglot) reads ``name`` unquoted as a plain identifier."""
+    query = f'SELECT {name} FROM {name} WHERE {name} > 0 GROUP BY {name} ORDER BY {name}'
+    try:
+        parsed = sqlglot.parse_one(query, read='duckdb')
+    except sqlglot.errors.SqlglotError:
+        return False
+    columns = list(parsed.find_all(exp.Column))
+    return (parsed.sql('duckdb') == query and len(columns) == 4 and all(c.name == name for c in columns)
+            and [t.name for t in parsed.find_all(exp.Table)] == [name])
 
 
 @cache
@@ -56,6 +73,14 @@ def _restricted_keywords():
         return frozenset(row[0] for row in connection.execute(
             "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved'"
         ).fetchall())
+
+
+def _fence(parent):
+    # Every change to these deletes the approval, so the value never repeats for
+    # a ref. Unlike the collection's policy_revision, deleting, restoring or
+    # restricting a sibling document leaves it alone.
+    key = [parent['version'], parent['extraction_id'], parent['policy'], parent['restriction']]
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
 
 
 def reviewed_schema(name, columns):
@@ -108,8 +133,8 @@ class Publications:
     @staticmethod
     def _candidates(db, build):
         # Read only table annotations, not the glyphs and text of every page.
-        pages = db.execute("""SELECT json_extract(geometry, '$[9]') FROM passage_sources
-                              WHERE build=? AND geometry IS NOT NULL ORDER BY locator""", (build,))
+        pages = db.execute("""SELECT json_extract(geometry, ?) FROM passage_sources
+                              WHERE build=? AND geometry IS NOT NULL ORDER BY locator""", (geometry_path('tables'), build))
         return stitch(_table(t) for (tables,) in pages if tables for t in json.loads(tables))
 
     def candidates(self, document_id: str) -> tuple[TableReview, ...]:
@@ -131,7 +156,7 @@ class Publications:
                                      extraction_id=candidate.extraction_id)
         if not review.build or self._build(db, parent) != review.build or parent['policy_revision'] != review.revision:
             raise unavailable()
-        return self.store._manager(parent)
+        return parent, self.store._manager(parent)
 
     def publish(self, review: TableReview, name: str, columns) -> Publication:
         with self.store.transaction() as db:
@@ -145,7 +170,7 @@ class Publications:
         lineage = json.dumps(asdict(candidate))
         ref = f'document_{uuid4().hex}'
         with self.store.transaction(write=True) as db:
-            reviewer = self._reviewer(db, review)
+            parent, reviewer = self._reviewer(db, review)
             result = db.execute('''INSERT INTO document_tables VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                                    ON CONFLICT(version, candidate_id) DO NOTHING''', (
                 ref, candidate.version, review.build, candidate.candidate_id, table,
@@ -154,7 +179,7 @@ class Publications:
             if not result.rowcount:
                 raise DocumentError('published', 'This table is already published.')
         return Publication(ref, table, schema, candidate.document_id, candidate.version,
-                           candidate.candidate_id, review.revision)
+                           candidate.candidate_id, _fence(parent))
 
     def _current(self, db, ref):
         row = db.execute('''SELECT ref, name, columns, document_id, version, candidate_id, build
@@ -171,7 +196,7 @@ class Publications:
             parent, _ = self._current(db, ref)
             if parent['version'] != version:
                 raise unavailable()
-            return str(parent['policy_revision'])
+            return _fence(parent)
 
     def available(self) -> tuple[Publication, ...]:
         with self.store.transaction() as db:
@@ -182,13 +207,13 @@ class Publications:
                 except DocumentError:
                     continue
                 items.append(Publication(ref, row['name'], tuple(map(tuple, json.loads(row['columns']))),
-                                         row['document_id'], row['version'], row['candidate_id'], parent['policy_revision']))
+                                         row['document_id'], row['version'], row['candidate_id'], _fence(parent)))
             return tuple(items)
 
     def read(self, publication: Publication):
         with self.store.transaction() as db:
             parent, _ = self._current(db, publication.ref)
-            if parent['policy_revision'] != publication.revision:
+            if _fence(parent) != publication.revision:
                 raise unavailable()
             data, = db.execute('SELECT parquet FROM document_tables WHERE ref=?', (publication.ref,)).fetchone()
         return pq.ParquetFile(BytesIO(data)).read()

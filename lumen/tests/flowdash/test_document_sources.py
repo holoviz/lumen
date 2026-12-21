@@ -67,12 +67,12 @@ def _pages(stream, version):
         yield annotate(page, {'method': 'ruled', 'grids': [grid]})
 
 
-def _index(session, collection, amount='14.10'):
+def _index(session, collection, amount='14.10', external_id='orders'):
     index = PassageIndex(session._store)
     if not index.available:
         pytest.skip('SQLite lacks FTS5')
     profile = PDFTables(launcher=session._rights.settings.launcher).profile
-    return index.publish(session._store.prepare(collection, 'orders'), BytesIO(amount.encode()),
+    return index.publish(session._store.prepare(collection, external_id), BytesIO(amount.encode()),
                          title='Sales', parser_profile=profile, extract=_pages)
 
 
@@ -232,6 +232,21 @@ def test_revocation_removes_nodes_analyses_and_cached_reads_across_sessions(repo
         fetch(stale)
 
 
+def test_changes_to_sibling_documents_keep_the_approval(reports_db):
+    db = reports_db
+    ref = _publish(db).ref
+    owner = db.owner
+    source = bound_sources(owner.editor)[ref]
+    pipeline = compile_sql(source, SQL, 'totals', context=owner.context)
+    sibling = _index(owner.session, db.collection, '1.00', external_id='returns').document_id
+    owner.session.set_policy(db.collection, Policy(), document_id=sibling)
+    owner.session.delete(sibling)
+    owner.session.restore(sibling)
+    owner.tables.refresh()
+    assert bound_sources(owner.editor)[ref] is source
+    assert fetch(pipeline).total.tolist() == [42.5]
+
+
 @pytest.mark.parametrize('action', ['withdraw', 'replace', 'delete'])
 def test_withdrawal_or_version_change_ends_the_approval(reports_db, action):
     db = reports_db
@@ -370,17 +385,29 @@ def test_approval_is_rechecked_after_conversion(reports_db, monkeypatch):
     assert not db.owner.tables.published()
 
 
-@pytest.mark.parametrize(('keyword',), duckdb.sql(
-    "SELECT keyword_name FROM duckdb_keywords() WHERE keyword_category != 'unreserved' ORDER BY keyword_name"
-).fetchall())
+_KEYWORDS = [k for k, in duckdb.sql('SELECT keyword_name FROM duckdb_keywords() ORDER BY keyword_name').fetchall()]
+
+
+@pytest.mark.parametrize('keyword', _KEYWORDS)
+def test_every_keyword_name_works_unquoted_in_sql_nodes(keyword):
+    table, ((column, _),) = publications.reviewed_schema(keyword, [(keyword.title(), 'text')])
+    source = DuckDBSource(uri=':memory:')
+    source.connection.execute(f'CREATE TABLE "{table}" ("{column}" VARCHAR)')
+    source.connection.execute(f"INSERT INTO \"{table}\" VALUES ('A1'), ('A2')")
+    sql = f'SELECT {column} FROM {table} WHERE {column} IS NOT NULL GROUP BY {column} ORDER BY {column}'
+    assert fetch(compile_sql(source, sql, 'result', context={})).iloc[:, 0].tolist() == ['A1', 'A2']
+
+
+@pytest.mark.parametrize('keyword', ['Force', 'Insert', 'Rollup', 'Left'])
 def test_published_keywords_work_unquoted_as_table_and_column(reports_db, keyword):
     owner = reports_db.owner
     columns = ((keyword, 'text'), *COLUMNS[1:])
     publication = owner.tables.publish(reports_db.review, keyword, columns)
     source = bound_sources(owner.editor)[publication.ref]
     column, _ = publication.columns[0]
-    rows = source.execute(f'SELECT {column} FROM {publication.table} ORDER BY 1')
-    assert rows.iloc[:, 0].tolist() == ['A1', 'A2']
+    assert publication.table == column == f't_{keyword.lower()}'
+    pipeline = compile_sql(source, f'SELECT {column} FROM {publication.table} ORDER BY 1', 'rows', context=owner.context)
+    assert fetch(pipeline).iloc[:, 0].tolist() == ['A1', 'A2']
 
 
 def test_safe_names_and_occupied_ref_never_replace_a_host_binding(reports_db):

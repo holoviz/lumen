@@ -454,7 +454,7 @@ class DocumentTables:
         ref, table = publication.ref, publication.table
         if ref in (context.get(SOURCE_ALIASES_KEY) or {}):
             return
-        read = _Read(context, identity, ref, table, ref, publication.version, str(publication.revision),
+        read = _Read(context, identity, ref, table, ref, publication.version, publication.revision,
                      self._policy, on_revoke=self._revoked)
         source = _DocumentSource(read)
         try:
