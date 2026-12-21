@@ -40,8 +40,8 @@ from .tool_calls import FlowDashToolCalls
 # source, so a provider that caches prompts by itself keeps them (for
 # Anthropic models see OTHER_MODEL_SETTINGS); what changes reaches the
 # model through tool results. The SQL guidance and dialect notes follow the
-# reference text of SQLAgent's prompt (prompts/SQLAgent/main.jinja2), except
-# that a question about the single highest or lowest row gets a LIMIT.
+# retired SQLAgent prompt, except that a question about the single highest or
+# lowest row gets a LIMIT.
 INSTRUCTIONS = """\
 You answer questions about data by placing nodes on a FlowDash dashboard: the app's sources
 hold the data, SQL nodes hold query results, and chart and table view nodes show them. A

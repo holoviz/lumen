@@ -4,6 +4,8 @@ Importing these at module top would break collection where they are not
 installed, so guard them once here and let tests import the names and skip via
 the ``requires_*`` markers instead of repeating the guard per file.
 """
+import importlib.util
+
 import pandas as pd
 import pytest
 
@@ -18,6 +20,10 @@ except ImportError:
 # geopandas depends on shapely, so a single geopandas check covers both.
 requires_geopandas = pytest.mark.skipif(
     gpd is None, reason="geopandas is not installed"
+)
+
+requires_vl_convert = pytest.mark.skipif(
+    importlib.util.find_spec("vl_convert") is None, reason="needs vl-convert-python"
 )
 
 try:

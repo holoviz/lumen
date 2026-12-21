@@ -3,6 +3,7 @@
 import pytest
 
 from lumen._vegalite import is_compound_vegalite, validate_vegalite_spec
+from lumen.tests.utils import requires_vl_convert
 
 BAR = {
     "mark": "bar",
@@ -26,6 +27,7 @@ def test_is_compound_vegalite(spec, compound):
     assert is_compound_vegalite(spec) is compound
 
 
+@requires_vl_convert
 class TestGeoshapeGeometryValidation:
     """A geoshape over a table with no geometry compiles cleanly and draws nothing,
     so validation has to reject it or the only symptom is an empty canvas."""

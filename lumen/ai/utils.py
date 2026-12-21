@@ -62,8 +62,8 @@ from ..util import (
     try_import_xarray,
 )
 from .config import (  # noqa: F401
-    PROMPTS_DIR, SOURCE_TABLE_SEPARATOR, UNRECOVERABLE_ERRORS, VEGA_MAP_LAYER,
-    VEGA_ZOOMABLE_MAP_ITEMS, MissingContextError, RetriesExceededError,
+    PROMPTS_DIR, SOURCE_TABLE_SEPARATOR, UNRECOVERABLE_ERRORS,
+    MissingContextError, RetriesExceededError,
 )
 
 if TYPE_CHECKING:
@@ -1520,94 +1520,6 @@ def subset_gridded_to_2d(
         ConstantFilter(field=dim, value=_pin_value(grid, dim)) for dim in collapse
     ]
     return pipeline.chain(filters=filters)
-
-
-def category_palette(ncolors: int = 20) -> list[str]:
-    """
-    Colors used for categorical encodings a plot did not color itself.
-
-    Glasbey seeded on category10, so the first ten entries are visually the same
-    as Vega's own default (largest total RGB difference is 3 out of 765). Charts
-    with ten categories or fewer are unchanged; only the ones that used to
-    recycle colors differ. hvPlot reaches for the same palette when it picks a
-    colormap itself, so the two agree. The b_ prefix is the hex form, since
-    colorcet.glasbey_category10 gives float RGB tuples that cannot be
-    serialized into a spec.
-    """
-    import colorcet as cc
-
-    return cc.b_glasbey_category10[:ncolors]
-
-
-def has_categorical_color(spec: Any) -> bool:
-    """
-    Whether anything in the Vega-Lite spec maps a field to color by category.
-
-    Only those charts can use the palette, so only they are worth adding it to.
-    Layered, concatenated and faceted specs nest their encodings, hence the
-    walk rather than a single lookup.
-    """
-    if isinstance(spec, dict):
-        color = spec.get("encoding", {}).get("color")
-        if isinstance(color, dict) and "field" in color and color.get("type") in ("nominal", "ordinal"):
-            return True
-        return any(has_categorical_color(value) for value in spec.values())
-    if isinstance(spec, list):
-        return any(has_categorical_color(item) for item in spec)
-    return False
-
-
-def _thin_rect_axes(encodings: dict) -> None:
-    """Set parity label thinning on the discrete x/y axes of a rect mark."""
-    for channel in ("x", "y"):
-        encoding = encodings.get(channel)
-        if not isinstance(encoding, dict) or encoding.get("type") not in ("ordinal", "nominal"):
-            continue
-        if "axis" in encoding and not isinstance(encoding["axis"], dict):
-            continue  # axis: null hides the axis entirely
-        axis = encoding.setdefault("axis", {})
-        axis.setdefault("labelOverlap", "parity")
-        if channel == "x":
-            axis.setdefault("labelAngle", 0)
-
-
-def _add_zoom_params(vega_spec: dict) -> None:
-    """Add zoom parameters to vega spec."""
-    if "params" not in vega_spec:
-        vega_spec["params"] = []
-
-    existing_param_names = {
-        p.get("name") for p in vega_spec["params"]
-        if isinstance(p, dict) and "name" in p
-    }
-
-    for p in VEGA_ZOOMABLE_MAP_ITEMS["params"]:
-        if p.get("name") not in existing_param_names:
-            vega_spec["params"].append(p)
-
-
-def _setup_projection(vega_spec: dict) -> None:
-    """Setup map projection settings."""
-    if "projection" not in vega_spec:
-        vega_spec["projection"] = {"type": "mercator"}
-    vega_spec["projection"].update(VEGA_ZOOMABLE_MAP_ITEMS["projection"])
-
-
-def _handle_map_compatibility(vega_spec: dict, vega_spec_str: str) -> None:
-    """Handle map projection compatibility and add geographic outlines."""
-    has_world_map = "world-110m.json" in vega_spec_str
-    uses_albers_usa = vega_spec["projection"]["type"] == "albersUsa"
-
-    if has_world_map and uses_albers_usa:
-        # albersUsa incompatible with world map
-        vega_spec["projection"] = "mercator"
-    elif not has_world_map and not uses_albers_usa:
-        # Add world map outlines if needed
-        if "layer" not in vega_spec:
-            vega_spec["layer"] = [{
-                "mark": vega_spec.pop("mark", {})
-            }]
-        vega_spec["layer"].insert(0, VEGA_MAP_LAYER["world"])
 
 
 def _root_expression(node) -> exp.Expression | None:

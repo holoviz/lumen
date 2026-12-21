@@ -1142,8 +1142,12 @@ class Llm(param.Parameterized):
                 if tool_context is not None:
                     tool_contexts[tool.name] = tool_context
                 tool_specs.append(cls._tool_spec_from_tool(tool))  # type: ignore[arg-type]
+            elif isinstance(tool, dict):
+                tool_specs.append(tool)
             else:
-                tool_specs.append(tool)  # type: ignore[arg-type]
+                raise TypeError(
+                    f"Tools must be spec dicts or objects with an argument model, got {type(tool).__name__}."
+                )
         return tool_specs, tool_instances, tool_contexts
 
     @classmethod
@@ -1399,7 +1403,8 @@ class Llm(param.Parameterized):
 
     async def _execute_tool(self, tool: Any, arguments: dict[str, Any]) -> Any:
         if (execute := getattr(tool, "execute", None)) is not None:
-            return await execute(**arguments)
+            result = execute(**arguments)
+            return await result if inspect.isawaitable(result) else result
         if (function := getattr(tool, "function", None)) is not None:
             if inspect.iscoroutinefunction(function):
                 return await function(**arguments)
