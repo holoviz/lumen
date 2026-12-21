@@ -637,6 +637,18 @@ def test_lateral_value_functions_and_subqueries_of_the_listed_tables_pass(cls, t
     (_Listed, DB, "SELECT current_version() FROM main.sales.orders"),
     (_Listed, DB, "SELECT is_member('admins') FROM main.sales.orders"),
     (_Listed, DB, "SELECT is_account_group_member('x') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT reflect('java.lang.System', 'getenv', 'HOME') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT try_reflect('java.lang.System', 'getenv', 'HOME') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT java_method('java.lang.System', 'getProperty', 'user.name') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT input_file_name() FROM main.sales.orders"),
+    (_Listed, DB, "SELECT input_file_block_start() FROM main.sales.orders"),
+    (_Listed, DB, "SELECT input_file_block_length() FROM main.sales.orders"),
+    (_Listed, DB, "SELECT current_recipient('k') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT current_timezone() FROM main.sales.orders"),
+    (_Listed, DB, "SELECT from_avro(id, '{}', map('schemaRegistryAddress', 'https://r')) FROM main.sales.orders"),
+    (_Listed, DB, "SELECT to_avro(id) FROM main.sales.orders"),
+    (_Listed, DB, "SELECT from_protobuf(id, 'M', '/Volumes/x/desc.pb') FROM main.sales.orders"),
+    (_Listed, DB, "SELECT to_protobuf(id, 'M', '/Volumes/x/desc.pb') FROM main.sales.orders"),
     (_AzureSQL, MS, "SELECT USER_NAME() FROM dbo.orders"),
     (_AzureSQL, MS, "SELECT APP_NAME() FROM dbo.orders"),
     (_AzureSQL, MS, "SELECT CONNECTIONPROPERTY('client_net_address') FROM dbo.orders"),
@@ -653,12 +665,69 @@ def test_lateral_value_functions_and_subqueries_of_the_listed_tables_pass(cls, t
     (_AzureSQL, MS, "SELECT DATABASEPROPERTYEX('db', 'Edition') FROM dbo.orders"),
     (_AzureSQL, MS, "SELECT HOST_NAME(), ORIGINAL_LOGIN() FROM dbo.orders"),
     (_AzureSQL, MS, "SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT OBJECT_ID('dbo.payroll') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT SCHEMA_ID() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT COL_NAME(5, 1) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT COL_LENGTH('dbo.payroll', 'salary') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT INDEX_COL('dbo.payroll', 1, 1) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT IDENT_CURRENT('dbo.payroll') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT STATS_DATE(5, 1) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT FILE_NAME(1) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT FILE_ID('data') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT FILEGROUP_NAME(1) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT DB_ID() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT ORIGINAL_DB_NAME() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT DATABASE_PRINCIPAL_ID() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT HOST_ID() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT HAS_DBACCESS('master') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT PERMISSIONS() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT CURRENT_REQUEST_ID() FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT CERTENCODED(CERT_ID('c')) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT CERTPRIVATEKEY(CERT_ID('c'), 'p') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT KEY_ID('k') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT KEY_GUID('k') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT KEY_NAME(0x01) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT ASYMKEY_ID('a') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT SIGNBYCERT(1, 'x') FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT PWDCOMPARE('x', 0x01) FROM dbo.orders"),
+    (_AzureSQL, MS, "SELECT PWDENCRYPT('x') FROM dbo.orders"),
     (_AzureSQL, MS, "SELECT @@VERSION FROM dbo.orders"),
     (_AzureSQL, MS, "SELECT id FROM dbo.orders WHERE @@SPID > 1"),
 ])
 def test_functions_reading_the_engines_settings_or_secrets_are_refused(cls, tables, sql):
     with pytest.raises(ValueError, match=r"which reads|reads the engine's"):
         check_query(sql, cls(tables=tables))
+
+
+@pytest.mark.parametrize("call", [
+    "list_secrets()", "read_files('/Volumes/x')", "read_kafka(bootstrapServers => 'h:9092')",
+    "read_kinesis(streamName => 's')", "read_statestore('/x')", "read_state_metadata('/x')",
+    "cloud_files_state('/x')", "event_log('pipeline')", "vector_search('i', 'q', 5)",
+])
+def test_databricks_table_functions_are_refused_in_subqueries_too(call):
+    sql = f"SELECT * FROM main.sales.orders WHERE id IN (SELECT id FROM {call})"
+    with pytest.raises(ValueError, match=r"queries may only read the source.s tables"):
+        check_query(sql, _Listed(tables=DB))
+
+
+@pytest.mark.parametrize("call", [
+    "SUSER_SID()", "SUSER_SNAME()", "SUSER_NAME()", "SUSER_ID()",
+    "SERVERPROPERTY('ProductVersion')", "LOGINPROPERTY('sa', 'PasswordHash')", "SESSIONPROPERTY('ANSI_NULLS')",
+    "OBJECTPROPERTY(5, 'IsTable')", "OBJECTPROPERTYEX(5, 'BaseType')", "COLUMNPROPERTY(5, 'c', 'Precision')",
+    "TYPEPROPERTY('int', 'Precision')", "FILEPROPERTY('data', 'SpaceUsed')", "CONNECTIONPROPERTY('net_transport')",
+    "DATABASEPROPERTYEX('db', 'Edition')", "DECRYPTBYKEY(id)", "DECRYPTBYCERT(1, id)", "DECRYPTBYKEYAUTOCERT(1, NULL, id)",
+])
+def test_the_tsql_login_property_and_decryption_families_are_refused(call):
+    with pytest.raises(ValueError, match="which reads"):
+        check_query(f"SELECT {call} FROM dbo.orders", _AzureSQL(tables=MS))
+
+
+@pytest.mark.parametrize(("cls", "tables", "sql"), [
+    (_AzureSQL, MS, "SELECT UPPER(name), LEN(name), DATEADD(day, 1, created) FROM dbo.orders"),
+    (_Listed, DB, "SELECT upper(name), date_add(created, 1), current_date() FROM main.sales.orders"),
+])
+def test_ordinary_functions_still_pass(cls, tables, sql):
+    check_query(sql, cls(tables=tables))
 
 
 @pytest.mark.parametrize("sql", ["SELECT @@version FROM orders", "SELECT @@session.sql_mode FROM orders"])

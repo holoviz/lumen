@@ -70,21 +70,33 @@ DENIED_FUNCTIONS = frozenset({
     "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
     # DuckDB: the secrets the engine holds and the databases it has attached
     "which_secret", "duckdb_secrets", "pragma_database_list",
-    # Databricks: secret scopes, outbound requests and model endpoints, the metastore
-    "secret", "try_secret", "http_request", "ai_query", "current_metastore",
-    "current_version", "is_member", "is_account_group_member",
-    # SQL Server: definitions of objects the query does not name, and the server's settings and identity
-    "object_definition", "db_name", "serverproperty", "databasepropertyex", "host_name",
-    "original_login", "has_perms_by_name", "user_name", "suser_name", "suser_id", "user_id",
-    "app_name", "connectionproperty", "session_context", "context_info", "is_srvrolemember",
-    "is_rolemember", "object_name", "object_schema_name",
+    # Databricks: secrets, static Java methods, the storage paths of a table's files, outbound
+    # requests and model endpoints, Avro/Protobuf codecs that can read descriptor files or call a
+    # schema registry, and the metastore, sharing recipient and session. Its table functions
+    # (read_files, read_kafka, list_secrets, event_log, ...) are refused as tables the source does not list.
+    "secret", "try_secret", "reflect", "try_reflect", "java_method",
+    "input_file_name", "input_file_block_start", "input_file_block_length", "http_request",
+    "from_avro", "to_avro", "from_protobuf", "to_protobuf", "current_metastore", "current_version",
+    "current_recipient", "current_timezone", "is_member", "is_account_group_member",
+    # SQL Server: definitions, metadata and files of objects the query does not name, keys and
+    # certificates, and the server's settings, logins and identity
+    "object_definition", "object_id", "object_name", "object_schema_name", "schema_id", "col_name",
+    "col_length", "index_col", "ident_current", "stats_date", "file_name", "file_id", "file_idex",
+    "filegroup_name", "filegroup_id", "db_name", "db_id", "original_db_name", "host_name", "host_id",
+    "original_login", "has_perms_by_name", "has_dbaccess", "permissions", "user_name", "user_id",
+    "database_principal_id", "app_name", "session_context", "context_info", "is_srvrolemember",
+    "is_rolemember", "current_request_id", "current_transaction_id", "certencoded", "certprivatekey",
+    "cert_id", "key_id", "key_guid", "key_name", "asymkey_id", "signbycert", "signbyasymkey",
+    "pwdcompare", "pwdencrypt",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
 # query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
-# and pg_file_unlink, lo_import and lo_export, dblink_exec, or Databricks' ai_* model functions.
-DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_")
-DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
+# and pg_file_unlink, lo_import and lo_export, dblink_exec, Databricks' ai_* model functions,
+# SQL Server's suser_sid and suser_sname logins, decryptbykey and decryptbycert, and its
+# serverproperty, loginproperty, sessionproperty, objectpropertyex and other *property readers.
+DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_", "suser_", "decryptby")
+DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema", "property", "propertyex")
 
 
 def denied_function(name: str) -> bool:
