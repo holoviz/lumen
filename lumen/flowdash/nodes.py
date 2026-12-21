@@ -419,17 +419,24 @@ def bind_source(editor: Any, source: Source, ref: str = "data") -> str:
         # Removing the last publication must not relax the rest of the session.
         editor.context[DOCUMENT_ENGINES] = True
     editor.context.setdefault(SOURCES_KEY, {})[ref] = source
-    aliases = editor.context.get(SOURCE_ALIASES_KEY) or {}
-    for node in list(_SOURCE_NODES.get(editor, ())):
-        if ref in (node.ref, aliases.get(node.ref)):
-            node._refresh()
+    _refresh_ref(editor, ref)
     _context_changed(editor)
     return ref
 
 
+def _refresh_ref(editor, ref):
+    aliases = editor.context.get(SOURCE_ALIASES_KEY) or {}
+    for node in list(_SOURCE_NODES.get(editor, ())):
+        if ref in (node.ref, aliases.get(node.ref)):
+            node._refresh()
+
+
 def unbind_source(editor: Any, ref: str) -> None:
     """Forget a source bound with ``bind_source``."""
-    editor.context.get(SOURCES_KEY, {}).pop(ref, None)
+    source = editor.context.get(SOURCES_KEY, {}).pop(ref, None)
+    # Only document withdrawal must clear results from nodes already on the canvas.
+    if document_read(source):
+        _refresh_ref(editor, ref)
     _context_changed(editor)
 
 

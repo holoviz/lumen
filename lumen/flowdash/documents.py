@@ -55,6 +55,7 @@ from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
 from ..documents.policy import Access, Policy, unavailable
 from ..documents.progress import SyncProgress
+from ..documents.publications import Publications
 from ..documents.retrieval import IndexedLibrary
 from ..documents.store import _CURRENT, Sharing, SQLiteStore
 from ..documents.strategy import ReadPolicy
@@ -65,6 +66,7 @@ from ..documents.text import TextEvidence
 from .access import can_access
 from .app import lumen_explore_agent
 from .audit import record_document
+from .documents_tables import DocumentTables
 from .home import (
     CHIP_SEPARATOR, COLLECTION_PREFIX, DOCUMENT_PREFIX, Scope, attach_home,
     count_text,
@@ -619,6 +621,7 @@ class ProjectDocuments:
             self._store._service = self
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
+                Publications.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
@@ -723,6 +726,7 @@ class ProjectDocuments:
         except DocumentError:  # cleanup: ignore[silent-except] No handle for an unauthorized session.
             return
         context[DOCUMENT_SESSION] = session
+        session.tables.attach(app.editor, doc)
         if hasattr(app, "document_chat") and getattr(app, "agent_session", None) is not None:
             try:
                 app.document_chat.attach(session, doc)
@@ -776,6 +780,7 @@ class ProjectDocuments:
                 async with self._slots:
                     if not await queue.process():
                         break
+                    self._notify()
         except (DocumentError, OSError, sqlite3.Error):
             logger.warning("Document upload processing interrupted.")
         finally:
@@ -799,6 +804,7 @@ class ProjectDocuments:
 
     def _notify(self):
         for session in list(self._sessions):
+            session.tables.changed()
             if callback := session.on_change:
                 callback()
 
@@ -954,6 +960,7 @@ class DocumentSession:
         self._source_target = None
         self._rights, _ = self._current()
         self._store = service._store.scoped(self._rights, self._check)
+        self.tables = DocumentTables(self)
         self.chat = None
         self.on_change = self.on_close = None
         service._sessions.add(self)
@@ -1019,6 +1026,7 @@ class DocumentSession:
 
     def close(self):
         self._closed = True
+        self.tables.close()
         self._source_target = None
         if self.chat:
             self.chat.close()
