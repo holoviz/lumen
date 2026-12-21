@@ -3,6 +3,9 @@ import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.agent.assistant import create_agent, create_explore_agent
 
 

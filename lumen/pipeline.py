@@ -778,12 +778,13 @@ class Pipeline(Viewer, Component):
                     unapplied += dropped
             if index == until:
                 return sql, unapplied
-            sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, dropped = Q.apply_prefilter_predicates(
-                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                    sql, transform, pending, dialect, col_types, output_names
                 )
                 unapplied += dropped
+            else:
+                sql = transform.apply(sql)
         if until is not None:
             return None, unapplied
 
@@ -1143,11 +1144,12 @@ class Pipeline(Viewer, Component):
                     sql, _ = P.push_predicates_into_sql(
                         sql, before, dialect=dialect, column_types=col_types,
                     )
-            sql = transform.apply(sql)
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, _ = Q.apply_prefilter_predicates(
-                    sql, transform.prefilter_tables, pending, dialect, col_types, output_names
+                    sql, transform, pending, dialect, col_types, output_names
                 )
+            else:
+                sql = transform.apply(sql)
         remaining: list[SQLPredicate] = []
         if pending:
             groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)

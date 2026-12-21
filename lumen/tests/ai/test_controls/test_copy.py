@@ -1,4 +1,6 @@
 """Tests for copy controls."""
+import gc
+import sys
 import weakref
 
 from unittest.mock import MagicMock, Mock, patch
@@ -16,7 +18,7 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from lumen.ai.controls.copy import CopyControls
+from lumen.ai.controls.copy import CopyControls, _drop_callback
 from lumen.tests.threads import collect, referrer_chains
 
 
@@ -419,3 +421,58 @@ def test_copy_button_that_outlives_its_editor_still_renders():
     assert not any(
         isinstance(cb, CustomJS) for cbs in button_model.js_event_callbacks.values() for cb in cbs
     )
+
+
+class MockEditorView:
+    language = "sql"
+
+    def __init__(self):
+        self._editor = MagicMock()
+        self.controls = CopyControls(view=self)
+
+
+def _mocked_js_on_click():
+    # As the clipboard tests above do: js_on_click patched to return None
+    with patch('panel.ui.IconButton.js_on_click', side_effect=lambda args, code: None):
+        view = MockEditorView()
+    return weakref.ref(view._editor), view, None
+
+
+def _button_freed_first():
+    view = EditorView()
+    editor = view._editor
+    button_ref = weakref.ref(view.controls._row.objects[0])
+    view.controls = None
+    assert collect(until=lambda: button_ref() is None)
+    return weakref.ref(editor), editor, None
+
+
+def _button_outlives_editor():
+    view = EditorView()
+    button = view.controls._row.objects[0]
+    view.controls._row = None
+    return weakref.ref(view._editor), view, button
+
+
+@pytest.mark.parametrize("setup", [_mocked_js_on_click, _button_freed_first, _button_outlives_editor])
+def test_editor_finalizer_never_raises(setup, monkeypatch):
+    unraisable = []
+
+    def hook(u):
+        # Only record errors raised by our finalizer, and never keep the
+        # traceback, whose frames would hold the editor alive.
+        tb = u.exc_traceback
+        while tb is not None:
+            if tb.tb_frame.f_code is _drop_callback.__code__:
+                unraisable.append(repr(u.exc_value))
+                break
+            tb = tb.tb_next
+
+    gc.collect()
+    monkeypatch.setattr(sys, "unraisablehook", hook)
+    editor_ref, owner, button = setup()
+    del owner
+    assert collect(until=lambda: editor_ref() is None)
+    assert unraisable == []
+    if button is not None:
+        assert not Callback.registry.get(button)
