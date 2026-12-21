@@ -257,6 +257,7 @@ class CatalogSettings(Viewer):
         # Told the table the drawer shows, or None when it closes; asked to open a dashboard or metric URL;
         # and told a source was added or deleted.
         self._on_select = on_select
+        self._quiet_close = False
         self._on_open = on_open
         self._on_change = on_change
         # Told a source listed its tables in the background, e.g. so the Data page counts them.
@@ -1349,7 +1350,7 @@ class CatalogSettings(Viewer):
             self.cancel_enrich()
             self.close_access_editor()
             self.selected = None
-            if self._on_select is not None:
+            if self._on_select is not None and not self._quiet_close:
                 self._on_select(None)
 
     def _on_drawer_switch(self, event):
@@ -1558,14 +1559,12 @@ class CatalogSettings(Viewer):
         """Close the drawer; without ``notify``, ``on_select`` is not told."""
         self.cancel_enrich()
         self.close_access_editor()
-        on_select = self._on_select
-        if not notify:
-            self._on_select = None
+        self._quiet_close = not notify
         try:
             if self._drawer.open:
                 self._drawer.open = False
         finally:
-            self._on_select = on_select
+            self._quiet_close = False
         self.selected = None
 
     def __panel__(self):

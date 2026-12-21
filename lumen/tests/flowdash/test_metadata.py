@@ -681,3 +681,21 @@ def test_the_description_store_reads_its_file_again_only_once_it_changed(tmp_pat
     assert store.get("shop", "orders") is None
     store.path.unlink()
     assert store.load() == {}
+
+
+def test_the_description_store_reads_a_same_size_replacement_with_the_old_mtime(tmp_path):
+    import os
+
+    from lumen.flowdash.metadata import DescriptionStore
+
+    store = DescriptionStore(tmp_path / "descriptions.json")
+    assert store.save("shop", "orders", "Orders", {}, check_admin=False) == []
+    assert store.get("shop", "orders").description == "Orders"
+    # Another worker replaces the file within the filesystem's mtime granularity.
+    stat = store.path.stat()
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text(store.path.read_text().replace('"Orders"', '"Orderz"'))
+    os.replace(replacement, store.path)
+    os.utime(store.path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert store.path.stat().st_size == stat.st_size
+    assert store.get("shop", "orders").description == "Orderz"

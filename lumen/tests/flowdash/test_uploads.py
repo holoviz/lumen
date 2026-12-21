@@ -833,7 +833,9 @@ def test_a_session_no_longer_admin_cannot_delete_or_upload_though_its_page_still
     view.ask_delete("sales")
     assert not view.delete_upload() and "Only admins" in view._alert.object
     assert app.checks >= 1 and uploads.get(upload.ref) is not None
-    assert uploads.delete(upload.ref, app=app) and uploads.get(upload.ref) is not None
+    problems = uploads.delete(upload.ref, app=app)
+    assert problems and "Only admins" in problems[0].message
+    assert uploads.get(upload.ref) is not None
     with pytest.raises(UploadError):
         uploads.add(CSV, "more.csv", app=app)
     assert not uploads.may_delete(upload, app) and not uploads.offered(app)

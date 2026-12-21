@@ -153,7 +153,7 @@ class DescriptionStore:
         self.path = Path(path)
         self._lock = threading.RLock()
         # What ``load`` read last, by the file's (mtime_ns, size), so drawing the catalog does not parse it each time.
-        self._cached: tuple[tuple[int, int], dict[str, dict[str, dict[str, t.Any]]]] | None = None
+        self._cached: tuple[tuple[int, int, int], dict[str, dict[str, dict[str, t.Any]]]] | None = None
 
     def _read_raw(self) -> dict[str, dict[str, dict[str, t.Any]]]:
         if not self.path.is_file():
@@ -196,7 +196,8 @@ class DescriptionStore:
         except OSError:
             self._cached = None
             return {}
-        key = (stat.st_mtime_ns, stat.st_size)
+        # The inode catches a same-size rewrite within the filesystem's mtime granularity: writes replace the file.
+        key = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         if self._cached is not None and self._cached[0] == key:
             return self._cached[1]
         raw = self._read_raw()

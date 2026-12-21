@@ -726,7 +726,8 @@ class Uploads:
 
     def may_upload(self, app: t.Any) -> bool:
         """Whether ``app``'s session may upload: an admin always, anyone else as ``offered`` says."""
-        return is_admin(app) or self.offered(app)
+        admin = is_admin(app)
+        return admin or self.offered(app, admin=admin)
 
     def may_delete(self, upload: Upload | None, app: t.Any, *, admin: bool | None = None) -> bool:
         """
