@@ -2481,6 +2481,29 @@ async def test_cancelling_execute_with_timeout_interrupts_the_query():
     assert time.monotonic() - begin < 1
 
 
+@pytest.mark.parametrize("derived", [False, True])
+def test_close_interrupts_statements_still_running_on_the_connection(derived):
+    source = DuckDBSource(uri=":memory:")
+    reader = source.create_sql_expr_source({}, materialize=False) if derived else source
+    errors = []
+
+    def run():
+        try:
+            reader.execute(SLOW_DUCKDB_QUERY)
+        except Exception as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    time.sleep(0.2)
+    begin = time.monotonic()
+    source.close()
+    assert time.monotonic() - begin < 1
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], duckdb.Error)
+
+
 @pytest.mark.parametrize("dtype, value, snapshot", [
     ("INTEGER", "1", True),
     ("DECIMAL(10,2)", "1.5", True),

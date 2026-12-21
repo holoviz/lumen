@@ -71,6 +71,51 @@ def _fold_ident(name: str) -> str:
 _database_writes: dict[str, int] = {}
 _connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
+# The cursors running a statement on each connection, which closing it
+# interrupts: DuckDB 2.0 refuses to close a connection while one runs
+_running: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_running_lock = threading.Lock()
+_CONNECTION_BUSY = getattr(duckdb, 'ResourceInUseException', ())
+
+
+@contextmanager
+def _running_on(connection, cursor):
+    with _running_lock:
+        _running.setdefault(connection, set()).add(cursor)
+    try:
+        yield
+    finally:
+        with _running_lock:
+            _running[connection].discard(cursor)
+
+
+def _close(connection, timeout: float = 2) -> None:
+    """
+    Close ``connection``, interrupting the statements still running on it
+    and on the cursors Lumen opened from it. One that does not stop within
+    ``timeout`` seconds, or that runs on a cursor Lumen did not open, leaves
+    the connection open for the garbage collector rather than raising.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            connection.close()
+            return
+        except _CONNECTION_BUSY:
+            if time.monotonic() >= deadline:
+                break
+            with _running_lock:
+                cursors = list(_running.get(connection, ()))
+            # The connection itself runs the statements of relations read from it
+            for cursor in (connection, *cursors):
+                try:
+                    cursor.interrupt()
+                except duckdb.Error:
+                    pass
+            time.sleep(0.01)
+    log.warning("A DuckDB connection was left open: a statement on it did not stop within %s seconds.", timeout)
+
+
 def _only_reads(connection, sql: str) -> bool:
     """
     Whether every statement in sql is a SELECT, which includes DESCRIBE, SHOW
@@ -701,7 +746,7 @@ class DuckDBSource(BaseSQLSource):
     def _statement(self, sql: str):
         """A cursor of its own for ``sql``, as it runs on the connection, with the snapshots it reads."""
         sql, snapshots = self._resolve(sql)
-        with self._connection.cursor() as cursor:
+        with self._connection.cursor() as cursor, _running_on(self._connection, cursor):
             for name, table in snapshots:
                 cursor.register(name, table)
             yield cursor, sql
@@ -1388,6 +1433,6 @@ class DuckDBSource(BaseSQLSource):
             for registration in ended:
                 registration._unwatch()
             self._mirrors = []
-            self._connection.close()
+            _close(self._connection)
         self.stop_mirroring()
         self._connection = None
