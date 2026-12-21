@@ -248,21 +248,31 @@ async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, 
     chips = [{"id": "shop::sales"}, {"id": "energy::codes"}]
     assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
 
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     calls = []
 
     def slow(*args, **kwargs):
         calls.append(args)
-        release.wait(5)
+        entered.set()
+        release.wait(30)
         return {"amount": {"type": "integer"}, "__len__": 1}
 
     monkeypatch.setattr(shop, "get_schema", slow)
-    monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.2)
+    off_loop, read = home._off_loop, ("columns", id(shop), ("sales",))
+
+    async def impatient(what, ref, key, func, *args):
+        # Only give up early on the held read: a loaded runner can take longer
+        # than any short timeout to start the reads which should succeed.
+        monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.1 if key == read and not release.is_set() else 30)
+        return await off_loop(what, ref, key, func, *args)
+
+    monkeypatch.setattr(home, "_off_loop", impatient)
     try:
         assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
         assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
+        assert entered.wait(10)
         assert len(calls) == 1
-        parked = home._IN_FLIGHT[("columns", id(shop), ("sales",))]
+        parked = home._IN_FLIGHT[read]
     finally:
         release.set()
     parked.result(5)

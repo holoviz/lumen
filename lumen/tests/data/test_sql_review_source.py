@@ -141,21 +141,26 @@ async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypa
     from lumen.data import sql_review
 
     stopped = []
+    started = asyncio.Event()
 
     async def probed(source, sql, timeout):
         if "others" not in sql:
             return {"geometry": True}
+        started.set()
         try:
-            await asyncio.sleep(10)
+            await asyncio.sleep(60)
         except asyncio.CancelledError:
             stopped.append(sql)
             raise
 
     monkeypatch.setattr(sql_review, "_probed_geometry", probed)
-    review = areview_source_sql("SELECT a.n FROM places a, places b, others c", MixedPlaces(), timeout=0.3)
+    # A cancelled review must not reach its own deadline first.
+    review = areview_source_sql(
+        "SELECT a.n FROM places a, places b, others c", MixedPlaces(), timeout=30 if cancel else 0.3
+    )
     if cancel:
         task = asyncio.ensure_future(review)
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(started.wait(), 10)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
