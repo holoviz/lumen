@@ -78,7 +78,9 @@ class Admin:
 def source(tmp_path):
     data = tmp_path / "turbines.csv"
     data.write_text("p_name,t_state,p_year,p_cap,t_cap\n" + "".join(f"{n},{s},{y},{p},{c}\n" for n, s, y, p, c in ROWS))
-    return DuckDBSource(uri=":memory:", tables={"turbines": f"SELECT * FROM read_csv_auto('{data}')"})
+    source = DuckDBSource(uri=":memory:", tables={"turbines": f"SELECT * FROM read_csv_auto('{data}')"})
+    yield source
+    source.close()
 
 
 @pytest.fixture

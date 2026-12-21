@@ -43,7 +43,7 @@ from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.filters.base import ConstantFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
-from lumen.tests.ai.test_agent_backend import Scripted
+from lumen.tests.ai._scripted import Scripted
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLLimit
 from lumen.views.base import VegaLiteView, hvPlotView

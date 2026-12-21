@@ -1,6 +1,8 @@
 """Helpers shared by the FlowDash node tests."""
 
+import asyncio
 import re
+import time
 
 from lumen.sources.base import BaseSQLSource
 
@@ -13,6 +15,12 @@ _SCHEMA_DISTINCT = re.compile(
 MARKUP = "<img src=x onerror=alert(1)> $$\\style{color:red}{x}$$ `tick`"
 # The same for a file name, which cannot hold a backslash: one is a path separator.
 FILENAME_MARKUP = "<img src=x onerror=alert(1)> $$x^2$$ `tick`"
+
+
+async def settle(seconds=0.5):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
 
 
 def read_output(ops, name, port):

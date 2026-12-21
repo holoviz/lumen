@@ -26,14 +26,6 @@ STRANGER = "mallory@example.com"
 FLOWDASH_ENV = ("FLOWDASH_USERS_DATABASE_URL", "FLOWDASH_DATABASE_URL", "FLOWDASH_ADMINS")
 
 
-@pytest.fixture(autouse=True)
-def stop_servers():
-    yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
-
-
 def _sign_in(context, port, email):
     """Give *context* the cookies Panel's OAuth login sets for *email*."""
     from tornado.web import create_signed_value

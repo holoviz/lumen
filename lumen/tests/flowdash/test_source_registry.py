@@ -39,15 +39,9 @@ class App:
 
 
 @pytest.fixture
-def secret_key(monkeypatch):
-    from panel_flowdash.secret_store import (
-        KEY_ENV, encryption_available, fernet_key,
-    )
-
-    if not encryption_available():
-        pytest.skip("needs cryptography")
-    monkeypatch.setenv(KEY_ENV, fernet_key())
+def secret_key(secret_key, monkeypatch):
     monkeypatch.setattr("panel_flowdash.secret_store._keyring", lambda: (None, ()))
+    return secret_key
 
 
 @pytest.fixture
@@ -68,7 +62,7 @@ def csv_file(tmp_path):
 
 
 @pytest.fixture
-def postgres(monkeypatch):
+def postgres(monkeypatch, request):
     """PostgreSQL with a driver, whose SQLAlchemySource is a DuckDB database that checks the password."""
     built = []
 
@@ -76,7 +70,9 @@ def postgres(monkeypatch):
         built.append({"url": url, **params})
         if PASSWORD not in url:
             raise RuntimeError(f"password authentication failed for {url}")
-        return DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        db = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 30 AS amount"})
+        request.addfinalizer(db.close)
+        return db
 
     real = connectors_module._importable
     monkeypatch.setattr(connectors_module, "_importable", lambda *m: "psycopg2" in m or real(*m))

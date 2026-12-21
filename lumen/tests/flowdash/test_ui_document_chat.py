@@ -10,6 +10,9 @@ from threading import Event
 import panel as pn
 import pytest
 
+pytest.importorskip('pypdfium2')
+pytest.importorskip('pypdf')
+
 pytest.importorskip("pytest_playwright")
 
 from panel.command import Serve
@@ -22,7 +25,7 @@ from lumen import command
 from lumen.agent import assistant
 from lumen.data.sharing import sharing
 from lumen.documents import DocumentLibrary
-from lumen.tests.documents.test_pdf import line, make_pdf
+from lumen.tests.documents.pdfs import line, make_pdf
 
 pytestmark = [
     pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX"),

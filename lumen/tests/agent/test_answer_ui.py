@@ -11,10 +11,8 @@ from panel_flowdash import AssetModel
 from panel_flowdash.agent.step_text import describe, notice_for, summary_parts
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
-from pydantic_ai.messages import ModelResponse, TextPart
-from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, data as agent_data
+from lumen.agent import data as agent_data
 from lumen.agent.authoring import add_sql
 from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
@@ -65,21 +63,9 @@ async def retried(coro):
 
 
 @pytest.fixture
-def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
-
-
-@pytest.fixture
-def session(source):
-    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+def session(session):
     session.editor.dashboard = AssetModel(asset_id="chat", user_id="me", title="Orders", kind="chat")
-    yield session
-    session.close()
-
-
-@pytest.fixture
-def ctx(session):
-    return SimpleNamespace(deps=session.deps)
+    return session
 
 
 def scope(session, *ids):

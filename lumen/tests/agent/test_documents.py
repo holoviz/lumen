@@ -64,8 +64,8 @@ def hosted(hosted_project, monkeypatch, require_document_chat):
     from lumen.flowdash.project import (
         DOCUMENT_SERVICE, DOCUMENT_SESSION, load_project,
     )
-    from lumen.tests.documents.test_index import publish
-    from lumen.tests.flowdash.test_documents import app
+    from lumen.tests.documents._helpers import publish
+    from lumen.tests.flowdash._documents import app
 
     path = hosted_project
     calls, steps = [], []
@@ -266,8 +266,8 @@ async def test_hosted_discards_the_whole_prior_question(hosted, change, monkeypa
 async def test_hosted_sync_preserves_the_answer_until_a_selected_file_changes(hosted, selected):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import DOCUMENT_PREFIX
-    from lumen.tests.documents.test_index import page
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.documents._helpers import page
+    from lumen.tests.flowdash._documents import publish
 
     key = hosted.owner.create_collection()
     hosted.owner.set_policy(key, Policy(assistant=True))
@@ -311,7 +311,7 @@ async def test_hosted_sync_preserves_the_answer_until_a_selected_file_changes(ho
 async def test_hosted_revocation_between_polls_clears_a_new_selection(hosted):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import DOCUMENT_PREFIX
-    from lumen.tests.documents.test_index import publish
+    from lumen.tests.documents._helpers import publish
 
     host = hosted.open()
     key = hosted.owner.create_collection()
@@ -343,7 +343,7 @@ def test_hosted_folder_alias_is_only_shown_to_the_manager(hosted):
     from lumen.documents.policy import Policy
     from lumen.flowdash.documents import Folder
     from lumen.flowdash.home import COLLECTION_PREFIX
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.flowdash._documents import publish
 
     key = hosted.owner.add_folder(Folder('annual'))
     hosted.owner.set_policy(key, Policy(assistant=True, readers=frozenset({'bob'})))
@@ -376,7 +376,7 @@ async def test_hosted_revocation_before_display_discards_the_draft(hosted):
 
 async def test_hosted_partial_index_cannot_report_absence(hosted):
     from lumen.flowdash.home import COLLECTION_PREFIX
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.flowdash._documents import publish
 
     publish(hosted.service, hosted.key, 'Waiting.pdf')
     host = hosted.open()
@@ -392,7 +392,7 @@ async def test_hosted_partial_index_cannot_report_absence(hosted):
 async def test_hosted_large_selection_needs_indexing(hosted):
     from lumen.documents.policy import Policy
     from lumen.flowdash.home import COLLECTION_PREFIX
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.flowdash._documents import publish
 
     collection = hosted.owner.create_collection()
     hosted.owner.set_policy(collection, Policy(assistant=True))
@@ -408,8 +408,8 @@ async def test_hosted_direct_read_uses_the_project_launcher(hosted, monkeypatch)
     from lumen.documents.isolation import PodmanLauncher
     from lumen.documents.models import Version
     from lumen.flowdash.home import DOCUMENT_PREFIX
-    from lumen.tests.documents.test_index import page
-    from lumen.tests.flowdash.test_documents import publish
+    from lumen.tests.documents._helpers import page
+    from lumen.tests.flowdash._documents import publish
 
     doc = publish(hosted.service, hosted.key, 'Direct.pdf')
     host = hosted.open()
@@ -503,8 +503,8 @@ def test_hosted_incompatible_drawer_leaves_the_library_available(hosted, monkeyp
 
 @pytest.fixture
 def pdf():
-    from lumen.tests.documents import test_pdf
-    return test_pdf
+    pytest.importorskip('pypdfium2')
+    return pytest.importorskip('lumen.tests.documents.pdfs')
 
 
 @pytest.fixture

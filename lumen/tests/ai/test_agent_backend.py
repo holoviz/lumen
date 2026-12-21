@@ -19,7 +19,7 @@ pytest.importorskip("pydantic_ai")
 import pydantic
 
 from pydantic_ai.messages import (
-    ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart,
+    ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
 )
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
@@ -39,26 +39,13 @@ from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.ai._scripted import (
+    BY_REGION, CHART_TURN, DESCRIBE, SPEC, TABLES, Scripted,
+)
 from lumen.tests.threads import collect
 from lumen.views.base import VegaLiteView
 
-TABLES = {"orders": "SELECT * FROM (VALUES ('north', 10), ('south', 20), ('north', 5)) AS t(region, amount)"}
-
-BY_REGION = "SELECT region, SUM(amount) AS total FROM orders GROUP BY region ORDER BY region"
-
 TOTAL = "SELECT SUM(amount) AS total FROM orders"
-
-SPEC = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"},
-                                    "y": {"field": "total", "type": "quantitative"}}}
-
-DESCRIBE = [ToolCallPart("describe_table", {"table": "orders"}, tool_call_id="describe")]
-
-CHART_TURN = [
-    DESCRIBE,
-    [ToolCallPart("add_sql", {"source": "data", "name": "by_region", "sql": BY_REGION}, tool_call_id="sql")],
-    [ToolCallPart("add_chart", {"data": "by_region", "name": "totals", "spec": SPEC}, tool_call_id="chart")],
-    [TextPart("North 15, south 20.")],
-]
 
 
 @pytest.fixture(autouse=True)
@@ -69,33 +56,9 @@ def fresh_settings(monkeypatch):
 
 @pytest.fixture
 def source():
-    return DuckDBSource(uri=":memory:", tables=TABLES)
-
-
-class Scripted:
-    """A FunctionModel answering with the given responses in turn, keeping the prompts it was sent."""
-
-    def __init__(self, *responses):
-        self.responses = list(responses)
-        self.prompts: list[str] = []
-        # Every request's whole message history, as sent
-        self.requests: list[str] = []
-        self.model = FunctionModel(self.respond, model_name="scripted")
-
-    def respond(self, messages, info):
-        self.requests.append(repr(messages))
-        last = messages[-1]
-        # The agent adds the dashboard as it is now to each prompt as a part of its own
-        self.prompts += [
-            part.content for part in last.parts
-            if isinstance(part, UserPromptPart) and not part.content.startswith("[Dashboard now]")
-        ]
-        response = self.responses.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        if callable(response):
-            response = response(info)
-        return ModelResponse(parts=list(response))
+    source = DuckDBSource(uri=":memory:", tables=TABLES)
+    yield source
+    source.close()
 
 
 async def test_an_agent_answer_has_the_data_chart_usage_and_steps(source):
@@ -503,7 +466,9 @@ async def test_a_chat_starts_a_new_session_when_the_sharing_level_changes(source
 def report(tmp_path):
     if os.name != "posix":
         pytest.skip("Private PDF folders require POSIX")
-    from lumen.tests.documents.test_pdf import line, make_pdf
+    pytest.importorskip('pypdfium2')
+    pytest.importorskip('pypdf')
+    from lumen.tests.documents.pdfs import line, make_pdf
 
     path = tmp_path / "Survey.pdf"
     path.write_bytes(make_pdf(line("Monday 28.4"), line("Tuesday <b>South</b> 28.4")))
