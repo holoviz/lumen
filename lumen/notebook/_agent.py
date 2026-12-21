@@ -8,7 +8,7 @@ import asyncio
 import copy
 import weakref
 
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, suppress
 from typing import TYPE_CHECKING, Any
 
 import sqlglot
@@ -20,9 +20,10 @@ from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.utils import format_error
 from ..sources.data import joins_grids
 from ..sources.xarray_sql import XArraySQLSource
+from ..usage import UsageCollector
 from ..util import as_pandas, log
+from ._bridge import _loop, step_title_callback
 from .models import _shapes, shared_rows
-from .usage import UsageCollector
 
 if TYPE_CHECKING:
     from pydantic_ai.models import Model
@@ -38,8 +39,8 @@ if TYPE_CHECKING:
 
 def _chart_view(parts: Any) -> Any:
     """
-    The answer's chart as the Lumen ``VegaLiteView`` that ``lumen.ai``'s
-    ``Answer`` draws and exports, over the pipeline the turn answered with.
+    The answer's chart as the Lumen ``VegaLiteView`` that ``Answer`` draws
+    and exports, over the pipeline the turn answered with.
     """
     if parts.spec is None or parts.pipeline is None:
         return None
@@ -110,7 +111,7 @@ class AgentState:
 
 
 def sharing_level() -> tuple[str, bool]:
-    from .sharing import sharing
+    from ..data.sharing import sharing
 
     return (sharing.share, sharing.mask_pii)
 
@@ -125,8 +126,6 @@ def questions_only(messages: list[dict[str, str]]) -> list[dict[str, str]]:
 
 def _close_later(session: AgentSession) -> None:
     """Close session on the loop it was made on, from whichever thread collects it."""
-    from .answer import _loop
-
     def close():
         try:
             session.close()
@@ -180,7 +179,6 @@ class AgentBackend:
         self.model = model
         self.source = source
         self.visible_slugs = visible_slugs
-        self._scopes: list[UsageCollector] = []
         self.document_access = None
         if documents is not None:
             from ..agent.documents import DocumentAccess
@@ -236,11 +234,6 @@ class AgentBackend:
         if hidden:
             session.editor.context[CATALOG_KEY] = Catalog(hidden={session.source_node: hidden})
 
-    def _count(self, usage: UsageCollector) -> None:
-        for scope in self._scopes:
-            for record in usage.records:
-                scope.add(record)
-
     def _hidden(self) -> dict[str, str]:
         """The source's tables outside the visible ones, by their lowercased names, as engines match them."""
         visible = {slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1].lower() for slug in self.visible_slugs or ()}
@@ -283,7 +276,7 @@ class AgentBackend:
         from ..agent import answer_parts
         from ..agent.headless import answer_shown
         from .answer import (
-            Answer, Plan, _density_view, _row_cap_hit, step_title_callback,
+            Answer, Plan, _density_view, _row_cap_hit,
         )
         from .testing import MissingRecording
 
@@ -326,7 +319,6 @@ class AgentBackend:
             shown = await answer_shown(session, parts)
             conversation.seen = [*messages, {"role": "assistant", "content": parts.value}]
             context = AgentState(conversation, conversation.seen, scope=self.scope())
-        self._count(parts.usage)
         failed = parts.status != "success"
         if not failed and not parts.value.strip() and parts.pipeline is None:
             failed, parts.error = True, "The agent finished without querying the data or writing an answer."
@@ -416,7 +408,6 @@ class AgentBackend:
         from pydantic_ai.messages import ModelResponse
 
         usage = _turn_usage(m for m in result.all_messages() if isinstance(m, ModelResponse))
-        self._count(usage)
         if answer.usage is None:
             answer.usage = UsageCollector()
         for record in usage.records:
@@ -447,12 +438,3 @@ class AgentBackend:
         editor._lumen_conversation = conversation
         editor.param.update(explore=True, **params)
         return editor
-
-    @contextmanager
-    def usage(self):
-        collector = UsageCollector()
-        self._scopes.append(collector)
-        try:
-            yield collector
-        finally:
-            self._scopes.remove(collector)

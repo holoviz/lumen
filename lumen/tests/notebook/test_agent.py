@@ -24,19 +24,19 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
-import lumen.ai.answer as answer_module
+import lumen.notebook.answer as answer_module
 
-from lumen.ai._agent_backend import AgentBackend, AgentState, Conversation
-from lumen.ai.answer import (
-    Answer, aask, ask, chat, configure,
-)
-from lumen.ai.models import _shapes
-from lumen.ai.testing import record
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
 from lumen.documents import DocumentLibrary, Page
 from lumen.documents.policy import Access, Policy
 from lumen.documents.store import SQLiteStore
+from lumen.notebook._agent import AgentBackend, AgentState, Conversation
+from lumen.notebook.answer import (
+    Answer, aask, ask, chat, configure,
+)
+from lumen.notebook.models import _shapes
+from lumen.notebook.testing import record
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.ai._scripted import (
@@ -230,14 +230,6 @@ async def test_returns_runs_a_structured_agent_when_the_data_is_not_in_shape(sou
     assert "Answer: North 15, south 20." in model.prompts[-1] and "north,15" in model.prompts[-1]
 
 
-async def test_usage_collects_every_model_call_inside_the_block(source):
-    backend = AgentBackend(Scripted(*CHART_TURN).model, source)
-    with backend.usage() as usage:
-        answer, state = await backend.respond("Totals?", [{"role": "user", "content": "Totals?"}])
-    state.conversation.close()
-    assert len(usage.records) == 4 and usage.input_tokens == answer.usage.input_tokens
-
-
 async def test_confirm_fails_before_the_agent_runs(source):
     model = Scripted()
     with pytest.raises(ValueError, match="confirm=True"):
@@ -247,23 +239,53 @@ async def test_confirm_fails_before_the_agent_runs(source):
     assert not model.prompts
 
 
-def test_notebook_calls_do_not_load_the_classic_stack():
+def test_notebook_calls_load_nothing_from_lumen_ai():
+    """Asking, rendering a live card and running the exported code stay out of lumen.ai."""
     code = """
 import sys
 import pandas as pd
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.test import TestModel
 import lumen
-from lumen.ai import Answer, configure
-from lumen.ai.testing import cassette
+from lumen.notebook import Answer, configure
+from lumen.notebook.testing import cassette
+from lumen.views.base import VegaLiteView
 
-source = lumen.read({"orders": pd.DataFrame({"amount": [10, 20]})})
-configure(llm=TestModel(call_tools=[], custom_output_text="Two rows."))
-answer = source.ask("How many?")
-assert isinstance(answer, Answer) and answer.value == "Two rows."
+spec = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"},
+                                    "y": {"field": "total", "type": "quantitative"}}}
+turn = [
+    [ToolCallPart("describe_table", {"table": "orders"})],
+    [ToolCallPart("add_sql", {"source": "data", "name": "by_region",
+                              "sql": "SELECT region, SUM(amount) AS total FROM orders GROUP BY region ORDER BY region"})],
+    [ToolCallPart("add_chart", {"data": "by_region", "name": "totals", "spec": spec})],
+    [TextPart("North 15, south 20.")],
+]
+source = lumen.read({"orders": pd.DataFrame({"region": ["north", "south", "north"], "amount": [10, 20, 5]})})
+configure(llm=FunctionModel(lambda messages, info: ModelResponse(parts=turn.pop(0))))
+answer = source.ask("Totals by region?")
+assert isinstance(answer, Answer) and answer.value == "North 15, south 20.", answer.error
+assert isinstance(answer.view, VegaLiteView)
+answer.__panel__()
+namespace = {}
+exec(answer.code, namespace)
+assert namespace["view"].pipeline.data.to_dict("records") == [
+    {"region": "north", "total": 15}, {"region": "south", "total": 20}]
 assert source.overview(llm=TestModel(custom_output_args={"questions": ["Total?"]})).questions == ["Total?"]
 assert source.check("positive", llm=TestModel(custom_output_args={"query": "SELECT * FROM orders WHERE amount < 0"}))
-legacy = {"lumen.ai." + name for name in ("_legacy_backend", "agents", "coordinator", "llm", "actor", "ui", "editors")}
-assert not legacy.intersection(sys.modules), legacy.intersection(sys.modules)
+legacy = sorted(m for m in sys.modules if m == "lumen.ai" or m.startswith("lumen.ai."))
+assert not legacy, legacy
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
+
+
+def test_importing_lumen_notebook_loads_nothing_from_lumen_ai():
+    code = """
+import sys
+import lumen.notebook
+legacy = sorted(m for m in sys.modules if m == "lumen.ai" or m.startswith("lumen.ai."))
+assert not legacy, legacy
+assert "lumen.notebook.magic" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
 
@@ -329,7 +351,7 @@ def test_the_cache_key_follows_the_model_its_settings_and_the_tables(source):
 def test_a_model_fingerprint_keeps_token_limits_and_leaves_out_credentials(name, value, kept):
     import param
 
-    from lumen.ai.models import _fingerprint, model_fingerprint
+    from lumen.notebook.models import _fingerprint, model_fingerprint
 
     model = FunctionModel(lambda m, i: None, settings={name: value, "extra_headers": {"Authorization": "x"}})
     component = type("Custom", (param.Parameterized,), {name: param.Parameter(default=value)})()
@@ -448,7 +470,7 @@ def test_an_answer_state_is_live_only_at_the_tip_of_its_conversation():
 
 
 async def test_a_chat_starts_a_new_session_when_the_sharing_level_changes(source):
-    from lumen.ai.sharing import sharing
+    from lumen.data.sharing import sharing
 
     model = Scripted(*total_turn("35.", "a"), *total_turn("Still 35.", "b"))
     conversation = chat(source, llm=model.model)
@@ -666,7 +688,7 @@ def test_unusable_highlight_shows_verified_text(library, reader, monkeypatch, qu
 
 
 def test_oversize_document_uses_text_without_loading_a_viewer_snapshot(library, reader, monkeypatch):
-    from lumen.ai import _citation_viewer
+    from lumen.notebook import _citations as _citation_viewer
 
     answer = ask("Which basin?", documents=library, llm=reader[0], allow_document_text=True)
     monkeypatch.setattr(_citation_viewer, "_MAX_BYTES", 1)
@@ -860,8 +882,8 @@ async def test_shared_rows_masks_columns_no_keyword_can_name(monkeypatch, column
 
     import pandas as pd
 
-    from lumen.ai.models import shared_rows
     from lumen.data.sharing import MASK
+    from lumen.notebook.models import shared_rows
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     rows = pd.DataFrame([["ada@example.com", 7331]], columns=columns)

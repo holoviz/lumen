@@ -3,50 +3,16 @@ import os
 import re
 
 from io import BytesIO
-from textwrap import dedent
 from typing import Any
 
 import nbformat
-import yaml
 
-from markdown_it import MarkdownIt
 from panel.pane import Markdown
 from panel.pane.image import ImageBase
 from panel.viewable import Viewable
 
-from ..config import config
-from ..pipeline import Pipeline
+from ..notebook.export import format_output, inert_markdown, make_preamble
 from ..util import as_pandas
-from ..views import View
-
-# Raw HTML in the text is escaped, so in the output every ``<`` starts a tag
-_MARKDOWN = MarkdownIt("gfm-like", {"html": False})
-_TAG = re.compile(r"(<[^>]*>)")
-_INERT = re.compile(r"[\\$\n]")
-
-
-def _inert_char(match: re.Match) -> str:
-    char = match.group(0)
-    return "&#10;" if char == "\n" else f"<span>&#{ord(char)};</span>"
-
-
-def inert_html(markup: str) -> str:
-    """
-    ``markup``, whose text must be HTML-escaped, as HTML that a notebook
-    shows as typed, both as an output and inside a Markdown cell. Jupyter
-    renders raw HTML there and typesets math, so the block is kept from
-    MathJax and each backslash and dollar sign in its text becomes its own
-    element, which no math delimiter can span. Line breaks become character
-    references, so a Markdown cell holds the whole block as one HTML block.
-    """
-    parts = _TAG.split(markup)
-    parts[::2] = [_INERT.sub(_inert_char, part) for part in parts[::2]]
-    return f'<div class="tex2jax_ignore mathjax_ignore">{"".join(parts)}</div>'
-
-
-def inert_markdown(text: str) -> str:
-    """Markdown ``text`` rendered for a notebook: formatting kept, raw HTML and math shown as typed."""
-    return inert_html(_MARKDOWN.render(text)) if text else ""
 
 
 def markdown_source(pane: Markdown) -> str:
@@ -58,30 +24,6 @@ def markdown_source(pane: Markdown) -> str:
         return inert_markdown(pane.object)
     return pane.object
 
-
-def make_md_cell(text: str):
-    return nbformat.v4.new_markdown_cell(source=text)
-
-def make_preamble(preamble: str, extensions: list[str] | None = None, title: str | None = None):
-    if extensions is None:
-        extensions = []
-    if 'tabulator' not in extensions:
-        extensions = ['tabulator'] + extensions
-    exts = ', '.join([repr(ext) for ext in extensions])
-    source = (preamble + dedent(
-        f"""
-        import yaml
-
-        import lumen as lm
-        import panel as pn
-
-        pn.extension({exts})
-        """
-    )).strip()
-    imports = nbformat.v4.new_code_cell(source=source)
-    if title:
-        return [make_md_cell(f'# {title}'), imports]
-    return [imports]
 
 def serialize_avatar(avatar: str | bytes | BytesIO | ImageBase, size: int = 45) -> str:
     """
@@ -115,49 +57,6 @@ def serialize_avatar(avatar: str | bytes | BytesIO | ImageBase, size: int = 45) 
 
 def format_markdown(md: Markdown):
     return [nbformat.v4.new_markdown_cell(source=md.object)]
-
-def format_output(output: Any, spec: dict | None = None, load_spec: str = "yaml.safe_load(yaml_spec)"):
-    """
-    A notebook cell that rebuilds an output's Pipeline or View from its spec.
-
-    ``spec`` replaces the component's own spec, and ``load_spec`` is the
-    expression the cell uses to turn ``yaml_spec`` back into a dict.
-    """
-    ext = None
-    code = []
-
-    if hasattr(output, 'component') and hasattr(output.component, 'to_spec'):
-        component = output.component
-    elif hasattr(output, 'to_spec'):
-        component = output
-    else:
-        return None, None
-
-    with config.param.update(serializer='csv'):
-        try:
-            spec = yaml.dump(component.to_spec() if spec is None else spec, sort_keys=False)
-        except (TypeError, yaml.YAMLError):
-            return None, None
-    read_code = [
-        # A repr, not a triple-quoted string, so no value in the data or SQL
-        # can end the string and run as code
-        f'yaml_spec = {spec!r}',
-        f'spec = {load_spec}',
-    ]
-    if isinstance(component, Pipeline):
-        code.extend([
-            *read_code,
-            'pipeline = lm.Pipeline.from_spec(spec)',
-            'pipeline'
-        ])
-    elif isinstance(component, View):
-        ext = getattr(component, '_extension', None)
-        code.extend([
-            *read_code,
-            'view = lm.View.from_spec(spec)',
-            'view'
-        ])
-    return nbformat.v4.new_code_cell(source='\n'.join(code)), ext
 
 def render_cells(outputs: list[Viewable]) -> tuple[Any, list[str]]:
     from .editors import LumenEditor

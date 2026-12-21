@@ -2,17 +2,17 @@ import pandas as pd
 import pytest
 
 try:
-    import lumen.ai  # noqa
+    import lumen.notebook  # noqa
 except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
+    pytest.skip("lumen.notebook could not be imported, skipping tests.", allow_module_level=True)
 
 from panel.tests.util import async_wait_until
 from panel.ui import Button, FlexBox
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.ai.answer import Answer, configure
-from lumen.ai.overview import aoverview
+from lumen.notebook.answer import Answer, configure
+from lumen.notebook.overview import aoverview
 from lumen.sources.data import read
 
 
@@ -131,8 +131,8 @@ def test_source_overview_calls_the_llm_once(messy_source):
 
 
 async def test_overview_says_when_its_statistics_are_from_a_sample(messy_source, monkeypatch):
-    from lumen.ai import overview as overview_module
     from lumen.ai.table_stats import ColumnStats, TableStats
+    from lumen.notebook import overview as overview_module
 
     class SampledStore:
         async def ensure(self, source, tables, timeout=None):

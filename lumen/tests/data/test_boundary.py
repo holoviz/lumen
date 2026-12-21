@@ -117,17 +117,13 @@ def legacy_ai_imports(package: str, allowed: dict[str, tuple[str, ...]] | None =
     return found
 
 
-# Source.ask, .chat, .overview and .check are the notebook API, which lives in
-# lumen.ai until it moves out; nothing else in lumen.sources may use lumen.ai.
-NOTEBOOK_API = {"lumen.sources.base": ("lumen.ai.answer", "lumen.ai.checks", "lumen.ai.overview")}
-
-
 def test_lumen_flowdash_imports_nothing_from_lumen_ai():
     assert legacy_ai_imports("lumen.flowdash") == {}
 
 
-def test_lumen_sources_imports_nothing_from_lumen_ai_but_the_notebook_api():
-    assert legacy_ai_imports("lumen.sources", NOTEBOOK_API) == {}
+def test_lumen_sources_imports_nothing_from_lumen_ai():
+    # Source.ask, .chat, .overview and .check come from lumen.notebook
+    assert legacy_ai_imports("lumen.sources") == {}
 
 
 SOURCES_SCRIPT = textwrap.dedent("""
