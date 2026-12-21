@@ -412,3 +412,47 @@ def test_the_drawer_and_alerts_show_table_names_and_errors_as_text(tmp_path):
     assert_shown_as_text(markdown_html(view._drawer_title))
     view._show_problems([Problem(f"Could not refresh {MARKUP}")])
     assert_shown_as_text(markdown_html(view._alert))
+
+
+def test_a_refresh_reads_the_project_file_and_parses_its_access_rules_once(tmp_path, source, monkeypatch):
+    from lumen.flowdash import access, catalog_admin as module
+
+    path = tmp_path / PROJECT_FILE
+    path.write_text(
+        "general:\n  admins: [ana]\ncatalog:\n  shop:\n    tables:\n"
+        "      orders:\n        access:\n          allow_users: [ana]\n"
+        "      customers:\n        access:\n          allow_groups: [sales]\n"
+    )
+    project = load_project(path, {SOURCES_KEY: {"shop": source}})
+    view = _settings(project)
+    parsed, reads = [], []
+    parse, read = access._raw_access_permission, module.raw_section
+    monkeypatch.setattr(access, "_raw_access_permission", lambda value: parsed.append(value) or parse(value))
+    monkeypatch.setattr(module, "raw_section", lambda project: reads.append(project) or read(project))
+    view.refresh()
+    assert len(reads) == 1 and len(parsed) == 2
+    rows = {row["id"]: row for row in view._table.object}
+    assert rows["shop--orders"]["name"]["badges"][0]["title"] == "Allow user ana"
+    assert rows["shop--customers"]["name"]["badges"][0]["title"] == "Allow group sales"
+
+
+def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_rows_again(project, monkeypatch):
+    from concurrent.futures import Future
+
+    from lumen.flowdash import catalog_admin as module
+
+    samples = []
+
+    def detail(source, table, **kwargs):
+        samples.append(kwargs.get("include_sample", True))
+        result = table_detail(source, table, **kwargs)
+        if len(samples) == 1:
+            result.stats_pending = Future()
+            result.stats_pending.set_result(None)
+        return result
+
+    monkeypatch.setattr(module, "table_detail", detail)
+    view = _settings(project)
+    view.open_table("shop", "orders")
+    assert samples == [True, False]
+    assert "paid" in view._sample.object and view._detail.sample is not None

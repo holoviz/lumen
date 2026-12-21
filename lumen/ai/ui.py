@@ -34,6 +34,7 @@ from panel_splitjs import HSplit, MultiSplit, VSplit
 
 from lumen.ai.agents.deck_gl import DeckGLAgent
 
+from ..notebook.selection import about, ask_box, watch_clicks
 from ..sources.data import resolve_data
 from ..sources.xarray_sql import XArraySQLSource
 from ..util import log, try_import_xarray
@@ -62,9 +63,6 @@ from .llm_dialog import LLMConfigDialog
 from .logs import ChatLogs
 from .models import ErrorDescription
 from .report import ActorTask, Section
-from .selection import (
-    Selected, about, ask_box, watch_clicks,
-)
 from .story import StoryReport
 from .utils import (
     IMAGE_MIME_TYPES, content_to_text, format_msg_content, log_debug,
@@ -1755,6 +1753,12 @@ class ChatUI(UI):
 
     provider_choices = param.Dict(default={}, doc="""
         Available LLM providers to show in the configuration dialog.""")
+
+
+class Selected(param.Parameterized):
+    """The rows selected on one chart, for charts that are not an Answer's."""
+
+    selection = param.DataFrame(default=None, allow_None=True)
 
 
 class Exploration(param.Parameterized):

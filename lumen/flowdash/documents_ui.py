@@ -16,6 +16,7 @@ from panel_flowdash.ui.text import escape_markdown
 from ..documents import DocumentError
 from ..documents.chunking import Section
 from ..documents.models import Page
+from ..documents.text import TextEvidence
 from .access_editor import document_access_editor
 from .add_documents import AddDocuments, AddRemote
 from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
@@ -34,8 +35,10 @@ _REMEDY = {
     "memory_limit": "Reduce the size of the scan and retry.",
     "output_limit": "Reduce the amount of text per page and retry.",
     "encrypted": "Remove password protection and sync again.",
-    "empty": "Replace empty PDFs and sync again.",
-    "corrupt": "Repair damaged PDFs and sync again.",
+    "empty": "Replace empty files and sync again.",
+    "encoding": "Save the file as UTF-8 and sync again.",
+    "format": "Choose PDF, Markdown, HTML or text files.",
+    "corrupt": "Repair damaged files and sync again.",
     "limit": "Reduce the file size and sync again.",
     "changed": "Files changed during indexing. Sync again.",
     "unavailable": "Check folder access and retry.",
@@ -240,7 +243,9 @@ class DocumentsView(pn.viewable.Viewer):
         self._build_form()
         self.search = pn.ui.TextInput(label="Find by name", size="small", width=190)
         self.collection = pn.ui.Select(label="Collection", options={"All": ""}, size="small", width=165)
-        self.kind = pn.ui.Select(label="Type", options={"All": "", "PDF": "pdf"}, size="small", width=100)
+        self.kind = pn.ui.Select(label="Type", options={
+            "All": "", "PDF": "pdf", "Markdown": "md", "HTML": "html", "Text": "txt",
+        }, size="small", width=130)
         stages = ("Direct", "Queued", "Indexing", "Ready", "Needs OCR", "Failed")
         self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in stages}}, size="small", width=135)
         for widget in (self.search, self.collection, self.kind, self.status):
@@ -360,7 +365,7 @@ class DocumentsView(pn.viewable.Viewer):
             message = "Check the folder and globs."
         else:
             suffix = " or more. Sync will pause for confirmation." if over else ""
-            message = f"{count:,} PDFs · {_bytes(size)}{suffix}"
+            message = f"{count:,} files · {_bytes(size)}{suffix}"
         if choice == self._folder():
             self.estimate.object = escape_markdown(message)
 
@@ -440,6 +445,8 @@ class DocumentsView(pn.viewable.Viewer):
 
     def _go_to_page(self, number):
         if self._number != number:
+            if self._target and isinstance(self._target[0], TextEvidence):
+                self._target = None
             self._number = number
             self._refresh()
 
@@ -480,7 +487,10 @@ class DocumentsView(pn.viewable.Viewer):
         if version:
             if target := self.session.take_source_target(selected, version):
                 self._target = target
-        self._number = self._target[0].page if self._target else 1
+        if self._target and isinstance(self._target[0], TextEvidence):
+            self._number = self._target[0].position
+        else:
+            self._number = self._target[0].page if self._target else 1
         if not self._active:
             self._doc = pn.state.curdoc
             self._loop = asyncio.get_running_loop()
@@ -534,6 +544,8 @@ class DocumentsView(pn.viewable.Viewer):
         query = dict(name=self.search.value or "", collection=self.collection.value, kind=self.kind.value,
                      status=self.status.value, offset=self._offset, selected=self._selected, number=self._number,
                      boost=self._boost, upload_ids=self.upload.jobs)
+        if self._target and isinstance(self._target[0], TextEvidence):
+            query['section'] = self._target[0].locator
         self._task = self._loop.create_task(self._read(self._generation, query))
 
     async def _read(self, generation, query):
@@ -579,6 +591,12 @@ class DocumentsView(pn.viewable.Viewer):
                         pdf = self.session.viewer_source(item.key, item.version)
                     if self._target:
                         citation, number, revision = self._target
+                        if isinstance(citation, TextEvidence) and (
+                            not isinstance(snapshot.page, Section) or snapshot.page.locator != citation.locator or
+                            snapshot.page.text[citation.start:citation.end] != citation.quote
+                        ):
+                            self._unavailable()
+                            return
                         if revision != item.revision:
                             self._unavailable()
                             return
@@ -587,7 +605,10 @@ class DocumentsView(pn.viewable.Viewer):
                 except _ERRORS:
                     return self._unavailable()
                 self._document_access.update(snapshot)
-                self._number = snapshot.page.page if isinstance(snapshot.page, Page) else 1
+                if isinstance(snapshot.page, Section):
+                    self._number = snapshot.page.position
+                else:
+                    self._number = snapshot.page.page if isinstance(snapshot.page, Page) else 1
                 self.detail.update(item, snapshot.page, pdf, target)
                 content = self._file
             else:
