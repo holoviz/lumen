@@ -558,6 +558,15 @@ async def test_withheld_pivot_headings_stay_withheld_in_every_later_call(ctx, mo
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
     assert "columns withheld" in texts[0] and "columns withheld" in texts[1]
+    # A result on the pivot is classified with the pivot's query inlined, also when no rows are read
+    from lumen.agent.authoring import add_analysis
+
+    ctx.deps.ops.editor.context["lumen.analyses"] = [PickColumn]
+    try:
+        text = await add_analysis(ctx, "follower", "PickColumn", "picked", {"column": "missing"})
+    except ModelRetry as retry:
+        text = str(retry)
+    assert leaked(text, PERSONAL) == [] and "withholds" in text, text
 
 
 @pytest.mark.parametrize("setting, sql", [
@@ -591,6 +600,38 @@ class PickColumn(Analysis):
 
     def __call__(self, pipeline, context):
         return pipeline.data
+
+
+class SpreadByEmployer(Analysis):
+    """Spread the scores into a column per employer."""
+
+    def __call__(self, pipeline, context):
+        return pipeline.data.pivot_table(columns="employer", values="score", aggfunc="sum")
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_column_names_told_from_schemas_are_never_shared_where_rows_withhold_them(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_analysis, add_table
+    from lumen.agent.data import node_disclosure
+
+    monkeypatch.setattr(sharing, *setting)
+    ops = ctx.deps.ops
+    ops.editor.context["lumen.analyses"] = [PickColumn, SpreadByEmployer]
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "plain", "SELECT employer, score FROM people")
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    await add_sql(ctx, "pivoted", "follower", "SELECT * FROM pivoted")
+    await add_metric(ctx, "pivot_pay", "pivot_metric")
+    await add_analysis(ctx, "plain", "PickColumn", "picked", {"column": "employer"})
+    await add_analysis(ctx, "plain", "SpreadByEmployer", "spread")
+    add_table(ctx, "plain", "plain_table")
+    for name in ("plain", "pivoted", "follower", "pivot_metric", "picked", "spread", "plain_table"):
+        from_schema, from_rows = data_module._schema_shown(ops, name).labels, node_disclosure(ops, name).labels
+        assert from_schema <= from_rows, name
+        if _graph.component_of(ops, name) in ("Lumen/sql", "Lumen/metric"):
+            assert from_schema == from_rows, name
+    assert all(data_module._schema_shown(ops, name).labels for name in ("plain", "picked", "plain_table"))
+    assert not any(data_module._schema_shown(ops, name).labels for name in ("pivoted", "follower", "spread"))
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none")])
@@ -1942,14 +1983,16 @@ async def test_masked_filter_defaults_stay_withheld_after_source_pipelines_are_r
     assert filters["person"]["value"] == "<withheld by data sharing>", text
 
 
+@pytest.mark.parametrize("share, mask_pii", [("schema", False), ("sample", True)])
 @pytest.mark.parametrize("metric_first", [False, True])
-async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch, metric_first):
+async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch, metric_first, share, mask_pii):
     from panel_flowdash.asset_store import MemoryAssetStore
 
     from lumen.agent.authoring import add_table
     from lumen.sources.duckdb import DuckDBSource
 
-    monkeypatch.setattr(sharing, "share", "schema")
+    monkeypatch.setattr(sharing, "share", share)
+    monkeypatch.setattr(sharing, "mask_pii", mask_pii)
     await list_tables(ctx)
     ops = ctx.deps.ops
     await add_sql(ctx, "data", "rows", "SELECT employer, score FROM people")
@@ -1980,9 +2023,11 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     live = await _dashboard_read(ctx)
     assert "Quokka" not in live and calls == [], (calls, live)
     # A live read that checks the filter reads the cold metric's schema, not its rows
-    monkeypatch.setattr(sharing, "share", "schema")
+    monkeypatch.setattr(sharing, "share", share)
     live = await _dashboard_read(ctx)
     assert "Quokka" not in live and calls == [], (calls, live)
+    filters = yaml.safe_load(live.split("\n", 1)[1])["filters"]
+    assert filters == [{"column": "employer", "widget": "select", "value": "<withheld by data sharing>"}], live
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
