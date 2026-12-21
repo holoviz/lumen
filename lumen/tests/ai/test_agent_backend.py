@@ -2684,11 +2684,15 @@ async def test_asking_does_not_apply_a_pending_change_to_an_auto_update_false_pi
     pipeline = Pipeline(
         source=DuckDBSource(uri=":memory:", tables=TABLES), table="orders", filters=[region], auto_update=False,
     )
-    shown = pipeline.data.copy()
+    frame = pipeline.data
+    shown = frame.astype({"region": object}).copy()
     region.value = "south"
     model = Scripted(DESCRIBE, *total_turn("x", "a"))
     await aask(pipeline, "Total?", llm=model.model)
-    assert pipeline.data.equals(shown)
+    # Same frame, still the rows the user applied. Mirroring may convert a string column to object
+    # in place (pandas 3 infers strings), so compare the values, not the column dtype.
+    assert pipeline.data is frame and pipeline._stale
+    assert pipeline.data.astype({"region": object}).equals(shown)
 
 
 async def test_applying_a_pending_change_on_an_auto_update_false_pipeline_starts_a_new_session():
