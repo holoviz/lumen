@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import dataclasses
 import logging
 import re
 import weakref
@@ -113,10 +114,15 @@ def analyses(ops: DashboardOps) -> dict[str, Any]:
     return allowed
 
 
-# The read of the dashboard shared by the helpers below within one ``one_read`` block, and its operations.
-_READ: contextvars.ContextVar[tuple[DashboardOps, list[DashboardSnapshot]] | None] = contextvars.ContextVar(
-    "lumen_dashboard_read", default=None,
-)
+@dataclasses.dataclass
+class _Read:
+    """The operations a ``one_read`` block reads and their snapshot, taken on first use."""
+
+    ops: DashboardOps
+    snapshot: DashboardSnapshot | None = None
+
+
+_READ: contextvars.ContextVar[_Read | None] = contextvars.ContextVar("lumen_dashboard_read", default=None)
 
 
 @contextlib.contextmanager
@@ -130,10 +136,10 @@ def one_read(ops: DashboardOps) -> Iterator[None]:
     block each helper reads the dashboard itself.
     """
     current = _READ.get()
-    if current is not None and current[0] is ops:
+    if current is not None and current.ops is ops:
         yield
         return
-    token = _READ.set((ops, []))
+    token = _READ.set(_Read(ops))
     try:
         yield
     finally:
@@ -149,17 +155,17 @@ def snapshot(ops: DashboardOps) -> DashboardSnapshot:
     if not ops.has_open_dashboard:
         ops.get_dashboard()  # raises the operations' error naming the tools that open one
     current = _READ.get()
-    if current is None or current[0] is not ops:
+    if current is None or current.ops is not ops:
         return ops.snapshot()
-    if not current[1]:
-        current[1].append(ops.snapshot())
-    return current[1][0]
+    if current.snapshot is None:
+        current.snapshot = ops.snapshot()
+    return current.snapshot
 
 
 def _scoped(ops: DashboardOps) -> DashboardSnapshot | None:
     """The ``one_read`` block's read of ``ops``'s dashboard, None outside one or without an open dashboard."""
     current = _READ.get()
-    if current is None or current[0] is not ops or not ops.has_open_dashboard:
+    if current is None or current.ops is not ops or not ops.has_open_dashboard:
         return None
     return snapshot(ops)
 

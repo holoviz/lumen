@@ -960,8 +960,8 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
         body = _withhold_text(ops, fenced["body"], verified=False)
         if body == UNREADABLE_DASHBOARD:
             return body
-        nonce = fenced["nonce"]
-        return f"{fenced['intro']}<data-{nonce}>\n{_FENCE_MARKER.sub(r'<\\', body.rstrip())}\n</data-{nonce}>"
+        nonce, escaped = fenced["nonce"], _FENCE_MARKER.sub(r"<\\", body.rstrip())
+        return f"{fenced['intro']}<data-{nonce}>\n{escaped}\n</data-{nonce}>"
     return _withhold_text(ops, text, verified=text.startswith(_REVISION))
 
 

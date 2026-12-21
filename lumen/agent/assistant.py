@@ -655,7 +655,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
             raise ModelRetry(UNPLACED)
         if shape_check and needs_shape_check(ctx.messages) and not single_value(ctx.deps.ops, ctx.messages):
             raise ModelRetry(SHAPE_CHECK)
-        if review and (message := guard.review(ctx)) is not None:
+        if (message := guard.review(ctx)) is not None:
             raise ModelRetry(message)
         return output
 
