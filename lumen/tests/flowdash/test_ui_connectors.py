@@ -70,3 +70,24 @@ def test_connect_a_source_asks_for_the_fields_of_the_source_type(data_page):
     page.get_by_role("option", name="BigQuery").click()
     expect(page.locator(".flowdash-connect-service-account textarea").first).to_be_visible()
     expect(page.locator(".flowdash-connect-account")).to_have_count(0)
+
+
+def test_trino_asks_for_a_password_or_a_jwt_token(data_page):
+    page = data_page
+    page.locator(".lumen-data-add button").click()
+    page.locator(".flowdash-add-data-mode").get_by_text("Connect a source").click()
+    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
+    page.get_by_role("option", name="Trino or Starburst").click()
+    expect(page.locator(".flowdash-connect-catalog input")).to_be_visible()
+    expect(page.locator(".flowdash-connect-password input")).to_have_attribute("type", "password")
+    expect(page.locator(".flowdash-connect-token")).to_be_hidden()
+
+    page.locator(".flowdash-connect-auth").get_by_role("combobox").click()
+    page.get_by_role("option", name="JWT token").click()
+    expect(page.locator(".flowdash-connect-token textarea").first).to_be_visible()
+    expect(page.locator(".flowdash-connect-password")).to_be_hidden()
+
+    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
+    page.get_by_role("option", name="MotherDuck").click()
+    expect(page.locator(".flowdash-connect-database input")).to_be_visible()
+    expect(page.locator(".flowdash-connect-catalog")).to_have_count(0)

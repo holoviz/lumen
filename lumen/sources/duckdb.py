@@ -169,6 +169,10 @@ class DuckDBSource(BaseSQLSource):
     statements to be run when initializing the connection.
     """
 
+    config = param.Dict(default={}, doc="""
+        DuckDB configuration options to open the connection with, e.g. a
+        MotherDuck token as ``motherduck_token``.""")
+
     filter_in_sql = param.Boolean(default=True, doc="""
         Whether to apply filters in SQL or in-memory.""")
 
@@ -238,7 +242,7 @@ class DuckDBSource(BaseSQLSource):
         if connection:
             self._connection = connection
         else:
-            self._connection = duckdb.connect(self.uri, read_only=self.read_only)
+            self._connection = duckdb.connect(self.uri, read_only=self.read_only, config=dict(self.config))
             for init in self.initializers:
                 self._run_initializer(init)
 

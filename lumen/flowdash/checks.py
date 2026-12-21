@@ -70,12 +70,25 @@ DENIED_FUNCTIONS = frozenset({
     "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
     # DuckDB: the secrets the engine holds and the databases it has attached
     "which_secret", "duckdb_secrets", "pragma_database_list",
+    # MySQL and MariaDB: files on the database server and the session
+    "load_file", "connection_id", "system_user",
+    # SQL Server: the login, the server and object definitions
+    "db_name", "db_id", "host_name", "host_id", "suser_name", "suser_sname", "suser_id", "suser_sid",
+    "user_name", "user_id", "original_login", "app_name", "context_info", "session_context",
+    "serverproperty", "databasepropertyex", "connectionproperty", "object_definition",
+    "is_member", "is_srvrolemember",
+    # ClickHouse: the session, the server's settings and files
+    "currentuser", "currentdatabase", "currentschemas", "currentprofiles", "currentroles",
+    "enabledprofiles", "enabledroles", "defaultprofiles", "defaultroles", "getsetting",
+    "getsettingordefault", "getmacro", "getserverport", "hostname", "fqdn", "serveruuid", "displayname",
+    "getclienthttpheader", "file",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
 # query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
-# and pg_file_unlink, lo_import and lo_export, or dblink_exec.
-DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$")
+# and pg_file_unlink, lo_import and lo_export, dblink_exec, or ClickHouse's dictGet and dictGetString,
+# which read dictionaries the query does not name.
+DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$", "dictget", "dicthas", "dictisin", "joinget", "filesystem")
 DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
 
 
@@ -454,6 +467,15 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
+    for variable in parsed.find_all(exp.SessionParameter, exp.Parameter):
+        # MySQL's @@datadir and SQL Server's @@VERSION, which parses as a parameter of a parameter
+        if isinstance(variable, exp.SessionParameter) or isinstance(variable.this, exp.Parameter):
+            raise _DiagnosticError(CheckDiagnostic(
+                f"The query reads {variable.sql(dialect=dialect)}, a setting or variable of the engine.", field="sql",
+            ))
+    if any(select.args.get("settings") for select in parsed.find_all(exp.Select)):
+        # ClickHouse's SELECT ... SETTINGS changes the engine's settings for the query.
+        raise _DiagnosticError(CheckDiagnostic("The query changes the engine's settings.", field="sql"))
     names, functions = _relations(source)
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Identifier):

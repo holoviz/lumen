@@ -110,7 +110,18 @@ VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_
 # Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, which hold
 # other people's queries and the names and statistics of every table, read as other data under access rules.
 METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
-METADATA_DATABASES = {"snowflake": frozenset({"snowflake"})}
+METADATA_DATABASES = {
+    "snowflake": frozenset({"snowflake"}),
+    "trino": frozenset({"system"}),
+    "tsql": frozenset({"master", "msdb", "model", "tempdb"}),
+}
+# Further schemas of the engine's own views by dialect, e.g. ClickHouse's system.query_log or MySQL's mysql.user.
+DIALECT_METADATA_SCHEMAS = {
+    "clickhouse": frozenset({"system"}),
+    "duckdb": frozenset({"md_information_schema"}),
+    "mysql": frozenset({"mysql", "performance_schema", "sys"}),
+    "tsql": frozenset({"sys"}),
+}
 # Characters of a table name that make DuckDB read it as a file path (``FROM 'data.csv'``).
 _PATH_CHARS = frozenset("./\\*:?")
 
@@ -1066,7 +1077,9 @@ def file_reads(sql: str, source: Source) -> list[str]:
 
     dialect = getattr(source, "dialect", None)
     parsed = sqlglot.parse_one(sql, read=dialect)
-    databases = METADATA_DATABASES.get(str(dialect or "").lower(), frozenset())
+    name = {"mssql": "tsql", "postgresql": "postgres"}.get(str(dialect or "").lower(), str(dialect or "").lower())
+    databases = METADATA_DATABASES.get(name, frozenset())
+    schemas = METADATA_SCHEMAS | DIALECT_METADATA_SCHEMAS.get(name, frozenset())
     found: dict[str, None] = {}
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Var):
@@ -1075,7 +1088,7 @@ def file_reads(sql: str, source: Source) -> list[str]:
             found[_function_name(table.this)] = None
         elif _PATH_CHARS & set(table.name):
             found[table.name] = None
-        elif table.db.lower() in METADATA_SCHEMAS or (table.catalog.lower() in databases and table.db):
+        elif table.db.lower() in schemas or (table.catalog.lower() in databases and table.db):
             found[".".join(part.name for part in table.parts)] = None
     for rows in parsed.find_all(exp.TableFromRows):
         if (name := rows_function(rows)) not in VALUE_TABLE_FUNCTIONS:
