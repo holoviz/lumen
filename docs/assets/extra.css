@@ -17,6 +17,10 @@
   --lumen-border: rgba(0, 0, 0, .12);
   --lumen-elev: 0 4px 12px rgba(16, 24, 40, .10);
   --lumen-radius: 8px;
+  --doc-symbol-function-fg-color: #0072B5;
+  --doc-symbol-method-fg-color: #0072B5;
+  --doc-symbol-class-fg-color: #0A7A3E;
+  --doc-symbol-module-fg-color: #8250DF;
 }
 
 [data-md-color-scheme="slate"] {
@@ -28,6 +32,10 @@
   --lumen-link: #5DB3E8;
   --lumen-surface: #1A1A1A;
   --lumen-tint: rgba(93, 179, 232, .10);
+  --doc-symbol-function-fg-color: #5DB3E8;
+  --doc-symbol-method-fg-color: #5DB3E8;
+  --doc-symbol-class-fg-color: #7EE787;
+  --doc-symbol-module-fg-color: #D2A8FF;
   --lumen-border: rgba(255, 255, 255, .12);
   --lumen-elev: 0 6px 18px rgba(0, 0, 0, .55);
 }
@@ -272,22 +280,6 @@
   content: "\2197";
   margin-left: .15em;
   font-size: .85em;
-}
-
-/* mkdocstrings: symbol chips in the palette */
-:root,
-[data-md-color-scheme="default"] {
-  --doc-symbol-function-fg-color: #0072B5;
-  --doc-symbol-method-fg-color: #0072B5;
-  --doc-symbol-class-fg-color: #0A7A3E;
-  --doc-symbol-module-fg-color: #8250DF;
-}
-
-[data-md-color-scheme="slate"] {
-  --doc-symbol-function-fg-color: #5DB3E8;
-  --doc-symbol-method-fg-color: #5DB3E8;
-  --doc-symbol-class-fg-color: #7EE787;
-  --doc-symbol-module-fg-color: #D2A8FF;
 }
 
 .md-typeset .doc-signature {
@@ -881,4 +873,11 @@
   .md-typeset .lumen-landing .lumen-flowdash {
     grid-template-columns: 1fr;
   }
+}
+
+/* mask-image on the tile image creates a stacking context that would paint over the overlays */
+.md-typeset .lumen-tile > p:has(.lumen-tile__badge),
+.md-typeset .lumen-tile__body {
+  position: relative;
+  z-index: 1;
 }

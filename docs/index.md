@@ -249,7 +249,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 !!! info "Lumen 1.x"
     The `lumen-ai serve` explorer and YAML dashboards are documented in the [1.x docs](https://lumen.holoviz.org/en/docs/1.4.0/). [Moving from 1.x](configuration/flowdash.md#whats-removed-in-20) lists what changed.
 
-Until Lumen 2.0 is released, install it from a clone of the `branch_2.0` branch with `pixi run -e test-314 install`.
+Until Lumen 2.0 is released, `pip install lumen` gets 1.x. Install 2.0 with `pip install "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"`.
 
 </div>
 
@@ -268,21 +268,22 @@ Until Lumen 2.0 is released, install it from a clone of the `branch_2.0` branch 
     ```bash
     pip install anthropic
     export ANTHROPIC_API_KEY=sk-ant-...
-    lumen serve penguins.csv --agent-model anthropic:claude-sonnet-5-5
+    lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv --agent-model anthropic:claude-sonnet-5-5
     ```
 
 === "OpenRouter"
 
     ```bash
     export OPENROUTER_API_KEY=sk-or-...
-    lumen serve penguins.csv --agent-model openrouter:openai/gpt-6-luna
+    lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv --agent-model openrouter:openai/gpt-6-luna
     ```
 
 === "Local (Ollama)"
 
     ```bash
+    pip install ollama
     ollama pull gpt-oss:20b
-    lumen serve penguins.csv --agent-model ollama:gpt-oss:20b
+    lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv --agent-model ollama:gpt-oss:20b
     ```
 
 </div>
