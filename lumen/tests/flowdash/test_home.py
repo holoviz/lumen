@@ -183,12 +183,12 @@ def test_add_data_opens_the_data_sections_dialog_for_someone_who_may_add(tmp_pat
         def __init__(self, offered):
             self._offered = offered
 
-        def offered(self, app):
+        def offered(self, app, *, admin=None):
             return self._offered
 
     class App:
         def __init__(self, admin=False):
-            self.admin = admin
+            self.is_admin = self.admin = admin
 
         def still_admin(self):
             return self.admin

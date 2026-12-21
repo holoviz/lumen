@@ -19,6 +19,7 @@ import numbers
 import typing as t
 
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import partial
 
 import panel as pn
@@ -37,7 +38,10 @@ from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 
 from ..sources.base import Source
-from .access import can_access_table, describe_access, effective_table_access
+from .access import (
+    SectionAccess, can_access_table, describe_access, effective_table_access,
+    section_access, session_is_admin,
+)
 from .access_editor import (
     ACCESS_CSS, build_access_editor, effective_access_html, load_access_editor,
 )
@@ -253,6 +257,7 @@ class CatalogSettings(Viewer):
         # Told the table the drawer shows, or None when it closes; asked to open a dashboard or metric URL;
         # and told a source was added or deleted.
         self._on_select = on_select
+        self._quiet_close = False
         self._on_open = on_open
         self._on_change = on_change
         # Told a source listed its tables in the background, e.g. so the Data page counts them.
@@ -346,7 +351,7 @@ class CatalogSettings(Viewer):
         """Whether this session may add data: an admin always, others where the uploads settings let them."""
         if self.uploads is None:
             return False
-        return self.editable or self.uploads.offered(self._app)
+        return self.editable or self.uploads.offered(self._app, admin=session_is_admin(app=self._app))
 
     def upload_dialog(self) -> AddDataDialog | None:
         """The Add data dialog, created and mounted on first use, or None if this session may not add data."""
@@ -404,12 +409,17 @@ class CatalogSettings(Viewer):
             self._show_problems(problems)
             return {}
 
-    def rows(self) -> list[dict[str, t.Any]]:
-        """What the table shows for each table of each source, in the order the sources are served."""
+    def rows(self, section: dict[str, t.Any] | None = None) -> list[dict[str, t.Any]]:
+        """
+        What the table shows for each table of each source, in the order the
+        sources are served, from the ``catalog:`` ``section`` when the caller
+        read it already.
+        """
         from .access import can_access_source
 
         context = self.project.context or {}
-        tables, self._listing_errors = catalog_tables(context, self.section(), known=True)
+        section = self.section() if section is None else section
+        tables, self._listing_errors = catalog_tables(context, section, known=True)
         self._unlisted = [ref for ref in unlisted_refs(context) if can_access_source(ref, context, app=self._app)]
         self._listing_errors = {
             ref: error for ref, error in self._listing_errors.items() if can_access_source(ref, context, app=self._app)
@@ -657,7 +667,8 @@ class CatalogSettings(Viewer):
         """Draw the chips and the table from the sources and the project file."""
         self._alert.visible = False
         self._list_sources()
-        rows = self.rows()
+        section = self.section()
+        rows = self.rows(section)
         refs = list(dict.fromkeys([*(row["ref"] for row in rows), *self._unlisted]))
         counts = {"all": len(rows), "off": sum(not row["assistant"] for row in rows)}
         for ref in refs:
@@ -684,8 +695,10 @@ class CatalogSettings(Viewer):
         shown = [row for row in rows if self._filter_passes(row)]
         self._row_tables = {_key(row["ref"], row["table"]): (row["ref"], row["table"]) for row in shown}
         self._row_entries = {_key(row["ref"], row["table"]): row for row in shown}
-        section = self.section() if self.editable else None
-        table_rows = [self._cells(row, section) for row in shown]
+        # Parsed once here, not per row; the menus show what the session's admin status allows.
+        access = section_access(section) if self.editable else None
+        admin = session_is_admin(app=self._app)
+        table_rows = [self._cells(row, access, admin=admin) for row in shown]
         table_rows += [
             {"id": f"{ref}--error", "name": {"text": "Could not list its tables", "secondary": message,
                                              "mono_secondary": True, "tone": "error"},
@@ -702,10 +715,13 @@ class CatalogSettings(Viewer):
             self._chip_row[:] = chips
             self._table.object = table_rows
 
-    def _cells(self, row: dict[str, t.Any], section: dict[str, t.Any] | None = None) -> dict[str, t.Any]:
+    def _cells(
+        self, row: dict[str, t.Any], access: SectionAccess | None = None, *, admin: bool | None = None,
+    ) -> dict[str, t.Any]:
         """
-        The DataTable row of a table; with the ``catalog:`` ``section``, the
-        table's own access rule. A rule it only inherits shows on its source's card.
+        The DataTable row of a table; with the ``catalog:`` section's
+        ``access`` rules, the table's own access rule. A rule it only
+        inherits shows on its source's card.
         """
         from .data import data_roots, display_path
         from .nodes import served_file
@@ -722,8 +738,8 @@ class CatalogSettings(Viewer):
             name.update(secondary=shown, mono_secondary=True)
             if self.editable and shown != path:
                 name["title"] = path
-        if section is not None:
-            effective = effective_table_access(ref, source, table, self.project.context or {}, section=section)
+        if access is not None:
+            effective = effective_table_access(ref, source, table, self.project.context or {}, section=access)
             if effective.has_own and (rule := describe_access(effective)):
                 name["badges"] = [{"lock": f"Access: {rule}", "title": rule}]
         reading = {"text": "Reading…", "muted": True}
@@ -755,7 +771,7 @@ class CatalogSettings(Viewer):
             "columns": columns,
             "dashboards": used_icons("Dashboards", [d.title for d in dashboards.get((ref, table), [])]),
             "metrics": used_icons("Metrics", metrics.get((ref, table), [])),
-            "menu": self.table_actions(row),
+            "menu": self.table_actions(row, admin=admin),
             "_search": " ".join([info.description, *(info.columns or [])]),
         }
 
@@ -790,11 +806,17 @@ class CatalogSettings(Viewer):
             return f"<code{title}>{esc(shown)}</code>"
         return f'<span class="mono"{title}>{esc(shown)}</span>'
 
-    def table_actions(self, row: dict[str, t.Any], *, drawer: bool = False) -> list[dict[str, str]]:
+    def table_actions(
+        self, row: dict[str, t.Any], *, drawer: bool = False, admin: bool | None = None,
+    ) -> list[dict[str, str]]:
         """
         The ⋮ menu of a table's row, or with ``drawer`` of its drawer: what
         this session may do with the table that is not a button beside it.
+        The menu follows the session's ``admin`` status as last checked
+        (``session_is_admin``); each action checks again before it runs.
         """
+        if admin is None:
+            admin = session_is_admin(app=self._app)
         items = []
         if self.editable:
             items.append({"label": "Refresh metadata", "icon": "refresh", "action": "refresh"})
@@ -806,7 +828,7 @@ class CatalogSettings(Viewer):
             if not drawer:
                 items.append({"label": "Edit descriptions", "icon": "edit", "action": "describe"})
                 items.append({"label": "Edit access rules", "icon": "lock_open", "action": "access"})
-        if self.uploads is not None and self.uploads.may_delete(row["upload"], self._app):
+        if self.uploads is not None and self.uploads.may_delete(row["upload"], self._app, admin=admin):
             items.append({"label": "Delete upload", "icon": "delete", "action": "delete"})
         return items
 
@@ -1328,7 +1350,7 @@ class CatalogSettings(Viewer):
             self.cancel_enrich()
             self.close_access_editor()
             self.selected = None
-            if self._on_select is not None:
+            if self._on_select is not None and not self._quiet_close:
                 self._on_select(None)
 
     def _on_drawer_switch(self, event):
@@ -1337,15 +1359,19 @@ class CatalogSettings(Viewer):
         ref, table = self.selected
         self.set_assistant(ref, table, event.new)
 
-    def _row(self, ref: str, table: str) -> dict[str, t.Any] | None:
-        return next((r for r in self.rows() if r["ref"] == ref and r["table"] == table), None)
+    def _row(
+        self, ref: str, table: str, rows: Sequence[dict[str, t.Any]] | None = None,
+    ) -> dict[str, t.Any] | None:
+        return next((r for r in (self.rows() if rows is None else rows) if r["ref"] == ref and r["table"] == table), None)
 
     def open_table(self, ref: str, table: str, *, then: t.Callable[[], t.Any] | None = None):
         """
         Open the drawer on ``table`` of the source ``ref`` and read its
         columns and first rows, then call ``then``.
         """
-        row = self._row(ref, table)
+        section = self.section()
+        rows = self.rows(section)
+        row = self._row(ref, table, rows)
         if row is None:
             return
         self.cancel_enrich()
@@ -1356,14 +1382,14 @@ class CatalogSettings(Viewer):
         self._opened += 1
         opened = self._opened
         with pn.io.hold():
-            self._render_head()
+            self._render_head(section, rows)
             self._loading.visible = True
             self._detail_body.visible = False
             self._drawer.open = True
         if self._on_select is not None:
             self._on_select((ref, table))
         source = row["source"]
-        visible = self._visible_tables(source)
+        visible = self._visible_tables(source, rows)
         result: list[TableDetail] = []
 
         def work():
@@ -1386,17 +1412,20 @@ class CatalogSettings(Viewer):
             if then is not None:
                 then()
             if detail.stats_pending is not None:
-                self._await_stats(ref, table, source, detail.stats_pending)
+                self._await_stats(ref, table, source, detail.stats_pending, visible)
 
         self._schedule(work, done)
 
-    def _visible_tables(self, source: Source) -> set[str]:
+    def _visible_tables(self, source: Source, rows: Sequence[dict[str, t.Any]] | None = None) -> set[str]:
         """The tables of ``source`` this session may see, which the drawer's joins may name."""
-        return {row["table"] for row in self.rows() if row["source"] is source}
+        return {row["table"] for row in (self.rows() if rows is None else rows) if row["source"] is source}
 
-    def _await_stats(self, ref: str, table: str, source: Source, pending: t.Any) -> None:
-        """Show the drawer's table again once statistics that took longer than the drawer waited arrive."""
-        visible = self._visible_tables(source)
+    def _await_stats(self, ref: str, table: str, source: Source, pending: t.Any, visible: set[str]) -> None:
+        """
+        Show the drawer's table again once statistics that took longer than
+        the drawer waited arrive, without reading its first rows again: the
+        drawer shows those it read when it opened.
+        """
         result: list[TableDetail] = []
 
         def work():
@@ -1404,22 +1433,27 @@ class CatalogSettings(Viewer):
                 pending.result()
             except Exception:
                 return
-            result.append(table_detail(source, table, visible=visible, ref=ref))
+            result.append(table_detail(source, table, visible=visible, ref=ref, include_sample=False))
 
         def done():
             if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:
-                self._detail = result[0]
+                self._detail = replace(
+                    result[0], sample=self._detail.sample, sample_error=self._detail.sample_error,
+                )
                 self._render_detail()
 
         self._schedule(work, done)
 
-    def _render_head(self):
+    def _render_head(
+        self, section: dict[str, t.Any] | None = None, rows: Sequence[dict[str, t.Any]] | None = None,
+    ):
         from .nodes import served_file
 
         if self.selected is None:
             return
         ref, table = self.selected
-        row = self._row(ref, table)
+        section = self.section() if section is None else section
+        row = self._row(ref, table, self.rows(section) if rows is None else rows)
         if row is None:
             return
         source, detail = row["source"], self._detail
@@ -1432,7 +1466,7 @@ class CatalogSettings(Viewer):
         loaded = self._detail is not None
         self._edit_desc_btn.param.update(visible=self.editable, disabled=not loaded)
         if self.editable:
-            effective = effective_table_access(ref, source, table, self.project.context or {}, section=self.section())
+            effective = effective_table_access(ref, source, table, self.project.context or {}, section=section)
             self._access_summary.object = effective_access_html(effective, compact=True)
             self._access_row.visible = True
             self._access_btn.param.update(
@@ -1521,12 +1555,16 @@ class CatalogSettings(Viewer):
             self._loading.visible = False
             self._detail_body.visible = True
 
-    def close_table(self):
-        """Close the drawer."""
+    def close_table(self, *, notify: bool = True):
+        """Close the drawer; without ``notify``, ``on_select`` is not told."""
         self.cancel_enrich()
         self.close_access_editor()
-        if self._drawer.open:
-            self._drawer.open = False
+        self._quiet_close = not notify
+        try:
+            if self._drawer.open:
+                self._drawer.open = False
+        finally:
+            self._quiet_close = False
         self.selected = None
 
     def __panel__(self):

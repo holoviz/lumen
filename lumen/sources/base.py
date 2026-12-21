@@ -60,10 +60,10 @@ if TYPE_CHECKING:
     from panel.viewable import Viewable
     from pydantic_ai.models import Model
 
-    from ..ai.answer import Answer, Answers, Chat
-    from ..ai.checks import CheckResult
     from ..ai.llm import Llm
-    from ..ai.overview import Overview
+    from ..notebook.answer import Answer, Answers, Chat
+    from ..notebook.checks import CheckResult
+    from ..notebook.overview import Overview
 
     DataFrame = pd.DataFrame | dDataFrame
     Series = pd.Series | dSeries
@@ -738,8 +738,8 @@ class Source(MultiTypeComponent):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import ask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import ask
         return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
@@ -751,8 +751,8 @@ class Source(MultiTypeComponent):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import aask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import aask
         return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
@@ -763,8 +763,8 @@ class Source(MultiTypeComponent):
         Ask this source several independent questions at once and return their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import ask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import ask_many
         return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
@@ -775,8 +775,8 @@ class Source(MultiTypeComponent):
         Ask this source several independent questions at once and await their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import aask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import aask_many
         return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def describe(self, table: str, description: str | None = None, columns: dict | None = None) -> Source:
@@ -838,10 +838,10 @@ class Source(MultiTypeComponent):
     def chat(self, *, llm: Llm | Model | str | None = None, **options) -> Chat:
         """
         Start a conversation with this source, where each question can follow
-        up on the answers before it. See :func:`lumen.ai.answer.chat`.
+        up on the answers before it. See :func:`lumen.notebook.chat`.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import chat
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import chat
         return chat(self, llm=llm, **options)
 
     def overview(self, *, questions: bool = True, llm: Llm | Model | str | None = None, **options) -> Overview:
@@ -851,8 +851,8 @@ class Source(MultiTypeComponent):
         questions to ask it, as buttons in a notebook. questions=False
         skips the one LLM call that writes them.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.overview import overview
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.overview import overview
         return overview(self, questions=questions, llm=llm, **options)
 
     def check(self, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
@@ -863,8 +863,8 @@ class Source(MultiTypeComponent):
         rows break the rule, so ``assert source.check(...)`` works in pytest
         and its message shows them.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.checks import check
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.checks import check
         return check(self, rule, table, llm=llm, **options)
 
     def get_tables(self) -> list[str]:

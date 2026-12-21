@@ -4,6 +4,7 @@ import os
 
 from contextlib import closing
 from dataclasses import replace
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -197,6 +198,31 @@ async def test_hosted_refuses_before_sending_the_prompt(hosted, bad):
         slot = await _ask(host)
     assert not hosted.calls and not slot.visible and not host.document_chat.pending
     assert 'CANARY' not in repr(host.agent_session.explore_runner.state.events)
+
+
+async def test_read_passage_redirects_to_search_for_indexed_sections(hosted):
+    from lumen.agent.documents import (
+        DocumentAccess, DocumentTurn, read_passage, search_documents,
+    )
+    from lumen.documents.extractors.base import profile_for, sections
+    from lumen.documents.extractors.text import extract
+    from lumen.documents.retrieval import IndexedLibrary
+
+    notes = hosted.index.publish(
+        hosted.index.store.prepare(hosted.key, 'notes'), BytesIO(b'# Findings\n\nRainfall increased.'),
+        title='Notes.md', parser_profile=profile_for('local', 'text/markdown'),
+        extract=lambda stream, version: sections(json.dumps(extract(stream.read(), 'markdown')), version),
+    )
+    model = hosted.models['test']
+    with IndexedLibrary(hosted.index) as library:
+        turn = DocumentTurn(DocumentAccess(library, model, True), model, 'What changed?')
+        ctx = SimpleNamespace(deps=SimpleNamespace(document_turn=turn), model=model, run_id=turn.run_id)
+        await turn.listing()
+        result = await read_passage(ctx, notes.document_id, 1)
+        assert result['status'] == 'error' and 'search_documents' in result['reason']
+        hit, = (await search_documents(ctx, 'rainfall'))['passages']
+        assert hit['quote'] == 'Rainfall increased.' and hit['section'] == 'markdown:2'
+        assert (await read_passage(ctx, hosted.first, 1))['status'] == 'ok'
 
 
 @pytest.mark.parametrize('user', ['alice', 'bob'])
