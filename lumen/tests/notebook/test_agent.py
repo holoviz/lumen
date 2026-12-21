@@ -655,6 +655,24 @@ async def test_document_consent_and_unsupported_combinations(library, reader, ll
     assert not prompts
 
 
+def test_document_questions_build_no_dashboard(library, reader, monkeypatch):
+    from panel_flowdash import FlowDash
+
+    from lumen.agent.headless import DocumentAgentSession
+
+    built = []
+    for cls in (FlowDash, DocumentAgentSession):
+        init = cls.__init__
+        monkeypatch.setattr(cls, "__init__", lambda self, *a, _init=init, **kw: built.append(type(self)) or _init(self, *a, **kw))
+    model, prompts = reader
+    withheld = ask("Which basin?", documents=library, llm=model)
+    assert withheld.status == "error" and "not enabled" in withheld.error
+    assert not built and not prompts
+    answer = ask("Which basin?", documents=library, llm=model, allow_document_text=True)
+    assert answer.value == "South recorded 28.4 [1]"
+    assert built == [DocumentAgentSession]
+
+
 @pytest.mark.parametrize("wrap", [lambda m: m, lambda m: WrapperModel(WrapperModel(m))], ids=["recorder", "wrapped"])
 def test_document_questions_cannot_record_private_text(library, reader, tmp_path, wrap):
     model, prompts = reader

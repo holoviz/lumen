@@ -8,7 +8,7 @@ import asyncio
 import copy
 import weakref
 
-from contextlib import closing, suppress
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 import sqlglot
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from pydantic_ai.models import Model
 
     from ..agent.citations import Citation
-    from ..agent.headless import AgentSession, AnswerParts
+    from ..agent.headless import AgentSession, AnswerParts, TurnResult
     from ..documents import DocumentLibrary
     from ..pipeline import Pipeline
     from ..sources import Source
@@ -195,12 +195,6 @@ class AgentBackend:
         from ..agent import AgentSession
         from ..flowdash.nodes import MAX_ROW_CEILING, set_row_ceiling
 
-        if (access := self.document_access) is not None:
-            # Even alongside a Pipeline, document tools must not see the underlying
-            # source's other tables or acquire dashboard editing tools.
-            return Conversation(AgentSession(
-                None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
-            ))
         session = AgentSession(self.source, self.model, instructions=self._instructions())
         set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else MAX_ROW_CEILING)
         if self.visible_slugs is not None:
@@ -208,6 +202,24 @@ class AgentBackend:
         conversation = Conversation(session)
         conversation.binding = self._binding()
         return conversation
+
+    async def _document_turn(self, prompt: str, previous: tuple[str, list[Citation]] | None) -> TurnResult:
+        """
+        One turn of the document agent. Its tools never see the source's
+        tables or the dashboard tools, even alongside a Pipeline, and a
+        question the model may not read documents for builds nothing.
+        """
+        from ..agent.documents import WITHHELD
+        from ..agent.headless import DocumentAgentSession, TurnResult
+
+        access = self.document_access
+        if not access.permits(self.model):
+            return TurnResult(prompt, None, "", [], error=WITHHELD)
+        session = DocumentAgentSession(self.model, access.library, allow_document_text=True)
+        try:
+            return await session.ask(prompt, previous=previous)
+        finally:
+            session.close()
 
     def _binding(self) -> tuple:
         """
@@ -289,9 +301,8 @@ class AgentBackend:
             # The document runner clears its history after every turn. Keep only
             # what it can reissue, so branches never replay assistant text.
             prompt = messages[-1]["content"]
-            with closing(self._session()) as conversation:
-                turn = await conversation.session.ask(prompt, previous=state.previous if state else None)
-                parts = answer_parts(conversation.session, turn)
+            turn = await self._document_turn(prompt, state.previous if state else None)
+            parts = answer_parts(None, turn)
             context = AgentState(None, [], scope=self.scope())
             context.previous = (prompt, parts.citations)
         else:

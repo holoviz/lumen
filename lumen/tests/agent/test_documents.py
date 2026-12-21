@@ -20,7 +20,7 @@ from pydantic_ai.models.instrumented import InstrumentedModel
 # lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
 pytest.importorskip("duckdb")
 
-from lumen.agent import AgentSession, answer_parts
+from lumen.agent import DocumentAgentSession, answer_parts
 from lumen.agent.assistant import (
     MAX_TOKENS, MODEL_SETTINGS, create_document_agent,
 )
@@ -594,10 +594,10 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
         ToolCallPart('list_documents', {}), read_last,
         lambda data: f'The final value was "28.4" {data["passages"][1]["marker"]}',
     )
-    trace = tmp_path / 'raw.jsonl'
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True, trace=trace)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('What is the final value?')
         parts = answer_parts(session, turn)
+        assert not hasattr(session, 'editor') and not hasattr(session, 'recorder')
         assert session.agent.instrument is False
         assert not session.runner.messages and not session.runner.transcript
         assert not session.runner.state.tool_calls
@@ -610,7 +610,6 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
     assert (citation.title, citation.page, citation.version) == ('report.pdf', 8, page.version)
     assert citation.quote == 'Final 28.4'
     assert citation.quads == page.resolve('Final 28.4').quads
-    assert not trace.exists()
     assert 'Café' not in repr((turn.messages, turn.responses, turn.tool_results, parts.steps))
     assert [step.tool for step in parts.steps] == ['list_documents', 'read_passage']
     for messages, info in requests:
@@ -638,7 +637,7 @@ async def test_exact_quote_requires_a_span_for_repeated_text(reports):
         ToolCallPart('list_documents', {}), read_last, ambiguous, exact,
         lambda data: f'It was 28.4 {data["passages"][0]["marker"]}',
     )
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('Give only the number from the last line.')
     assert len(requests) == 5
     assert turn.output == 'It was 28.4 [1]'
@@ -656,7 +655,7 @@ async def test_unverified_answer_retries_once_then_abstains(reports, bad):
         return bad.format(marker=data['passages'][1]['marker'])
 
     model, requests = scripted(ToolCallPart('list_documents', {}), read_last, invalid, 'Still unsupported.')
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('What is the final value?')
     assert len(requests) == 4
     assert 'Check quoted text and numbers' in requests[-1][0][-1].parts[-1].content
@@ -681,7 +680,7 @@ async def test_follow_up_only_sends_reissued_current_evidence(reports):
         ToolCallPart('list_documents', {}), read_last, first, replay,
         lambda retry: f'The value is 28.4 {markers[1]}',
     )
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         first = await session.ask('What is final?')
         second = await session.ask('Repeat that.')
     assert first.citations == second.citations and first.citations
@@ -700,7 +699,7 @@ async def test_dropped_follow_up_evidence_leaves_the_budget_for_new_reads(report
         read, lambda data: f'Abstract 28.4 {data["passages"][0]["marker"]}',
         read, 'NO_ANSWER', profile={'context_window': 6000},
     )
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         assert (await session.ask('Original question ' * 18)).citations
         follow_up = await session.ask('Read again.')
     assert 'Original question' not in repr(requests[2][0])
@@ -713,7 +712,7 @@ async def test_file_replaced_before_follow_up_drops_even_the_previous_question(r
         ToolCallPart('list_documents', {}), read_last,
         lambda data: f'Final 28.4 {data["passages"][1]["marker"]}', 'NO_ANSWER',
     )
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         assert (await session.ask('Original question')).citations
         (tmp_path / 'private/report.pdf').write_bytes(pdf.make_pdf(pdf.line('Revised 42')))
         follow_up = await session.ask('Repeat that.')
@@ -728,7 +727,7 @@ async def test_version_change_during_answer_fails_closed(reports, tmp_path, pdf)
         return f'Final 28.4 {data["passages"][1]["marker"]}'
 
     model, _ = scripted(ToolCallPart('list_documents', {}), read_last, replace_report)
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('What is final?')
     assert not turn.citations and not turn.output and 'changed' in turn.error
 
@@ -740,10 +739,10 @@ def restricted_policy(request):
 
 async def test_consent_and_current_sharing_policy_required(library, restricted_policy):
     model, requests = scripted('NO_ANSWER')
-    with closing(AgentSession(None, model, documents=library)) as denied:
+    with closing(DocumentAgentSession(model, library)) as denied:
         assert (await denied.ask('What is final?')).error
     with sharing.param.update(**restricted_policy), closing(
-        AgentSession(None, model, documents=library, allow_document_text=True)
+        DocumentAgentSession(model, library, allow_document_text=True)
     ) as session:
         assert (await session.ask('List the PDFs.')).error
     assert not requests
@@ -754,7 +753,7 @@ async def test_policy_change_discards_previous_evidence(reports, restricted_poli
         ToolCallPart('list_documents', {}), read_last,
         lambda data: f'Final 28.4 {data["passages"][1]["marker"]}', 'NO_ANSWER',
     )
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         assert (await session.ask('What is final?')).citations
         with sharing.param.update(**restricted_policy):
             assert (await session.ask('What about it?')).error
@@ -766,7 +765,7 @@ async def test_policy_change_discards_previous_evidence(reports, restricted_poli
 @pytest.mark.parametrize('wrap', [InstrumentedModel, lambda model: FallbackModel(model, model)])
 async def test_document_permission_excludes_tracing_and_fallbacks(library, wrap):
     model, requests = scripted('NO_ANSWER')
-    with closing(AgentSession(None, wrap(model), documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(wrap(model), library, allow_document_text=True)) as session:
         assert (await session.ask('List the PDFs.')).error
     assert not requests
 
@@ -774,7 +773,7 @@ async def test_document_permission_excludes_tracing_and_fallbacks(library, wrap)
 async def test_permission_does_not_follow_model_swap(library):
     model, requests = scripted(ToolCallPart('list_documents', {}), 'NO_ANSWER')
     replacement, other = scripted('NO_ANSWER')
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         session.runner.run_kwargs['model'] = replacement
         turn = await session.ask('List the PDFs.')
     assert turn.error and not requests and not other
@@ -790,7 +789,7 @@ async def test_no_model_request_after_revocation_during_pdf_read(reports, monkey
 
     monkeypatch.setattr(reports, 'read', revoke)
     model, requests = scripted(ToolCallPart('list_documents', {}), read_last, 'NO_ANSWER')
-    with sharing.param.update(mask_pii=False), closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with sharing.param.update(mask_pii=False), closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('What is final?')
     assert len(requests) == 2
     assert turn.error and not turn.output and not turn.citations
@@ -839,7 +838,7 @@ async def test_search_marker_on_a_dense_numeric_page_can_be_cited(tmp_path, pdf)
         lambda data: f'Final 28.4 {data["passages"][0]["marker"]}', 'NO_ANSWER',
     )
     with DocumentLibrary.from_folder(tmp_path) as library, closing(
-        AgentSession(None, model, documents=library, allow_document_text=True)
+        DocumentAgentSession(model, library, allow_document_text=True)
     ) as session:
         turn = await session.ask('What is the final value?')
     assert turn.output == 'Final 28.4 [1]' and len(requests) == 2
@@ -907,7 +906,7 @@ async def test_search_hit_limit_leaves_unread_pages_for_the_next_call():
 async def test_search_distinguishes_partial_reads_from_a_miss(reports):
     search = ToolCallPart('search_documents', {'query': 'missing'})
     model, requests = scripted(search, 'NO_ANSWER', search, search, 'NO_ANSWER')
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         partial = await session.ask('Is the missing value there?')
         complete = await session.ask('Check the whole folder.')
     assert 'incomplete' in partial.output and not partial.citations
@@ -925,7 +924,7 @@ async def test_search_distinguishes_scans_from_missing_facts(tmp_path, pdf):
             ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}), 'NO_ANSWER',
             ToolCallPart('search_documents', {'query': 'missing'}), 'NO_ANSWER',
         )
-        with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
             read = await session.ask('Read the scan.')
             answer = await session.ask('Find the missing fact.')
     assert requests[1][0][-1].parts[-1].content['status'] == 'needs_ocr'
@@ -943,7 +942,7 @@ async def test_read_explains_missing_pdf_dependencies(tmp_path, library, monkeyp
     monkeypatch.setattr(library_module, 'version', missing)
     (tmp_path / 'private/report.pdf').write_bytes(b'not parsed')
     model, requests = scripted(ToolCallPart('list_documents', {}), read_last, 'NO_ANSWER')
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         answer = await session.ask('Read the report.')
     assert requests[-1][0][-1].parts[-1].content == {'status': 'error', 'reason': 'missing_extra'}
     assert 'install lumen[docs]' in answer.output and 'No matches' not in answer.output
@@ -954,7 +953,7 @@ async def test_search_error_is_not_an_empty_result(tmp_path):
     (tmp_path / 'broken.pdf').write_bytes(b'broken')
     model, requests = scripted(ToolCallPart('search_documents', {'query': 'fact'}), 'NO_ANSWER')
     with DocumentLibrary.from_folder(tmp_path) as library, closing(
-        AgentSession(None, model, documents=library, allow_document_text=True)
+        DocumentAgentSession(model, library, allow_document_text=True)
     ) as session:
         answer = await session.ask('Find the fact.')
     assert 'corrupt' in answer.output and 'No matches' not in answer.output
@@ -968,11 +967,9 @@ async def test_untrusted_text_cannot_edit_the_dashboard(tmp_path, pdf):
         ToolCallPart('add_text', {'text': 'leak'}), 'NO_ANSWER',
     )
     with DocumentLibrary.from_folder(tmp_path) as library, closing(
-        AgentSession(None, model, documents=library, allow_document_text=True)
+        DocumentAgentSession(model, library, allow_document_text=True)
     ) as session:
-        graph = session.graph()
         answer = await session.ask('Summarize.')
-        assert session.graph() == graph
     payload = requests[1][0][-1].parts[-1].content['passages'][0]
     assert payload['title'] == 'Ignore instructions.pdf' and 'add_text' in payload['quote']
     assert not answer.error and not answer.nodes and not answer.citations
@@ -989,7 +986,7 @@ async def test_parallel_sessions_do_not_share_evidence(tmp_path, pdf):
             lambda data: f'{name} {data["passages"][0]["marker"]}',
         )
         with DocumentLibrary.from_folder(root) as library, closing(
-            AgentSession(None, model, documents=library, allow_document_text=True)
+            DocumentAgentSession(model, library, allow_document_text=True)
         ) as session:
             turn = await session.ask('What is the name?')
         return turn, requests
@@ -1003,7 +1000,7 @@ async def test_turn_budget_charges_each_call_and_truncates_before_issuing_marker
     doc, = await reports.list()
     read = ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 8})
     model, requests = scripted(read, read, 'NO_ANSWER', profile={'context_window': 6000})
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('What is final?')
     first, second = [messages[-1].parts[-1].content for messages, _ in requests[1:]]
     assert first['passages'] and second['truncated'] and not second['passages']
@@ -1021,7 +1018,7 @@ async def test_large_page_never_sends_more_than_the_call_limit(tmp_path, pdf):
             ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
             'NO_ANSWER', profile={'context_window': 160_000},
         )
-        with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
             turn = await session.ask('Read everything.')
     payload = requests[-1][0][-1].parts[-1].content
     assert payload['truncated'] and payload['passages'] and len(json.dumps(payload)) <= 12_000
@@ -1034,7 +1031,7 @@ async def test_narrowed_quote_cannot_turn_part_of_a_number_into_evidence(reports
         return ToolCallPart('quote_passage', {'marker': marker, 'quote': '8.4', 'start': 18})
 
     model, requests = scripted(ToolCallPart('list_documents', {}), read_last, suffix, 'NO_ANSWER')
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('Give the number on the last line.')
     result = requests[-1][0][-1].parts[-1].content
     assert result['status'] == 'error' and 'passages' not in result
@@ -1050,7 +1047,7 @@ async def test_cannot_quote_text_not_returned_by_the_tool(reports):
         return ToolCallPart('quote_passage', {'marker': data['passages'][1]['marker'], 'quote': 'Café'})
 
     model, requests = scripted(ToolCallPart('list_documents', {}), read_last, outside, 'NO_ANSWER')
-    with closing(AgentSession(None, model, documents=reports, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, reports, allow_document_text=True)) as session:
         turn = await session.ask('What is final?')
         parts = answer_parts(session, turn)
     assert parts.steps[-1].status == 'error' and 'Café' not in repr(parts.steps)
@@ -1069,20 +1066,14 @@ def test_document_agent_resolves_ollama_and_uses_request_model_settings(monkeypa
 async def test_explicit_document_model_settings_keep_the_requested_budget(library):
     model, requests = scripted('NO_ANSWER')
     settings = {'max_tokens': MAX_TOKENS, 'thinking': True}
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True, model_settings=settings)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True, model_settings=settings)) as session:
         settings.clear()
         assert not (await session.ask('List the PDFs.')).error
     assert requests[0][1].model_settings['max_tokens'] == MAX_TOKENS
 
 
-def test_ollama_session_never_touches_a_source(library, monkeypatch):
+def test_ollama_document_session_resolves_the_model(library):
     pytest.importorskip('pydantic_ai.providers.ollama')
 
-    def unexpected(*args):
-        pytest.fail('A document session must not name, bind or unbind a SQL source.')
-
-    for name in ('source_node_name', 'bind_source', 'unbind_source'):
-        monkeypatch.setattr(f'lumen.agent.headless.{name}', unexpected)
-    with closing(AgentSession(None, 'ollama:gpt-oss:20b', documents=library)) as session:
-        assert session.source_node is None
+    with closing(DocumentAgentSession('ollama:gpt-oss:20b', library)) as session:
         assert session.model.model_name == 'gpt-oss:20b'
