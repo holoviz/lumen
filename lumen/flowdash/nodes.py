@@ -143,6 +143,8 @@ SOURCE_ALIASES_KEY = "lumen.source_aliases"
 # Rows a SQL node keeps in memory and a table, filter or data node lets the source
 # return, unless the host sets another ceiling.
 RESULT_LIMIT = 100_000
+# The highest ceiling: queries ask for one row past it to tell a cut result, and a SQL LIMIT is a 64-bit integer.
+MAX_ROW_CEILING = 2**63 - 2
 # Seconds a query placed by add_sql may run; it runs off the event loop.
 QUERY_TIMEOUT = 30
 # Rows a table or filter node shows in its own preview.
@@ -503,8 +505,8 @@ def missing_table(source: Source, table: str, context: Mapping[str, Any] | None 
 
 
 def set_row_ceiling(editor: Any, rows: int) -> None:
-    """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``."""
-    _CEILINGS[editor] = rows
+    """Let the SQL nodes of ``editor`` keep up to ``rows`` rows instead of ``RESULT_LIMIT``, at most ``MAX_ROW_CEILING``."""
+    _CEILINGS[editor] = min(rows, MAX_ROW_CEILING)
 
 
 def row_ceiling(editor: Any) -> int:
