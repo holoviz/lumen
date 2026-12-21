@@ -71,10 +71,13 @@ DENIED_FUNCTIONS = frozenset({
     # DuckDB: the secrets the engine holds and the databases it has attached
     "which_secret", "duckdb_secrets", "pragma_database_list",
     # Databricks: secret scopes, outbound requests and model endpoints, the metastore
-    "secret", "http_request", "ai_query", "current_metastore",
+    "secret", "try_secret", "http_request", "ai_query", "current_metastore",
+    "current_version", "is_member", "is_account_group_member",
     # SQL Server: definitions of objects the query does not name, and the server's settings and identity
     "object_definition", "db_name", "serverproperty", "databasepropertyex", "host_name",
-    "original_login", "has_perms_by_name",
+    "original_login", "has_perms_by_name", "user_name", "suser_name", "suser_id", "user_id",
+    "app_name", "connectionproperty", "session_context", "context_info", "is_srvrolemember",
+    "is_rolemember", "object_name", "object_schema_name",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
