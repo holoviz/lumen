@@ -712,7 +712,22 @@ def test_postgres_names_either_driver_when_neither_is_installed(monkeypatch):
     )
 
 
-def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret():
+@pytest.fixture
+def offline_s3(monkeypatch):
+    """S3 sources whose initializers run for real, without the views that would read the bucket."""
+    from types import SimpleNamespace
+
+    duckdb = pytest.importorskip("lumen.sources.duckdb")
+    source = duckdb.DuckDBSource
+
+    def build(*, tables, **kwargs):
+        source(tables={}, **kwargs)
+        return SimpleNamespace(tables=tables, **kwargs)
+
+    monkeypatch.setattr(duckdb, "DuckDBSource", build)
+
+
+def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret(offline_s3):
     source = S3.build({
         "paths": "s3://bucket/sales/orders.parquet\ns3://bucket/raw/customers-*.csv",
         "region": "eu-central-1", "access_key_id": "AKIA123", "secret_access_key": "it's-secret",
@@ -731,7 +746,7 @@ def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret():
         S3.build({"paths": "s3://bucket/data.json"})
 
 
-def test_s3_files_of_one_name_are_numbered_in_turn():
+def test_s3_files_of_one_name_are_numbered_in_turn(offline_s3):
     source = S3.build({"paths": "s3://a/orders.parquet s3://b/orders.parquet s3://c/orders.parquet"})
     assert list(source.tables) == ["orders", "orders_2", "orders_3"]
 
