@@ -359,6 +359,26 @@ def test_a_field_param_that_is_not_a_selector_is_checked_against_the_columns():
     assert build_analysis(TopByColumn, {"column": "amount"}, columns=columns).param["column"].objects == columns
 
 
+class Lookup(Analysis):
+    """Takes a frame and an array as settings."""
+
+    table = param.DataFrame(default=None)
+
+    weights = param.Array(default=None)
+
+    def __call__(self, pipeline, context):
+        return self.table
+
+
+def test_a_configured_frame_or_array_setting_is_kept():
+    import numpy as np
+
+    table, weights = pd.DataFrame({"a": [1, 2]}), np.array([0.5, 0.5])
+    built = build_analysis(Lookup.instance(name="lookup", table=table, weights=weights))
+    assert built.table is table and built.weights is weights
+    assert build_analysis(Lookup.instance(name="empty")).table is None
+
+
 def test_a_bad_string_field_param_is_refused_in_the_config(duck):
     editor, ops = _setup(duck, [RankByName])
     try:

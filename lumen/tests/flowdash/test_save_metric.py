@@ -373,6 +373,11 @@ def test_nothing_is_derived_from_a_node_without_a_query(ops):
 
 # Previewing
 
+@pytest.mark.parametrize("current, metric", [(True, 1), (1, True), (False, 0.0), ("1", 1), (1, None)])
+def test_only_two_numbers_are_compared(current, metric):
+    assert agree(current, metric) is None
+
+
 def test_the_preview_of_the_derived_metric_agrees_with_the_node(ops):
     draft = derive_draft(ctx_of(ops, ad_hoc_kpi(ops)))
     preview = preview_metric(draft.name, draft.definition, ops.editor.context, draft.measure)

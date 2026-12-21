@@ -356,6 +356,75 @@ def test_project_metrics_refetch_after_the_cache_expires(warehouse, tmp_path, mo
     assert list(pm) == ["revenue", "order_count"]
 
 
+def test_a_fetch_before_the_source_is_attached_is_not_reused_once_it_is(warehouse):
+    client = FakeSemanticLayer([_revenue()], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue", ORDER_DIMS)})
+    text = "metrics:\n  dbt:\n    source: warehouse\n    environment_id: 12345\n    tables:\n      revenue: orders\n"
+    parse_project(text, PROJECT_FILE, {SOURCES_KEY: {}, DBT_CLIENT_KEY: client})
+    assert client.metric_calls == 1
+
+    metrics = read_metrics(_project(warehouse, client))
+    assert client.metric_calls == 2
+    assert list(metrics) == ["revenue"]
+    read_metrics(_project(warehouse, client))
+    assert client.metric_calls == 2
+
+
+def test_the_cache_key_names_the_source_and_its_dialect(warehouse):
+    config = DbtConfig(source="warehouse", environment_id=1)
+    other = DuckDBSource(uri=":memory:", tables={"orders": ORDERS_SQL}, name="warehouse")
+    other.dialect = "postgres"
+    keys = {config.cache_key(), config.cache_key(warehouse), config.cache_key(other), config.cache_key(object())}
+    assert len(keys) == 3
+    assert config.cache_key(object()) == config.cache_key()
+
+
+def test_a_fetch_while_the_source_cannot_list_its_tables_is_not_cached(warehouse, monkeypatch):
+    client = FakeSemanticLayer([_revenue()], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue", ORDER_DIMS)})
+
+    def down():
+        raise RuntimeError("source is down")
+
+    monkeypatch.setattr(warehouse, "get_tables", down)
+    read_metrics(_project(warehouse, client))
+    monkeypatch.undo()
+    read_metrics(_project(warehouse, client))
+    assert client.metric_calls == 2
+
+
+def test_a_recheck_keeps_why_a_dbt_metric_did_not_convert(warehouse, tmp_path):
+    client = FakeSemanticLayer([_revenue(), _revenue("broken")], {"revenue": "SELECT SUM(amount) AS revenue FROM orders"}, fail={"broken"})
+    path = tmp_path / PROJECT_FILE
+    path.write_text(
+        "metrics:\n  dbt:\n    source: warehouse\n    environment_id: 10\n"
+        "  local_orders:\n    source: elsewhere\n    table: orders\n    measures:\n      n: COUNT(*)\n"
+    )
+    project = load_project(path, {SOURCES_KEY: {"warehouse": warehouse}, DBT_CLIENT_KEY: client})
+    pm = ProjectMetrics(project)
+    before = pm.snapshot().failures["broken"]
+    assert before.path == ("dbt",) and "compile_sql failed" in before.message
+
+    assert "local_orders" in pm.snapshot().failures
+
+    project.context[SOURCES_KEY]["elsewhere"] = warehouse
+    rechecked = pm._recheck()
+    assert "local_orders" in rechecked
+    assert rechecked.failures == {"broken": before}
+
+
+def test_a_recheck_retries_a_converted_dbt_metric_once_its_source_is_back(warehouse, tmp_path):
+    client = FakeSemanticLayer([_revenue()], {"revenue": "SELECT SUM(amount) AS revenue FROM orders"})
+    path = tmp_path / PROJECT_FILE
+    path.write_text("metrics:\n  dbt:\n    source: warehouse\n    environment_id: 11\n")
+    project = load_project(path, {SOURCES_KEY: {}, DBT_CLIENT_KEY: client})
+    pm = ProjectMetrics(project)
+    failure = pm.snapshot().failures["revenue"]
+    assert failure.metric.origin == DBT_ORIGIN and failure.metric.sql and failure.path == ("source",)
+
+    project.context[SOURCES_KEY]["warehouse"] = warehouse
+    rechecked = pm._recheck()
+    assert "revenue" in rechecked and not rechecked.failures
+
+
 def test_metric_statuses_without_project_metrics_never_asks_dbt(warehouse, tmp_path):
     client = FakeSemanticLayer([_revenue()], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue")})
     path = tmp_path / PROJECT_FILE

@@ -77,21 +77,29 @@ def _label_from(entry: t.Any) -> str | None:
 
 def _column_entries(source: t.Any, skip: t.Collection[str] = ()) -> t.Iterator[tuple[str, t.Any]]:
     """
-    Each described column of ``source`` with its catalog entry, set
-    descriptions before the source's metadata, leaving out the tables in
-    ``skip``.
+    Each described column of ``source`` with its catalog entry, leaving out
+    the tables in ``skip``. A column the set descriptions describe is not
+    given again from the source's metadata: an admin's entry replaces the
+    source's whole entry, not field by field as ``Source._apply_descriptions``
+    merges them, as a ``label`` kept from the metadata would win over the
+    admin's new description.
     """
     skipped = {str(table).lower() for table in skip}
+    seen: set[tuple[str, str]] = set()
     for attr in ("descriptions", "metadata"):
         tables = getattr(source, attr, None) or {}
         if not isinstance(tables, Mapping):
             continue
         for name, table in tables.items():
-            if str(name).lower() in skipped:
+            if (table_key := str(name).lower()) in skipped:
                 continue
             columns = table.get("columns") if isinstance(table, Mapping) else None
-            if isinstance(columns, Mapping):
-                yield from columns.items()
+            if not isinstance(columns, Mapping):
+                continue
+            for column, entry in columns.items():
+                if (key := (table_key, str(column))) not in seen:
+                    seen.add(key)
+                    yield column, entry
 
 
 def column_labels(context: Mapping[str, t.Any] | None, identity: t.Any = None) -> dict[str, str]:

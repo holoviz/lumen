@@ -337,6 +337,14 @@ def test_a_column_described_differently_in_two_tables_gets_no_label(session, sou
     assert column_label(session.editor.context, "customer_id") == "Buyer"
 
 
+def test_a_column_description_set_replaces_the_one_in_the_sources_metadata(session, source):
+    source.metadata = {"orders": {"columns": {"amount": "Gross revenue", "status": "Order status"}}}
+    source.describe("orders", columns={"amount": "Net revenue"})
+    context = session.editor.context
+    assert column_label(context, "amount") == "Net revenue"
+    assert column_label(context, "status") == "Order status"
+
+
 def test_columns_take_no_label_from_tables_the_person_may_not_read(session, source, salaries_denied):
     source.describe("salaries", columns={"salary": "Yearly salary (EUR)", "customer_id": "Employee"})
     source.describe("orders", columns={"amount": "Order value (EUR)"})

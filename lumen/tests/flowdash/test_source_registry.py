@@ -101,6 +101,19 @@ def test_each_connector_is_a_kind_whose_form_is_its_fields(uploads):
     assert fields["account"].required and fields["account"].description == "e.g. myorg-myaccount"
 
 
+def test_connections_may_reference_the_connector_environment_variables(uploads, monkeypatch):
+    from panel_flowdash.sources import reference_problems
+
+    from lumen.flowdash.connectors import SECRET_ENV_VARS_ENV, get_connector
+
+    registry = SourceRegistry(uploads, App())
+    postgres = schema(get_connector("postgres"))
+    assert reference_problems(postgres, {"password": "${FLOWDASH_CONNECTOR_PG_PASSWORD}"}, registry.allowed_env) == []
+    assert reference_problems(postgres, {"password": "${HOME}"}, registry.allowed_env)
+    monkeypatch.setenv(SECRET_ENV_VARS_ENV, "WAREHOUSE_*")
+    assert registry.allowed_env == ("WAREHOUSE_*",)
+
+
 # ---------------------------------------------------------------------------
 # A file, read by DuckDB
 
@@ -119,6 +132,22 @@ def test_a_file_is_tested_connected_listed_and_kept(uploads, csv_file, tmp_path)
     restored = Uploads(tmp_path / "uploads", {}, project=uploads.project)
     restored.restore()
     assert "turbines" in restored.sources
+
+
+def test_a_source_whose_credentials_cannot_be_read_fails_the_test(uploads, csv_file, monkeypatch):
+    from lumen.flowdash import source_registry
+    from lumen.flowdash.uploads import UploadError
+
+    registry = SourceRegistry(uploads, App())
+    registry.connect(_request("location", "turbines", {"location": str(csv_file)}))
+
+    def unreadable(connection):
+        raise UploadError("Its credentials can't be read, so it is not connected.")
+
+    monkeypatch.setattr(source_registry, "resolved_location", unreadable)
+    shown = uploads.connection("turbines").shown
+    check = registry.test(_request("location", "turbines", {"location": shown}, replaces="turbines"))
+    assert not check.ok and "credentials can't be read" in check.message
 
 
 def test_a_connected_source_reaches_every_open_session(uploads, csv_file):
