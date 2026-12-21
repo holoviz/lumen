@@ -9,9 +9,10 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import duckdb
 import pytest
 import yaml
+
+duckdb = pytest.importorskip("duckdb")
 
 from bokeh.document import Document
 from panel.io.document import set_curdoc
