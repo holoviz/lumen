@@ -173,14 +173,14 @@ class CitationBadge(JSComponent):
       button.type = 'button'
       button.textContent = model.number
       button.ariaLabel = `Inspect source ${model.number}`
-      button.style.cssText = `border:1px solid currentColor;border-radius:20px;cursor:pointer;
+      button.style.cssText = `border:1px solid currentColor;border-radius:999px;cursor:pointer;
         background:transparent;color:var(--mui-palette-primary-main,#1976d2);font:bold 13px system-ui;
-        min-width:28px;height:28px;padding:0 6px`
+        min-width:28px;height:28px;padding:0 4px`
       const tip = document.createElement('div')
       tip.popover = 'manual'
       tip.id = 'passage'
       tip.role = 'tooltip'
-      tip.style.cssText = `position:fixed;inset:auto;margin:0;padding:14px;border:1px solid #8886;
+      tip.style.cssText = `position:fixed;inset:auto;margin:0;padding:12px;border:1px solid #8886;
         border-radius:12px;box-shadow:0 4px 18px #0002;white-space:pre-wrap;overflow-wrap:anywhere;
         font:14px/1.5 system-ui;max-width:min(360px,calc(100vw - 52px));max-height:40vh;overflow:auto`
       el.append(button, tip)

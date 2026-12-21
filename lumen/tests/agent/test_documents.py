@@ -17,6 +17,9 @@ from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.models.instrumented import InstrumentedModel
 
+# lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
+pytest.importorskip("duckdb")
+
 from lumen.agent import AgentSession, answer_parts
 from lumen.agent.assistant import (
     MAX_TOKENS, MODEL_SETTINGS, create_document_agent,
