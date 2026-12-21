@@ -1781,7 +1781,7 @@ class _DocumentChat:
         if not selection.direct and not any(d.indexed for d in files):
             self.app._notify("info", "Wait for indexing or select fewer, smaller documents.")
             return None
-        selection.caption = pn.ui.Typography(selection.coverage, variant="caption")
+        selection.caption = pn.ui.Typography(escape_markdown(selection.coverage), variant="caption")
         self._views[run.surface] = selection
         request = self.pending[run.run_id] = _PrivateRequest(selection, previous)
         return chat_policy.PrivateRun(request, progress="Review document access")

@@ -3,9 +3,6 @@ import re
 import pytest
 
 pytest.importorskip("duckdb")
-node_actions = pytest.importorskip("panel_flowdash.node_actions")
-if not hasattr(node_actions, "NodeActionContext"):
-    pytest.skip("panel-flowdash without node action contexts", allow_module_level=True)
 
 import yaml
 
@@ -667,8 +664,6 @@ def test_deleting_a_metric_relabels_the_open_dashboards_views(ops):
     from lumen.flowdash.save_metric import _Admin, project_of
 
     editor = ops.editor
-    if not hasattr(editor, "refresh_provenance"):
-        pytest.skip("panel-flowdash without refresh_provenance")
     state_mw_metric(ops)
     ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
@@ -700,8 +695,6 @@ def test_a_metric_change_is_scheduled_on_each_sessions_document(ops, monkeypatch
     from lumen.flowdash.save_metric import _Admin, project_of
 
     editor = ops.editor
-    if not hasattr(editor, "refresh_provenance"):
-        pytest.skip("panel-flowdash without refresh_provenance")
     ran = []
     monkeypatch.setattr(editor, "refresh_provenance", lambda nodes=None: ran.append(editor))
     mine, theirs = _Doc(), _Doc()
@@ -726,8 +719,6 @@ def test_an_editor_of_no_known_session_is_refreshed_only_outside_sessions(ops, m
     from lumen.flowdash import nodes
 
     editor = ops.editor
-    if not hasattr(editor, "refresh_provenance"):
-        pytest.skip("panel-flowdash without refresh_provenance")
     ran = []
     monkeypatch.setattr(editor, "refresh_provenance", lambda nodes=None: ran.append(editor))
     monkeypatch.setattr(nodes, "_METRIC_EDITORS", type(nodes._METRIC_EDITORS)())

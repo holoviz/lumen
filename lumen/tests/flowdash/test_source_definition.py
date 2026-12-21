@@ -84,10 +84,6 @@ def test_source_node_without_a_source_defines_nothing():
     assert instance(ops, "data").__flowdash_definition__()[0] == "yaml"
 
 
-@pytest.mark.skipif(
-    not hasattr(node_preview, "call_definition_hook"),
-    reason="the installed panel-flowdash has no __flowdash_definition__ hook",
-)
 def test_flowdash_reads_the_source_definition():
     source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS amount"})
     ops = editor_with(source)

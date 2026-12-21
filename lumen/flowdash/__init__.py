@@ -39,9 +39,8 @@ if TYPE_CHECKING:
     from .checks import (  # noqa: F401
         PROBE_TIMEOUT, CheckDiagnostic, check_chart, check_columns,
         check_filter_config, check_query, check_source_config,
-        check_sql_config, check_table_config, check_view_config,
-        check_view_spec, extract_sql_error_location, forget_probes,
-        pipeline_columns, probe_query, selection_warnings,
+        check_sql_config, check_table_config, extract_sql_error_location,
+        forget_probes, pipeline_columns, probe_query, selection_warnings,
     )
     from .metadata import DESCRIPTIONS_KEY, DescriptionStore  # noqa: F401
     from .nodes import (  # noqa: F401
@@ -90,9 +89,8 @@ _EXPORTS = {
     ),
     "checks": (
         "PROBE_TIMEOUT", "CheckDiagnostic", "check_chart", "check_columns", "check_filter_config",
-        "check_query", "check_source_config", "check_sql_config", "check_table_config", "check_view_config",
-        "check_view_spec", "extract_sql_error_location", "forget_probes", "pipeline_columns", "probe_query",
-        "selection_warnings",
+        "check_query", "check_source_config", "check_sql_config", "check_table_config",
+        "extract_sql_error_location", "forget_probes", "pipeline_columns", "probe_query", "selection_warnings",
     ),
     "metadata": (
         "DESCRIPTIONS_KEY", "DescriptionStore",

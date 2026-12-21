@@ -4,14 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.agent.step_text")
 
 from panel_agents.context import _scope
 from panel_agents.state import ToolCallState
 from panel_flowdash import AssetModel
-from panel_flowdash.agent.step_text import (
-    StepText, describe, notice_for, summary_parts,
-)
+from panel_flowdash.agent.step_text import describe, notice_for, summary_parts
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import ModelResponse, TextPart
@@ -153,8 +150,6 @@ def test_each_lumen_tool_has_its_own_words(tool, args, title):
 
 @pytest.mark.parametrize(("tool", "args", "title"), _TOOL_WORDS)
 def test_a_lumen_step_that_failed_says_what_it_could_not_do(tool, args, title):
-    if "failed" not in StepText.__dataclass_fields__:
-        pytest.skip("panel-flowdash words a failed step from its gerund")
     failed = describe(call(tool, args, status="failed")).failed
     first, verb, *_ = failed.split()
     assert first == "Couldn't" and verb == verb.lower() and not verb.endswith("ing"), failed
@@ -166,8 +161,6 @@ def test_a_lumen_step_that_failed_says_what_it_could_not_do(tool, args, title):
     ("add_text", {"kind": "heading", "name": "h", "text": "Orders"}, "Couldn't write a heading"),
 ])
 def test_a_failed_step_names_what_it_could_not_do(tool, args, failed):
-    if "failed" not in StepText.__dataclass_fields__:
-        pytest.skip("panel-flowdash words a failed step from its gerund")
     assert describe(call(tool, args, status="failed")).failed == failed
 
 

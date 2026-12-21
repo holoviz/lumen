@@ -20,9 +20,7 @@ This module also reads what the app's sources say of their tables
 tables each source lists and their rows and columns for every session (so
 a view draws them from ``known_tables`` and ``cached_info`` at once and
 reads the rest off the event loop), and writes the
-section (``set_assistant``), for any view that shows them: the Data
-section (``lumen.flowdash.data_section``), or the admin view's Catalog on a
-panel-flowdash without sidebar sections (``lumen.flowdash.catalog_admin``).
+section (``set_assistant``) for the Data section or the admin view's Catalog.
 """
 from __future__ import annotations
 
@@ -56,7 +54,7 @@ from .access import (
 from .audit import record_query
 from .documents_tables import document_read, require_access
 from .project import (
-    Problem, Project, ProjectError, ProjectSection, Section, register_section,
+    Problem, Project, ProjectError, Section, register_section,
 )
 
 logger = logging.getLogger(__name__)
@@ -1159,15 +1157,11 @@ def _settings_view(project: Project, editable: bool) -> Any:
 def _register() -> None:
     from .metrics import _DataSection
 
-    admin = {
-        key: value for key, value in {"settings_view": _settings_view, "group": "Data"}.items()
-        if key in getattr(ProjectSection, "__dataclass_fields__", {})
-    }
-    register_section((_DataSection if admin else ProjectSection)(
+    register_section(_DataSection(
         SECTION, load_section, title="Catalog", icon="storage",
         description="The sources the app serves and their tables. Turn a table off to keep the assistant from "
         "using it; dashboards still read it.",
-        **admin,
+        settings_view=_settings_view, group="Data",
     ))
 
 

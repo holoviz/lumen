@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.admin import using_app

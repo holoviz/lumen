@@ -809,8 +809,6 @@ def test_lumen_ports_follow_the_theme(port):
 
 def test_sql_completions_offer_tables_and_columns(source):
     choices = flowdash_nodes.Choices
-    if choices is None:
-        pytest.skip("panel-flowdash without Choices")
     words = flowdash_nodes.sql_completions({"sql": ""}, {"source": source})["sql"]
     assert isinstance(words, choices) and not words.restrict
     assert set(words.values()) >= {"sales", "category", "amount"}

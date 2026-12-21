@@ -115,6 +115,17 @@ def test_a_follower_reads_the_full_query_not_the_capped_statement(orders):
     assert rows(ops, "n") == [(3,)]
 
 
+@pytest.mark.parametrize("ceiling", [2**63 - 1, 2**64])
+def test_an_uncapped_ceiling_still_reads_every_row(orders, ceiling):
+    # Reads ask for one row past the ceiling, which must still be a 64-bit LIMIT.
+    ops = chain(orders, ("paid", PAID), ("n", "SELECT COUNT(*) AS n FROM paid"))
+    set_row_ceiling(ops.editor, ceiling)
+    ops.set_config("paid", {"sql": PAID + " "})
+
+    assert len(output(ops, "paid", "data")) == 3
+    assert rows(ops, "n") == [(3,)]
+
+
 def test_editing_the_upstream_updates_the_follower(orders):
     ops = chain(orders, ("paid", PAID), ("by_region", BY_REGION))
 

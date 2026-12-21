@@ -12,7 +12,6 @@ import pytest
 import yaml
 
 pytest.importorskip('pytest_playwright')
-pytest.importorskip('panel_flowdash.agent.chat_policy')
 
 from panel.tests.util import serve_component
 from panel_flowdash.auth import Identity
@@ -39,7 +38,7 @@ def _shot(page, name):
 
 
 @pytest.fixture
-def reports_chat(tmp_path, monkeypatch):
+def reports_chat(tmp_path, monkeypatch, require_document_chat):
     calls = []
 
     async def stream(messages, info):

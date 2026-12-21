@@ -1,6 +1,5 @@
 """The Data section of the sidebar and where the catalog and the metrics move from the admin view, without a browser."""
 import getpass
-import sys
 
 from types import SimpleNamespace
 
@@ -8,7 +7,6 @@ import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
-pytest.importorskip("panel_flowdash.admin.wizard")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
@@ -22,9 +20,7 @@ from lumen.flowdash.add_data import AddDataDialog
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import TableInfo, raw_section
 from lumen.flowdash.contracts import METRIC_ID
-from lumen.flowdash.data_section import (
-    SECTION_ID, DataPage, data_section, data_view,
-)
+from lumen.flowdash.data_section import SECTION_ID, DataPage, data_view
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import DOCUMENT_SESSION, PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
@@ -54,8 +50,6 @@ metrics:
     measures:
       output: SUM(kw)
 """
-
-needs_sidebar = pytest.mark.skipif(data_section() is None, reason="panel-flowdash has no sidebar sections")
 
 
 class Session:
@@ -131,7 +125,6 @@ def _serve(tmp_path, monkeypatch, **params):
 # The section and the admin view
 
 
-@needs_sidebar
 def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tmp_path, monkeypatch):
     routes = _serve(tmp_path, monkeypatch)
     with set_curdoc(Document()):
@@ -145,19 +138,6 @@ def test_the_data_section_takes_the_catalog_and_metrics_out_of_the_admin_view(tm
         assert "uploads" in names
 
 
-def test_without_sidebar_sections_the_admin_view_keeps_them(tmp_path, monkeypatch):
-    # A panel-flowdash without the sidebar module, as before sidebar sections.
-    monkeypatch.setitem(sys.modules, "panel_flowdash.sidebar", None)
-    assert data_section() is None
-    routes = _serve(tmp_path, monkeypatch)
-    assert not any(path.startswith("/data") for path in routes)
-    with set_curdoc(Document()):
-        app = routes["/"]()
-        assert SECTION_ID not in [s.id for s in getattr(app, "sections", [])]
-        assert {"catalog", "metrics", "uploads"} <= set(_admin_names())
-
-
-@needs_sidebar
 @pytest.mark.parametrize("params", [{"nav_variant": "left"}, {"sections": "own"}])
 def test_the_admin_view_keeps_them_where_the_data_section_is_not_shown(tmp_path, monkeypatch, params):
     from panel_flowdash.sidebar import SidebarSection
@@ -181,7 +161,6 @@ def test_the_admin_views_old_routes_lead_to_data():
     assert redirects["catalog"] == "/data" and redirects["metrics"] == "/elsewhere"
 
 
-@needs_sidebar
 def test_the_section_opens_the_page_its_path_names(project):
     context = Context(Session(project, admin=True))
     assert data_view(context, "").page == "tables"
@@ -190,7 +169,6 @@ def test_the_section_opens_the_page_its_path_names(project):
     assert data_view(context, "nothing/here").page == "tables"
 
 
-@needs_sidebar
 def test_a_visit_within_the_section_updates_the_sessions_page_in_place(project):
     context = Context(Session(project, admin=True))
     first = data_view(context, "")

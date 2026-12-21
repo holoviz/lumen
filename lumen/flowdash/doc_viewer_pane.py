@@ -5,6 +5,7 @@ import param
 
 # panel.ui has no component for observing a child viewer's load failure.
 from panel.custom import Child, JSComponent
+from panel_flowdash.ui.text import escape_markdown
 
 from ..documents._pdf_viewer import citation_highlight
 from ..documents.chunking import Section
@@ -170,13 +171,13 @@ class DocumentDetail(pn.viewable.Viewer):
         if self.ocr.visible and not self.cancel.visible:
             self.run.disabled = self.language.disabled = item.ocr_limited
             count = item.ocr_pages
-            self.progress.object = f"{count} page{'s' if count != 1 else ''} · Local Tesseract"
+            self.progress.object = f"{count:,d} page{'s' if count != 1 else ''} · Local Tesseract"
             if item.ocr_limited:
                 self.progress.object += f" · Split the PDF into files with at most {ocr.MAX_PAGES} scanned pages each."
         self.title.object = item.title if item else "Document unavailable"
         self.note.object = ""
         if item and item.status in ("Queued", "Indexing", "Failed"):
-            self.note.object = item.status + (". Showing the last good version." if item.version else "")
+            self.note.object = escape_markdown(item.status) + (". Showing the last good version." if item.version else "")
         self.version.object = f"Version {item.version}" if item and item.version else ""
         self.pager.visible = isinstance(page, Page) and page.page_count > 1
         if isinstance(page, Page):

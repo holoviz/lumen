@@ -1,7 +1,6 @@
 """
 The Data section driven through the browser: the tables, a table's
-drawer, the metrics and a metric's page. Runs where pytest-playwright is
-installed and panel-flowdash has sidebar sections.
+drawer, the metrics and a metric's page.
 """
 import getpass
 import re
