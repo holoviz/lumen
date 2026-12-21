@@ -146,7 +146,7 @@ class TestCheck:
 
 @pytest.mark.parametrize("path", sorted(SESSIONS.glob("*.yaml")), ids=lambda p: p.stem)
 def test_recorded_sessions_are_fully_covered(path):
-    from lumen.ai.evals.harness import Inputs
+    from lumen.evals.cases import Inputs
     from tests.evals.cases import source
 
     session = yaml.safe_load(path.read_text())

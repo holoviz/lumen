@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING
 
 from pydantic_evals import Case, Dataset
 
-from lumen.ai.evals.bird import BirdExecution, database_path, execute_read_only
-from lumen.ai.evals.harness import (
-    CheckResult, Expected, Inputs, Output,
-)
 from lumen.data.catalog import DocumentChunk
+from lumen.evals.bird import BirdExecution, database_path, execute_read_only
+from lumen.evals.cases import Expected, Inputs
+from lumen.evals.results import Output
+from lumen.evals.scoring import CheckResult
 from lumen.sources.duckdb import DuckDBSource
 
 if TYPE_CHECKING:
