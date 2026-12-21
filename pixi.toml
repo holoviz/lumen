@@ -156,7 +156,7 @@ pytest-asyncio = "*"
 pytest-timeout = "*"
 
 [feature.test-core.tasks]
-test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
+test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup --durations=40'
 
 [feature.test.tasks]
 eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'
