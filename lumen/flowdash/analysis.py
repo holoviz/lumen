@@ -70,7 +70,8 @@ from .documents_tables import (
 from .nodes import (
     NODE_TIMEOUT, PIPELINE_TYPE, PREVIEW_ROWS, RESULT_LIMIT,
     GlobalFilterTarget, LumenNode, _clone, _pipeline_preview, _preview_frame,
-    data_table, fetch, reads_as_data, refresh_provenance, row_ceiling,
+    bounded_count, data_table, fetch, reads_as_data, refresh_provenance,
+    row_ceiling,
 )
 from .project import (
     Problem, ProjectError, ProjectSection, Section, register_section,
@@ -564,8 +565,8 @@ def _bounded_pipeline(pipeline: Pipeline, limit: int, timeout: float) -> Pipelin
 
 
 def _rows_past(pipeline: Pipeline, limit: int, timeout: float) -> int:
-    """How many rows ``pipeline`` has up to one past ``limit``."""
-    return len(fetch(pipeline, limit + 1, timeout))
+    """How many rows ``pipeline`` has up to one past ``limit``, counted by a SQL source rather than fetched."""
+    return bounded_count(pipeline, limit + 1, timeout)
 
 
 def _is_xarray(value: Any) -> bool:
@@ -590,6 +591,18 @@ def _refusal(kind: InputKind, declared: Any, value: Any, label: str) -> str | No
 
 def _frame_columns(value: Any) -> list[str]:
     return list(nw.from_native(value).collect_schema().names())
+
+
+def _input_columns(entry: Any, value: Any, label: str) -> list[str] | None:
+    """The columns of ``value`` as the input ``entry`` takes, if it is a table, read without fetching rows."""
+    kind, declared = input_kind(entry)
+    if refusal := _refusal(kind, declared, value, label):
+        raise ValueError(refusal)
+    if isinstance(value, Pipeline):
+        return pipeline_columns(value)
+    if _is_frame(value) and kind not in ("object", "xarray"):
+        return _frame_columns(value)
+    return None
 
 
 def _analysis_input(
@@ -662,10 +675,12 @@ def _run_analysis(entry: Any, pipeline: Any, params: Mapping[str, Any] | None, l
 
         read = read.narrow(permitted)
         read.require()
-    data, context, columns = _analysis_input(entry, pipeline, label, limit, timeout)
+    # Checked before the input's rows are fetched, which a wrong column or parameter would waste.
+    columns = _input_columns(entry, pipeline, label)
     if columns is not None and (missing := missing_columns(entry, columns)):
         raise ValueError(f"Analysis {label!r} requires column(s) {', '.join(missing)}, not in the input columns ({', '.join(columns) or 'none'}).")
     instance = build_analysis(entry, params, name=label, columns=columns)
+    data, context, columns = _analysis_input(entry, pipeline, label, limit, timeout)
     if isinstance(context.get("pipeline"), Pipeline):
         if not _check_applies_sync(entry, context["pipeline"], timeout=max(timeout, ANALYSIS_TIMEOUT)):
             raise ValueError(f"Analysis {label!r} does not apply to this pipeline.")
@@ -694,7 +709,8 @@ def _run_analysis(entry: Any, pipeline: Any, params: Mapping[str, Any] | None, l
         cut = len(frame) > limit
     else:
         cut = result.kind == "pipeline" and _rows_past(result.pipeline, limit, timeout) > limit
-    if not isinstance(pipeline, Pipeline):
+    if not isinstance(pipeline, Pipeline) or input_kind(entry)[0] == "xarray":
+        # An xarray analysis reads the pipeline's whole dataset, which no row ceiling cuts.
         return replace(result, output_capped_at=limit if cut else None)
     rows = _rows_past(pipeline, limit, timeout)
     if read:
@@ -833,7 +849,11 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
 
     @param.depends("pipeline", "analysis", "params", watch=True, on_init=True)
     def _refresh(self, *events):
-        super()._refresh()
+        # An analysis fetches its input and may compute for a while.
+        if self.pipeline is not None and self.analysis:
+            self._refresh_off_loop()
+        else:
+            super()._refresh()
 
     def _resolve(self) -> AnalysisResult | None:
         if self.pipeline is None or not self.analysis:

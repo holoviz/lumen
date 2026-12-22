@@ -34,13 +34,14 @@ import decimal
 import hashlib
 import logging
 import math
+import os
 import threading
 import time
 import weakref
 
 from collections import OrderedDict
 from collections.abc import (
-    Callable, Iterator, Mapping, Sequence,
+    Callable, Iterable, Iterator, Mapping, Sequence,
 )
 from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
@@ -76,11 +77,14 @@ from ..data.predicates import Range
 from ..data.relations import OuterRelations
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
-from ..pipeline import Pipeline, SQLPlan, distinct_sql
+from ..pipeline import (
+    ROW_CEILING, Pipeline, SQLPlan, distinct_sql,
+)
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import (
-    NO_BOOLEAN_LITERALS, MetricAggregate, SQLLimit, SQLMinMax, SQLTransform,
+    NO_BOOLEAN_LITERALS, MetricAggregate, SQLCount, SQLLimit, SQLMinMax,
+    SQLTransform,
 )
 from ..util import geometry_columns, get_dataframe_schema, run_sync
 from .access import (
@@ -92,9 +96,9 @@ from .audit import (
     in_session, query_source_of, reads_from, record_query, session_document,
 )
 from .checks import (
-    CheckDiagnostic, _engine_error, _read, _unverified, check_filter_config,
-    check_query, check_source_config, check_sql_config, check_table_config,
-    forget_probes, pipeline_columns,
+    CheckDiagnostic, _engine_error, _read, _tables_token, _unverified,
+    check_filter_config, check_query, check_source_config, check_sql_config,
+    check_table_config, forget_probes, pipeline_columns,
 )
 from .choices import (
     filter_choices, forget_distinct, metric_choices, metric_presets,
@@ -142,7 +146,7 @@ SOURCE_ALIASES_KEY = "lumen.source_aliases"
 
 # Rows a SQL node keeps in memory and a table, filter or data node lets the source
 # return, unless the host sets another ceiling.
-RESULT_LIMIT = 100_000
+RESULT_LIMIT = ROW_CEILING
 # The highest ceiling: queries ask for one row past it to tell a cut result, and a SQL LIMIT is a 64-bit integer.
 MAX_ROW_CEILING = 2**63 - 2
 # Seconds a query placed by add_sql may run; it runs off the event loop.
@@ -170,6 +174,10 @@ class _Fetched:
 
 
 _FETCHED: weakref.WeakKeyDictionary[Pipeline, _Fetched] = weakref.WeakKeyDictionary()
+# A copy of a pipeline a view reads sorted or limited to some columns, with the pipeline it copies.
+_COPY_OF: weakref.WeakKeyDictionary[Pipeline, weakref.ref] = weakref.WeakKeyDictionary()
+# How many rows the largest fetch of a copy of a pipeline read, by the pipeline.
+_COPY_ROWS: weakref.WeakKeyDictionary[Pipeline, int] = weakref.WeakKeyDictionary()
 # What a SQL or metric node's result source is made of, ``derive``'s arguments, and the
 # source once it is first read. The entry lives on the pipeline because it refers back to
 # it: as a WeakKeyDictionary value it kept every pipeline and its DuckDB threads alive.
@@ -231,15 +239,6 @@ def _lineage(source: Any) -> list[Source]:
         if isinstance(item, Source):
             found.setdefault(id(item), item)
     return list(found.values())
-
-
-def _tables_token(source: Source) -> Any:
-    tables = getattr(source, "tables", None)
-    if isinstance(tables, dict):
-        return tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
-    if isinstance(tables, list):
-        return tuple(tables)
-    return tables
 
 
 def _cache_state(source: Any) -> tuple | None:
@@ -1310,6 +1309,23 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     return _fetch(pipeline, limit, timeout, probe=False)
 
 
+def bounded_count(pipeline: Pipeline, limit: int, timeout: float = NODE_TIMEOUT) -> int:
+    """
+    How many rows ``pipeline`` has, counting at most ``limit``: on a SQL
+    source counted by the source rather than fetched, unless its rows are
+    fetched already; elsewhere fetched.
+    """
+    parts = None if _holds_rows(pipeline, limit) else _pipeline_sql_parts(pipeline, limit)
+    if parts is None:
+        return len(fetch(pipeline, limit, timeout))
+    executed_sql, tables = parts[0], parts[1]
+    source = pipeline.source
+    with checked_read(pipeline):
+        counted = execute(source, SQLCount(read=source.dialect, write=source.dialect).apply(executed_sql), timeout)
+        record_query(source, tables=tables)
+    return int(counted.iloc[0, 0])
+
+
 def _fetch(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> Any:
     with checked_read(pipeline):
         return _fetch_rows(pipeline, limit, timeout, probe=probe)
@@ -1338,7 +1354,31 @@ def _fetch_rows(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) 
     with _SOURCE_CACHE_LOCK:
         if fetched.data is None or rows > fetched.requested:
             fetched.requested, fetched.limit, fetched.data = rows, limit, cached
+        if (copied := _COPY_OF.get(pipeline)) is not None and (original := copied()) is not None:
+            count = min(len(cached), limit)
+            _COPY_ROWS[original] = max(count, _COPY_ROWS.get(original, 0))
     return data
+
+
+def _holds_rows(pipeline: Pipeline, rows: int) -> bool:
+    """Whether ``fetch`` reads ``rows`` rows of ``pipeline`` from rows already fetched rather than run a query."""
+    with _SOURCE_CACHE_LOCK:
+        fetched = _FETCHED.get(pipeline)
+        if fetched is not None and fetched.data is not None and (
+            fetched.requested >= rows or len(fetched.data) < fetched.requested
+        ):
+            return True
+    try:
+        parts = _pipeline_sql_parts(pipeline, rows)
+    except Exception:
+        return False
+    if parts is None:
+        return False
+    sql_key, limit = parts[3], parts[2]
+    with _SOURCE_CACHE_LOCK:
+        sql_cache = _source_cache(_FETCHED_SQL, pipeline.source, _cache_state(pipeline.source))
+        entry = sql_cache.get(sql_key) if sql_cache is not None else None
+        return entry is not None and _covers(entry, limit)
 
 
 def _read_rows(pipeline: Pipeline, query: Pipeline, limit: int, timeout: float) -> tuple[Any, Any]:
@@ -1756,6 +1796,7 @@ def forget(pipeline: Any) -> None:
     if isinstance(pipeline, Pipeline):
         with _SOURCE_CACHE_LOCK:
             _FETCHED.pop(pipeline, None)
+            _COPY_ROWS.pop(pipeline, None)
         _PREVIEW_FAILED.pop(pipeline, None)
         forget_distinct(pipeline)
         _forget_source_caches(pipeline.source)
@@ -1989,6 +2030,15 @@ def _largest_fetch(pipeline: Pipeline) -> tuple[int, Any] | None:
     return limit, data.head(limit) if len(data) > limit else data
 
 
+def fetched_rows(pipeline: Pipeline) -> int | None:
+    """How many rows the largest fetch of ``pipeline``, or of a sorted or narrowed copy of it, read."""
+    with _SOURCE_CACHE_LOCK:
+        copied = _COPY_ROWS.get(pipeline)
+    own = _largest_fetch(pipeline)
+    counts = [count for count in (copied, None if own is None else len(own[1])) if count is not None]
+    return max(counts, default=None)
+
+
 def _fetched_preview(pipeline: Pipeline) -> pd.DataFrame | None:
     """The first rows and row count from the largest fetch of this pipeline."""
     if (entry := _largest_fetch(pipeline)) is None:
@@ -2019,10 +2069,36 @@ def _in_served_session() -> bool:
 
 
 def _preview_pool() -> ThreadPoolExecutor:
+    """The workers of card previews and metadata, e.g. a table's schema or a filter's values."""
     with _PREVIEW_LOCK:
         if not _PREVIEW_POOL:
             _PREVIEW_POOL.append(ThreadPoolExecutor(2, thread_name_prefix="lumen-preview"))
         return _PREVIEW_POOL[0]
+
+
+# The most queries the nodes of all sessions run at once; a slow one waits for its source, not for the others.
+QUERY_WORKERS = min(32, (os.cpu_count() or 4) * 2)
+_QUERY_POOL: list[ThreadPoolExecutor] = []
+
+
+def _query_pool() -> ThreadPoolExecutor:
+    """The workers that resolve the nodes of served sessions, apart from the previews'."""
+    with _PREVIEW_LOCK:
+        if not _QUERY_POOL:
+            _QUERY_POOL.append(ThreadPoolExecutor(QUERY_WORKERS, thread_name_prefix="lumen-query"))
+        return _QUERY_POOL[0]
+
+
+def resolving(nodes: Iterable[Any]) -> list[Future]:
+    """
+    The runs of ``nodes`` resolving on a query worker, each done once its
+    result is applied on the session's event loop or a later run superseded
+    it, e.g. for an assistant to wait for before reading their outputs.
+    """
+    return [
+        future for node in nodes
+        if (future := getattr(node, "_resolving", None)) is not None and not future.done()
+    ]
 
 
 def _fetch_preview(pipeline: Pipeline) -> None:
@@ -2060,22 +2136,28 @@ def in_background(
     (pool or _preview_pool()).submit(in_session(work)).add_done_callback(finished)
 
 
-def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> None:
-    """Run ``callback`` on the event loop that asked for the preview, if it is still there."""
+def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> bool:
+    """
+    Run ``callback`` on the event loop that asked for the preview, if it is
+    still there; whether it was scheduled or run.
+    """
     if doc is not None:
         try:
             doc.add_next_tick_callback(callback)
         except Exception:
             # A closed document no longer owns a callback. Never run it off the document lock.
             logger.debug("Could not schedule a document callback", exc_info=True)
+            return False
     elif loop is not None:
         try:
             loop.call_soon_threadsafe(callback)
         except RuntimeError:
             if not loop.is_closed():
                 raise
+            return False
     else:
         callback()
+    return True
 
 
 def _preview_future(pipeline: Pipeline) -> Future | None:
@@ -2235,19 +2317,71 @@ class LumenNode(Viewer):
     def _resolve(self) -> Any:
         raise NotImplementedError
 
-    def _resolve_result(self) -> tuple[Any, str | None]:
+    def _resolve_result(self, resolve: Callable[[], Any] | None = None) -> tuple[Any, ...]:
+        """``(result, error)`` of ``resolve``, by default ``_resolve``, which ``_apply`` takes."""
         try:
             pipeline = getattr(self, "pipeline", None)
             require_access(pipeline, self._context)
-            result = self._resolve()
+            result = (resolve or self._resolve)()
             require_access(pipeline, self._context)
             require_access(result, self._context)
             return result, None
         except Exception as exc:
             return None, self._error_text(exc)
 
+    # Bumped per run, so the result of a run superseded while it resolved off the loop is dropped.
+    _run = 0
+
+    # The latest run resolving on a query worker, done once its result is applied or dropped.
+    _resolving: Future | None = None
+
     def _refresh(self, *events):
-        obj, error = self._resolve_result()
+        self._run += 1
+        self._apply(*self._resolve_result())
+
+    def _refresh_off_loop(self) -> None:
+        """
+        Resolve the node on a query worker in a served session and apply the
+        result on its event loop, so a slow query blocks neither the session
+        nor the others; elsewhere, e.g. headless, where the caller reads the
+        outputs right after a change, at once.
+        """
+        if not _in_served_session():
+            LumenNode._refresh(self)
+            return
+        self._run += 1
+        run, doc = self._run, pn.state.curdoc
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        applied: Future = Future()
+        self._resolving = applied
+
+        def apply(result):
+            try:
+                if run == self._run:
+                    self._apply(*result)
+            finally:
+                applied.set_result(None)
+
+        def resolved(future):
+            if future.cancelled():
+                applied.cancel()
+                return
+            # _resolve_result reports errors as its result; this is one raised around it, e.g. by in_session.
+            exc = future.exception()
+            result = (None, str(exc) or type(exc).__name__) if exc is not None else future.result()
+            scheduled = False
+            try:
+                scheduled = _schedule(lambda: apply(result), doc, loop)
+            finally:
+                if not scheduled:
+                    applied.set_result(None)
+
+        _query_pool().submit(in_session(self._resolve_result)).add_done_callback(resolved)
+
+    def _apply(self, obj: Any, error: str | None) -> None:
         self.param.update(_object=obj, _error=error)
 
     def _error_text(self, exc: Exception) -> str:
@@ -2551,6 +2685,56 @@ class QueryablePipeline:
         filtered, rest = pipeline.apply_filters(remaining)
         return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
 
+    def _derived(self, pipeline: Pipeline | None, read: Callable[[Any], Any], same_rows: bool = True) -> Any:
+        """
+        An adapter over ``pipeline``, a step of this one's query, which has
+        the same rows if ``same_rows``, so a metric's dimensions still
+        filter it before it aggregates and its fetch counts this one's rows;
+        else ``read`` of the rows up to the row ceiling, for a pipeline that
+        does not run as one query.
+        """
+        if pipeline is None:
+            from panel_flowdash.queryable import NarwhalsQueryable
+
+            return read(NarwhalsQueryable(self.to_frame()))
+        if pipeline is self._pipeline:
+            return self
+        if same_rows:
+            with _SOURCE_CACHE_LOCK:
+                _COPY_OF[pipeline] = weakref.ref(self._pipeline)
+            if _metric_step(pipeline) is not None:
+                pipeline = _keep_dimensions(self._pipeline, pipeline)
+        return QueryablePipeline(pipeline, self._ceiling, self._editor)
+
+    def select(self, columns: Sequence[str]) -> Any:
+        """
+        The pipeline limited to ``columns`` in its query, for a view reading
+        only those, unless its rows are fetched already, e.g. by a data
+        node, which the view then shares rather than query again.
+        """
+        if _holds_rows(self._pipeline, self._ceiling):
+            return self
+        return self._derived(self._pipeline.selected_pipeline(columns), lambda q: q.select(columns))
+
+    def sorted(self, order: Sequence[tuple[str, bool]]) -> Any:
+        """
+        The pipeline sorted by ``(column, descending)`` pairs in its query,
+        before the row ceiling cuts it; a node's own lower limit, e.g. a
+        SQL node's top N, still picks the rows that are sorted.
+        """
+        return self._derived(self._pipeline.sorted_pipeline(order, self._ceiling), lambda q: q.sorted(order))
+
+    def grouped(self, by: str, column: str, how: str, top: int = 0) -> Any:
+        """
+        ``column`` reduced by ``how`` per value of ``by`` in the pipeline's
+        query, over all of its rows up to its own limit, if lower than the
+        row ceiling.
+        """
+        return self._derived(
+            self._pipeline.grouped_pipeline(by, column, how, top, self._ceiling),
+            lambda q: q.grouped(by, column, how, top), same_rows=False,
+        )
+
     def to_frame(self, *, limit: int | None = None) -> Any:
         import narwhals as nw
 
@@ -2665,29 +2849,12 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         Rows of the result to show, at most the host's row ceiling,
         which is also the default.""")
 
-    # Bumped per run, so the result of a query superseded while it ran is dropped.
-    _run = 0
-
     @param.depends("source", "sql", "table", "limit", watch=True, on_init=True)
     def _refresh(self, *events):
-        self._run += 1
-        # Headless sessions read a node's output right after changing it, so only a served one waits.
-        if self._input is None or not self.sql.strip() or not _in_served_session() or self._primed():
+        if self._input is None or not self.sql.strip() or self._primed():
             super()._refresh()
-            return
-        run, doc = self._run, pn.state.curdoc
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        def apply(result):
-            if run == self._run:
-                obj, error = result
-                self.param.update(_object=obj, _error=error)
-
-        future = _preview_pool().submit(in_session(self._resolve_result))
-        future.add_done_callback(lambda f: f.cancelled() or _schedule(lambda: apply(f.result()), doc, loop))
+        else:
+            self._refresh_off_loop()
 
     @property
     def _input(self) -> Any:
@@ -2831,9 +2998,9 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
 
     _waiting = ""
 
-    def _refresh(self, *events):
+    def _apply(self, obj: Any, error: str | None) -> None:
         old = self._object
-        super()._refresh(*events)
+        super()._apply(obj, error)
         # Drop the replaced pipeline's SQL entry so toggling a filter value back re-runs fresh SQL.
         if isinstance(old, Pipeline) and old is not self._object and old is not getattr(self, "pipeline", None):
             _forget_pipeline_sql(old)
@@ -3214,7 +3381,11 @@ class MetricNode(PipelineNode):
     @param.depends("metric", "measures", "dimensions", "grain", "order_by", "limit", "parameters",
                    watch=True, on_init=True)
     def _refresh(self, *events):
-        super()._refresh()
+        # Building the pipeline asks the engine for its columns, a query that may be slow.
+        if self.metric:
+            self._refresh_off_loop()
+        else:
+            super()._refresh()
 
     @property
     def source(self) -> Source | None:
@@ -3223,8 +3394,18 @@ class MetricNode(PipelineNode):
     def _config(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in ("measures", "dimensions", "grain", "order_by", "limit")}
 
-    def _resolve(self) -> Pipeline | None:
-        self._source = None
+    def _resolve_result(self, resolve: Callable[[], Any] | None = None) -> tuple[Any, ...]:
+        # The run's source goes with its result, so only the run that is applied, not one it superseded, sets it.
+        found: dict[str, Source] = {}
+        result, error = super()._resolve_result(resolve or (lambda: self._resolve(found)))
+        return result, error, found.get("source")
+
+    def _apply(self, obj: Any, error: str | None, source: Source | None = None) -> None:
+        self._source = source
+        super()._apply(obj, error)
+
+    def _resolve(self, found: dict[str, Source] | None = None) -> Pipeline | None:
+        """The metric's pipeline; puts the source it reads in ``found``, even if the pipeline then fails."""
         if not self.metric:
             return None
         metrics = host_metrics(self._context)
@@ -3240,7 +3421,8 @@ class MetricNode(PipelineNode):
         source = lookup_source(metric.source, self._context)
         if source is None:
             raise ValueError(missing_source(metric.source, host_sources(self._context)))
-        self._source = source
+        if found is not None:
+            found["source"] = source
         query = metric_query(self._config(), self.parameters)
         return metric_pipeline(metric, source, query, row_ceiling(self.editor), table=self._result_name(),
                                context=self._context)
@@ -3325,8 +3507,8 @@ class MetricNode(PipelineNode):
 
     def _rows(self, metric: Metric) -> int | None:
         """How many rows the node gives: as fetched, else one for a structured metric without dimensions."""
-        if isinstance(self._object, Pipeline) and (entry := _largest_fetch(self._object)) is not None:
-            return len(entry[1])
+        if isinstance(self._object, Pipeline) and (rows := fetched_rows(self._object)) is not None:
+            return rows
         if metric.form == "structured" and not self.dimensions:
             return 1
         return None

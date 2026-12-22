@@ -48,8 +48,9 @@ dependencies = [
     "pandas",
     "panel >=1.11.3a0",
     # lumen serve needs panel_flowdash.routing and panel_flowdash.editor.component_registry
-    # with builtins=False, both new after rc38. Raise to >=0.1.0rc39 once it is out.
-    "panel-flowdash[agent] >=0.1.0rc38",
+    # with builtins=False, and pipelines push edge sorts and groups down through its
+    # LazyQueryable protocol, all new in rc39.
+    "panel-flowdash[agent] >=0.1.0rc39",
     "panel-graphic-walker[kernel] >=0.6.4",
     "panel-splitjs >=0.4.0",
     "param >=2.5.0",

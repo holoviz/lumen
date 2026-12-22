@@ -746,6 +746,110 @@ class SQLSort(SQLTransform):
         return self.to_sql(expression)
 
 
+# Aggregation methods by the name ``SQLAggregate`` takes, as SQL functions.
+AGGREGATE_METHODS = {"count": "COUNT", "sum": "SUM", "mean": "AVG", "min": "MIN", "max": "MAX"}
+
+# The output column of a count without columns, which counts rows.
+COUNT_COLUMN = "count"
+
+
+def _quoted_column(name: str) -> Column:
+    # Names come from the input's schema, which has them as the engine spells them.
+    return Column(this=to_identifier(name, quoted=True))
+
+
+def _named(expression: Expression, name: str) -> Alias:
+    return Alias(this=expression, alias=to_identifier(name, quoted=True))
+
+
+class SQLAggregate(SQLTransform):
+    """
+    Groups the rows by ``by`` and aggregates ``columns`` with ``method``,
+    each keeping its name, ordered by the groups. Without ``by`` the whole
+    table is one group; a count without ``columns`` counts rows into a
+    ``count`` column. ``size`` counts every row of a group, including those
+    whose column is null, into each of ``columns``.
+    """
+
+    by = param.List(default=[], item_type=str)
+
+    columns = param.List(default=[], item_type=str)
+
+    method = param.Selector(default="sum", objects=[*AGGREGATE_METHODS, "size"])
+
+    drop_null_keys = param.Boolean(default=False, doc="""
+        Whether to leave out the rows whose ``by`` columns are null, as
+        pandas' ``groupby`` does, rather than group them together.""")
+
+    transform_type: ClassVar[str] = "sql_aggregate"
+
+    def apply(self, sql_in: str) -> str:
+        if self.method == "size":
+            aggregates = [_named(Count(this=Star()), column) for column in self.columns or [COUNT_COLUMN]]
+        elif self.columns:
+            function = AGGREGATE_METHODS[self.method]
+            aggregates = [_named(func(function, _quoted_column(column)), column) for column in self.columns]
+        else:
+            aggregates = [_named(Count(this=Star()), COUNT_COLUMN)]
+        keys = [_quoted_column(column) for column in self.by]
+        expression = select(*keys, *aggregates).from_(self._to_subquery(self.parse_sql(sql_in)))
+        if keys and self.drop_null_keys:
+            expression = expression.where(and_(*(key.copy().is_(Null()).not_() for key in keys)))
+        if keys:
+            expression = expression.group_by(*keys).order_by(
+                *(Ordered(this=key.copy(), nulls_first=False) for key in keys)
+            )
+        return self.to_sql(expression)
+
+
+class SQLOrder(SQLTransform):
+    """
+    Sorts the rows by ``by`` and keeps the first ``limit`` of them, if set.
+    Unlike ``SQLLimit`` the limit is a step of the chain, so a filter added
+    later filters the rows it kept rather than being placed before it.
+    """
+
+    by = param.List(default=[], item_type=str)
+
+    descending = param.ClassSelector(default=False, class_=(bool, list), doc="""
+        Whether to sort descending; a list gives each column of ``by`` its own direction.""")
+
+    limit = param.Integer(default=None, allow_None=True)
+
+    nulls_last = param.Boolean(default=False, doc="""
+        Whether nulls sort last whichever way a column is sorted, as in
+        pandas, rather than where the engine puts them.""")
+
+    transform_type: ClassVar[str] = "sql_order"
+
+    def apply(self, sql_in: str) -> str:
+        expression = select("*").from_(self._to_subquery(self.parse_sql(sql_in)))
+        if self.by:
+            directions = (
+                self.descending if isinstance(self.descending, list) else [self.descending] * len(self.by)
+            )
+            nulls = {"nulls_first": False} if self.nulls_last else {}
+            expression = expression.order_by(*(
+                Ordered(this=_quoted_column(column), desc=bool(desc), **nulls)
+                for column, desc in zip(self.by, directions, strict=True)
+            ))
+        if self.limit is not None:
+            expression = expression.limit(self.limit)
+        return self.to_sql(expression)
+
+
+class SQLSelect(SQLTransform):
+    """Keeps ``columns``, in that order."""
+
+    columns = param.List(default=[], item_type=str)
+
+    transform_type: ClassVar[str] = "sql_select"
+
+    def apply(self, sql_in: str) -> str:
+        subquery = self._to_subquery(self.parse_sql(sql_in))
+        return self.to_sql(select(*map(_quoted_column, self.columns)).from_(subquery))
+
+
 # Dialects, by their SQLAlchemy or sqlglot names, without TRUE and FALSE literals.
 NO_BOOLEAN_LITERALS = frozenset({"mssql", "tsql", "oracle"})
 
