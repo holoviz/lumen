@@ -1,3 +1,6 @@
+import gc
+import weakref
+
 import pytest
 import yaml
 
@@ -138,6 +141,58 @@ def test_the_dashboard_refresh_reads_a_ref_source_again(source):
     source.clear_cache = lambda: cleared.append(1)
     ops.editor.refresh = True
     assert cleared and ops.node_output("sales.pipeline") is not before
+
+
+def _watchers(source):
+    return len({id(w) for names in source.param.watchers.values() for ws in names.values() for w in ws})
+
+
+def test_the_dashboard_refresh_clears_a_shared_source_once_and_releases_replaced_pipelines():
+    source = DuckDBSource(uri=":memory:")
+    source.connection.execute("CREATE TABLE orders AS SELECT i, i % 2 AS odd FROM range(4) r(i)")
+    ops = editor({"shop": source})
+    for name in ("a", "b", "c"):
+        ops.add_node(TABLE_ID, {"ref": "shop", "table": "orders"}, name=name)
+    ops.add_node(FILTER_ID, {"field": "odd"}, name="only_odd")
+    ops.connect("a.pipeline", "only_odd.pipeline")
+    ops.add_node(DATA_ID, {}, name="rows")
+    ops.connect("only_odd.filtered", "rows.pipeline")
+    instance(ops, "only_odd").value = 1
+    assert sorted(ops.node_output("rows.data")["i"]) == [1, 3]
+    watchers = _watchers(source)
+    replaced = [weakref.ref(ops.node_output(f"{name}.pipeline")) for name in ("a", "b", "c")]
+    replaced.append(weakref.ref(ops.node_output("only_odd.filtered")))
+    clear = source.clear_cache
+    cleared = []
+
+    def counted(*events):
+        cleared.append(events)
+        clear(*events)
+
+    source.clear_cache = counted
+    source.connection.execute("INSERT INTO orders VALUES (5, 1)")
+    ops.editor.refresh = True
+    assert len(cleared) == 1
+    assert sorted(ops.node_output("rows.data")["i"]) == [1, 3, 5]
+    gc.collect()
+    assert [ref() for ref in replaced] == [None] * 4
+    assert _watchers(source) == watchers
+
+
+def test_node_pipelines_do_not_watch_their_source_but_a_standalone_pipeline_does(source):
+    ops = editor({"shop": source})
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
+    before = _watchers(source)
+    standalone = Pipeline(source=source, table="sales")
+    assert _watchers(source) == before + 1
+    updates = []
+    standalone.param.watch(lambda event: updates.append(event), "data")
+    assert len(standalone.data) == 3
+    source.tables = {**source.tables, "sales": "SELECT 'C' AS category, 1 AS amount"}
+    assert updates and list(standalone.data["category"]) == ["C"]
+    node_pipeline = ops.node_output("sales.pipeline")
+    assert node_pipeline._lean
+    assert list(node_pipeline.data["category"]) == ["C"]
 
 
 def one_table(**config):

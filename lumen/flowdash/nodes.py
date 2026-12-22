@@ -770,7 +770,7 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT, *,
         return make_pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
         )
-    return Pipeline(source=source, table=table, name=table)
+    return make_pipeline(source=source, table=table, name=table)
 
 
 def filter_value(value: Any) -> bool:
@@ -1126,12 +1126,13 @@ def _limit_start(transforms: list[SQLTransform]) -> int:
 
 def _clone(pipeline: Pipeline, **params) -> Pipeline:
     """
-    ``pipeline`` with ``params`` changed and no data. ``Pipeline.clone``
-    copies the parent's data, and reading it to copy it would fetch the
-    parent's rows, which is what pushing the filter down avoids.
+    ``pipeline`` with ``params`` changed, no data and no watchers, like
+    the pipelines ``make_pipeline`` builds. ``Pipeline.clone`` copies the
+    parent's data, and reading it to copy it would fetch the parent's rows,
+    which is what pushing the filter down avoids.
     """
     values = {name: getattr(pipeline, name) for name in pipeline.param if name not in ("name", "data")}
-    clone = type(pipeline)(**dict(values, **params))
+    clone = type(pipeline)(**dict(values, **params), _lean=True)
     if pipeline in _METRIC_DIMENSIONS:
         _METRIC_DIMENSIONS[clone] = _METRIC_DIMENSIONS[pipeline]
     return clone
@@ -1708,8 +1709,27 @@ def metrics_changed() -> None:
 
 
 def _refresh_dashboard(editor: Any) -> None:
-    for node in list(_REFRESHED.get(editor, ())):
-        node._on_dashboard_refresh()
+    """
+    Run the nodes of ``editor`` that read a source again, each source's
+    caches cleared first, once however many nodes read it, so the nodes
+    share the schema and rows they read afresh.
+    """
+    refreshed = [
+        (node, sources) for node in list(_REFRESHED.get(editor, ()))
+        if (sources := node._refresh_sources()) is not None
+    ]
+    for source in {id(source): source for _, sources in refreshed for source in sources}.values():
+        _invalidate_source(source)
+    for node, _ in refreshed:
+        node._refresh()
+
+
+def _invalidate_source(source: Source) -> None:
+    """Drop what ``source`` and the queries on it cached, so the next read queries it again."""
+    source.clear_cache()
+    _forget_source_caches(source)
+    if isinstance(source, BaseSQLSource):
+        forget_probes(source)
 
 
 def forget(pipeline: Any) -> None:
@@ -2178,25 +2198,20 @@ class LumenNode(Viewer):
         """The source the node reads, if it reads one directly."""
         return getattr(self, "source", None)
 
-    def _on_dashboard_refresh(self):
+    def _refresh_sources(self) -> list[Source] | None:
         """
-        Run the node again on the dashboard's refresh with its source's cache
-        cleared. Only nodes that read a source do this: each builds a new
-        pipeline, which flows downstream and is fetched afresh, so one
-        refresh runs each query once.
+        The sources whose caches the dashboard's refresh clears before it
+        runs the node again, or None if the refresh leaves the node alone.
+        Only nodes that read a source run again: each builds a new pipeline,
+        which flows downstream and is fetched afresh, so one refresh runs
+        each query once.
         """
         source = self._read_source()
         inputs = source if isinstance(source, (list, tuple)) else [source]
         # A SQL node's result changes when that node runs again, which runs this node then.
         if any(is_derived(source) for source in inputs):
-            return
-        for source in inputs:
-            if isinstance(source, Source):
-                source.clear_cache()
-                _forget_source_caches(source)
-            if isinstance(source, BaseSQLSource):
-                forget_probes(source)
-        self._refresh()
+            return None
+        return [source for source in inputs if isinstance(source, Source)]
 
     def _resolve(self) -> Any:
         raise NotImplementedError
