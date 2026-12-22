@@ -8,7 +8,7 @@ import pytest
 
 pytest.importorskip('pytest_playwright')
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from panel_flowdash import secret_store
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
@@ -16,6 +16,7 @@ from playwright.sync_api import expect
 from lumen.documents.connectors.transport import OutboundPolicy
 from lumen.flowdash import document_connections
 from lumen.tests.documents.test_transport import ORIGIN, Wire
+from lumen.tests.flowdash._ui import serve_component
 from lumen.tests.flowdash.test_documents import app
 
 pytestmark = [

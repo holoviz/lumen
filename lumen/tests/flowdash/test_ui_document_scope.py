@@ -13,7 +13,6 @@ import yaml
 
 pytest.importorskip('pytest_playwright')
 
-from panel.tests.util import serve_component
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 from pydantic_ai.messages import ToolReturnPart
@@ -25,6 +24,7 @@ from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
 from lumen.tests.documents._helpers import pages
 from lumen.tests.flowdash._documents import app, publish
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local folders require descriptor-relative opens'),
@@ -77,7 +77,7 @@ def reports_chat(tmp_path, monkeypatch, require_document_chat):
     try:
         yield routes, calls, owner, key
     finally:
-        pn.state.kill_all_servers()
+        stop_test_servers()
 
 
 def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports_chat):

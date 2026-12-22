@@ -13,7 +13,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 from pydantic_ai.messages import ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
@@ -28,6 +27,7 @@ from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash._helpers import (
     MetadataSession as _Session, make_project,
 )
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
@@ -36,9 +36,7 @@ pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 def stop_servers_and_isolate_stats(tmp_path):
     set_stats_store(TableStatsStore(cache_dir=tmp_path / "stats_cache"))
     yield
-    from panel.io.state import state
-
-    state.kill_all_servers()
+    stop_test_servers()
     set_stats_store(None)
 
 

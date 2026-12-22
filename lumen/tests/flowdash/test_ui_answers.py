@@ -11,7 +11,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 from pydantic_ai.messages import (
     ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart,
@@ -24,6 +23,7 @@ from lumen.flowdash.answers import attach_answers
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.metadata import DESCRIPTIONS_FILE, DESCRIPTIONS_VERSION
 from lumen.flowdash.project import PROJECT_FILE
+from lumen.tests.flowdash._ui import serve_component
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 

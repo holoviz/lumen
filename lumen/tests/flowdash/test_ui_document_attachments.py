@@ -18,7 +18,7 @@ import yaml
 pytest.importorskip('pytest_playwright')
 pytest.importorskip('panel_flowdash.agent.chat_policy')
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from playwright.sync_api import expect
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
@@ -33,6 +33,7 @@ from lumen.flowdash.documents import ProjectDocuments
 from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE
 from lumen.tests.documents.test_pdf import line, make_pdf
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 from lumen.tests.flowdash.test_document_routes import _login
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_citations import _pages, _shot
@@ -149,7 +150,7 @@ def chat(tmp_path, monkeypatch):
         gate.set()
         if service._loop and service._loop.is_running():
             asyncio.run_coroutine_threadsafe(service.close(), service._loop).result(10)
-        pn.state.kill_all_servers()
+        stop_test_servers()
 
 
 def _open(page, label='Attach PDF'):

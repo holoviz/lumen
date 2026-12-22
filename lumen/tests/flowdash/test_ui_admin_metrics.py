@@ -10,13 +10,14 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from panel_flowdash import AssetItem, AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.contracts import METRIC_ID
 from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.tests.flowdash._ui import serve_component
 
 ROWS = [
     ("Alta", "CA", 2010, 6.0, 3000),

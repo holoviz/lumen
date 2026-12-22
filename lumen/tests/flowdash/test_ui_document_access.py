@@ -6,7 +6,6 @@ import pytest
 
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 
@@ -14,6 +13,7 @@ from lumen.documents.index import PassageIndex
 from lumen.documents.policy import Policy
 from lumen.tests.documents._helpers import publish
 from lumen.tests.flowdash._documents import app
+from lumen.tests.flowdash._ui import serve_component
 
 pytestmark = [
     pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX"),

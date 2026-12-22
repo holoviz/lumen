@@ -11,7 +11,6 @@ import yaml
 
 pytest.importorskip('pytest_playwright')
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
 from lumen.documents.extractors.base import profile_for, sections
@@ -19,6 +18,7 @@ from lumen.documents.extractors.text import extract
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.tests.flowdash import test_ui_document_scope
+from lumen.tests.flowdash._ui import serve_component
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
 reports_chat = test_ui_document_scope.reports_chat

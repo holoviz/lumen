@@ -18,7 +18,6 @@ pytest.importorskip('pypdf')
 pytest.importorskip('pytest_playwright')
 pytest.importorskip('panel_flowdash.agent.chat_policy')
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
@@ -33,6 +32,7 @@ from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE
 from lumen.tests.documents.pdfs import line, make_pdf
 from lumen.tests.flowdash._documents import _login, app
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX'),
@@ -143,7 +143,7 @@ def reports_server(tmp_path, monkeypatch):
     try:
         yield serve, owner, key, publish
     finally:
-        pn.state.kill_all_servers()
+        stop_test_servers()
 
 
 def test_data_previews_a_structural_block_as_literal_text(page, reports):

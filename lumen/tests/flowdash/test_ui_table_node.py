@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from playwright.sync_api import expect
@@ -18,6 +18,7 @@ from lumen.flowdash import (
     COMPONENTS, SOURCES_KEY, TABLE_ID, TABLE_VIEW_ID,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._ui import serve_component
 
 
 def test_a_table_dragged_from_the_palette_reads_its_source(page):

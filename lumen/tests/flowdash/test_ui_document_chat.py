@@ -16,7 +16,7 @@ pytest.importorskip('pypdf')
 pytest.importorskip("pytest_playwright")
 
 from panel.command import Serve
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from playwright.sync_api import expect
 from pydantic_ai.messages import ToolReturnPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
@@ -26,6 +26,7 @@ from lumen.agent import assistant
 from lumen.data.sharing import sharing
 from lumen.documents import DocumentLibrary
 from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 
 pytestmark = [
     pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX"),
@@ -43,7 +44,7 @@ def reports(tmp_path, monkeypatch):
         line("Preliminary estimate: 17 percent"), *([b""] * 6), line("Net growth was 28 percent."),
     ))
     yield root
-    pn.state.kill_all_servers()
+    stop_test_servers()
 
 
 @pytest.fixture

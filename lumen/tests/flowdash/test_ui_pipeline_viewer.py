@@ -10,13 +10,13 @@ pytest.importorskip("pytest_playwright")
 
 import panel as pn
 
-from panel.tests.util import serve_component
 from panel_flowdash.queryable import Predicate
 from playwright.sync_api import expect
 
 from lumen.pipeline import Pipeline
 from lumen.pipeline_viewer import PipelineViewer
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._ui import serve_component
 from lumen.transforms.sql import SQLLimit
 
 ROWS = "SELECT * FROM (VALUES (1, 'East', 2.5), (2, 'West', 4.0), (3, 'East', 1.5)) v(id, region, amount)"

@@ -17,7 +17,7 @@ pytest.importorskip('pypdf')
 
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from playwright.sync_api import expect
 from pydantic_ai.messages import (
     ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
@@ -27,6 +27,7 @@ from pydantic_ai.models.function import FunctionModel
 from lumen.documents import DocumentLibrary
 from lumen.notebook import ask
 from lumen.tests.documents.pdfs import line, make_pdf
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Local PDF folders require POSIX")
 
@@ -67,7 +68,7 @@ def test_citation_click_opens_passage_and_rechecks_access(page, tmp_path, monkey
         expect(reader).to_be_hidden()
         expect(quote).to_have_count(0)
     finally:
-        pn.state.kill_all_servers()
+        stop_test_servers()
 
 
 def test_notebook_opens_verified_highlight_in_live_kernel(page, tmp_path, output_path):

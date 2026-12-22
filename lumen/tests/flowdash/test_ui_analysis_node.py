@@ -12,7 +12,7 @@ pytest.importorskip("duckdb")
 pytest.importorskip("instructor")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from playwright.sync_api import expect
@@ -25,6 +25,7 @@ from lumen.flowdash.analysis import AnalysisNode
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash._analyses import Cells, LoadCells
+from lumen.tests.flowdash._ui import serve_component
 
 
 class TotalCard(Analysis):

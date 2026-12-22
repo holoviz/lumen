@@ -13,7 +13,6 @@ import pytest
 
 pytest.importorskip('pytest_playwright')
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
 from lumen.documents import DocumentError, PageGeometry
@@ -23,6 +22,7 @@ from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.models import Version
 from lumen.tests.documents._helpers import page as pdf_page
 from lumen.tests.flowdash._documents import app
+from lumen.tests.flowdash._ui import serve_component
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Document storage requires POSIX'),

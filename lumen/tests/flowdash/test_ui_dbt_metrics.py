@@ -9,7 +9,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
@@ -22,6 +21,7 @@ from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._ui import serve_component
 
 from .dbt_fakes import (
     FakeSemanticLayer, dimension, measure, metric, semantic_sql,

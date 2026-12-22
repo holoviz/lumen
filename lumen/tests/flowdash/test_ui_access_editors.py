@@ -10,7 +10,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
 from lumen.flowdash import CATALOG_KEY, METRICS_KEY, ProjectCatalog
@@ -22,6 +21,7 @@ from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash._helpers import (
     AccessSession as _Session, make_project,
 )
+from lumen.tests.flowdash._ui import serve_component
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 

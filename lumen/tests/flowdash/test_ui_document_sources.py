@@ -6,10 +6,10 @@ import pytest
 
 pytest.importorskip('pytest_playwright')
 
-from panel.tests.util import serve_component
 from panel_flowdash import AssetStore
 from playwright.sync_api import expect
 
+from lumen.tests.flowdash._ui import serve_component
 from lumen.tests.flowdash.test_document_sources import COLUMNS, _index
 from lumen.tests.flowdash.test_documents import app
 

@@ -5,12 +5,12 @@ import pytest
 
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from playwright.sync_api import expect
 from pydantic_ai.messages import TextPart
 
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.ai._scripted import DESCRIBE, TABLES, Scripted
+from lumen.tests.flowdash._ui import serve_component
 
 
 @pytest.fixture(autouse=True)

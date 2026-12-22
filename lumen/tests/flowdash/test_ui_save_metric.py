@@ -11,7 +11,7 @@ pytest.importorskip("pytest_playwright")
 
 import yaml
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from playwright.sync_api import expect
@@ -20,6 +20,7 @@ from lumen.flowdash import COMPONENTS, METRICS_KEY, bind_source
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import load_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._ui import serve_component
 
 from ._examples import CAPACITY, ad_hoc_kpi, turbines_sql
 

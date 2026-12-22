@@ -23,16 +23,37 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if item.path.match("flowdash/test_ui_*.py"):
             item.add_marker(pytest.mark.ui)
+            # A module's tests share its server, so they run on one xdist worker.
+            item.add_marker(pytest.mark.xdist_group(item.path.stem))
             # Explicit file arguments bypass pytest_ignore_collect.
             if not config.getoption("--ui"):
                 item.add_marker(pytest.mark.skip(reason="Pass --ui to run browser tests"))
 
 
+@pytest.fixture(scope="module")
+def _module_server():
+    from ._ui import ModuleServer
+
+    server = ModuleServer()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
 @pytest.fixture(autouse=True)
 def stop_servers(request):
-    yield
-    if request.node.get_closest_marker("ui"):
-        pn.state.kill_all_servers()
+    if not request.node.get_closest_marker("ui"):
+        yield
+        return
+    from . import _ui
+
+    server = request.getfixturevalue("_module_server")
+    _ui.using(server)
+    try:
+        yield
+    finally:
+        _ui.release(server)
 
 
 @pytest.fixture
@@ -75,6 +96,8 @@ def reports(tmp_path, monkeypatch):
     from lumen.flowdash.documents import ProjectDocuments
     from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
     from lumen.tests.documents._helpers import page as pdf_page
+
+    from ._ui import stop_test_servers
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(pn.config, "authorize_callback", None)
@@ -130,4 +153,4 @@ def reports(tmp_path, monkeypatch):
         gate.set()
         if service._loop and service._loop.is_running():
             asyncio.run_coroutine_threadsafe(service.close(), service._loop).result(10)
-        pn.state.kill_all_servers()
+        stop_test_servers()

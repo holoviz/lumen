@@ -8,11 +8,11 @@ import pytest
 pytest.importorskip('pytest_playwright')
 policy = pytest.importorskip('panel_flowdash.agent.chat_policy')
 
-from panel.tests.util import serve_component
 from panel_flowdash import AssetStore
 from playwright.sync_api import expect
 
 from lumen.tests.flowdash import test_ui_document_scope as scope
+from lumen.tests.flowdash._ui import serve_component
 
 reports_chat = scope.reports_chat
 

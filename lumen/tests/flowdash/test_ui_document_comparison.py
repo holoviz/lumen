@@ -11,7 +11,6 @@ import pytest
 
 pytest.importorskip('pytest_playwright')
 
-from panel.tests.util import serve_component
 from panel_flowdash.auth import Identity
 from playwright.sync_api import expect
 from pydantic_ai.messages import ToolReturnPart
@@ -23,6 +22,7 @@ from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
 from lumen.tests.agent import test_documents
 from lumen.tests.documents.test_index import pages
+from lumen.tests.flowdash._ui import serve_component, stop_test_servers
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
@@ -68,7 +68,7 @@ def comparison(hosted_project, monkeypatch, require_document_chat):
     try:
         yield routes, owner, key
     finally:
-        pn.state.kill_all_servers()
+        stop_test_servers()
 
 
 def test_keyboard_inspection_and_narrow_comparison(page, comparison):

@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component, wait_until
+from panel.tests.util import wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 from playwright.sync_api import expect
@@ -20,6 +20,7 @@ from lumen.flowdash import (
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import PROJECT_FILE, parse_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._ui import serve_component
 
 FLIGHTS = (
     "SELECT * FROM (VALUES ('AA', 10), ('AA', 20), ('UA', 5), ('DL', 7)) AS t(carrier, delay)"

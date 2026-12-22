@@ -10,7 +10,6 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 
@@ -19,6 +18,7 @@ from lumen.flowdash import (
 )
 from lumen.flowdash.chart_design import OTHER
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._ui import serve_component
 
 from ._examples import EFFECTS
 

@@ -13,12 +13,12 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
 from panel_flowdash import AssetStore
 from playwright.sync_api import expect
 
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.tests.flowdash._ui import serve_component
 
 # Panel warns of a model it already sent, which the test's warning filters would turn into an error.
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
