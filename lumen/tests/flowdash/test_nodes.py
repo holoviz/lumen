@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import re
 import threading
 import time
@@ -6,6 +7,7 @@ import uuid
 
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 import param
@@ -34,7 +36,7 @@ from lumen.flowdash.nodes import (
     fetch, table_pipeline,
 )
 from lumen.pipeline import Pipeline
-from lumen.sources.base import InMemorySource
+from lumen.sources.base import BaseSQLSource, InMemorySource, QueryTimeoutError
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash.util import (
     MARKUP, assert_math_off, assert_shown_as_text, markdown_html, read_output,
@@ -1072,3 +1074,83 @@ def test_a_source_node_shows_its_ref_and_tables_as_text():
     pane = node._body()
     assert_math_off(pane)
     assert_shown_as_text(markdown_html(pane))
+
+
+class _SleepingSQLSource(BaseSQLSource):
+    """A source whose driver cannot cancel: each query sleeps ``delay`` seconds in its worker."""
+
+    delay = param.Number(default=0.25)
+
+    def execute(self, sql_query, params=None, *args, **kwargs):
+        time.sleep(self.delay)
+        return pd.DataFrame({"value": [_QUERY_CONTEXT.get()]})
+
+
+_QUERY_CONTEXT = contextvars.ContextVar("_QUERY_CONTEXT", default=None)
+
+
+def test_execute_returns_at_the_deadline_of_a_source_that_cannot_cancel():
+    source = _SleepingSQLSource()
+    for _ in range(3):
+        begin = time.monotonic()
+        with pytest.raises(QueryTimeoutError, match=re.escape("0.01 seconds")):
+            flowdash_nodes.execute(source, "SELECT 1", 0.01)
+        assert time.monotonic() - begin < 0.15
+
+
+def test_execute_runs_the_query_in_the_callers_context():
+    token = _QUERY_CONTEXT.set("caller")
+    try:
+        assert flowdash_nodes.execute(_SleepingSQLSource(delay=0), "SELECT 1", 5)["value"].tolist() == ["caller"]
+    finally:
+        _QUERY_CONTEXT.reset(token)
+
+
+def test_execute_deadline_covers_time_queued_behind_abandoned_queries(monkeypatch):
+    from lumen import util
+    monkeypatch.setitem(util._LOOPS, "sql", util._LoopThread("lumen-sql-test", 2))
+    source = _SleepingSQLSource(delay=1)
+    # More abandoned statements than the query workers: each keeps its worker until it returns
+    for _ in range(4):
+        with pytest.raises(QueryTimeoutError):
+            flowdash_nodes.execute(source, "SELECT 1", 0.01)
+    begin = time.monotonic()
+    with pytest.raises(QueryTimeoutError):
+        flowdash_nodes.execute(_SleepingSQLSource(delay=0), "SELECT 1", 0.1)
+    assert time.monotonic() - begin < 0.5
+    time.sleep(1.2)
+    assert flowdash_nodes.execute(_SleepingSQLSource(delay=0), "SELECT 1", 1)["value"].tolist() == [None]
+
+
+def test_abandoned_computes_leave_sql_queries_their_workers(monkeypatch):
+    from types import SimpleNamespace
+
+    from lumen import util
+    monkeypatch.setitem(util._LOOPS, "sql", util._LoopThread("lumen-sql-test", 2))
+    monkeypatch.setitem(util._LOOPS, "compute", util._LoopThread("lumen-compute-test", 2))
+    release = threading.Event()
+    stuck = SimpleNamespace(_compute_data=lambda: release.wait(5))
+    try:
+        # More timed-out computes than workers of either loop, each still holding its thread
+        for _ in range(4):
+            with pytest.raises(TimeoutError):
+                flowdash_nodes._compute(stuck, 0.01)
+        assert flowdash_nodes.execute(_SleepingSQLSource(delay=0), "SELECT 1", 1)["value"].tolist() == [None]
+    finally:
+        release.set()
+
+
+def test_execute_on_duckdb_starts_no_thread_per_query():
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT * FROM range(1000) AS r(i)"})
+    flowdash_nodes.execute(source, "SELECT COUNT(*) AS n FROM t", 5)
+    started = []
+    original = threading.Thread.start
+
+    def start(thread, *args, **kwargs):
+        started.append(thread.name)
+        return original(thread, *args, **kwargs)
+
+    with patch.object(threading.Thread, "start", start):
+        for _ in range(10):
+            assert flowdash_nodes.execute(source, "SELECT COUNT(*) AS n FROM t", 5)["n"].tolist() == [1000]
+    assert started == []

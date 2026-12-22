@@ -47,8 +47,9 @@ dependencies = [
     "pandas",
     "panel >=1.11.3a0",
     # lumen serve needs panel_flowdash.routing and panel_flowdash.editor.component_registry
-    # with builtins=False, both new after rc38. Raise to >=0.1.0rc39 once it is out.
-    "panel-flowdash[agent] >=0.1.0rc38",
+    # with builtins=False, and pipelines push edge sorts and groups down through its
+    # LazyQueryable protocol, all new in rc39.
+    "panel-flowdash[agent] >=0.1.0rc39",
     "panel-graphic-walker[kernel] >=0.6.4",
     "param >=2.5.0",
     "pillow >=13.0.0",
@@ -73,6 +74,8 @@ HoloViz = "https://holoviz.org/"
 [project.optional-dependencies]
 docs = ['panel-pdf>=0.1.0', 'pypdfium2>=5', 'pypdf>=6.8']
 docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
+docs-embed = ['lumen[docs]', 'model2vec>=0.7,<0.8', 'tokenizers>=0.20,<1']
+docs-onnx = ['lumen[docs]', 'onnxruntime>=1.20', 'tokenizers>=0.20,<1']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',
@@ -89,11 +92,19 @@ ai-llama = ['lumen[ai-local]', 'llama-cpp-python >=0.3.15']
 ai-google = ['google-genai>=1.56.0', 'jsonref', 'opentelemetry-instrumentation-google-genai']
 ai-litellm = ['litellm !=1.107.0']
 ai-ollama = ['ollama']
+dbt = ['dbt-sl-sdk[async]>=0.11.0; python_version < "3.14"']
 bigquery = ['google-cloud-bigquery', 'sqlalchemy-bigquery']
+databricks = ['databricks-sqlalchemy']
+azure-sql = ['sqlalchemy', 'pymssql']
 xarray = ['xarray', 'xarray-sql >=0.4.0', 'netCDF4', 'zarr']
 xarray-grib = ['lumen[xarray]', 'cfgrib', 'eccodes']
 geo = ['datashader', 'geopandas', 'geoviews']
 snowflake = ['snowflake-connector-python', 'cryptography']
+mysql = ['sqlalchemy', 'pymysql']
+sqlserver = ['sqlalchemy', 'pymssql']
+redshift = ['sqlalchemy', 'sqlalchemy-redshift', 'redshift-connector']
+clickhouse = ['sqlalchemy', 'clickhouse-connect']
+trino = ['trino[sqlalchemy]']
 ae5 = ['ae5-tools']
 mcp = ['fastmcp', 'panel-flowdash[mcp]']
 evals = ['pydantic-evals >=2.60']

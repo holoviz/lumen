@@ -97,7 +97,7 @@ async def list_documents(ctx: RunContext[DocumentDeps]) -> dict:
 
 
 async def search_documents(ctx: RunContext[DocumentDeps], query: str) -> dict:
-    """Search all documents for literal text, ignoring case. Repeat the same query while more is true."""
+    """Search document text, ignoring case. Hybrid search also returns related passages. Repeat while more is true."""
     turn = _turn(ctx)
     if not query.strip() or len(query) > 512:
         return {'status': 'error', 'reason': 'Use 1 to 512 characters.'}
@@ -107,8 +107,9 @@ async def search_documents(ctx: RunContext[DocumentDeps], query: str) -> dict:
     status = 'ok' if search.matched else 'not_found'
     if search.errors or search.more:
         status = 'incomplete'
+    details = {} if search.strategy == 'lexical' else {'retrieval': search.strategy}
     return turn.deliver(hits, status=status, more=search.more, errors=sorted(search.errors),
-                        truncated=search.more or 'truncated' in search.errors)
+                        truncated=search.more or 'truncated' in search.errors, **details)
 
 
 async def read_passage(ctx: RunContext[DocumentDeps], document_id: str, page: int, start: int = 0) -> dict:
@@ -227,8 +228,27 @@ def _issue_comparison(turn, comparison, result, cells, results):
 DOCUMENT_TOOLS = (list_documents, search_documents, read_passage, quote_passage, compare_documents)
 
 
+def _account(model: Any) -> Any:
+    """
+    Who a model's client acts as and where it sends requests, as it is now
+    (see lumen.model_identity.model_identity), else the client object itself
+    when its credentials are decided per request.
+    """
+    from ..model_identity import model_identity
+
+    identity = model_identity(model)
+    if identity is not None:
+        return identity
+    target = _target(model)
+    return type(target), id(getattr(target, 'client', target))
+
+
 class DocumentAccess:
-    """A session's permission is for this library and model, not a future replacement."""
+    """
+    A session's permission is for this library and model, as it was when
+    it was given: not a future replacement, nor the same model object once
+    its client acts as another account or sends elsewhere.
+    """
 
     def __init__(self, library: DocumentLibrary | TextLibrary, model: Any, allowed: bool, *, selection=None):
         self.library = library
@@ -236,11 +256,23 @@ class DocumentAccess:
         self._target = _target(model)
         self._approved = model if allowed is True and not isinstance(self._target, (FallbackModel, InstrumentedModel)) else None
         self._endpoint = model.system, model.model_name, model.base_url
+        self._account = _account(model)
+
+    @property
+    def granted(self) -> bool:
+        """Whether permission to read document text was given to any model."""
+        return self._approved is not None
+
+    def approves(self, model) -> bool:
+        """Whether model is the one approved, still acting as the same account at the same endpoint."""
+        return (
+            model is self._approved and _target(model) is self._target and
+            (model.system, model.model_name, model.base_url) == self._endpoint and _account(model) == self._account
+        )
 
     def permits(self, model):
         return (
-            sharing.share == 'sample' and not sharing.mask_pii and model is self._approved and
-            _target(model) is self._target and (model.system, model.model_name, model.base_url) == self._endpoint and
+            sharing.share == 'sample' and not sharing.mask_pii and self.approves(model) and
             (self.selection is None or self.selection.current())
         )
 

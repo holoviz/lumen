@@ -112,13 +112,15 @@ def _matches(page: Page, query: str):
 class SearchResult:
     """Verbatim context and the exact source ranges of the matches in each span.
 
-    Heading-only hits have no match ranges. A partial result can contain useful
-    evidence but cannot establish absence.
+    Heading-only and semantic-only hits have no match ranges. The strategy
+    records hybrid retrieval or the reason for lexical fallback.
+    Partial results can contain useful evidence but cannot establish absence.
     """
 
     status: Literal['ok', 'not_found', 'partial', 'index_unavailable']
     hits: tuple[Anchor | SectionAnchor, ...] = ()
     offsets: tuple[tuple[tuple[int, int], ...], ...] = ()
+    strategy: str = 'lexical'
     not_indexed: bool = False
 
 
@@ -165,22 +167,34 @@ def _candidates(rows, read, sources, phrase, terms):
             groups[key] = dict(table_windows(source))
         source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
-        if group := groups[key].get((a, b)):
+        group = groups[key].get((a, b))
+        if group:
             # A header boosts the row group but cannot stand in for a matched cell.
-            for ref in group.refs:
-                for left, right in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts):
-                    yield row, key, left, right
-            continue
-        matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
-        for left, right in matches or ((a, a + 1),):
-            yield row, key, left, right
+            matches = [
+                match for ref in group.refs
+                for match in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts)
+            ]
+        else:
+            matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
+        if matches:
+            for left, right in matches:
+                yield row, key, left, right, False
+        elif row['semantic_only']:
+            # A dense score locates a chunk, not a particular word within it.
+            if group:
+                # Cite one cell so a wide group cannot consume the entire hit budget.
+                ref = group.refs[0]
+                a, b = ref.start, ref.end
+            yield row, key, a, b, True
+        elif not group:
+            yield row, key, a, a + 1, False
 
 
-def _merge(spans, key, start, end, left, right):
+def _merge(spans, key, start, end, left, right, lower, upper):
     """Coalesce adjacent context without dropping a higher-ranked match."""
     merged = []
     for i, (other, lo, hi, _) in enumerate(spans):
-        if key != other or start >= hi or end <= lo:
+        if key != other or start > hi or end < lo or hi <= lower or lo >= upper:
             continue
         if max(end, hi) - min(start, lo) <= 1024:
             start, end = min(start, lo), max(end, hi)
@@ -201,12 +215,18 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if candidate is None:
             partial = True
             break
-        row, key, left, right = candidate
-        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
-            continue
+        row, key, left, right, semantic_only = candidate
         source, cuts, _ = sources[key]
         text = source.text
-        size = min(budget, 1024, right - left + 512)
+        if semantic_only:
+            left, right = _trim(cuts, left, min(right, left + min(budget, 1024)))
+            if right <= left:
+                continue
+            size = right - left
+        else:
+            size = min(budget, 1024, right - left + 512)
+        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
+            continue
         lo, hi = 0, len(text)
         if source.tables or (isinstance(source, Page) and source.layout):
             bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)
@@ -220,7 +240,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if start > left or end < right:
             partial = True
             continue
-        combined = _merge(spans, key, start, end, left, right)
+        combined = _merge(spans, key, start, end, left, right, lo, hi)
         if not combined:
             continue
         start, end, merged = combined
@@ -394,6 +414,7 @@ class Search:
     errors: set[str] = field(default_factory=set)
     versions: dict[str, str] = field(default_factory=dict)
     matched: bool = False
+    strategy: str = 'lexical'
 
     @property
     def more(self):
@@ -412,6 +433,7 @@ class Search:
                 self.index = len(self.documents)
                 return []
             self.index = len(self.documents)
+            self.strategy = result.strategy
             if result.status in ('partial', 'index_unavailable'):
                 self.errors.add(result.status)
             self.versions.update((hit.document_id, hit.version) for hit in result.hits if isinstance(hit, Anchor))
