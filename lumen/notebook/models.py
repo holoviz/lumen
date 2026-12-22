@@ -5,7 +5,6 @@ and caches are keyed by, plus the typed-result helpers.
 """
 import json
 import os
-import re
 import warnings
 
 from collections.abc import Iterator
@@ -13,6 +12,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import param
+
+from ..model_identity import _is_secret, pydantic_ai_fingerprint
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -25,17 +26,6 @@ if TYPE_CHECKING:
 PYDANTIC_AI_PROVIDERS = frozenset({
     "anthropic", "bedrock", "google", "groq", "mistral", "ollama", "openai", "openrouter",
 })
-
-_SECRET_PARAM = re.compile(r"key|secret|token|password|credential", re.IGNORECASE)
-# Settings named like a secret that are limits on the output, kept when their value is a number
-_TOKEN_LIMITS = frozenset({"max_tokens", "max_output_tokens", "max_completion_tokens", "max_new_tokens"})
-
-
-def _is_secret(name: str, value: Any) -> bool:
-    if name in _TOKEN_LIMITS and (value is None or (isinstance(value, int) and not isinstance(value, bool))):
-        return False
-    return bool(_SECRET_PARAM.search(name))
-
 
 @dataclass(frozen=True)
 class ResolvedModel:
@@ -100,17 +90,7 @@ def model_fingerprint(model: "Llm | Model") -> str:
     """
     if _is_llm(model):
         return _fingerprint(model) + json.dumps(model.model_kwargs, sort_keys=True, default=str)
-    return type(model).__name__ + json.dumps({
-        "system": model.system, "model": model.model_name, "base_url": model.base_url,
-        "settings": _public_settings(model.settings),
-    }, sort_keys=True, default=str)
-
-
-def _public_settings(settings: dict | None) -> dict | None:
-    """Model settings without credentials: headers can carry an Authorization token."""
-    if not settings:
-        return settings
-    return {k: v for k, v in settings.items() if k != "extra_headers" and not _is_secret(k, v)}
+    return pydantic_ai_fingerprint(model)
 
 
 def _unsupported_provider(name: str) -> TypeError:
@@ -286,7 +266,9 @@ def to_pydantic_ai(llm: "Llm", model_type: str = "default") -> "Model":
         LiteLLM, Azure Mistral and the coding CLIs.
     """
     from ..ai import llm as lumen_llm
+    from ..ai.services import refresh_environment
 
+    refresh_environment(llm)
     unsupported = (
         lumen_llm.LlmCli, lumen_llm.LlamaCpp, lumen_llm.MLX, lumen_llm.WebLLM,
         lumen_llm.LiteLLM, lumen_llm.AzureMistralAI,
