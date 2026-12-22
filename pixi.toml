@@ -121,6 +121,13 @@ instructor = ">=1.17.0"
 [feature.sql.dependencies]
 duckdb = "*"
 sqlalchemy = "*"
+# The drivers of the database and warehouse connectors, tested without a live service
+clickhouse-connect = "*"
+pymssql = "*"
+pymysql = "*"
+redshift_connector = "*"
+sqlalchemy-redshift = "*"
+trino-python-client = "*"
 
 [feature.evals.dependencies]
 pydantic-evals = ">=2.60"
