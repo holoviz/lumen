@@ -1,5 +1,6 @@
 """Drop bounded batches straight into the signed-in user's document queue."""
 
+import asyncio
 import sqlite3
 
 from contextlib import ExitStack
@@ -13,13 +14,17 @@ import param
 from panel.custom import JSComponent
 from panel.util import edit_readonly
 from panel_flowdash.home import DataChip
-from panel_flowdash.ui.text import escape_markdown
+from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from ..documents import DocumentError
+from ..documents.connectors.base import ConnectionDenied
 from ..documents.connectors.upload import MAX_BATCH, MAX_FILE, MAX_FILES
 from ..documents.extractors.base import FORMATS, mime_type
+from ..documents.jobs import TransientError
 from ..documents.policy import unavailable
+from .add_data import AddDataDialog, _keep_out_of_log
 from .doc_viewer_pane import _chip_text, plain_text
+from .document_connections import PROVIDERS, SCHEDULE, RemoteSetup
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
 _ERRORS = {
@@ -37,6 +42,161 @@ _ERRORS = {
 }
 _STATES = {'queued': 'Queued', 'running': 'Indexing', 'paused': 'Paused', 'cancelled': 'Cancelled',
            'Ready': 'Ready', 'Needs OCR': 'Needs OCR', 'Direct': 'Direct'}
+
+
+class AddRemote:
+    """Keep the submitted destination and credentials out of saved form models."""
+
+    def __init__(self, view):
+        self.view = view
+        self.providers = {}
+        self.button = pn.ui.Button(label='Connect remote', icon='cloud_download', size='small', margin=0, visible=False)
+        self.button.on_click(lambda _: self.open())
+        self.dialog = pn.ui.Dialog(title='Connect remote documents', width_option='sm', show_close_button=True)
+        self.dialog.param.watch(self._toggle, 'open')
+        self._scan = self._draft = None
+
+    @staticmethod
+    def editable(scan):
+        # A held job ignores the sync request that saving an edit sends, so resume it first.
+        return not scan.running and not scan.state.startswith('held_')
+
+    def update(self, snapshot):
+        self.providers = {key: PROVIDERS[key] for key in snapshot.providers}
+        self.button.visible = bool(self.providers)
+        if self.dialog.open and (not self.providers or (self._scan and not any(
+            s.collection == self._scan.collection and s.remote == self._scan.remote and self.editable(s)
+            for s in snapshot.scans
+        ))):
+            self.dialog.open = False
+
+    def _toggle(self, event):
+        if not event.new and self.dialog.objects:
+            with pn.io.hold():
+                for widget in self._fields.values():
+                    if isinstance(widget, pn.ui.PasswordInput):
+                        AddDataDialog._set(widget, '')
+                self.fields.objects = self.dialog.objects = []
+            self._draft = self._scan = None
+            self._fields = {}
+
+    def open(self, scan=None):
+        if not self.providers or (scan and (scan.remote.kind not in self.providers or not self.editable(scan))):
+            return
+        self._scan = scan
+        self.provider = pn.ui.Select(
+            label='Provider', options={spec.label: key for key, spec in self.providers.items()},
+            value=scan.remote.kind if scan else next(iter(self.providers)), disabled=bool(scan) or len(self.providers) == 1,
+            sizing_mode='stretch_width', margin=0,
+        )
+        self.fields = pn.ui.Column(sizing_mode='stretch_width', sx={'gap': 2})
+        self.schedule = pn.ui.Select(label='Sync schedule', options=SCHEDULE, value=scan.remote.seconds if scan else 0,
+                                     sizing_mode='stretch_width', margin=0)
+        self.assistant = pn.ui.Switch(label='Allow assistant access', visible=not scan, margin=0)
+        policy = ('Leave credentials blank to keep them. To change the URL or size limit, create a new connection. '
+                  'Manage access on the collection.' if scan else
+                  'Private to you. You can invite readers in collection access after sync.')
+        self.notice = pn.ui.Typography('', variant='body2', margin=0)
+        self.test = pn.ui.Button(label='Test connection', variant='outlined', margin=0)
+        self.submit = pn.ui.Button(label='Save and sync', variant='contained', color='primary', margin=0, disabled=True)
+        self.test.on_click(self._estimate)
+        self.submit.on_click(self._save)
+        self.provider.param.watch(self._build, 'value')
+        self._build()
+        with pn.io.hold():
+            self.dialog.title = f'Edit connection · {scan.collection[:8]}' if scan else 'Connect remote documents'
+            self.dialog.objects = [pn.ui.Column(
+                self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
+                self.assistant, self.notice,
+                pn.ui.FlexBox(self.test, self.submit, sx={'gap': 1}, sizing_mode='stretch_width'),
+                sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1},
+            )]
+            self.dialog.open = True
+
+    def _build(self, event=None):
+        self._fields = {}
+        for field in self.providers[self.provider.value].fields:
+            options = dict(label=field.label, sizing_mode='stretch_width', margin=0)
+            if field.options:
+                if self._scan:
+                    continue
+                widget = pn.ui.Select(options=dict(field.options), value=field.default, **options)
+                widget.param.watch(self._reset, 'value')
+            else:
+                fixed = bool(self._scan and not field.secret)
+                widget = _keep_out_of_log(pn.ui.PasswordInput(
+                    **options, disabled=fixed, placeholder='Saved destination' if fixed else field.placeholder,
+                    max_length=8192,
+                ))
+                widget.param.watch(self._reset, 'value_input')
+            self._fields[field.name] = widget
+        self.fields.objects = list(self._fields.values())
+        self._reset()
+
+    def _reset(self, event=None):
+        self._draft = None
+        with pn.io.hold():
+            self.submit.disabled = True
+            self.test.disabled = False
+            self.notice.object = ''
+
+    async def _estimate(self, event):
+        if self.test.disabled or not self.dialog.open:
+            return
+        values = {key: w.value if isinstance(w, pn.ui.Select) else w.value_input
+                  for key, w in self._fields.items() if not w.disabled}
+        scan = self._scan
+        self._draft = draft = RemoteSetup(self.view.session, self.provider.value, values,
+                                          scan.collection if scan else None, scan.remote if scan else None)
+        with pn.io.hold():
+            self.submit.disabled = self.test.disabled = True
+            self.notice.param.update(object='Checking access and size…', color='primary')
+        try:
+            count, size = await draft.estimate()
+        except ConnectionDenied:
+            message = 'Connection blocked. Check the approved origin, public address, credentials and server key.'
+        except TransientError:
+            message = 'Server busy or unreachable. Try again later.'
+        except DocumentError as exc:
+            message = {
+                'limit': 'File too large. Check the size limit.',
+                'missing': 'Document not found. Check the URL.',
+            }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
+        else:
+            if self._draft is draft:
+                amount = 'size unknown' if size is None else f'{size:,} bytes'
+                files = '1 PDF' if count == 1 else f'{count:,} PDFs'
+                with pn.io.hold():
+                    self.notice.param.update(
+                        object=escape_markdown(f'Estimated transfer: {files} · {amount}. No model calls.'),
+                        color='success',
+                    )
+                    self.submit.disabled = self.test.disabled = False
+            return
+        if self._draft is draft:
+            self.notice.param.update(object=escape_markdown(message), color='error')
+            self.test.disabled = False
+
+    async def _save(self, event):
+        draft = self._draft
+        if self.submit.disabled or not draft or not self.dialog.open:
+            return
+        with pn.io.hold():
+            self.submit.disabled = self.test.disabled = True
+            self.dialog.loading = True
+        try:
+            key = await asyncio.to_thread(draft.save, self.schedule.value, self.assistant.value)
+        except (ConnectionDenied, TransientError):
+            if self._draft is draft:
+                with pn.io.hold():
+                    self.notice.param.update(object='Cannot save. Recheck access and test again.', color='error')
+                    self.test.disabled = False
+        else:
+            if self._draft is draft:
+                self.dialog.open = False
+            await self.view._control(key, 'sync', event)
+        finally:
+            self.dialog.loading = False
 
 
 class DocumentDrop(JSComponent):

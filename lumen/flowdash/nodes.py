@@ -171,9 +171,22 @@ class _Fetched:
 
 
 _FETCHED: weakref.WeakKeyDictionary[Pipeline, _Fetched] = weakref.WeakKeyDictionary()
-# What a SQL or metric node's result source is made of, ``derive``'s arguments, by its
-# pipeline, and the source once it is first read.
-_RESULT_SOURCES: weakref.WeakKeyDictionary[Pipeline, list] = weakref.WeakKeyDictionary()
+# What a SQL or metric node's result source is made of, ``derive``'s arguments, and the
+# source once it is first read. The entry lives on the pipeline because it refers back to
+# it: as a WeakKeyDictionary value it kept every pipeline and its DuckDB threads alive.
+_RESULT_ATTR = "_flowdash_result_source"
+_RESULT_PIPELINES: weakref.WeakSet[Pipeline] = weakref.WeakSet()
+
+
+def _set_result_entry(pipeline: Pipeline, entry: list) -> None:
+    setattr(pipeline, _RESULT_ATTR, entry)
+    _RESULT_PIPELINES.add(pipeline)
+
+
+def _result_entry(pipeline: Any) -> list | None:
+    return getattr(pipeline, _RESULT_ATTR, None) if isinstance(pipeline, Pipeline) else None
+
+
 # The column dimensions of a structured metric pipeline, by name: the column each one
 # is and its kind, so a global filter on one its result lacks filters the rows it aggregates.
 _METRIC_DIMENSIONS: weakref.WeakKeyDictionary[Pipeline, dict[str, tuple[str, str | None]]] = (
@@ -670,7 +683,7 @@ def _compile_sql(source: BaseSQLSource, sql: str, table: str, limit: int, timeou
     cached = _isolated(rows)
     with _SOURCE_CACHE_LOCK:
         _FETCHED[pipeline] = _Fetched(requested=limit + 1, limit=limit, data=cached)
-    _RESULT_SOURCES[pipeline] = [(source, table, sql, schema), None]
+    _set_result_entry(pipeline, [(source, table, sql, schema), None])
     return pipeline
 
 
@@ -697,7 +710,7 @@ def result_source(pipeline: Pipeline) -> BaseSQLSource | None:
     query on it counts every row. Its table is ``result_table``.
     """
     require_access(pipeline)
-    entry = _RESULT_SOURCES.get(pipeline)
+    entry = _result_entry(pipeline)
     if entry is None:
         return None
     if entry[1] is None:
@@ -712,10 +725,7 @@ def result_query(pipeline: Any) -> tuple[BaseSQLSource, str] | None:
     is derived and nothing is read, so it is safe on the event loop.
     """
     require_access(pipeline)
-    try:
-        entry = _RESULT_SOURCES.get(pipeline)
-    except TypeError:
-        return None
+    entry = _result_entry(pipeline)
     if entry is None:
         return None
     source, _table, sql, _schema = entry[0]
@@ -725,10 +735,7 @@ def result_query(pipeline: Any) -> tuple[BaseSQLSource, str] | None:
 def result_table(pipeline: Any) -> str | None:
     """The name a query on ``result_source(pipeline)`` reads the result by, None for no such result."""
     require_access(pipeline)
-    try:
-        entry = _RESULT_SOURCES.get(pipeline)
-    except TypeError:
-        return None
+    entry = _result_entry(pipeline)
     return entry[0][1] if entry is not None else None
 
 
@@ -2550,7 +2557,7 @@ def pipeline_source(pipeline: Pipeline) -> BaseSQLSource:
 
 
 def _describe_source(source: Any) -> str:
-    for (_, table, *_rest), derived in list(_RESULT_SOURCES.values()):
+    for (_, table, *_rest), derived in [_result_entry(p) for p in list(_RESULT_PIPELINES)]:
         if derived is source:
             return f"it as table `{table}`"
     return "it as a source"
@@ -3051,7 +3058,7 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
         result = sql if query.limit is None else SQLLimit(limit=query.limit, write=dialect).apply(sql)
     pipeline.schema = _metric_schema(metric, query, pipeline, timeout)
     # The metric's whole result, not capped at ``limit``, for a SQL node to read.
-    _RESULT_SOURCES[pipeline] = [(original, _free_table(source, table or metric.name), result, pipeline.schema), None]
+    _set_result_entry(pipeline, [(original, _free_table(source, table or metric.name), result, pipeline.schema), None])
     return pipeline
 
 
