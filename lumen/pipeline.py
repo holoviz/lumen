@@ -212,6 +212,11 @@ def distinct_sql(sql: str, column: str, limit: int, dialect: str | None, *, orde
     return query.limit(limit).sql(dialect=dialect)
 
 
+# The row ceiling of a pipeline's lazy sort and grouping: a trailing row limit
+# this high only caps what is read, so they run before it; a lower one is the
+# pipeline's own result, e.g. a top N, so they read that instead.
+ROW_CEILING = 100_000
+
 # The JSON schema type of a grouped column by how it is reduced; None keeps the column's own.
 _GROUP_TYPES: dict[str, dict[str, str] | None] = {
     'sum': None, 'mean': {'type': 'number'}, 'min': None, 'max': None,
@@ -1315,15 +1320,21 @@ class Pipeline(Viewer, Component):
 
         return self._cached_query("span", query, run)
 
-    def _pushed_down(self, steps: Sequence[SQLTransform], schema: dict[str, Any]) -> Pipeline | None:
+    def _pushed_down(
+        self, steps: Sequence[SQLTransform], schema: dict[str, Any], ceiling: int | None = None
+    ) -> Pipeline | None:
         """
         A copy of the pipeline that runs ``steps`` in its query, after its
         filters, predicates and steps and before its trailing row limits,
         with ``schema`` as its columns; None when the pipeline does not run
-        as one statement on its source or a predicate does not compile.
+        as one statement on its source, a predicate does not compile, or,
+        given a ``ceiling``, a trailing limit below it keeps fewer rows, so
+        the steps would read rows the pipeline does not return.
         """
         plan = self._sql_plan()
         if plan is None or plan.unapplied:
+            return None
+        if ceiling is not None and any(cap < ceiling for cap in plan.caps):
             return None
         for step in steps:
             step.param.update(read=plan.dialect, write=plan.dialect)
@@ -1353,6 +1364,12 @@ class Pipeline(Viewer, Component):
             return None
         return {column: raw[column] for column in columns}
 
+    def _with_length(self, schema: dict[str, Any]) -> dict[str, Any]:
+        """``schema`` with the pipeline's row count, for a copy that keeps its rows."""
+        if '__len__' in (self.schema or {}):
+            schema['__len__'] = self.schema['__len__']
+        return schema
+
     def _frame_queryable(self) -> Any:
         from panel_flowdash.queryable import NarwhalsQueryable
 
@@ -1369,13 +1386,18 @@ class Pipeline(Viewer, Component):
         if not keep or keep == names:
             return self
         schema = self._columns_schema(keep)
-        return None if schema is None else self._pushed_down([SQLSelect(columns=keep)], schema)
+        if schema is None:
+            return None
+        return self._pushed_down([SQLSelect(columns=keep)], self._with_length(schema))
 
-    def sorted_pipeline(self, order: Sequence[tuple[str, bool]]) -> Pipeline | None:
+    def sorted_pipeline(
+        self, order: Sequence[tuple[str, bool]], ceiling: int = ROW_CEILING
+    ) -> Pipeline | None:
         """
         The pipeline sorted by ``(column, descending)`` pairs, nulls last,
         before its row limit, as one query; None if it does not run as one
-        query on its source. Columns it lacks are left out.
+        query on its source or a trailing limit below ``ceiling`` is its
+        own. Columns it lacks are left out.
         """
         names = self._queryable_schema()
         order = [(str(c), bool(d)) for c, d in order if str(c) in names]
@@ -1384,17 +1406,19 @@ class Pipeline(Viewer, Component):
         schema = self._columns_schema(list(names))
         if schema is None:
             return None
-        if '__len__' in (self.schema or {}):
-            schema['__len__'] = self.schema['__len__']
+        schema = self._with_length(schema)
         step = SQLOrder(by=[c for c, _ in order], descending=[d for _, d in order], nulls_last=True)
-        return self._pushed_down([step], schema)
+        return self._pushed_down([step], schema, ceiling)
 
-    def grouped_pipeline(self, by: str, column: str, how: str, top: int = 0) -> Pipeline | None:
+    def grouped_pipeline(
+        self, by: str, column: str, how: str, top: int = 0, ceiling: int = ROW_CEILING
+    ) -> Pipeline | None:
         """
         One row per non-null value of ``by`` with ``column`` reduced by
         ``how``, largest first and ties by ``by``, at most ``top`` rows if
         positive, as one query before the pipeline's row limit; None if it
-        does not run as one query on its source. See ``grouped``.
+        does not run as one query on its source or a trailing limit below
+        ``ceiling`` is its own. See ``grouped``.
         """
         if top < 0:
             raise ValueError(f"top must be non-negative, got {top!r}.")
@@ -1415,7 +1439,7 @@ class Pipeline(Viewer, Component):
             SQLAggregate(by=[by], columns=[column], method=how, drop_null_keys=True),
             SQLOrder(by=[column, by], descending=[True, False], nulls_last=True, limit=top or None),
         ]
-        return self._pushed_down(steps, {by: schema[by], column: reduced})
+        return self._pushed_down(steps, {by: schema[by], column: reduced}, ceiling)
 
     def select(self, columns: Sequence[str]) -> Any:
         """

@@ -77,7 +77,9 @@ from ..data.predicates import Range
 from ..data.relations import OuterRelations
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
-from ..pipeline import Pipeline, SQLPlan, distinct_sql
+from ..pipeline import (
+    ROW_CEILING, Pipeline, SQLPlan, distinct_sql,
+)
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import (
@@ -94,9 +96,9 @@ from .audit import (
     in_session, query_source_of, reads_from, record_query, session_document,
 )
 from .checks import (
-    CheckDiagnostic, _engine_error, _read, _unverified, check_filter_config,
-    check_query, check_source_config, check_sql_config, check_table_config,
-    forget_probes, pipeline_columns,
+    CheckDiagnostic, _engine_error, _read, _tables_token, _unverified,
+    check_filter_config, check_query, check_source_config, check_sql_config,
+    check_table_config, forget_probes, pipeline_columns,
 )
 from .choices import (
     filter_choices, forget_distinct, metric_choices, metric_presets,
@@ -144,7 +146,7 @@ SOURCE_ALIASES_KEY = "lumen.source_aliases"
 
 # Rows a SQL node keeps in memory and a table, filter or data node lets the source
 # return, unless the host sets another ceiling.
-RESULT_LIMIT = 100_000
+RESULT_LIMIT = ROW_CEILING
 # The highest ceiling: queries ask for one row past it to tell a cut result, and a SQL LIMIT is a 64-bit integer.
 MAX_ROW_CEILING = 2**63 - 2
 # Seconds a query placed by add_sql may run; it runs off the event loop.
@@ -237,15 +239,6 @@ def _lineage(source: Any) -> list[Source]:
         if isinstance(item, Source):
             found.setdefault(id(item), item)
     return list(found.values())
-
-
-def _tables_token(source: Source) -> Any:
-    tables = getattr(source, "tables", None)
-    if isinstance(tables, dict):
-        return tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
-    if isinstance(tables, list):
-        return tuple(tables)
-    return tables
 
 
 def _cache_state(source: Any) -> tuple | None:
@@ -2143,22 +2136,28 @@ def in_background(
     (pool or _preview_pool()).submit(in_session(work)).add_done_callback(finished)
 
 
-def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> None:
-    """Run ``callback`` on the event loop that asked for the preview, if it is still there."""
+def _schedule(callback: Any, doc: Any, loop: asyncio.AbstractEventLoop | None) -> bool:
+    """
+    Run ``callback`` on the event loop that asked for the preview, if it is
+    still there; whether it was scheduled or run.
+    """
     if doc is not None:
         try:
             doc.add_next_tick_callback(callback)
         except Exception:
             # A closed document no longer owns a callback. Never run it off the document lock.
             logger.debug("Could not schedule a document callback", exc_info=True)
+            return False
     elif loop is not None:
         try:
             loop.call_soon_threadsafe(callback)
         except RuntimeError:
             if not loop.is_closed():
                 raise
+            return False
     else:
         callback()
+    return True
 
 
 def _preview_future(pipeline: Pipeline) -> Future | None:
@@ -2318,11 +2317,12 @@ class LumenNode(Viewer):
     def _resolve(self) -> Any:
         raise NotImplementedError
 
-    def _resolve_result(self) -> tuple[Any, str | None]:
+    def _resolve_result(self, resolve: Callable[[], Any] | None = None) -> tuple[Any, ...]:
+        """``(result, error)`` of ``resolve``, by default ``_resolve``, which ``_apply`` takes."""
         try:
             pipeline = getattr(self, "pipeline", None)
             require_access(pipeline, self._context)
-            result = self._resolve()
+            result = (resolve or self._resolve)()
             require_access(pipeline, self._context)
             require_access(result, self._context)
             return result, None
@@ -2368,8 +2368,16 @@ class LumenNode(Viewer):
         def resolved(future):
             if future.cancelled():
                 applied.cancel()
-            else:
-                _schedule(lambda: apply(future.result()), doc, loop)
+                return
+            # _resolve_result reports errors as its result; this is one raised around it, e.g. by in_session.
+            exc = future.exception()
+            result = (None, str(exc) or type(exc).__name__) if exc is not None else future.result()
+            scheduled = False
+            try:
+                scheduled = _schedule(lambda: apply(result), doc, loop)
+            finally:
+                if not scheduled:
+                    applied.set_result(None)
 
         _query_pool().submit(in_session(self._resolve_result)).add_done_callback(resolved)
 
@@ -2709,13 +2717,21 @@ class QueryablePipeline:
         return self._derived(self._pipeline.selected_pipeline(columns), lambda q: q.select(columns))
 
     def sorted(self, order: Sequence[tuple[str, bool]]) -> Any:
-        """The pipeline sorted by ``(column, descending)`` pairs in its query, before the row ceiling cuts it."""
-        return self._derived(self._pipeline.sorted_pipeline(order), lambda q: q.sorted(order))
+        """
+        The pipeline sorted by ``(column, descending)`` pairs in its query,
+        before the row ceiling cuts it; a node's own lower limit, e.g. a
+        SQL node's top N, still picks the rows that are sorted.
+        """
+        return self._derived(self._pipeline.sorted_pipeline(order, self._ceiling), lambda q: q.sorted(order))
 
     def grouped(self, by: str, column: str, how: str, top: int = 0) -> Any:
-        """``column`` reduced by ``how`` per value of ``by`` in the pipeline's query, over all of its rows."""
+        """
+        ``column`` reduced by ``how`` per value of ``by`` in the pipeline's
+        query, over all of its rows up to its own limit, if lower than the
+        row ceiling.
+        """
         return self._derived(
-            self._pipeline.grouped_pipeline(by, column, how, top),
+            self._pipeline.grouped_pipeline(by, column, how, top, self._ceiling),
             lambda q: q.grouped(by, column, how, top), same_rows=False,
         )
 
@@ -3378,8 +3394,18 @@ class MetricNode(PipelineNode):
     def _config(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in ("measures", "dimensions", "grain", "order_by", "limit")}
 
-    def _resolve(self) -> Pipeline | None:
-        self._source = None
+    def _resolve_result(self, resolve: Callable[[], Any] | None = None) -> tuple[Any, ...]:
+        # The run's source goes with its result, so only the run that is applied, not one it superseded, sets it.
+        found: dict[str, Source] = {}
+        result, error = super()._resolve_result(resolve or (lambda: self._resolve(found)))
+        return result, error, found.get("source")
+
+    def _apply(self, obj: Any, error: str | None, source: Source | None = None) -> None:
+        self._source = source
+        super()._apply(obj, error)
+
+    def _resolve(self, found: dict[str, Source] | None = None) -> Pipeline | None:
+        """The metric's pipeline; puts the source it reads in ``found``, even if the pipeline then fails."""
         if not self.metric:
             return None
         metrics = host_metrics(self._context)
@@ -3395,7 +3421,8 @@ class MetricNode(PipelineNode):
         source = lookup_source(metric.source, self._context)
         if source is None:
             raise ValueError(missing_source(metric.source, host_sources(self._context)))
-        self._source = source
+        if found is not None:
+            found["source"] = source
         query = metric_query(self._config(), self.parameters)
         return metric_pipeline(metric, source, query, row_ceiling(self.editor), table=self._result_name(),
                                context=self._context)

@@ -38,7 +38,7 @@ from ..pipeline import Pipeline
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import (
     AGGREGATE_METHODS, COUNT_COLUMN, SQLAggregate, SQLLimit, SQLOrder,
-    SQLSelect, SQLTransform,
+    SQLSelect, SQLTransform, _named as _alias, _quoted_column as _column,
 )
 from ..util import as_pandas
 from .audit import query_source_of, reads_from
@@ -65,15 +65,6 @@ METHODS = AGGREGATE_METHODS
 NUMERIC_METHODS = ("sum", "mean")
 
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_ ]*$")
-
-
-def _column(name: str) -> exp.Column:
-    # Names come from the input's schema, which has them as the engine spells them.
-    return exp.Column(this=exp.to_identifier(name, quoted=True))
-
-
-def _alias(expression: exp.Expression, name: str) -> exp.Alias:
-    return exp.alias_(expression, exp.to_identifier(name, quoted=True))
 
 
 class SQLDerive(SQLTransform):

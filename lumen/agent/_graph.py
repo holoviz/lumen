@@ -174,6 +174,20 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
         raise OperationError(f"{name!r} has failed: {model_error(exc)}") from exc
 
 
+def _feeding(ops: DashboardOps, name: str) -> set[str]:
+    """The names of node ``name`` and of the nodes upstream of it."""
+    inputs: dict[str, set[str]] = {}
+    for edge in _edges(ops):
+        inputs.setdefault(edge["to"].split(".")[0], set()).add(edge["from"].split(".")[0])
+    found, pending = {name}, [name]
+    while pending:
+        for node in inputs.get(pending.pop(), ()):
+            if node not in found:
+                found.add(node)
+                pending.append(node)
+    return found
+
+
 async def settled(ops: DashboardOps, name: str) -> None:
     """
     Wait until node ``name`` and what feeds it have finished computing, so
@@ -182,14 +196,18 @@ async def settled(ops: DashboardOps, name: str) -> None:
     still computing at the timeout makes ``output`` raise
     ``OperationError`` saying it is pending, which the tool passes on.
     In a served session Lumen nodes resolve on a worker, which FlowDash
-    does not track, so their runs are waited for too.
+    does not track, so the runs of ``name`` and the nodes feeding it are
+    waited for too.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ops.settle_timeout
+    feeding = _feeding(ops, name)
     while True:
         await ops.settled(names=[name], timeout=max(deadline - loop.time(), 0))
         editor = ops.editor
-        running = resolving(editor.node_component(node) for node in editor.node_names())
+        running = resolving(
+            editor.node_component(node) for node, node_name in editor.node_names().items() if node_name in feeding
+        )
         remaining = deadline - loop.time()
         if not running or remaining <= 0:
             return

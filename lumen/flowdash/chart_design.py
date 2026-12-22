@@ -93,6 +93,13 @@ _AGGREGATES = {
 }
 
 
+def _encoding(spec: dict[str, Any], view: dict[str, Any]) -> dict[str, Any]:
+    """The channels of ``view``, a layer of ``spec`` or ``spec`` itself, over those ``spec`` shares with its layers."""
+    if view is spec:
+        return view.get("encoding") or {}
+    return {**(spec.get("encoding") or {}), **(view.get("encoding") or {})}
+
+
 def _bars(spec: dict[str, Any], rows: Any) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
     """
     The category, its channel and the measure's channel of a bar chart with
@@ -103,9 +110,7 @@ def _bars(spec: dict[str, Any], rows: Any) -> tuple[str, dict[str, Any], dict[st
     if len(views) != 1 or spec.get("params") or views[0].get("params") or spec.get("transform") \
             or views[0].get("transform") or _mark(views[0]) != "bar":
         return None
-    view = views[0]
-    encoding = {**(spec.get("encoding") or {}), **(view.get("encoding") or {})} if view is not spec \
-        else (view.get("encoding") or {})
+    encoding = _encoding(spec, views[0])
     x, y = encoding.get("x"), encoding.get("y")
     for category, measure in ((x, y), (y, x)):
         field = _field(category)
@@ -205,8 +210,7 @@ def may_cap_bars(spec: dict[str, Any]) -> bool:
     for view in _views(spec):
         if _mark(view) != "bar":
             continue
-        encoding = {**(spec.get("encoding") or {}), **(view.get("encoding") or {})} if view is not spec \
-            else (view.get("encoding") or {})
+        encoding = _encoding(spec, view)
         for channel in (encoding.get("x"), encoding.get("y")):
             if isinstance(channel, dict) and channel.get("type") == "quantitative" and not _folds(channel):
                 return True

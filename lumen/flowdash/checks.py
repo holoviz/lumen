@@ -54,7 +54,7 @@ _GUARD = threading.Lock()
 # The last probe of each source to run, done once it has: the next one waits for it.
 _PROBE_TURNS: weakref.WeakKeyDictionary[BaseSQLSource, Future] = weakref.WeakKeyDictionary()
 # The relations a query on each source may use, with the table definitions they were read from.
-_RELATIONS: weakref.WeakKeyDictionary[BaseSQLSource, tuple[str, tuple[frozenset, frozenset]]] = weakref.WeakKeyDictionary()
+_RELATIONS: weakref.WeakKeyDictionary[BaseSQLSource, tuple[Any, tuple[frozenset, frozenset]]] = weakref.WeakKeyDictionary()
 _PROBED: weakref.WeakKeyDictionary[BaseSQLSource, OrderedDict[tuple[str, str], None]] = weakref.WeakKeyDictionary()
 
 # Keys whose value makes a Vega-Lite chart fetch or link to something.
@@ -404,14 +404,26 @@ def _read(dialect: str) -> str | None:
     return None if dialect == "any" else dialect
 
 
+def _tables_token(source: Any) -> Any:
+    """What tells one set of ``source``'s table definitions from another, without reading the tables."""
+    tables = getattr(source, "tables", None)
+    if isinstance(tables, dict):
+        return tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
+    if isinstance(tables, list):
+        return tuple(tables)
+    return tables
+
+
 def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
     """
     The table names a query on ``source`` may use, and the table functions
     and file references it may use because a declared table is defined by
     one, e.g. ``read_csv('orders.csv')``. They are read again once the
-    source's table definitions change or ``forget_probes`` is called.
+    source's table definitions change, its cache is cleared, e.g. by a
+    refresh or ``add_table``, or ``forget_probes`` is called; a table made
+    in the engine's catalog in between is refused until then.
     """
-    key = repr(source.tables)
+    key = (_tables_token(source), getattr(source, "_cache_generation", 0))
     with _GUARD:
         cached = _RELATIONS.get(source)
     if cached is not None and cached[0] == key:
