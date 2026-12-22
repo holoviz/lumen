@@ -5,6 +5,7 @@ import pathlib
 import re
 
 from copy import deepcopy
+from functools import lru_cache
 from typing import ClassVar
 
 import numpy as np
@@ -452,6 +453,15 @@ class SQLGroupBy(SQLTransform):
         return self.to_sql(expression)
 
 
+@lru_cache(maxsize=1024)
+def _parsed_expression(text: str, dialect: str | None) -> Expression:
+    """
+    A metric's measure, dimension or condition parsed, shared by every
+    aggregation that uses it: copy it before changing it.
+    """
+    return sqlglot.parse_one(text, read=dialect)
+
+
 class MetricAggregate(SQLTransform):
     """
     Aggregates the input query by named expressions, as a metric defines
@@ -492,7 +502,7 @@ class MetricAggregate(SQLTransform):
             raise ValueError("MetricAggregate needs at least one dimension or measure.")
 
         def parsed(text: str) -> Expression:
-            return sqlglot.parse_one(text, read=self.read)
+            return _parsed_expression(text, self.read).copy()
 
         subquery = self._to_subquery(self.parse_sql(sql_in), "metric_base")
         selects = [parsed(expr).as_(name, quoted=True) for name, expr in [*self.dimensions, *self.measures]]
@@ -538,8 +548,12 @@ class SQLLimit(SQLTransform):
     def apply(self, sql_in: str) -> str:
         if self.limit is None:
             return sql_in
+        return self.apply_parsed(self.parse_sql(sql_in), sql_in)
 
-        parsed_expression = self.parse_sql(sql_in)
+    def apply_parsed(self, parsed_expression: Expression, sql_in: str) -> str:
+        """``apply`` on ``sql_in`` already parsed, for a caller that reads the parsed statement too."""
+        if self.limit is None:
+            return sql_in
         if existing_limit := parsed_expression.args.get("limit"):
             if existing_limit.expression and int(existing_limit.expression.this) < self.limit:
                 # if existing limit is less than the new limit

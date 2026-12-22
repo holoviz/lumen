@@ -101,6 +101,11 @@ def sql_tables(sql: str, dialect: str | None = None) -> list[str]:
         parsed = sqlglot.parse_one(sql, read=dialect)
     except (sqlglot.errors.SqlglotError, ValueError):
         return []
+    return parsed_tables(parsed)
+
+
+def parsed_tables(parsed: exp.Expression | None) -> list[str]:
+    """``sql_tables`` of a statement already parsed."""
     if parsed is None:
         return []
     ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}

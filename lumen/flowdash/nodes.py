@@ -76,12 +76,11 @@ from ..data.predicates import Range
 from ..data.relations import OuterRelations
 from ..data.sql import _legal_order
 from ..data.utils import ANSI_ESCAPE
-from ..pipeline import Pipeline
+from ..pipeline import Pipeline, SQLPlan, distinct_sql
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import (
-    NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLLimit, SQLMinMax,
-    SQLSort, SQLTransform,
+    NO_BOOLEAN_LITERALS, MetricAggregate, SQLLimit, SQLMinMax, SQLTransform,
 )
 from ..util import geometry_columns, get_dataframe_schema, run_sync
 from .access import (
@@ -106,7 +105,7 @@ from .contracts import (
     DATA_ID, FILTER_ID, METRIC_ID, PARAMETER_ID, SOURCE_ID, SQL_ID, TABLE_ID,
     SourceContract,
 )
-from .data import sql_tables
+from .data import parsed_tables
 from .documents_tables import (
     DENIED, DOCUMENT_ENGINES, checked_read, confined, document_project,
     document_read, make_pipeline, require_access,
@@ -770,7 +769,7 @@ def table_pipeline(source: Source, table: str, limit: int = RESULT_LIMIT, *,
         return make_pipeline(
             source=source, table=table, sql_transforms=[SQLLimit(limit=limit, write=source.dialect)], name=table,
         )
-    return Pipeline(source=source, table=table, name=table)
+    return make_pipeline(source=source, table=table, name=table)
 
 
 def filter_value(value: Any) -> bool:
@@ -1056,6 +1055,9 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
         filtered, unapplied = pipeline.apply_filters(predicates)
         if unapplied:
             raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in unapplied))
+        if any(isinstance(t, SQLLimit) for t in pipeline.sql_transforms) or not straight:
+            # The filtered copy, compiled once when its predicates were checked, is the result.
+            return _keep_dimensions(pipeline, filtered)
         params["predicates"] = tuple(filtered.predicates)
     elif straight:
         # The source cannot compile the pipeline as a whole, e.g. a table that takes parameters:
@@ -1126,35 +1128,54 @@ def _limit_start(transforms: list[SQLTransform]) -> int:
 
 def _clone(pipeline: Pipeline, **params) -> Pipeline:
     """
-    ``pipeline`` with ``params`` changed and no data. ``Pipeline.clone``
-    copies the parent's data, and reading it to copy it would fetch the
-    parent's rows, which is what pushing the filter down avoids.
+    ``pipeline`` with ``params`` changed, no data and no watchers, like
+    the pipelines ``make_pipeline`` builds. ``Pipeline.clone`` copies the
+    parent's data, and reading it to copy it would fetch the parent's rows,
+    which is what pushing the filter down avoids.
     """
     values = {name: getattr(pipeline, name) for name in pipeline.param if name not in ("name", "data")}
-    clone = type(pipeline)(**dict(values, **params))
-    if pipeline in _METRIC_DIMENSIONS:
-        _METRIC_DIMENSIONS[clone] = _METRIC_DIMENSIONS[pipeline]
-    return clone
+    return _keep_dimensions(pipeline, type(pipeline)(**dict(values, **params), _lean=True))
+
+
+def _keep_dimensions(source: Pipeline, derived: Pipeline) -> Pipeline:
+    """``derived``, given the metric dimensions of the pipeline it derives from."""
+    if source in _METRIC_DIMENSIONS:
+        _METRIC_DIMENSIONS[derived] = _METRIC_DIMENSIONS[source]
+    return derived
+
+
+def sql_plan(pipeline: Pipeline) -> SQLPlan | None:
+    """
+    The plan of the statement a SQL source runs for ``pipeline``, see
+    ``Pipeline._sql_plan``, or None when the pipeline is not read straight
+    from a SQL source or its predicates do not compile. Without predicates
+    or filters a pipeline the source cannot compile as a whole, e.g. on a
+    table that takes parameters, is its steps applied in turn.
+    """
+    source = pipeline.source
+    if pipeline.pipeline is not None or not isinstance(source, BaseSQLSource):
+        return None
+    if pipeline._is_lean_sql() or pipeline.predicates or pipeline._filter_query():
+        return pipeline._sql_plan()
+    transforms = pipeline.sql_transforms
+    at = _limit_start(transforms)
+    sql = source.get_sql_expr(pipeline.table)
+    for transform in transforms[:at]:
+        sql = transform.apply(sql)
+    return SQLPlan(sql, tuple(transforms[at:]), (), P.normalize_dialect(source.dialect))
 
 
 def pipeline_sql(pipeline: Pipeline, limits: bool = True) -> str | None:
     """
     The statement a SQL source runs for ``pipeline``, its predicates and
-    trailing row limit included (the limit left out with ``limits=False``),
-    see ``Pipeline.compiled_sql``, or None when the pipeline is not read
-    straight from a SQL source.
+    trailing row limits included (left out with ``limits=False``; a limit
+    earlier in its steps always stays, since it changes what the steps after
+    it read), or None when the pipeline is not read straight from a SQL source.
     """
-    source = pipeline.source
-    if pipeline.pipeline is not None or not isinstance(source, BaseSQLSource):
+    plan = sql_plan(pipeline)
+    if plan is None:
         return None
-    if pipeline.predicates or pipeline._filter_query():
-        return pipeline.compiled_sql(include_limit=limits)
-    # Without predicates the statement needs no column types, which may take a query to read.
-    sql = source.get_sql_expr(pipeline.table)
-    for transform in pipeline.sql_transforms:
-        if limits or not isinstance(transform, SQLLimit):
-            sql = transform.apply(sql)
-    return sql
+    return plan.capped() if limits else plan.sql
 
 
 class SourceColumn(str):
@@ -1197,33 +1218,32 @@ def input_rows_sql(pipeline: Pipeline, field: str) -> str | None:
 
 def _pipeline_sql_parts(
     pipeline: Pipeline, limit: int
-) -> tuple[str, str, int, tuple[str, tuple[str, ...]]] | None:
-    sql = pipeline_sql(pipeline)
+) -> tuple[str, list[str], int, tuple[str, tuple[str, ...]]] | None:
+    """
+    The statement fetching at most ``limit`` rows of ``pipeline``, the
+    tables it reads, the rows it returns at most and the key its rows are
+    shared by, all from one compilation of the pipeline and one parse of
+    its statement; None when it does not run as one statement.
+    """
     source = pipeline.source
-    if sql is None or pipeline.table in getattr(source, "table_params", {}) or pipeline.transforms:
+    if pipeline.table in getattr(source, "table_params", {}) or pipeline.transforms:
         return None
-    executed_sql = SQLLimit(limit=limit, write=source.dialect).apply(sql)
-    step = next((t for t in pipeline.sql_transforms if isinstance(t, MetricAggregate)), None)
-    temporal = tuple(step.temporal) if step is not None else ()
+    plan = sql_plan(pipeline)
+    if plan is None:
+        return None
+    effective_limit = min((limit, *plan.caps))
+    # Applying the trailing limits and ``limit`` in turn keeps the smallest, as one limit does.
+    cap = SQLLimit(limit=effective_limit, write=source.dialect)
+    parsed = cap.parse_sql(plan.sql)
+    # A table the source defines by an expression, e.g. a file it reads, is named for itself.
+    tables = parsed_tables(parsed) or [pipeline.table]
+    executed_sql = cap.apply_parsed(parsed, plan.sql)
+    temporal = _temporal(pipeline)
+    if any(isinstance(t, SQLLimit) for t in pipeline.sql_transforms[:_limit_start(pipeline.sql_transforms)]):
+        # A limit before another step changes the rows: only the same statement shares them.
+        return executed_sql, tables, limit, (executed_sql, temporal)
     # Key by SQL without trailing SQLLimit so sibling globally-filtered pipelines and previews share one fetch.
-    trailing = True
-    seen_limit = False
-    sql_limits = [limit]
-    for transform in pipeline.sql_transforms:
-        if isinstance(transform, SQLLimit):
-            seen_limit = True
-            if transform.limit is not None:
-                sql_limits.append(transform.limit)
-        elif seen_limit:
-            trailing = False
-            break
-    if trailing:
-        cache_sql = pipeline_sql(pipeline, limits=False) or sql
-        effective_limit = min(sql_limits)
-    else:
-        cache_sql = executed_sql
-        effective_limit = limit
-    return sql, executed_sql, effective_limit, (cache_sql, temporal)
+    return executed_sql, tables, effective_limit, (plan.sql, temporal)
 
 
 def _forget_pipeline_sql(pipeline: Pipeline) -> None:
@@ -1326,9 +1346,7 @@ def _read_rows(pipeline: Pipeline, query: Pipeline, limit: int, timeout: float) 
     source = pipeline.source
     parts = _pipeline_sql_parts(query, limit)
     if parts is not None:
-        sql, executed_sql, effective_limit, sql_key = parts
-        # A table the source defines by an expression, e.g. a file it reads, is named for itself.
-        tables = sql_tables(sql, source.dialect) or [pipeline.table]
+        executed_sql, tables, effective_limit, sql_key = parts
         primed = (id(source), executed_sql) in (_PRIMED.get() or {})
         with _SOURCE_CACHE_LOCK:
             # Taken before the query runs, so rows read across a refresh are not shared after it.
@@ -1611,10 +1629,7 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
             frame = execute(source, SQLMinMax(columns=[field], identify=True, write=dialect).apply(sql), timeout)
             series = frame.iloc[0] if len(frame) else pd.Series(dtype=object)
         else:
-            query = SQLDistinct(columns=[field], write=dialect).apply(sql)
-            query = SQLSort(by=[field], identify=True, write=dialect).apply(query)
-            # One more, in case NULL takes a place.
-            query = SQLLimit(limit=limit + 1, write=dialect).apply(query)
+            query = distinct_sql(sql, field, limit, P.normalize_dialect(dialect))
             series = execute(source, query, timeout).iloc[:, 0]
     elif dimension is None:
         series = fetch(pipeline, RESULT_LIMIT, timeout)[column]
@@ -1640,15 +1655,20 @@ def column_values(pipeline: Any, column: str, limit: int = FILTER_OPTIONS, span:
     return result
 
 
+def _temporal(pipeline: Pipeline) -> tuple[str, ...]:
+    """The columns of a metric pipeline that hold truncated dates."""
+    step = next((t for t in pipeline.sql_transforms if isinstance(t, MetricAggregate)), None)
+    return tuple(step.temporal) if step is not None else ()
+
+
 def _parse_temporal(pipeline: Pipeline, data: Any) -> Any:
     """
     ``data`` with the truncated dates of a metric pipeline as timestamps,
     which an engine without a timestamp type, such as SQLite, returns as text.
     """
-    step = next((t for t in pipeline.sql_transforms if isinstance(t, MetricAggregate)), None)
-    if step is None or not isinstance(data, pd.DataFrame):
+    if not isinstance(data, pd.DataFrame):
         return data
-    text = [c for c in step.temporal if c in data.columns and not pd.api.types.is_datetime64_any_dtype(data[c])]
+    text = [c for c in _temporal(pipeline) if c in data.columns and not pd.api.types.is_datetime64_any_dtype(data[c])]
     if not text:
         return data
     data = data.copy()
@@ -1708,8 +1728,27 @@ def metrics_changed() -> None:
 
 
 def _refresh_dashboard(editor: Any) -> None:
-    for node in list(_REFRESHED.get(editor, ())):
-        node._on_dashboard_refresh()
+    """
+    Run the nodes of ``editor`` that read a source again, each source's
+    caches cleared first, once however many nodes read it, so the nodes
+    share the schema and rows they read afresh.
+    """
+    refreshed = [
+        (node, sources) for node in list(_REFRESHED.get(editor, ()))
+        if (sources := node._refresh_sources()) is not None
+    ]
+    for source in {id(source): source for _, sources in refreshed for source in sources}.values():
+        _invalidate_source(source)
+    for node, _ in refreshed:
+        node._refresh()
+
+
+def _invalidate_source(source: Source) -> None:
+    """Drop what ``source`` and the queries on it cached, so the next read queries it again."""
+    source.clear_cache()
+    _forget_source_caches(source)
+    if isinstance(source, BaseSQLSource):
+        forget_probes(source)
 
 
 def forget(pipeline: Any) -> None:
@@ -2178,25 +2217,20 @@ class LumenNode(Viewer):
         """The source the node reads, if it reads one directly."""
         return getattr(self, "source", None)
 
-    def _on_dashboard_refresh(self):
+    def _refresh_sources(self) -> list[Source] | None:
         """
-        Run the node again on the dashboard's refresh with its source's cache
-        cleared. Only nodes that read a source do this: each builds a new
-        pipeline, which flows downstream and is fetched afresh, so one
-        refresh runs each query once.
+        The sources whose caches the dashboard's refresh clears before it
+        runs the node again, or None if the refresh leaves the node alone.
+        Only nodes that read a source run again: each builds a new pipeline,
+        which flows downstream and is fetched afresh, so one refresh runs
+        each query once.
         """
         source = self._read_source()
         inputs = source if isinstance(source, (list, tuple)) else [source]
         # A SQL node's result changes when that node runs again, which runs this node then.
         if any(is_derived(source) for source in inputs):
-            return
-        for source in inputs:
-            if isinstance(source, Source):
-                source.clear_cache()
-                _forget_source_caches(source)
-            if isinstance(source, BaseSQLSource):
-                forget_probes(source)
-        self._refresh()
+            return None
+        return [source for source in inputs if isinstance(source, Source)]
 
     def _resolve(self) -> Any:
         raise NotImplementedError
@@ -2772,12 +2806,13 @@ class SQLNode(GlobalFilterTarget, LumenNode):
 
         dialect = _read(getattr(self._input, "dialect", None))
         aggregated = any(step.get("op") == "aggregate" for edge in via for step in edge.get("transform") or [])
+        picks = picks_rows(self.sql, dialect)
         rows = None
-        if aggregated or picks_rows(self.sql, dialect):
+        if aggregated or picks:
             data = self._object.data
             rows = len(data) if isinstance(data, pd.DataFrame) else None
         step = aggregating_step(via, rows) if aggregated else None
-        if picks_rows(self.sql, dialect) and step is None and rows != 1:
+        if picks and step is None and rows != 1:
             return None
         detail = describe_query(self.sql, dialect)
         if step is not None:
@@ -2965,8 +3000,10 @@ def _metric_schema(metric: Metric, query: Query, pipeline: Pipeline, timeout: fl
     its query without rows, with each measure's and dimension's ``d3_format``
     and ``description``.
     """
-    sql = pipeline_sql(pipeline)
-    frame = execute(pipeline.source, SQLLimit(limit=0, write=pipeline.source.dialect).apply(sql), timeout)
+    plan = sql_plan(pipeline)
+    if plan is None:
+        raise ValueError(f"The pipeline of metric {metric.name!r} does not compile to one SQL statement.")
+    frame = execute(pipeline.source, SQLLimit(limit=0, write=pipeline.source.dialect).apply(plan.sql), timeout)
     schema = get_dataframe_schema(_parse_temporal(pipeline, frame))["items"]["properties"]
     for name in schema:
         field = metric.measures.get(name) or metric.dimensions.get(name)
@@ -3017,12 +3054,13 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
         values = coerce_dimension_values(metric, values, columns)
         transform = aggregate(metric, query, values, dialect)
         transform.columns = list(columns)
-        result = transform.apply(table_sql(metric.table, read))
+        result = checked = transform.apply(table_sql(metric.table, read))
         if query.limit is not None and query.limit > limit:
             query = dataclasses.replace(query, limit=limit)
             transform = aggregate(metric, query, values, dialect)
             transform.columns = list(columns)
-        check_query(transform.apply(table_sql(metric.table, read)), source)
+            checked = transform.apply(table_sql(metric.table, read))
+        check_query(checked, source)
         pipeline = make_pipeline(
             source=source, table=metric.table, schema={}, name=metric.name,
             sql_transforms=[transform, SQLLimit(limit=limit, write=dialect)],
