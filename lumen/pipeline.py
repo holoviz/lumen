@@ -34,8 +34,8 @@ from .sources.base import BaseSQLSource, Source
 from .state import state
 from .transforms.base import Columns, Filter as FilterTransform, Transform
 from .transforms.sql import (
-    MetricAggregate, SQLColumns, SQLGroupBy, SQLLimit, SQLPreFilter,
-    SQLTransform,
+    MetricAggregate, SQLAggregate, SQLColumns, SQLGroupBy, SQLLimit, SQLOrder,
+    SQLOverride, SQLPreFilter, SQLSelect, SQLTransform,
 )
 from .util import (
     DATAFRAME_BACKENDS, as_narwhals, as_pandas, catch_and_notify, collect_lazy,
@@ -210,6 +210,13 @@ def distinct_sql(sql: str, column: str, limit: int, dialect: str | None, *, orde
     if ordered:
         query = query.order_by(col_expr)
     return query.limit(limit).sql(dialect=dialect)
+
+
+# The JSON schema type of a grouped column by how it is reduced; None keeps the column's own.
+_GROUP_TYPES: dict[str, dict[str, str] | None] = {
+    'sum': None, 'mean': {'type': 'number'}, 'min': None, 'max': None,
+    'count': {'type': 'integer'}, 'size': {'type': 'integer'},
+}
 
 
 @dataclass(frozen=True)
@@ -1307,6 +1314,135 @@ class Pipeline(Viewer, Component):
             return lo, hi
 
         return self._cached_query("span", query, run)
+
+    def _pushed_down(self, steps: Sequence[SQLTransform], schema: dict[str, Any]) -> Pipeline | None:
+        """
+        A copy of the pipeline that runs ``steps`` in its query, after its
+        filters, predicates and steps and before its trailing row limits,
+        with ``schema`` as its columns; None when the pipeline does not run
+        as one statement on its source or a predicate does not compile.
+        """
+        plan = self._sql_plan()
+        if plan is None or plan.unapplied:
+            return None
+        for step in steps:
+            step.param.update(read=plan.dialect, write=plan.dialect)
+        transforms = list(self.sql_transforms)
+        chain = transforms[:len(transforms) - len(plan.trailing)]
+        filters, predicates = list(self.filters), self.predicates
+        if predicates:
+            # Predicates filter the result of the chain, so the steps read them compiled into it.
+            chain = [SQLOverride(override=plan.sql, read=plan.dialect, write=plan.dialect)]
+            filters, predicates = [], ()
+        return type(self)(
+            source=self.source,
+            table=self.table,
+            schema=schema,
+            filters=filters,
+            sql_transforms=[*chain, *steps, *plan.trailing],
+            dataframe_backend=self.dataframe_backend,
+            sql_pushdown=self.sql_pushdown,
+            predicates=predicates,
+            _lean=True,
+        )
+
+    def _columns_schema(self, columns: Sequence[str]) -> dict[str, Any] | None:
+        """The JSON schema of ``columns``, None if the pipeline's schema lacks one of them."""
+        raw = self.schema or {}
+        if any(column not in raw for column in columns):
+            return None
+        return {column: raw[column] for column in columns}
+
+    def _frame_queryable(self) -> Any:
+        from panel_flowdash.queryable import NarwhalsQueryable
+
+        return NarwhalsQueryable(self.to_frame())
+
+    def selected_pipeline(self, columns: Sequence[str]) -> Pipeline | None:
+        """
+        The pipeline limited to ``columns``, in that order, with the
+        columns it lacks left out, as one query; None if it does not run as
+        one query on its source.
+        """
+        names = list(self._queryable_schema())
+        keep = list(dict.fromkeys(str(c) for c in columns if str(c) in names))
+        if not keep or keep == names:
+            return self
+        schema = self._columns_schema(keep)
+        return None if schema is None else self._pushed_down([SQLSelect(columns=keep)], schema)
+
+    def sorted_pipeline(self, order: Sequence[tuple[str, bool]]) -> Pipeline | None:
+        """
+        The pipeline sorted by ``(column, descending)`` pairs, nulls last,
+        before its row limit, as one query; None if it does not run as one
+        query on its source. Columns it lacks are left out.
+        """
+        names = self._queryable_schema()
+        order = [(str(c), bool(d)) for c, d in order if str(c) in names]
+        if not order:
+            return self
+        schema = self._columns_schema(list(names))
+        if schema is None:
+            return None
+        if '__len__' in (self.schema or {}):
+            schema['__len__'] = self.schema['__len__']
+        step = SQLOrder(by=[c for c, _ in order], descending=[d for _, d in order], nulls_last=True)
+        return self._pushed_down([step], schema)
+
+    def grouped_pipeline(self, by: str, column: str, how: str, top: int = 0) -> Pipeline | None:
+        """
+        One row per non-null value of ``by`` with ``column`` reduced by
+        ``how``, largest first and ties by ``by``, at most ``top`` rows if
+        positive, as one query before the pipeline's row limit; None if it
+        does not run as one query on its source. See ``grouped``.
+        """
+        if top < 0:
+            raise ValueError(f"top must be non-negative, got {top!r}.")
+        names = self._queryable_schema()
+        missing = next((c for c in (by, column) if c not in names), None)
+        if missing is not None:
+            raise KeyError(missing)
+        if how not in _GROUP_TYPES:
+            raise ValueError(f"Unsupported grouping {how!r}; expected one of {tuple(_GROUP_TYPES)}.")
+        schema = self._columns_schema([by, column])
+        if schema is None or by == column:
+            return None
+        kept = {k: v for k, v in schema[column].items() if k in ('type', 'format')}
+        reduced = _GROUP_TYPES[how] or kept
+        if how == 'sum' and kept.get('type') != 'integer':
+            reduced = {'type': 'number'}
+        steps = [
+            SQLAggregate(by=[by], columns=[column], method=how, drop_null_keys=True),
+            SQLOrder(by=[column, by], descending=[True, False], nulls_last=True, limit=top or None),
+        ]
+        return self._pushed_down(steps, {by: schema[by], column: reduced})
+
+    def select(self, columns: Sequence[str]) -> Any:
+        """
+        The ``LazyQueryable`` projection of FlowDash: the pipeline limited to
+        ``columns`` as one query, see ``selected_pipeline``, or else its rows
+        limited to them.
+        """
+        pushed = self.selected_pipeline(columns)
+        return pushed if pushed is not None else self._frame_queryable().select(columns)
+
+    def sorted(self, order: Sequence[tuple[str, bool]]) -> Any:
+        """
+        The ``LazyQueryable`` sort of FlowDash: the pipeline sorted by
+        ``(column, descending)`` pairs as one query, see ``sorted_pipeline``,
+        or else its rows sorted.
+        """
+        pushed = self.sorted_pipeline(order)
+        return pushed if pushed is not None else self._frame_queryable().sorted(order)
+
+    def grouped(self, by: str, column: str, how: str, top: int = 0) -> Any:
+        """
+        The ``LazyQueryable`` grouping of FlowDash: ``column`` reduced by
+        ``how`` per non-null value of ``by``, largest first, as one query,
+        see ``grouped_pipeline``, or else over its rows.
+        """
+        pushed = self.grouped_pipeline(by, column, how, top)
+        return pushed if pushed is not None else self._frame_queryable().grouped(by, column, how, top)
 
     def _fetch_frame(self, sql: str) -> nw.DataFrame[Any]:
         def run() -> nw.DataFrame[Any]:

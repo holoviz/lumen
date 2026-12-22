@@ -170,6 +170,10 @@ class _Fetched:
 
 
 _FETCHED: weakref.WeakKeyDictionary[Pipeline, _Fetched] = weakref.WeakKeyDictionary()
+# A copy of a pipeline a view reads sorted or limited to some columns, with the pipeline it copies.
+_COPY_OF: weakref.WeakKeyDictionary[Pipeline, weakref.ref] = weakref.WeakKeyDictionary()
+# How many rows the largest fetch of a copy of a pipeline read, by the pipeline.
+_COPY_ROWS: weakref.WeakKeyDictionary[Pipeline, int] = weakref.WeakKeyDictionary()
 # What a SQL or metric node's result source is made of, ``derive``'s arguments, and the
 # source once it is first read. The entry lives on the pipeline because it refers back to
 # it: as a WeakKeyDictionary value it kept every pipeline and its DuckDB threads alive.
@@ -1338,7 +1342,31 @@ def _fetch_rows(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) 
     with _SOURCE_CACHE_LOCK:
         if fetched.data is None or rows > fetched.requested:
             fetched.requested, fetched.limit, fetched.data = rows, limit, cached
+        if (copied := _COPY_OF.get(pipeline)) is not None and (original := copied()) is not None:
+            count = min(len(cached), limit)
+            _COPY_ROWS[original] = max(count, _COPY_ROWS.get(original, 0))
     return data
+
+
+def _holds_rows(pipeline: Pipeline, rows: int) -> bool:
+    """Whether ``fetch`` reads ``rows`` rows of ``pipeline`` from rows already fetched rather than run a query."""
+    with _SOURCE_CACHE_LOCK:
+        fetched = _FETCHED.get(pipeline)
+        if fetched is not None and fetched.data is not None and (
+            fetched.requested >= rows or len(fetched.data) < fetched.requested
+        ):
+            return True
+    try:
+        parts = _pipeline_sql_parts(pipeline, rows)
+    except Exception:
+        return False
+    if parts is None:
+        return False
+    sql_key, limit = parts[3], parts[2]
+    with _SOURCE_CACHE_LOCK:
+        sql_cache = _source_cache(_FETCHED_SQL, pipeline.source, _cache_state(pipeline.source))
+        entry = sql_cache.get(sql_key) if sql_cache is not None else None
+        return entry is not None and _covers(entry, limit)
 
 
 def _read_rows(pipeline: Pipeline, query: Pipeline, limit: int, timeout: float) -> tuple[Any, Any]:
@@ -1756,6 +1784,7 @@ def forget(pipeline: Any) -> None:
     if isinstance(pipeline, Pipeline):
         with _SOURCE_CACHE_LOCK:
             _FETCHED.pop(pipeline, None)
+            _COPY_ROWS.pop(pipeline, None)
         _PREVIEW_FAILED.pop(pipeline, None)
         forget_distinct(pipeline)
         _forget_source_caches(pipeline.source)
@@ -1987,6 +2016,15 @@ def _largest_fetch(pipeline: Pipeline) -> tuple[int, Any] | None:
             return None
         limit, data = fetched.limit, fetched.data
     return limit, data.head(limit) if len(data) > limit else data
+
+
+def fetched_rows(pipeline: Pipeline) -> int | None:
+    """How many rows the largest fetch of ``pipeline``, or of a sorted or narrowed copy of it, read."""
+    with _SOURCE_CACHE_LOCK:
+        copied = _COPY_ROWS.get(pipeline)
+    own = _largest_fetch(pipeline)
+    counts = [count for count in (copied, None if own is None else len(own[1])) if count is not None]
+    return max(counts, default=None)
 
 
 def _fetched_preview(pipeline: Pipeline) -> pd.DataFrame | None:
@@ -2550,6 +2588,48 @@ class QueryablePipeline:
             unapplied.extend(UnappliedFilter(field, error.reason) for error in missed)
         filtered, rest = pipeline.apply_filters(remaining)
         return QueryablePipeline(filtered, self._ceiling, self._editor), [*unapplied, *rest]
+
+    def _derived(self, pipeline: Pipeline | None, read: Callable[[Any], Any], same_rows: bool = True) -> Any:
+        """
+        An adapter over ``pipeline``, a step of this one's query, which has
+        the same rows if ``same_rows``, so a metric's dimensions still
+        filter it before it aggregates and its fetch counts this one's rows;
+        else ``read`` of the rows up to the row ceiling, for a pipeline that
+        does not run as one query.
+        """
+        if pipeline is None:
+            from panel_flowdash.queryable import NarwhalsQueryable
+
+            return read(NarwhalsQueryable(self.to_frame()))
+        if pipeline is self._pipeline:
+            return self
+        if same_rows:
+            with _SOURCE_CACHE_LOCK:
+                _COPY_OF[pipeline] = weakref.ref(self._pipeline)
+            if _metric_step(pipeline) is not None:
+                pipeline = _keep_dimensions(self._pipeline, pipeline)
+        return QueryablePipeline(pipeline, self._ceiling, self._editor)
+
+    def select(self, columns: Sequence[str]) -> Any:
+        """
+        The pipeline limited to ``columns`` in its query, for a view reading
+        only those, unless its rows are fetched already, e.g. by a data
+        node, which the view then shares rather than query again.
+        """
+        if _holds_rows(self._pipeline, self._ceiling):
+            return self
+        return self._derived(self._pipeline.selected_pipeline(columns), lambda q: q.select(columns))
+
+    def sorted(self, order: Sequence[tuple[str, bool]]) -> Any:
+        """The pipeline sorted by ``(column, descending)`` pairs in its query, before the row ceiling cuts it."""
+        return self._derived(self._pipeline.sorted_pipeline(order), lambda q: q.sorted(order))
+
+    def grouped(self, by: str, column: str, how: str, top: int = 0) -> Any:
+        """``column`` reduced by ``how`` per value of ``by`` in the pipeline's query, over all of its rows."""
+        return self._derived(
+            self._pipeline.grouped_pipeline(by, column, how, top),
+            lambda q: q.grouped(by, column, how, top), same_rows=False,
+        )
 
     def to_frame(self, *, limit: int | None = None) -> Any:
         import narwhals as nw
@@ -3325,8 +3405,8 @@ class MetricNode(PipelineNode):
 
     def _rows(self, metric: Metric) -> int | None:
         """How many rows the node gives: as fetched, else one for a structured metric without dimensions."""
-        if isinstance(self._object, Pipeline) and (entry := _largest_fetch(self._object)) is not None:
-            return len(entry[1])
+        if isinstance(self._object, Pipeline) and (rows := fetched_rows(self._object)) is not None:
+            return rows
         if metric.form == "structured" and not self.dimensions:
             return 1
         return None
