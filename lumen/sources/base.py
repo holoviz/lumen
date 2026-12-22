@@ -1531,6 +1531,42 @@ class BaseSQLSource(Source):
         except TimeoutError as e:
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
 
+    def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False) -> DataFrame:
+        """
+        Executes a SQL query from synchronous code, giving up after
+        `timeout` seconds, counted from this call, so time spent waiting
+        for a worker counts too.
+
+        The default runs `execute_with_timeout` on a persistent event loop
+        whose workers are bounded, so statements a non-cancelling driver
+        leaves running cannot take more threads than that.
+
+        Arguments
+        ---------
+        sql_query : str
+            The SQL Query to execute
+        timeout : float | None
+            Seconds to wait for the result, or None to wait indefinitely.
+        fetch : bool
+            Whether to return the result in `dataframe_backend` like `fetch`.
+
+        Raises
+        ------
+        QueryTimeoutError
+            If the query does not finish within `timeout` seconds.
+        """
+        from ..util import run_sync
+
+        # A little longer than the timeout, which the coroutine enforces, so a
+        # worker that never frees up still cannot hold the caller
+        wait = None if timeout is None else timeout + 1
+        try:
+            return run_sync(self.execute_with_timeout(sql_query, timeout, fetch), wait, loop="sql")
+        except TimeoutError as e:
+            if isinstance(e, QueryTimeoutError):
+                raise
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
+
     def missing_table(self, error: Exception) -> str | None:
         """
         Returns the table a query error reports as missing.

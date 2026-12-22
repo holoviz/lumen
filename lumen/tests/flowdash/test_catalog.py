@@ -439,6 +439,7 @@ def test_a_refresh_reads_the_project_file_and_parses_its_access_rules_once(tmp_p
 def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_rows_again(project, monkeypatch):
     from concurrent.futures import Future
 
+    from lumen.data.stats import get_stats_store
     from lumen.flowdash import catalog_admin as module
 
     samples = []
@@ -452,6 +453,7 @@ def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_ro
         return result
 
     monkeypatch.setattr(module, "table_detail", detail)
+    monkeypatch.setattr(type(get_stats_store()), "is_current", lambda self, source, table, pending: True)
     view = _settings(project)
     view.open_table("shop", "orders")
     assert samples == [True, False]

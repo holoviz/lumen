@@ -70,19 +70,65 @@ DENIED_FUNCTIONS = frozenset({
     "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
     # DuckDB: the secrets the engine holds and the databases it has attached
     "which_secret", "duckdb_secrets", "pragma_database_list",
+    # Databricks: secrets, static Java methods, the storage paths of a table's files, outbound
+    # requests and model endpoints, Avro/Protobuf codecs that can read descriptor files or call a
+    # schema registry, and the metastore, sharing recipient and session. Its table functions
+    # (read_files, read_kafka, list_secrets, event_log, ...) are refused as tables the source does not list.
+    "secret", "try_secret", "reflect", "try_reflect", "java_method",
+    "input_file_name", "input_file_block_start", "input_file_block_length", "http_request",
+    "from_avro", "to_avro", "from_protobuf", "to_protobuf", "current_metastore", "current_version",
+    "current_recipient", "current_timezone", "is_member", "is_account_group_member",
+    # SQL Server: definitions, metadata and files of objects the query does not name, keys and
+    # certificates, and the server's settings, logins and identity
+    "object_definition", "object_id", "object_name", "object_schema_name", "schema_id", "col_name",
+    "col_length", "index_col", "ident_current", "stats_date", "file_name", "file_id", "file_idex",
+    "filegroup_name", "filegroup_id", "db_name", "db_id", "original_db_name", "host_name", "host_id",
+    "original_login", "has_perms_by_name", "has_dbaccess", "permissions", "user_name", "user_id",
+    "database_principal_id", "app_name", "session_context", "context_info", "is_srvrolemember",
+    "is_rolemember", "current_request_id", "current_transaction_id", "certencoded", "certprivatekey",
+    "cert_id", "key_id", "key_guid", "key_name", "asymkey_id", "signbycert", "signbyasymkey",
+    "pwdcompare", "pwdencrypt",
+    # MySQL and MariaDB: files on the database server and the session
+    "load_file", "connection_id", "system_user",
+    # SQL Server: the login, the server and object definitions
+    "suser_name", "suser_sname", "suser_id", "suser_sid",
+    "serverproperty", "databasepropertyex", "connectionproperty",
+    "objectproperty", "objectpropertyex",
+    "columnproperty", "schema_name", "type_id", "type_name",
+    "typeproperty", "indexproperty", "indexkey_property",
+    # ClickHouse: the session, the server's settings and files
+    "currentuser", "currentdatabase", "currentschemas", "currentprofiles", "currentroles",
+    "enabledprofiles", "enabledroles", "defaultprofiles", "defaultroles", "getsetting",
+    "getsettingordefault", "getmacro", "getserverport", "hostname", "fqdn", "serveruuid", "displayname",
+    "getclienthttpheader", "file",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
 # query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
-# and pg_file_unlink, lo_import and lo_export, or dblink_exec.
-DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$")
-DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
+# and pg_file_unlink, lo_import and lo_export, dblink_exec, Databricks' ai_* model functions,
+# SQL Server's suser_sid and suser_sname logins, decryptbykey and decryptbycert, its serverproperty,
+# loginproperty, sessionproperty, objectpropertyex and other *property readers, or ClickHouse's dictGet and
+# dictGetString, which read dictionaries the query does not name.
+DENIED_PREFIXES = (
+    "pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_", "suser_", "decryptby",
+    "dictget", "dicthas", "dictisin", "joinget", "filesystem",
+    # ClickHouse's structure probes
+    "hascolumnin",
+)
+DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema", "property", "propertyex")
 
 
 def denied_function(name: str) -> bool:
     """Whether a query may not call the scalar function ``name`` (lowercase)."""
-    return name in DENIED_FUNCTIONS or name.startswith(DENIED_PREFIXES) or name.endswith(DENIED_SUFFIXES)
+    return (
+        name in DENIED_FUNCTIONS
+        or name.startswith(DENIED_PREFIXES)
+        or name.endswith(DENIED_SUFFIXES)
+        or "setting" in name
+    )
 
+
+_MYSQL_EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)", re.IGNORECASE)
 _CANDIDATE_BINDINGS_RE = re.compile(r'Candidate bindings:\s*(?::\s*)?"([^"]+)"')
 _LINE_BLOCK_RE = re.compile(
     r"(?m)^(?P<prefix>LINE\s+(?P<line>\d+):\s?)(?P<snippet>[^\n]*)\n(?P<carets>[ \t]*\^+)"
@@ -438,6 +484,12 @@ def check_query(
     """
     validate_read_only_sql(sql, source.dialect)
     dialect = _read(source.dialect)
+    if dialect == "mysql" and _MYSQL_EXECUTABLE_COMMENT_RE.search(sql):
+        # MySQL and MariaDB run the body of /*! ... */, /*M! ... */ and optimizer-hint comments, which sqlglot
+        # parses as plain comments, so nothing inside them has been checked.
+        raise _DiagnosticError(CheckDiagnostic(
+            "The query has a comment MySQL executes (/*! ... */, /*M! ... */ or /*+ ... */).", field="sql",
+        ))
     parsed = sqlglot.parse_one(sql, read=dialect)
     ctes = {cte.alias_or_name.lower(): cte.this for cte in parsed.find_all(exp.CTE)}
     if not _reads_a_table(parsed, ctes):
@@ -454,6 +506,27 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
+    # T-SQL's @@VERSION, @@SERVERNAME and the like read the engine's settings, as ``version`` does.
+    # MySQL's @@version parses as a bare SessionParameter, T-SQL's as a Parameter around one.
+    for param in (*parsed.find_all(exp.Parameter), *parsed.find_all(exp.SessionParameter)):
+        if isinstance(param, exp.SessionParameter) or isinstance(param.this, (exp.Parameter, exp.SessionParameter)):
+            var = param.find(exp.Var)
+            name = var.name if var else ""
+            line, column, end_column = _locate_token(sql, f"@@{name}", dialect=dialect)
+            raise _DiagnosticError(CheckDiagnostic(
+                f"The query reads @@{name}, a setting or variable of the engine.",
+                line=line,
+                column=column,
+                end_column=end_column,
+                field="sql",
+            ))
+    if any(select.args.get("settings") for select in parsed.find_all(exp.Select)):
+        # ClickHouse's SELECT ... SETTINGS changes the engine's settings for the query.
+        raise _DiagnosticError(CheckDiagnostic("The query changes the engine's settings.", field="sql"))
+    if any(select.args.get("format") for select in parsed.find_all(exp.Select)):
+        raise _DiagnosticError(CheckDiagnostic("The query sets the output format.", field="sql"))
+    if any(select.args.get("locks") for select in parsed.find_all(exp.Select)):
+        raise _DiagnosticError(CheckDiagnostic("The query locks rows (FOR UPDATE or FOR SHARE).", field="sql"))
     names, functions = _relations(source)
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Identifier):
@@ -491,7 +564,25 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
-    from .access import VALUE_TABLE_FUNCTIONS, rows_function
+    from .access import VALUE_TABLE_FUNCTIONS, lateral_function, rows_function
+
+    # ``, LATERAL f(...)`` and T-SQL ``CROSS APPLY f(...)`` call table functions as FROM does.
+    for lateral in parsed.find_all(exp.Lateral):
+        name = lateral_function(lateral)
+        if name is None or name in VALUE_TABLE_FUNCTIONS:
+            continue
+        call = lateral.this.sql(dialect=dialect)
+        if call in functions:
+            continue
+        line, column, end_column = _locate_token(sql, name, dialect=dialect, is_call=True)
+        raise _DiagnosticError(CheckDiagnostic(
+            f"The query calls {call}; queries may only read the "
+            f"source's tables: {_names(_listed(source, context, assistant))}.",
+            line=line,
+            column=column,
+            end_column=end_column,
+            field="sql",
+        ))
 
     # Snowflake's TABLE(...), e.g. TABLE(RESULT_SCAN(LAST_QUERY_ID())), holds no Table to check above.
     for rows in parsed.find_all(exp.TableFromRows):

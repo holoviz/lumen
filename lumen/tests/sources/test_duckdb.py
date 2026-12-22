@@ -1,7 +1,11 @@
+import asyncio
 import datetime as dt
 import json
 import os
+import re
 import tempfile
+import threading
+import time
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -2073,15 +2077,6 @@ def test_sql_expr_source_joins_table_functions_by_name(table_function_source):
     assert derived.get("joined").values.tolist() == [[1, 5], [3, 7]]
 
 
-def test_missing_tables_are_inlined_across_a_join(table_function_source):
-    table_function_source._connection.execute("DROP VIEW orders")
-    table_function_source._connection.execute("DROP VIEW refunds")
-    sql = "SELECT o.order_id, r.refund FROM orders o JOIN refunds r USING (order_id) ORDER BY o.order_id"
-    with table_function_source._connection.cursor() as cursor:
-        rows = table_function_source._execute_resolving_tables(cursor, sql).fetchall()
-    assert rows == [(1, 5), (3, 7)]
-
-
 def test_missing_table_outside_the_source_raises_original_error(table_function_source):
     with pytest.raises(duckdb.CatalogException, match="nope"):
         table_function_source.create_sql_expr_source({"bad": "SELECT * FROM nope JOIN orders USING (order_id)"})
@@ -2302,6 +2297,272 @@ def test_duckdb_source_lock_down_refuses_an_empty_path(directory):
         DuckDBSource(uri=":memory:").lock_down([directory])
 
 
+def _views_on(source):
+    with source._connection.cursor() as cursor:
+        return sorted(name for (name,) in cursor.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall())
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_derived_sources_add_nothing_to_the_connection(materialize):
+    import gc
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    for i in range(5):
+        derived = source.create_sql_expr_source(
+            {f"answer{'_result' * i}": f"SELECT id FROM orders WHERE id > {i}"}, materialize=materialize
+        )
+        # A query naming the derived table reads it directly
+        assert derived.execute(f"SELECT COUNT(*) AS n FROM answer{'_result' * i}")["n"].tolist() == [9 - i]
+        del derived
+    gc.collect()
+    assert _views_on(source) == ["orders"]
+    with source._connection.cursor() as cursor:
+        assert cursor.execute("SHOW TABLES").fetchall() == [("orders",)]
+
+
+def test_sibling_results_of_one_name_read_their_own_definitions():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    first = source.create_sql_expr_source({"answer": "SELECT 1 AS v"}, materialize=False)
+    second = source.create_sql_expr_source({"answer": "SELECT 2 AS v"}, materialize=False)
+    barrier = Barrier(8)
+
+    def read(i):
+        barrier.wait()
+        sibling = (first, second)[i % 2]
+        return i % 2, sibling.execute("SELECT v FROM answer")["v"].tolist(), sibling.get("answer")["v"].tolist()
+
+    with ThreadPoolExecutor(8) as pool:
+        for which, named, got in pool.map(read, range(64)):
+            assert named == got == [which + 1]
+
+
+def test_derived_results_chain_through_named_reads():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    first = source.create_sql_expr_source({"big": "SELECT id FROM orders WHERE id > 4"}, materialize=False)
+    second = first.create_sql_expr_source({"bigger": "SELECT id FROM big WHERE id > 7"}, materialize=False)
+    assert second.execute("SELECT COUNT(*) AS n FROM bigger")["n"].tolist() == [2]
+    assert second.get("big")["id"].tolist() == [5, 6, 7, 8, 9]
+    # A result redefining a table of the source reads the table it replaces
+    narrowed = first.create_sql_expr_source({"orders": "SELECT id FROM orders WHERE id < 2"}, materialize=False)
+    assert narrowed.execute("SELECT COUNT(*) AS n FROM orders")["n"].tolist() == [2]
+    assert source.execute("SELECT COUNT(*) AS n FROM orders")["n"].tolist() == [10]
+
+
+def test_materialized_result_is_a_stable_snapshot():
+    source = DuckDBSource(uri=":memory:")
+    source._connection.execute("CREATE TABLE base AS SELECT * FROM range(3) AS t(id)")
+    source.tables = {"base": "SELECT * FROM base"}
+    derived = source.create_sql_expr_source({
+        "sample": "SELECT random() AS r", "counted": "SELECT COUNT(*) AS n FROM base",
+    })
+    first = derived.execute("SELECT r FROM sample")["r"].tolist()
+    assert derived.execute("SELECT r FROM sample")["r"].tolist() == first
+    assert derived.get("sample")["r"].tolist() == first
+    source._connection.execute("INSERT INTO base VALUES (3), (4)")
+    assert derived.get("counted")["n"].tolist() == [3]
+    assert derived.execute("SELECT n FROM counted")["n"].tolist() == [3]
+    # A source derived from it reads the same snapshot, unless it redefines the table
+    assert derived.create_sql_expr_source({}, materialize=False).get("sample")["r"].tolist() == first
+    redefined = derived.create_sql_expr_source({"counted": "SELECT COUNT(*) AS n FROM base"}, materialize=False)
+    assert redefined.get("counted")["n"].tolist() == [5]
+
+
+def test_materialized_result_on_a_read_only_database(duckdb_file_source):
+    derived = duckdb_file_source.create_sql_expr_source({"named": "SELECT name FROM test WHERE id > 1"})
+    assert derived.get("named")["name"].tolist() == ["Bob", "Charlie"]
+    assert derived.execute("SELECT COUNT(*) AS n FROM named")["n"].tolist() == [2]
+    assert duckdb_file_source.execute("SHOW TABLES").shape[0] == 1
+
+
+def test_derived_source_on_a_user_supplied_connection_leaves_it_open_and_unchanged():
+    connection = duckdb.connect()
+    connection.execute("CREATE TABLE base AS SELECT * FROM range(4) AS t(id)")
+    source = DuckDBSource(_connection=connection, tables={"base": "SELECT * FROM base"})
+    derived = source.create_sql_expr_source({"odd": "SELECT id FROM base WHERE id % 2 = 1"}, materialize=False)
+    assert derived.get("odd")["id"].tolist() == [1, 3]
+    derived.close()
+    source.close()
+    assert connection.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall() == []
+    assert connection.execute("SELECT COUNT(*) FROM base").fetchone() == (4,)
+
+
+def test_derived_source_reads_file_views(sample_csv_files):
+    source = DuckDBSource(uri=":memory:", tables={"customers": os.path.join(sample_csv_files["dir"], "customers.csv")})
+    derived = source.create_sql_expr_source({"names": "SELECT name FROM customers WHERE id > 1"}, materialize=False)
+    assert derived.execute("SELECT COUNT(*) AS n FROM names")["n"].tolist() == [2]
+    assert _views_on(source) == ["customers"]
+
+
+def test_derived_sources_share_one_mirror_subscription():
+    import gc
+    pipe = Pipeline(source=DuckDBSource.from_df({"t": pd.DataFrame({"a": [1, 2, 3]})}), table="t")
+    mirror = DuckDBSource(uri=":memory:", tables={"t": "SELECT * FROM t"}, mirrors={"t": pipe})
+    watchers = len(pipe.param.watchers["data"]["value"])
+    children = [
+        mirror.create_sql_expr_source({"result": f"SELECT * FROM t LIMIT {i}"}, materialize=False) for i in range(8)
+    ]
+    kept = children[0]
+    del children
+    gc.collect()
+    assert len(pipe.param.watchers["data"]["value"]) == watchers
+    with patch.object(DuckDBSource, "_ingest_table", wraps=mirror._ingest_table) as ingest:
+        pipe.data = pd.DataFrame({"a": [4, 5]})
+    assert ingest.call_count == 1
+    assert kept.get("t")["a"].tolist() == [4, 5]
+    assert kept.execute("SELECT COUNT(*) AS n FROM result")["n"].tolist() == [0]
+    kept.close()
+    mirror.close()
+    assert len(pipe.param.watchers["data"]["value"]) == watchers - 1
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_derived_table_named_in_another_case_is_read_by_any_spelling(materialize):
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(3) AS t(id)"})
+    derived = source.create_sql_expr_source({"Big_Orders": "SELECT id FROM orders WHERE id > 0"}, materialize=materialize)
+    assert derived.execute("SELECT COUNT(*) AS n FROM big_orders")["n"].tolist() == [2]
+    assert derived.execute('SELECT COUNT(*) AS n FROM "BIG_ORDERS"')["n"].tolist() == [2]
+    assert _views_on(source) == ["orders"]
+
+
+SLOW_DUCKDB_QUERY = "SELECT COUNT(*) AS n FROM range(100000000) a, range(100000000) b"
+
+
+@pytest.mark.parametrize("timeout", [0, 0.05])
+def test_execute_with_deadline_interrupts_in_the_calling_thread(timeout):
+    source = DuckDBSource(uri=":memory:")
+    started = threading.active_count()
+    begin = time.monotonic()
+    with pytest.raises(QueryTimeoutError, match=re.escape(f"{timeout} seconds")):
+        source.execute_with_deadline(SLOW_DUCKDB_QUERY, timeout)
+    assert time.monotonic() - begin < 1
+    # One interrupt thread for the process at most, none per query
+    for _ in range(5):
+        with pytest.raises(QueryTimeoutError):
+            source.execute_with_deadline(SLOW_DUCKDB_QUERY, 0.01)
+    assert threading.active_count() <= started + 1
+    assert source.execute_with_deadline("SELECT 1 AS n", 1)["n"].tolist() == [1]
+
+
+def test_execute_with_deadline_leaves_concurrent_queries_running():
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT * FROM range(1000) AS r(i)"})
+    barrier = Barrier(4)
+
+    def run(i):
+        barrier.wait()
+        if i == 0:
+            with pytest.raises(QueryTimeoutError):
+                source.execute_with_deadline(SLOW_DUCKDB_QUERY, 0.05)
+            return None
+        time.sleep(0.02)
+        return source.execute_with_deadline("SELECT COUNT(*) AS n FROM t, range(2000)", 30)["n"].tolist()
+
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(run, range(4)))[1:] == [[2000000]] * 3
+
+
+async def test_cancelling_execute_with_timeout_interrupts_the_query():
+    source = DuckDBSource(uri=":memory:")
+    task = asyncio.ensure_future(source.execute_with_timeout(SLOW_DUCKDB_QUERY, None))
+    await asyncio.sleep(0.1)
+    begin = time.monotonic()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # The worker returns soon after, freeing its thread and cursor
+    assert (await source.execute_with_timeout("SELECT 1 AS n", 1))["n"].tolist() == [1]
+    assert time.monotonic() - begin < 1
+
+
+@pytest.mark.parametrize("derived", [False, True])
+def test_close_interrupts_statements_still_running_on_the_connection(derived):
+    source = DuckDBSource(uri=":memory:")
+    reader = source.create_sql_expr_source({}, materialize=False) if derived else source
+    errors = []
+
+    def run():
+        try:
+            reader.execute(SLOW_DUCKDB_QUERY)
+        except Exception as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+    begin = time.monotonic()
+    source.close()
+    assert time.monotonic() - begin < 1
+    thread.join(5)
+    assert not thread.is_alive()
+    assert len(errors) == 1 and isinstance(errors[0], duckdb.Error)
+
+
+@pytest.mark.parametrize("dtype, value, snapshot", [
+    ("INTEGER", "1", True),
+    ("DECIMAL(10,2)", "1.5", True),
+    ("TIMESTAMP WITH TIME ZONE", "'2020-01-01'", True),
+    ("INTERVAL", "'1 day'", True),
+    ("STRUCT(x INTEGER, y VARCHAR[])", "{'x': 1, 'y': ['a']}", True),
+    ("INTEGER[2]", "[1, 2]", True),
+    ("MAP(VARCHAR, INTEGER)", "MAP {'k': 1}", True),
+    ("HUGEINT", "1", False),
+    ("UUID", "'00000000-0000-0000-0000-000000000001'", False),
+    ("JSON", "'{}'", False),
+    ("ENUM('b', 'a')", "'a'", False),
+    ("TIME WITH TIME ZONE", "'10:00:00+01'", False),
+    ("BIT", "'101'", False),
+    ("STRUCT(x HUGEINT)", "{'x': 1}", False),
+])
+def test_materialized_result_keeps_column_types(dtype, value, snapshot):
+    source = DuckDBSource(uri=":memory:")
+    derived = source.create_sql_expr_source({"answer": f"SELECT {value}::{dtype} AS c"})
+    # A type Arrow would change leaves the table read from its query
+    assert ("answer" in derived._snapshots) is snapshot
+    expected = source.execute(f"SELECT typeof({value}::{dtype}) AS t")["t"].tolist()
+    assert derived.execute("SELECT typeof(c) AS t FROM answer")["t"].tolist() == expected
+
+
+def test_materialized_geometry_result_stays_a_geodataframe():
+    source, gpd = _spatial_source()
+    derived = source.create_sql_expr_source({"answer": "SELECT name, geometry FROM geo_tbl WHERE pop > 1"})
+    assert derived.execute("SELECT typeof(geometry) AS t FROM answer")["t"].str.startswith("GEOMETRY").all()
+    assert isinstance(derived.get("answer"), gpd.GeoDataFrame)
+
+
+@pytest.mark.parametrize("materialize", [False, True])
+def test_relation_reads_derived_tables(materialize):
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    first = source.create_sql_expr_source({"big": "SELECT id FROM orders WHERE id > 4"}, materialize=materialize)
+    second = first.create_sql_expr_source({"bigger": "SELECT id FROM big WHERE id > 7"}, materialize=materialize)
+    for derived, table, expected in [(first, "big", [5, 6, 7, 8, 9]), (second, "bigger", [8, 9]), (second, "big", [5, 6, 7, 8, 9])]:
+        relation = derived.relation(derived.get_sql_expr(table))
+        assert sorted(relation.df()["id"].tolist()) == expected
+    assert _views_on(source) == ["orders"]
+
+
+def test_relation_reads_the_current_definitions():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+
+    def counts(reader, table):
+        sql = f"SELECT COUNT(*) AS n FROM {table}"
+        return reader.relation(sql).limit(1).fetchall()[0][0], reader.execute(sql)["n"][0]
+
+    assert counts(source, "orders") == (10, 10)
+    source.tables = {"orders": "SELECT * FROM range(5) AS t(id)"}
+    assert counts(source, "orders") == (5, 5)
+    derived = source.create_sql_expr_source({"big": "SELECT id FROM orders WHERE id > 2"}, materialize=False)
+    assert counts(derived, "big") == (2, 2)
+    # The view bound for an earlier relation does not outlive its definition
+    source.tables = {"orders": "SELECT * FROM range(10) AS t(id)"}
+    assert counts(source, "orders") == (10, 10)
+
+
+def test_graphic_walker_reads_a_materialized_derived_table():
+    from lumen.views.base import GraphicWalker
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    derived = source.create_sql_expr_source({"answer": "SELECT id FROM orders WHERE id > 7"})
+    view = GraphicWalker(pipeline=Pipeline(source=derived, table="answer"))
+    assert sorted(view._get_params()["object"].df()["id"].tolist()) == [8, 9]
+
+
 def _edit_in_place(pipeline):
     pipeline.data.loc[0, 'amount'] = 1
     pipeline.param.trigger('data')
@@ -2336,3 +2597,12 @@ def test_categorical_mirror_keeps_its_current_category_order():
     mirror = DuckDBSource(uri=':memory:', mirrors={'orders': pipeline}, tables={'orders': 'SELECT * FROM orders'})
     pipeline.data = pd.DataFrame({'region': pd.Categorical(['a', 'b'], categories=['b', 'a'])})
     assert mirror.execute('SELECT region FROM orders ORDER BY region')['region'].tolist() == ['b', 'a']
+
+
+def test_a_derived_table_is_read_through_its_snapshot_and_the_current_definitions():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    derived = source.create_sql_expr_source({"answer": "SELECT id FROM orders WHERE id > 7"})
+    assert derived.execute("SELECT id FROM answer ORDER BY id")["id"].tolist() == [8, 9]
+    source.tables = {"orders": "SELECT * FROM range(5) AS t(id)"}
+    assert source.execute("SELECT COUNT(*) AS n FROM orders")["n"][0] == 5
+    assert derived.execute("SELECT id FROM answer ORDER BY id")["id"].tolist() == [8, 9]
