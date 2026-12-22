@@ -917,3 +917,38 @@ def test_blocking_analysis_coroutine_leaves_other_coroutines_running():
         assert time.monotonic() - begin < 0.5
     finally:
         release.set()
+
+
+async def test_a_served_analysis_runs_off_the_event_loop_and_the_assistant_waits_for_it(duck, monkeypatch):
+    import threading
+
+    from lumen.agent import _graph
+    from lumen.flowdash import (
+        analysis as flowdash_analysis, nodes as flowdash_nodes,
+    )
+
+    threads = []
+    run_analysis_ = flowdash_analysis.run_analysis
+
+    def recording(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return run_analysis_(*args, **kwargs)
+
+    monkeypatch.setattr(flowdash_analysis, "run_analysis", recording)
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    editor, ops = _setup(duck, [ScaleAmount])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount", "params": {"factor": 3.0}}, name="scaled")
+        ops.connect("sales.pipeline", "scaled.pipeline")
+        node = _component(ops, "scaled")
+        assert node._resolving is not None
+        await _graph.settled(ops, "scaled")
+        assert sorted(_output(ops, "scaled", "data")["scaled"].tolist()) == [15.0, 30.0, 60.0]
+        assert threads and threading.get_ident() not in threads
+
+        ops.set_config("scaled", {"params": {"factor": 1.0}})
+        ops.set_config("scaled", {"params": {"factor": 2.0}})
+        await _graph.settled(ops, "scaled")
+        assert sorted(_output(ops, "scaled", "data")["scaled"].tolist()) == [10.0, 20.0, 40.0]
+    finally:
+        editor.dispose()

@@ -1490,3 +1490,39 @@ def test_dimension_types_mark_time_dimensions_and_the_rest_as_categories():
     }
     assert dimension_types({"d": Dimension("d", "d", time=True)}) == {"d": "datetime"}
     assert dimension_types({"d": {"column": "d", "time": True}}) == {"d": "categorical"}
+
+
+async def test_a_served_metric_node_resolves_off_the_event_loop_and_the_assistant_waits_for_it(dashboard, monkeypatch):
+    import threading
+
+    from lumen.agent import _graph
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    threads = []
+    metric_pipeline_ = flowdash_nodes.metric_pipeline
+
+    def recording(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return metric_pipeline_(*args, **kwargs)
+
+    monkeypatch.setattr(flowdash_nodes, "metric_pipeline", recording)
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["state"]}, name="by_state")
+    node = instance(ops, "by_state")
+    assert node._object is None and node._resolving is not None
+    await _graph.settled(ops, "by_state")
+    assert node._resolving.done() and node._error is None
+    assert set(read_output(ops, "by_state", "data")["state"]) == {"IA", "TX"}
+    assert threads and threading.get_ident() not in threads
+
+    ops.set_config("by_state", {"dimensions": []})
+    ops.set_config("by_state", {"dimensions": ["year"]})
+    await _graph.settled(ops, "by_state")
+    assert list(read_output(ops, "by_state", "data").columns) == ["year", "turbines"]
+
+
+def test_a_metric_node_outside_a_served_session_resolves_at_once(dashboard):
+    dashboard.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"]}, name="total")
+    node = instance(dashboard, "total")
+    assert node._resolving is None and node._object is not None

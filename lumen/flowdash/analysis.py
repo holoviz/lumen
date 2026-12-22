@@ -833,7 +833,11 @@ class AnalysisNode(GlobalFilterTarget, LumenNode):
 
     @param.depends("pipeline", "analysis", "params", watch=True, on_init=True)
     def _refresh(self, *events):
-        super()._refresh()
+        # An analysis fetches its input and may compute for a while.
+        if self.pipeline is not None and self.analysis:
+            self._refresh_off_loop()
+        else:
+            super()._refresh()
 
     def _resolve(self) -> AnalysisResult | None:
         if self.pipeline is None or not self.analysis:

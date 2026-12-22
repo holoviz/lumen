@@ -34,13 +34,14 @@ import decimal
 import hashlib
 import logging
 import math
+import os
 import threading
 import time
 import weakref
 
 from collections import OrderedDict
 from collections.abc import (
-    Callable, Iterator, Mapping, Sequence,
+    Callable, Iterable, Iterator, Mapping, Sequence,
 )
 from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
@@ -2057,10 +2058,36 @@ def _in_served_session() -> bool:
 
 
 def _preview_pool() -> ThreadPoolExecutor:
+    """The workers of card previews and metadata, e.g. a table's schema or a filter's values."""
     with _PREVIEW_LOCK:
         if not _PREVIEW_POOL:
             _PREVIEW_POOL.append(ThreadPoolExecutor(2, thread_name_prefix="lumen-preview"))
         return _PREVIEW_POOL[0]
+
+
+# The most queries the nodes of all sessions run at once; a slow one waits for its source, not for the others.
+QUERY_WORKERS = min(32, (os.cpu_count() or 4) * 2)
+_QUERY_POOL: list[ThreadPoolExecutor] = []
+
+
+def _query_pool() -> ThreadPoolExecutor:
+    """The workers that resolve the nodes of served sessions, apart from the previews'."""
+    with _PREVIEW_LOCK:
+        if not _QUERY_POOL:
+            _QUERY_POOL.append(ThreadPoolExecutor(QUERY_WORKERS, thread_name_prefix="lumen-query"))
+        return _QUERY_POOL[0]
+
+
+def resolving(nodes: Iterable[Any]) -> list[Future]:
+    """
+    The runs of ``nodes`` resolving on a query worker, each done once its
+    result is applied on the session's event loop or a later run superseded
+    it, e.g. for an assistant to wait for before reading their outputs.
+    """
+    return [
+        future for node in nodes
+        if (future := getattr(node, "_resolving", None)) is not None and not future.done()
+    ]
 
 
 def _fetch_preview(pipeline: Pipeline) -> None:
@@ -2284,8 +2311,51 @@ class LumenNode(Viewer):
         except Exception as exc:
             return None, self._error_text(exc)
 
+    # Bumped per run, so the result of a run superseded while it resolved off the loop is dropped.
+    _run = 0
+
+    # The latest run resolving on a query worker, done once its result is applied or dropped.
+    _resolving: Future | None = None
+
     def _refresh(self, *events):
-        obj, error = self._resolve_result()
+        self._run += 1
+        self._apply(*self._resolve_result())
+
+    def _refresh_off_loop(self) -> None:
+        """
+        Resolve the node on a query worker in a served session and apply the
+        result on its event loop, so a slow query blocks neither the session
+        nor the others; elsewhere, e.g. headless, where the caller reads the
+        outputs right after a change, at once.
+        """
+        if not _in_served_session():
+            LumenNode._refresh(self)
+            return
+        self._run += 1
+        run, doc = self._run, pn.state.curdoc
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        applied: Future = Future()
+        self._resolving = applied
+
+        def apply(result):
+            try:
+                if run == self._run:
+                    self._apply(*result)
+            finally:
+                applied.set_result(None)
+
+        def resolved(future):
+            if future.cancelled():
+                applied.cancel()
+            else:
+                _schedule(lambda: apply(future.result()), doc, loop)
+
+        _query_pool().submit(in_session(self._resolve_result)).add_done_callback(resolved)
+
+    def _apply(self, obj: Any, error: str | None) -> None:
         self.param.update(_object=obj, _error=error)
 
     def _error_text(self, exc: Exception) -> str:
@@ -2745,29 +2815,12 @@ class SQLNode(GlobalFilterTarget, LumenNode):
         Rows of the result to show, at most the host's row ceiling,
         which is also the default.""")
 
-    # Bumped per run, so the result of a query superseded while it ran is dropped.
-    _run = 0
-
     @param.depends("source", "sql", "table", "limit", watch=True, on_init=True)
     def _refresh(self, *events):
-        self._run += 1
-        # Headless sessions read a node's output right after changing it, so only a served one waits.
-        if self._input is None or not self.sql.strip() or not _in_served_session() or self._primed():
+        if self._input is None or not self.sql.strip() or self._primed():
             super()._refresh()
-            return
-        run, doc = self._run, pn.state.curdoc
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            loop = None
-
-        def apply(result):
-            if run == self._run:
-                obj, error = result
-                self.param.update(_object=obj, _error=error)
-
-        future = _preview_pool().submit(in_session(self._resolve_result))
-        future.add_done_callback(lambda f: f.cancelled() or _schedule(lambda: apply(f.result()), doc, loop))
+        else:
+            self._refresh_off_loop()
 
     @property
     def _input(self) -> Any:
@@ -2911,9 +2964,9 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
 
     _waiting = ""
 
-    def _refresh(self, *events):
+    def _apply(self, obj: Any, error: str | None) -> None:
         old = self._object
-        super()._refresh(*events)
+        super()._apply(obj, error)
         # Drop the replaced pipeline's SQL entry so toggling a filter value back re-runs fresh SQL.
         if isinstance(old, Pipeline) and old is not self._object and old is not getattr(self, "pipeline", None):
             _forget_pipeline_sql(old)
@@ -3294,7 +3347,11 @@ class MetricNode(PipelineNode):
     @param.depends("metric", "measures", "dimensions", "grain", "order_by", "limit", "parameters",
                    watch=True, on_init=True)
     def _refresh(self, *events):
-        super()._refresh()
+        # Building the pipeline asks the engine for its columns, a query that may be slow.
+        if self.metric:
+            self._refresh_off_loop()
+        else:
+            super()._refresh()
 
     @property
     def source(self) -> Source | None:
