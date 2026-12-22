@@ -40,10 +40,11 @@ import inspect
 import json
 import logging
 import os
+import re
 import threading
 import time
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -61,6 +62,7 @@ from .metrics import (
 from .project import Section
 
 if TYPE_CHECKING:
+    from .connectors import Configured
     from .metrics import _Reader
 
 logger = logging.getLogger(__name__)
@@ -243,14 +245,14 @@ def _make_client(config: DbtConfig) -> Any:
             token = resolve_secret(config.auth_token)
         except SecretError as exc:
             raise ValueError(f"dbt auth_token could not be resolved: {exc}") from None
+    return _client(config.environment_id, config.host, token or os.getenv("DBT_AUTH_TOKEN"))
 
+
+def _client(environment_id: int, host: str, token: str | None) -> Any:
+    """The dbt Semantic Layer client of ``environment_id`` at ``host``, signing in with ``token``."""
     from dbtsl.asyncio import AsyncSemanticLayerClient
 
-    return AsyncSemanticLayerClient(
-        environment_id=config.environment_id,
-        auth_token=token or os.getenv("DBT_AUTH_TOKEN"),
-        host=config.host,
-    )
+    return AsyncSemanticLayerClient(environment_id=environment_id, auth_token=token, host=host)
 
 
 def _run_async(coro: Any) -> Any:
@@ -488,12 +490,7 @@ class _Converter:
         )
 
     async def run(self) -> tuple[dict[str, Metric], dict[str, MetricFailure]]:
-        session = self.client.session()
-        if hasattr(session, "__aenter__"):
-            async with session:
-                return await self._convert_all()
-        with session:
-            return await self._convert_all()
+        return await _in_session(self.client, self._convert_all)
 
     async def _convert_once(self, dbt_metric: Any) -> Metric:
         known = self.known.get(_text(dbt_metric, "name"))
@@ -651,3 +648,136 @@ def load_dbt_metrics(
     for name, failure in failures.items():
         report((DBT_KEY,), f"dbt metric {name!r} is left out: {failure.message}")
     return metrics, failures, None
+
+
+# ---------------------------------------------------------------------------
+# Connecting from the Add data dialog (the ``dbt`` connector of ``connectors``)
+
+
+def _connection(values: Mapping[str, str]) -> tuple[int, str, tuple[str, ...] | None]:
+    """The environment id, host and metric allowlist of the connector's ``values``; raises ``ConnectorError``."""
+    from .connectors import ConnectorError
+    from .outbound import OutboundError, endpoint_host
+
+    text = (values.get("environment_id") or "").strip()
+    if not text.isdigit() or int(text) <= 0:
+        raise ConnectorError("The environment ID is a number, e.g. 12345; dbt Cloud shows it in the environment's URL.")
+    host = (values.get("host") or "").strip() or DEFAULT_HOST
+    try:
+        host = endpoint_host(host)
+    except OutboundError as exc:
+        raise ConnectorError(str(exc)) from None
+    if (problem := host_problem(host)) is not None:
+        raise ConnectorError(problem)
+    names = tuple(dict.fromkeys(n for n in re.split(r"[,\s]+", values.get("metrics") or "") if n))
+    if bad := [n for n in names if not _NAME.fullmatch(n)]:
+        raise ConnectorError(f"{', '.join(bad)} is not a metric name; give names such as revenue, order_count.")
+    return int(text), host, names or None
+
+
+async def _in_session(client: Any, work: Callable[[], Awaitable[Any]]) -> Any:
+    session = client.session()
+    if hasattr(session, "__aenter__"):
+        async with session:
+            return await work()
+    with session:
+        return await work()
+
+
+async def _list_metrics(client: Any) -> list[Any]:
+    async def work() -> list[Any]:
+        return list(await _call_maybe_async(client.metrics))
+
+    return await _in_session(client, work)
+
+
+def check_connection(values: Mapping[str, str]) -> Configured:
+    """
+    Check the connector's ``values``, with the token as entered (not a
+    reference), by listing the environment's metrics: the one call that
+    shows the token and environment work. Raises ``ConnectorError`` with
+    why not, without the token.
+    """
+    from panel_flowdash.value_text import error_text, redact_secrets
+
+    from .connectors import Configured, ConnectorError
+
+    environment_id, host, allow = _connection(values)
+    token = (values.get("auth_token") or "").strip()
+    try:
+        listed = _run_async(asyncio.wait_for(_list_metrics(_client(environment_id, host, token)), TIMEOUT))
+    except TimeoutError:
+        raise ConnectorError(f"dbt did not answer within {TIMEOUT:g} seconds.") from None
+    except Exception as exc:
+        message = redact_secrets(error_text(exc))
+        if token:
+            message = message.replace(token, "***")
+        raise ConnectorError(f"dbt did not list the environment's metrics: {message}") from None
+    names = [name for name in (_text(m, "name") for m in listed) if _NAME.fullmatch(name)]
+    if allow is not None and (unknown := [n for n in allow if n not in names]):
+        known = f" It has {', '.join(names[:10])}{' and more' if len(names) > 10 else ''}." if names else ""
+        raise ConnectorError(f"dbt has no metric {', '.join(unknown)} in this environment.{known}")
+    kept = tuple(n for n in names if allow is None or n in allow)
+    source = values.get("source", "")
+    if kept:
+        summary = f"Inherits {'this metric' if len(kept) == 1 else 'these metrics'} from dbt, run on {source}:"
+    else:
+        summary = "dbt lists no metrics in this environment yet; they show under Metrics once it does."
+    return Configured(summary, kept, "Saved in the project file's metrics section. Everyone who can open the app "
+                      "can use the metrics in dashboards.")
+
+
+def write_connection(project: Any, values: Mapping[str, str], *, signed_in: bool = False) -> None:
+    """
+    Write the connector's ``values`` as the project file's ``metrics: dbt:``
+    entry, in place of any there, keeping its ``tables:`` for the same
+    source. The token is kept as a ``${VARIABLE}`` reference as entered,
+    else encrypted. Raises ``ConnectorError`` with why it was not written.
+    """
+    from panel_flowdash.secret_store import (
+        INSTALL_HINT, SecretError, encrypt_secret, encryption_available,
+    )
+
+    from .connectors import ConnectorError, _is_reference, check_references
+    from .metrics import SECTION, _Reader
+    from .metrics_edit import _update, masked, replace_metric
+
+    environment_id, host, allow = _connection(values)
+    token = (values.get("auth_token") or "").strip()
+    if not token:
+        raise ConnectorError("Service token is required.")
+    if _is_reference(token):
+        check_references(token)
+        stored: Any = token
+    elif not encryption_available():
+        raise ConnectorError(
+            f"{INSTALL_HINT} Or write the token as a reference to an environment variable the server has, "
+            "e.g. ${FLOWDASH_CONNECTOR_DBT_TOKEN}."
+        )
+    else:
+        try:
+            stored = encrypt_secret(token, signed_in=signed_in)
+        except SecretError as exc:
+            raise ConnectorError(f"Could not store the token: {exc}") from None
+    spec: dict[str, Any] = {"source": values.get("source", ""), "environment_id": environment_id}
+    if host != DEFAULT_HOST:
+        spec["host"] = host
+    spec["auth_token"] = stored
+    if allow is not None:
+        spec["metrics"] = list(allow)
+
+    def change(current: dict[str, Any]) -> dict[str, Any] | list:
+        previous = current.get(DBT_KEY)
+        entry = dict(spec)
+        if isinstance(previous, dict) and previous.get("source") == entry["source"] and previous.get("tables"):
+            entry["tables"] = previous["tables"]
+        reader = _Reader(Section(SECTION, {DBT_KEY: entry}, project))
+        if read_dbt_config(reader, entry) is None:
+            return reader.problems
+        return replace_metric(current, DBT_KEY, DBT_KEY, entry)
+
+    if problems := _update(project, change):
+        raise ConnectorError(" ".join(p.message for p in masked(problems)))
+    from .nodes import metrics_changed
+
+    metrics_changed()
