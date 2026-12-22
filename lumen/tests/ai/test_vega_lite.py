@@ -182,6 +182,35 @@ def test_vegalite_prompts_leave_theme_owned_colors_unset():
             assert token not in text, f"{token!r} leaked into {name}"
 
 
+NON_AGGREGATED_ENCODING = {
+    "x": {"field": "a", "type": "nominal"},
+    "y": {"field": "v", "type": "quantitative"},
+}
+AGGREGATED_ENCODING = {
+    "x": {"field": "a", "type": "nominal"},
+    "y": {"aggregate": "mean", "field": "v", "type": "quantitative"},
+}
+
+
+@pytest.mark.parametrize(("spec", "expected"), [
+    ({"encoding": NON_AGGREGATED_ENCODING}, False),
+    ({"encoding": AGGREGATED_ENCODING}, True),
+    ({"spec": {"encoding": AGGREGATED_ENCODING}}, True),
+    ({"layer": [{"encoding": NON_AGGREGATED_ENCODING}, {"encoding": AGGREGATED_ENCODING}]}, True),
+    ({"layer": [{"encoding": NON_AGGREGATED_ENCODING}, {"mark": "rule"}]}, False),
+    ({"concat": [{"encoding": AGGREGATED_ENCODING}]}, True),
+    ({"hconcat": [{"encoding": NON_AGGREGATED_ENCODING}]}, False),
+    ({"vconcat": [{"encoding": NON_AGGREGATED_ENCODING}, {"encoding": AGGREGATED_ENCODING}]}, True),
+])
+def test_spec_has_aggregation_recurses_into_composite_specs(spec, expected):
+    """A raw per-row field (ai_explanation) added to a tooltip alongside an
+    aggregated encoding makes Vega-Lite group by it too, silently splitting a
+    bar into one per row. That failure mode is not limited to top-level specs:
+    an annotate_plot trend line, or any concat/facet, nests the aggregate
+    inside a composition container, so the check has to walk those too."""
+    assert VegaLiteAgent._spec_has_aggregation(spec) is expected
+
+
 CATEGORICAL_SPEC = {
     "mark": "bar",
     "encoding": {
@@ -448,3 +477,63 @@ def test_a_shared_text_channel_stays_with_the_label_layer():
     rect, text = merged["layer"]
     assert rect["encoding"] == {"color": {"field": "v"}}
     assert "encoding" not in text or "color" not in text["encoding"]
+
+
+def test_with_explanation_tooltip_appends_to_existing_tooltip():
+    spec = {
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "x", "type": "nominal"},
+            "y": {"field": "y", "type": "quantitative"},
+            "tooltip": [{"field": "x", "type": "nominal"}, {"field": "y", "type": "quantitative"}],
+        },
+    }
+    patched = VegaLiteAgent._with_explanation_tooltip(spec)
+    tooltips = patched["encoding"]["tooltip"]
+    assert len(tooltips) == 3
+    assert tooltips[-1] == {"field": "ai_explanation", "type": "nominal", "title": "AI Insight"}
+    assert patched["mark"]["tooltip"] is True
+
+
+def test_with_explanation_tooltip_seeds_when_none():
+    spec = {
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "x", "type": "nominal"},
+            "y": {"field": "y", "type": "quantitative"},
+        },
+    }
+    patched = VegaLiteAgent._with_explanation_tooltip(spec)
+    tooltips = patched["encoding"]["tooltip"]
+    assert any(t["field"] == "ai_explanation" for t in tooltips)
+    assert any(t["field"] == "x" for t in tooltips)
+    assert any(t["field"] == "y" for t in tooltips)
+
+
+def test_with_explanation_tooltip_does_not_duplicate():
+    spec = {
+        "mark": "bar",
+        "encoding": {
+            "tooltip": [{"field": "ai_explanation", "type": "nominal", "title": "AI Insight"}],
+        },
+    }
+    patched = VegaLiteAgent._with_explanation_tooltip(spec)
+    assert len(patched["encoding"]["tooltip"]) == 1
+
+
+def test_with_explanation_tooltip_patches_layers():
+    spec = {
+        "layer": [
+            {
+                "mark": "bar",
+                "encoding": {"x": {"field": "x"}, "y": {"field": "y"}},
+            },
+            {
+                "mark": "line",
+                "encoding": {"x": {"field": "x"}, "y": {"field": "y"}},
+            },
+        ],
+    }
+    patched = VegaLiteAgent._with_explanation_tooltip(spec)
+    for layer in patched["layer"]:
+        assert any(t["field"] == "ai_explanation" for t in layer["encoding"]["tooltip"])
