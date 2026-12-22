@@ -6,10 +6,14 @@ text colour so it follows the light or dark theme. The brands' own guidelines st
 
 | File | Brand | Source |
 | --- | --- | --- |
+| `snowflake.svg` | Snowflake | Simple Icons 16.41.0, `icons/snowflake.svg` |
+| `googlebigquery.svg` | Google BigQuery | Simple Icons 16.41.0, `icons/googlebigquery.svg` |
+| `postgresql.svg` | PostgreSQL | Simple Icons 16.41.0, `icons/postgresql.svg` |
+| `dbt.svg` | dbt | Simple Icons 16.41.0, `icons/dbt.svg` |
 | `clickhouse.svg` | ClickHouse | Simple Icons 16.41.0, `icons/clickhouse.svg` |
 | `mysql.svg` | MySQL | Simple Icons 16.41.0, `icons/mysql.svg` |
 | `trino.svg` | Trino | Simple Icons 16.41.0, `icons/trino.svg` |
 
-A connector whose brand Simple Icons does not have (Amazon Redshift, SQL Server and other AWS and Microsoft brands were
-removed at their owners' request; MotherDuck was never added) leaves `icon` empty and gets a generic glyph for its
-group. Don't add logos from anywhere else.
+A connector whose brand Simple Icons does not have (Amazon S3, Amazon Redshift, SQL Server and other AWS and Microsoft
+brands were removed at their owners' request; MotherDuck was never added) leaves `icon` empty and gets a generic file,
+cloud storage or database glyph from Material Icons (Apache 2.0) for its group. Don't add logos from anywhere else.

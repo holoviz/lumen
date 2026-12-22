@@ -1,8 +1,10 @@
 import dataclasses
 import datetime as dt
+import gc
 import logging
 import re
 import sqlite3
+import weakref
 
 import pytest
 import sqlglot
@@ -29,7 +31,7 @@ from lumen.flowdash.metrics import (
 )
 from lumen.flowdash.nodes import (
     column_values, globally_filtered, metric_dimensions, pipeline_queryable,
-    result_source, result_table, set_row_ceiling,
+    result_query, result_source, result_table, set_row_ceiling,
 )
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
@@ -283,6 +285,19 @@ def test_structured_metric_pipeline(duck):
     assert pipeline.schema["capacity_mw"]["d3_format"] == ",.1f"
     assert pipeline.schema["state"]["description"] == "Two-letter state code"
     assert run(pipeline) == [("TX", 6.0, 3), ("IA", 1.0, 1)]
+
+
+def test_a_dropped_metric_pipeline_and_its_source_are_collected():
+    # Its result entry refers to the source the pipeline watches; a cache keyed weakly
+    # by the pipeline kept both, and every DuckDB connection's threads, alive.
+    source = DuckDBSource(uri=":memory:", tables={"turbines": values_sql()})
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["capacity_mw"], ["state"]))
+    assert result_query(pipeline)[0] is source
+    refs = [weakref.ref(pipeline), weakref.ref(source)]
+    del pipeline, source, capacity
+    gc.collect()
+    assert [ref() for ref in refs] == [None, None]
 
 
 def test_filter_on_a_column_of_the_rows_is_applied_before_aggregation(duck):

@@ -91,3 +91,47 @@ def test_trino_asks_for_a_password_or_a_jwt_token(data_page):
     page.get_by_role("option", name="MotherDuck").click()
     expect(page.locator(".flowdash-connect-database input")).to_be_visible()
     expect(page.locator(".flowdash-connect-catalog")).to_have_count(0)
+
+
+def test_dbt_connects_a_semantic_layer_whose_metrics_show_under_metrics(page, tmp_path, monkeypatch):
+    from lumen.flowdash import connectors, dbt_metrics
+
+    from .dbt_fakes import FakeSemanticLayer, measure, metric
+
+    layer = FakeSemanticLayer(
+        [metric("dbt_capacity", measures=[measure("p_cap", "SUM", "p_cap")], description="Capacity from dbt")],
+        {"dbt_capacity": "SELECT SUM(p_cap) AS dbt_capacity FROM turbines"},
+    )
+    monkeypatch.setattr(dbt_metrics, "_client", lambda environment_id, host, token: layer)
+    # dbt-sl-sdk does not install on every Python the tests run on; the fake stands in for it.
+    monkeypatch.setattr(connectors, "_importable", lambda *modules: True)
+    monkeypatch.setenv("FLOWDASH_CONNECTOR_DBT_TOKEN", "dbtc_token")
+    dbt_metrics.clear_dbt_cache()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "turbines.csv").write_text("p_name,p_cap\nAlta,6.0\n")
+    (tmp_path / PROJECT_FILE).write_text(f"general:\n  admins: [{getpass.getuser()}]\nuploads:\n  enabled: true\n")
+    routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", project=tmp_path / PROJECT_FILE)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    serve_component(page, routes, suffix="/data", subpaths=True)
+    expect(page.locator(".flowdash-admin-row-turbines--turbines")).to_be_visible(timeout=20000)
+
+    page.locator(".lumen-data-add button").click()
+    page.locator(".flowdash-add-data-mode").get_by_text("Connect a source").click()
+    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
+    page.get_by_role("option", name="dbt Semantic Layer").click()
+    expect(page.locator(".flowdash-connect-auth-token input")).to_have_attribute("type", "password")
+    expect(page.locator(".flowdash-connect-source")).to_contain_text("turbines")
+    expect(page.locator(".flowdash-connect-name")).to_be_hidden()
+    expect(page.locator(".flowdash-add-data-assistant")).to_be_hidden()
+
+    page.locator(".flowdash-connect-environment-id input").fill("12345")
+    page.locator(".flowdash-connect-auth-token input").fill("${FLOWDASH_CONNECTOR_DBT_TOKEN}")
+    page.locator(".flowdash-connect-read button").click()
+    expect(page.locator(".flowdash-add-data-preview")).to_contain_text("dbt_capacity", timeout=15000)
+    page.locator(".flowdash-upload-submit button").click()
+    expect(page.locator(".flowdash-upload-dialog")).to_be_hidden(timeout=20000)
+    assert "environment_id: 12345" in (tmp_path / PROJECT_FILE).read_text()
+
+    page.goto(page.url.split("/data")[0] + "/data/metrics")
+    row = page.locator(".flowdash-admin-row-dbt-capacity")
+    expect(row).to_contain_text("dbt", timeout=20000)
