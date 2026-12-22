@@ -1396,20 +1396,20 @@ def wrap_query_as_subquery(
     return inner.subquery(safe_alias), with_clause
 
 
-def _dimension_expr(mapped: str | exp.Expression | None, name: str) -> exp.Expression | None:
-    """The expression a dimension *name* filters on, if it differs from the bare *name* column.
+def _dimension_expr(mapped: str | exp.Expression | None) -> exp.Expression | None:
+    """The grain truncation a time dimension filters on, when an output column has its name.
 
-    Returns ``None`` for the bare column itself, for no mapping, and for an
-    expression reading a table-qualified column, which only the base query can resolve.
+    Only a truncation is unambiguous: a predicate on any other dimension named
+    like an output column may mean that column (a filter on a source column a
+    dimension shadows), so it keeps filtering the column. Returns ``None`` for
+    anything else and for an expression reading a table-qualified column,
+    which only the base query can resolve.
     """
-    if mapped is None:
+    if mapped is None or isinstance(mapped, str):
         return None
-    expr = mapped if isinstance(mapped, exp.Expression) else exp.column(mapped, quoted=True)
-    if isinstance(expr, exp.Column) and not expr.table and expr.name == name:
+    if extract_truncated_column(mapped) is None or any(col.table for col in mapped.find_all(exp.Column)):
         return None
-    if any(col.table for col in expr.find_all(exp.Column)):
-        return None
-    return expr
+    return mapped
 
 
 def push_predicates_into_sql(
@@ -1427,8 +1427,8 @@ def push_predicates_into_sql(
     query boundary.
 
     ``pre_aggregation_columns`` maps a metric dimension to an expression over the
-    output columns of *sql*. A predicate on a dimension filters on that
-    expression, also when *sql* has an output column of the same name.
+    output columns of *sql*. A predicate on a grain-truncated time dimension
+    filters on the truncation, also when *sql* has an output column of the same name.
     """
     if not predicates:
         return sql, []
@@ -1448,10 +1448,10 @@ def push_predicates_into_sql(
         cols = pred.columns
         if len(cols) == 1:
             col_name = next(iter(cols))
-            mapped = _dimension_expr(pre_col_map.get(col_name), col_name)
+            mapped = _dimension_expr(pre_col_map.get(col_name))
             if col_name in output_names and mapped is not None:
-                # A dimension shadowing an output column of the same name filters on
-                # its own expression, pushed into WHERE when every column it reads
+                # A truncated time dimension shadowing an output column of the same name
+                # filters on its truncation, pushed into WHERE when every column it reads
                 # is a plain output column and on the result otherwise.
                 refs = list(mapped.find_all(exp.Column))
                 pushable = can_push and all(ref.name in plain_cols for ref in refs)
