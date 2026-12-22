@@ -919,7 +919,11 @@ class TestQueryHashCaching:
         # Mutating schema invalidates both output and base column meta caches
         p.schema["extra"] = {"type": "string"}
         assert p._base_column_meta_cache is None
+        # Without predicates the SQL needs no column types.
         assert p.compiled_sql() is not None
+        assert calls == 1
+        p_day, unapplied = p.apply_filters([Predicate("day", "eq", dt.date(2025, 1, 1))])
+        assert unapplied == [] and p_day.compiled_sql() is not None
         assert calls == 2
 
 
@@ -1038,6 +1042,69 @@ class TestFiltersAreNeverDropped:
         expected = p.data.sort_values("state").to_dict("list")
         assert p.to_frame().to_pandas().sort_values("state").to_dict("list") == expected
         assert p.distinct_values("state") == sorted(expected["state"])
+
+    def test_input_rows_and_choices_keep_a_limit_before_a_later_step(self):
+        pytest.importorskip("duckdb")
+        from lumen.flowdash.choices import distinct_values
+        from lumen.flowdash.nodes import fetch, input_rows_sql
+        from lumen.sources.duckdb import DuckDBSource
+        from lumen.transforms.sql import SQLFilter
+
+        src = DuckDBSource(uri=":memory:")
+        src.connection.execute("CREATE TABLE nums AS SELECT i FROM range(10) r(i)")
+        p = Pipeline(source=src, table="nums", _lean=True, sql_transforms=[
+            SQLLimit(limit=2, write="duckdb"), SQLFilter(conditions=[("i", 5)], write="duckdb"),
+        ])
+        assert len(fetch(p, 100)) == 0
+        assert "LIMIT 2" in input_rows_sql(p, "i")
+        assert distinct_values(p, "i") == []
+
+    def test_choices_and_column_values_leave_null_out_of_their_count(self):
+        pytest.importorskip("duckdb")
+        from lumen.flowdash.choices import distinct_values
+        from lumen.flowdash.nodes import column_values
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:")
+        src.connection.execute("CREATE TABLE t AS SELECT * FROM (VALUES (NULL), ('a'), ('b'), ('c'), ('d')) v(x)")
+        p = Pipeline(source=src, table="t", _lean=True)
+        assert distinct_values(p, "x", limit=3) is None
+        assert distinct_values(p, "x", limit=4) == ["a", "b", "c", "d"]
+        assert column_values(p, "x", limit=2) == ["a", "b"]
+
+    def test_a_filtered_copy_compiles_once_for_its_check_and_its_fetch(self, monkeypatch):
+        pytest.importorskip("duckdb")
+        from lumen.data import predicates as P
+        from lumen.flowdash.nodes import (
+            conditioned_pipeline, fetch, table_pipeline,
+        )
+
+        base = table_pipeline(_make_duckdb_pipeline().source, "fleet", limit=100)
+        compiles = []
+        push = P.push_predicates_into_sql
+
+        def counted(sql, *args, **kwargs):
+            compiles.append(sql)
+            return push(sql, *args, **kwargs)
+
+        monkeypatch.setattr(P, "push_predicates_into_sql", counted)
+        filtered = conditioned_pipeline(base, [("state", ["TX"]), ("year", (2005, None))], limit=100)
+        assert fetch(filtered, 100)["year"].to_list() == [2010]
+        assert len(compiles) == 1
+
+    def test_the_compiled_plan_follows_mutated_steps_and_a_reloaded_source(self):
+        source = _make_duckdb_pipeline().source
+        limit = SQLLimit(limit=3, write="duckdb")
+        p = Pipeline(source=source, table="fleet", sql_transforms=[limit], _lean=True)
+        p_tx, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert sorted(p_tx.to_frame()["year"].to_list()) == [2001, 2010]
+        limit.limit = 1
+        assert "LIMIT 1" in p_tx.compiled_sql()
+        assert len(p_tx.to_frame()) == 1
+        limit.limit = 3
+        source.tables = {"fleet": "SELECT * FROM fleet WHERE year > 2005"}
+        assert "2005" in p_tx.compiled_sql()
+        assert p_tx.to_frame()["year"].to_list() == [2010]
 
     def test_trailing_limit_applies_after_predicates(self):
         p_raw = _make_duckdb_pipeline()

@@ -579,3 +579,76 @@ def test_a_filter_on_a_sql_pipeline_with_transforms_runs_before_the_row_limit():
     pipeline = Pipeline(source=source, table="t", transforms=[Columns(columns=["i", "s"])], sql_transforms=[SQLLimit(limit=5)])
     filtered = conditioned_pipeline(pipeline, [("i", (7, 9))], limit=5)
     assert sorted(fetch(filtered, 5)["i"].tolist()) == [7, 8, 9]
+
+
+@pytest.fixture(scope="module")
+def large_table():
+    rng = np.random.default_rng(0)
+    rows = 300_000
+    frame = pd.DataFrame({"a": np.arange(rows), "b": rng.random(rows), "g": rng.choice(list("abcde"), rows)})
+    return DuckDBSource.from_df({"t": frame}), frame
+
+
+@pytest.mark.parametrize("queryable", [False, True], ids=["pipeline", "queryable"])
+@pytest.mark.parametrize("steps, read, expected", [
+    ([{"op": "filter", "column": "a", "comparison": ">", "value": 250000}], len, lambda df: int((df.a > 250000).sum())),
+    ([{"op": "sort", "column": "a", "ascending": False}, {"op": "head", "n": 1}],
+     lambda out: int(out["a"].iloc[0]), lambda df: int(df.a.max())),
+    ([{"op": "sort", "column": "a", "ascending": True}, {"op": "head", "n": 1}],
+     lambda out: int(out["a"].iloc[0]), lambda df: int(df.a.min())),
+    ([{"op": "group", "by": "g", "column": "b", "how": "sum"}],
+     lambda out: dict(zip(out["g"], out["b"].round(6), strict=True)),
+     lambda df: df.groupby("g")["b"].sum().round(6).to_dict()),
+    ([{"op": "group", "by": "g", "column": "a", "how": "size", "top": 2}],
+     lambda out: sorted(out["a"].tolist()), lambda df: sorted(df.g.value_counts().head(2).tolist())),
+], ids=["filter", "sort-desc", "sort-asc", "group-sum", "group-size-top"])
+def test_edge_steps_on_a_table_past_the_row_ceiling_see_every_row(large_table, queryable, steps, read, expected):
+    from panel_flowdash.transforms import apply_transform, parse_transform
+
+    source, frame = large_table
+    pipeline = table_pipeline(source, "t")
+    value = flowdash_nodes.pipeline_queryable(pipeline) if queryable else pipeline
+    out = apply_transform(parse_transform(steps), value)
+    if not isinstance(out, pd.DataFrame):
+        out = out.to_frame().to_pandas()
+    assert read(out) == expected(frame)
+
+
+def test_a_sorted_queryable_keeps_the_row_ceiling_and_the_filters_before_it(executed):
+    source = DuckDBSource.from_df({"t": pd.DataFrame({"a": [3, None, 1, 5, 4], "g": list("xyxyx")})})
+    queryable = flowdash_nodes.QueryablePipeline(table_pipeline(source, "t"), ceiling=2)
+    filtered, unapplied = queryable.apply_filters([Predicate("g", "eq", "x")])
+    assert not unapplied
+    out = filtered.sorted([("a", True)])
+    assert isinstance(out, flowdash_nodes.QueryablePipeline)
+    assert out.to_frame().to_pandas()["a"].tolist() == [4, 3]
+    assert executed[-1].count("LIMIT 2") == 1
+    assert queryable.sorted([("a", False)]).to_frame().to_pandas()["a"].tolist() == [1, 3]
+    assert queryable.sorted([("a", True)]).to_frame(limit=5).to_pandas()["a"].tolist() == [5, 4]
+
+
+def test_a_selected_queryable_fetches_only_its_columns(executed):
+    source = DuckDBSource.from_df({"t": pd.DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]})})
+    selected = flowdash_nodes.pipeline_queryable(table_pipeline(source, "t")).select(["c", "a", "missing"])
+    assert list(selected.schema()) == ["c", "a"]
+    assert selected.to_frame().to_pandas().to_dict("list") == {"c": [5, 6], "a": [1, 2]}
+    assert executed[-1].startswith('SELECT "c", "a" FROM')
+
+
+@pytest.mark.parametrize("how", ["sum", "mean", "min", "max", "count", "size"])
+def test_a_grouped_pipeline_matches_flowdash_grouping_in_memory(how):
+    from panel_flowdash.queryable import NarwhalsQueryable
+
+    frame = pd.DataFrame({"g": ["x", "y", "x", None, "y", "z", "z"], "v": [1, 2, None, 4, 5, 3, 3]})
+    pushed = table_pipeline(DuckDBSource.from_df({"t": frame}), "t").grouped("g", "v", how)
+    assert isinstance(pushed, Pipeline)
+    expected = NarwhalsQueryable(frame).grouped("g", "v", how).to_frame().to_pandas()
+    assert pushed.to_frame().to_pandas().astype({"v": float}).to_dict("list") == expected.astype({"v": float}).to_dict("list")
+
+
+def test_lazy_steps_on_a_pipeline_without_sql_read_its_rows():
+    frame = pd.DataFrame({"a": [2, 1, 3], "g": list("xyx")})
+    pipeline = table_pipeline(InMemorySource(tables={"t": frame}), "t")
+    assert pipeline.sorted([("a", True)]).to_frame().to_pandas()["a"].tolist() == [3, 2, 1]
+    assert pipeline.select(["g"]).to_frame().to_pandas().columns.tolist() == ["g"]
+    assert pipeline.grouped("g", "a", "sum").to_frame().to_pandas().to_dict("list") == {"g": ["x", "y"], "a": [5, 1]}
