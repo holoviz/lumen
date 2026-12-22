@@ -2543,7 +2543,7 @@ def test_relation_reads_the_current_definitions():
 
     def counts(reader, table):
         sql = f"SELECT COUNT(*) AS n FROM {table}"
-        return reader.relation(sql).fetchone()[0], reader.execute(sql)["n"][0]
+        return reader.relation(sql).limit(1).fetchall()[0][0], reader.execute(sql)["n"][0]
 
     assert counts(source, "orders") == (10, 10)
     source.tables = {"orders": "SELECT * FROM range(5) AS t(id)"}
