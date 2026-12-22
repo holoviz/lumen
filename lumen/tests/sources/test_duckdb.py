@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from lumen import read
 from lumen.pipeline import Pipeline
 from lumen.tests.utils import Polygon, gpd
 from lumen.transforms.sql import SQLGroupBy
@@ -788,6 +789,58 @@ def test_different_file_extensions():
 
     for file_path in file_extensions:
         assert source._is_file_path(file_path) == True, f"{file_path} should be detected as file path"
+
+
+@pytest.mark.parametrize('dtype', ['string[python]', 'string[pyarrow]', 'str', None])
+@pytest.mark.parametrize('values', [['North', None, 'South'], [None, None], []])
+@pytest.mark.parametrize('loader', ['from_df', 'read', 'mirror', 'pipeline'])
+def test_loading_preserves_input_string_dtype(dtype, values, loader):
+    df = pd.DataFrame({
+        'branch': pd.Series(values, dtype=dtype),
+        'principal': range(len(values)),
+    })
+    original = df.copy(deep=True)
+    base = None
+    if loader == 'from_df':
+        source = DuckDBSource.from_df({'loans': df})
+    elif loader == 'read':
+        source = read({'loans': df})
+    else:
+        mirror = df
+        if loader == 'pipeline':
+            base = DuckDBSource.from_df({'seed': pd.DataFrame({'id': [1]})})
+            mirror = Pipeline(source=base, table='seed', data=df)
+        source = DuckDBSource(uri=':memory:', mirrors={'loans': mirror})
+    try:
+        result = source.get('loans')
+        pd.testing.assert_frame_equal(df, original)
+        assert result['principal'].tolist() == original['principal'].tolist()
+        assert result['branch'].isna().tolist() == original['branch'].isna().tolist()
+        assert result['branch'].dropna().tolist() == original['branch'].dropna().tolist()
+    finally:
+        source.stop_mirroring()
+        source.close()
+        if base is not None:
+            base.close()
+
+
+@pytest.mark.parametrize('dtype', ['string[python]', 'string[pyarrow]', 'str', None])
+def test_pipeline_mirror_update_preserves_input_string_dtype(dtype):
+    base = DuckDBSource.from_df({'seed': pd.DataFrame({'id': [1]})})
+    pipeline = Pipeline(source=base, table='seed')
+    source = DuckDBSource(uri=':memory:', mirrors={'loans': pipeline})
+    df = pd.DataFrame({'branch': pd.Series(['North', None], dtype=dtype)})
+    original = df.copy(deep=True)
+    try:
+        pipeline.data = df
+        pd.testing.assert_frame_equal(df, original)
+        result = source.get('loans')
+        assert result['branch'].isna().tolist() == original['branch'].isna().tolist()
+        assert result['branch'].dropna().tolist() == original['branch'].dropna().tolist()
+    finally:
+        source.stop_mirroring()
+        source.close()
+        base.close()
 
 
 def test_table_key_naming():
