@@ -8,9 +8,7 @@ import asyncio
 import copy
 import weakref
 
-from contextlib import (
-    asynccontextmanager, closing, contextmanager, suppress,
-)
+from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -307,15 +305,8 @@ class AgentBackend:
 
     def _session(self, identity: tuple) -> Conversation:
         from ..agent import AgentSession
-        from ..flowdash.nodes import MAX_ROW_CEILING, set_row_ceiling
-
-        if (access := self.document_access) is not None:
-            # Even alongside a Pipeline, document tools must not see the underlying
-            # source's other tables or acquire dashboard editing tools.
-            return Conversation(AgentSession(
-                None, self.model, documents=access.library, allow_document_text=access.permits(self.model),
-            ))
         from ..agent.headless import streamable
+        from ..flowdash.nodes import MAX_ROW_CEILING, set_row_ceiling
 
         session = AgentSession(self.source, PolicyGuard(streamable(self.model)), instructions=self._instructions())
         set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else MAX_ROW_CEILING)
@@ -393,11 +384,24 @@ class AgentBackend:
         what it can reissue, so branches never replay assistant text.
         """
         from ..agent import answer_parts
+        from ..agent.documents import WITHHELD
+        from ..agent.headless import DocumentAgentSession, TurnResult
 
         prompt = messages[-1]["content"]
-        with closing(self._session(identity)) as conversation:
-            turn = await conversation.session.ask(prompt, previous=state.previous if state else None)
-            parts = answer_parts(conversation.session, turn)
+        access = self.document_access
+        if not access.permits(self.model):
+            turn, session = TurnResult(prompt, None, "", [], error=WITHHELD), None
+        else:
+            # Even alongside a Pipeline, document tools must not see the underlying
+            # source's other tables or acquire dashboard editing tools.
+            session = DocumentAgentSession(self.model, access.library, allow_document_text=True)
+        try:
+            if session is not None:
+                turn = await session.ask(prompt, previous=state.previous if state else None)
+            parts = answer_parts(None, turn)
+        finally:
+            if session is not None:
+                session.close()
         context = AgentState(None, [], scope=identity)
         context.previous = (prompt, parts.citations)
         return context, parts, None
