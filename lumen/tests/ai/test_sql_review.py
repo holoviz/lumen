@@ -5,7 +5,7 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from lumen.ai.sql_review import TableFacts, review_sql
+from lumen.data.sql_review import TableFacts, review_sql
 
 PLACES = {"places": TableFacts(geometry={"geometry": True}), "parks": TableFacts(geometry={"geometry": True})}
 PROJECTED = {"places": TableFacts(geometry={"geometry": False})}
@@ -62,5 +62,5 @@ def test_a_celsius_column_compared_with_kelvin():
 ])
 def test_geographic_crs_reads_the_column_type(column_type, expected):
     pytest.importorskip("pyproj")
-    from lumen.ai.sql_review import geographic_crs
+    from lumen.data.sql_review import geographic_crs
     assert geographic_crs(column_type) is expected

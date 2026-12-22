@@ -11,7 +11,7 @@ except ModuleNotFoundError:
 from pydantic import BaseModel
 
 from lumen.ai.llm import Llm, Message
-from lumen.ai.table_stats import TableStatsStore, set_stats_store
+from lumen.data.stats import TableStatsStore, set_stats_store
 from lumen.sources.duckdb import DuckDBSource
 
 

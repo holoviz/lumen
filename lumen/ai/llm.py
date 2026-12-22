@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import html
 import inspect
 import json
 import logging
@@ -36,6 +37,10 @@ from instructor.processing.multimodal import Image
 from openai import OpenAI as OpenAIClient
 from pydantic import BaseModel, ValidationError, create_model
 
+from ..data.utils import (
+    format_msg_content, format_tool_error, format_unknown_name, log_debug,
+    truncate_string,
+)
 from .config import UNRECOVERABLE_ERRORS
 from .interceptor import Interceptor
 from .services import (
@@ -48,10 +53,6 @@ from .tool_trace import (
 )
 from .usage import (
     UsageCollector, capture_usage, meter_method, parse_usage, record_usage,
-)
-from .utils import (
-    format_exception, format_msg_content, format_tool_error,
-    format_unknown_name, log_debug, truncate_string,
 )
 
 
@@ -206,6 +207,14 @@ REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
 # Every content shape a message may carry an image in, before and after
 # _check_for_image normalises it.
 IMAGE_TYPES = (bytes, Image, pn.pane.image.ImageBase)
+
+
+def _format_exception(exc: Exception, limit: int = 0) -> str:
+    """An exception and its traceback as HTML, for a status message."""
+    e_msg = str(exc).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
+    tb = html.escape('\n'.join(traceback.format_exception(exc, limit=limit))).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
+    return f'<b>{type(exc).__name__}</b>: {e_msg}\n<pre style="overflow-y: auto">{tb}</pre>'
+
 
 # How OpenAI-compatible APIs and gateways say a model cannot read images at all.
 IMAGE_CAPABILITY_ERROR = re.compile(
@@ -4369,7 +4378,7 @@ class WebLLM(Llm):
             self._status.param.update(
                 status="failed",
                 name="LLM Not Connected",
-                description='❌ '+(format_exception(e, limit=3) if log_level == 'DEBUG' else "Failed to connect to LLM"),
+                description='❌ '+(_format_exception(e, limit=3) if log_level == 'DEBUG' else "Failed to connect to LLM"),
             )
             raise e
         else:

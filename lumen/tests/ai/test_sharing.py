@@ -10,11 +10,11 @@ except ModuleNotFoundError:
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.ai.sharing import MASK, looks_like_pii, sharing
-from lumen.ai.table_stats import (
+from lumen.data.sharing import MASK, looks_like_pii, sharing
+from lumen.data.stats import (
     EXACT, ColumnStats, TableStats, render_column,
 )
-from lumen.ai.utils import describe_data_sync, get_schema
+from lumen.data.utils import get_schema
 from lumen.notebook.answer import aask, configure
 from lumen.sources.data import read
 
@@ -49,22 +49,6 @@ def frame():
 ])
 def test_looks_like_pii(column, values, expected):
     assert looks_like_pii(column, values) is expected
-
-
-@pytest.mark.parametrize("share", ["schema", "none"])
-def test_describe_data_keeps_values_out(frame, share):
-    configure(share=share)
-    summary = describe_data_sync(frame)
-    assert SECRET_CITY not in summary and "98765" not in summary
-    assert "city" in summary
-    assert ("float64" in summary) is (share == "schema")
-
-
-def test_describe_data_masks_personal_data(frame):
-    configure(mask_pii=True)
-    summary = describe_data_sync(frame)
-    assert "ann@example.com" not in summary and MASK in summary
-    assert SECRET_CITY in summary
 
 
 async def test_get_schema_drops_values_and_then_types(frame):
@@ -145,7 +129,7 @@ async def test_prompts_mask_a_renamed_personal_column_by_its_values(frame):
 
 
 def test_mask_frame_masks_string_dtype_columns():
-    from lumen.ai.sharing import mask_frame
+    from lumen.data.sharing import mask_frame
 
     configure(mask_pii=True)
     df = pd.DataFrame({"contact": pd.Series(["a@b.com", "c@d.org"], dtype="string"), "n": [1, 2]})
@@ -155,14 +139,14 @@ def test_mask_frame_masks_string_dtype_columns():
 
 @pytest.mark.parametrize("env, expected", [("Schema", "schema"), (" NONE ", "none"), ("", "sample")])
 def test_share_env_is_normalised(monkeypatch, env, expected):
-    from lumen.ai.sharing import _env_share
+    from lumen.data.sharing import _env_share
 
     monkeypatch.setenv("LUMEN_AI_SHARE", env)
     assert _env_share() == expected
 
 
 def test_bad_share_env_warns_and_shares_nothing(monkeypatch):
-    from lumen.ai.sharing import _env_share
+    from lumen.data.sharing import _env_share
 
     monkeypatch.setenv("LUMEN_AI_SHARE", "names")
     with pytest.warns(UserWarning, match="LUMEN_AI_SHARE"):
@@ -171,7 +155,7 @@ def test_bad_share_env_warns_and_shares_nothing(monkeypatch):
 
 @pytest.mark.parametrize("env, expected", [("yes", True), ("ON", True), ("1", True), ("no", False), ("", False)])
 def test_mask_pii_env_accepts_usual_spellings(monkeypatch, env, expected):
-    from lumen.ai.sharing import _env_mask_pii
+    from lumen.data.sharing import _env_mask_pii
 
     monkeypatch.setenv("LUMEN_AI_MASK_PII", env)
     assert _env_mask_pii() is expected

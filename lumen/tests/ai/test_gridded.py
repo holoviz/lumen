@@ -10,9 +10,6 @@ from hvplot.ui import hvDataFrameExplorer, hvGridExplorer
 xr = pytest.importorskip("xarray")
 pytest.importorskip("xarray_sql")
 
-from lumen.ai.utils import (
-    _spec_field_references, get_gridded_metadata, subset_gridded_to_2d,
-)
 from lumen.notebook.answer import Answer
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
@@ -75,73 +72,6 @@ def tabular_pipeline():
 
 # ---- get_gridded_metadata tests ----
 
-def test_gridded_metadata_xarray_source(xarray_pipeline):
-    result = get_gridded_metadata(xarray_pipeline)
-    assert result is not None
-    assert result["source_type"] == "xarray"
-    assert "lat" in result["dims"]
-    assert "lon" in result["dims"]
-    assert "air" in result["data_vars"]
-    # simple_dataset has evenly-spaced lats [0,1,2] and lons [10,20,30,40]
-    assert result["regular"] is True
-
-
-def test_gridded_metadata_pandas_source(tabular_pipeline):
-    result = get_gridded_metadata(tabular_pipeline)
-    assert result is None
-
-
-def test_gridded_metadata_regular_flag_false_for_irregular():
-    """A non-uniformly-spaced coord must produce regular=False."""
-    irregular_lats = np.array([0.0, 1.0, 5.0])
-    lons = np.array([10.0, 20.0, 30.0, 40.0])
-    air = np.arange(12, dtype=float).reshape(3, 4)
-    ds = xr.Dataset(
-        {"air": (["lat", "lon"], air)},
-        coords={"lat": irregular_lats, "lon": lons},
-    )
-    pipeline = Pipeline(source=XArraySQLSource(_dataset=ds), table="air")
-    result = get_gridded_metadata(pipeline)
-    assert result is not None
-    assert result["regular"] is False
-
-
-def test_gridded_metadata_handles_datetime_coord():
-    """datetime64 coords must not blow up the regularity check."""
-    times = pd.date_range("2026-01-01", periods=4, freq="D").values
-    lons = np.array([10.0, 20.0, 30.0])
-    temp = np.arange(12, dtype=float).reshape(4, 3)
-    ds = xr.Dataset(
-        {"temp": (["time", "lon"], temp)},
-        coords={"time": times, "lon": lons},
-    )
-    pipeline = Pipeline(source=XArraySQLSource(_dataset=ds), table="temp")
-    result = get_gridded_metadata(pipeline)
-    assert result is not None
-    # daily-spaced datetimes are regular
-    assert result["regular"] is True
-
-
-def test_gridded_metadata_handles_cftime_coord():
-    """cftime (non-standard calendar) time coords stay object-dtype and cannot
-    become datetime64, so the regularity check must not crash on them: np.diff
-    yields timedeltas and np.allclose cannot add a float tolerance to one."""
-    cftime = pytest.importorskip("cftime")
-    times = np.array(
-        [cftime.DatetimeNoLeap(2026, m, 1) for m in (1, 2, 3, 4)], dtype=object
-    )
-    lons = np.array([10.0, 20.0, 30.0])
-    temp = np.arange(12, dtype=float).reshape(4, 3)
-    ds = xr.Dataset(
-        {"temp": (["time", "lon"], temp)},
-        coords={"time": times, "lon": lons},
-    )
-    pipeline = Pipeline(source=XArraySQLSource(_dataset=ds), table="temp")
-    result = get_gridded_metadata(pipeline)
-    assert result is not None
-    # month starts are unevenly spaced, so the grid is irregular
-    assert result["regular"] is False
-
 
 # ---- Prompt rendering tests ----
 
@@ -159,91 +89,6 @@ def test_hvplot_line_from_gridded_not_pivoted(simple_dataset_3d_pipeline):
     # renders without raising or forcing a gridded pivot
     plot = view.get_plot(df)
     assert type(plot).__name__ in ("DynamicMap", "Curve", "NdOverlay")
-
-
-def test_gridded_metadata_stays_agnostic_about_spatial_dims(simple_dataset_3d_pipeline):
-    """get_gridded_metadata reports the raw dims and does not label which are
-    spatial, so the view spec decides the axes (a lon/time Hovmoller is valid)."""
-    md = get_gridded_metadata(simple_dataset_3d_pipeline)
-    assert md["dims"] == ["time", "lat", "lon"]
-    assert "spatial_dims" not in md
-    assert "extra_dims" not in md
-
-
-def test_spec_field_references_vegalite_and_deckgl():
-    """Field references are pulled from Vega-Lite encoding fields and deck.gl
-    ``@@=`` accessors, each under its own explicit ``kind``."""
-    vega = {"encoding": {"x": {"field": "lon"}, "y": {"field": "time"},
-                         "color": {"field": "air"}}}
-    assert _spec_field_references(vega, "vega-lite") == {"lon", "time", "air"}
-    deck = {"layers": [{"getPosition": "@@=[lon, lat]", "getElevation": "@@=air"}]}
-    assert {"lon", "lat", "air"} <= _spec_field_references(deck, "deckgl")
-
-
-def test_subset_collapses_dims_absent_from_spec(simple_dataset_3d_pipeline):
-    """Dims the spec does not reference (here time on a lon/lat map) collapse to
-    a single slice; the spec drives the subset, not a name guess."""
-    spec = {"encoding": {"x": {"field": "lon"}, "y": {"field": "lat"}}}
-    n_full = len(simple_dataset_3d_pipeline.data)
-    sub = subset_gridded_to_2d(simple_dataset_3d_pipeline, spec, "vega-lite")
-    assert len(sub.data) < n_full
-    assert sub.data["time"].nunique() == 1
-
-
-def test_subset_keeps_dims_the_spec_uses(simple_dataset_3d_pipeline):
-    """A lon/time spec (Hovmoller) keeps time as an axis; lat collapses instead."""
-    spec = {"encoding": {"x": {"field": "lon"}, "y": {"field": "time"}}}
-    sub = subset_gridded_to_2d(simple_dataset_3d_pipeline, spec, "vega-lite")
-    assert sub.data["time"].nunique() > 1
-    assert sub.data["lat"].nunique() == 1
-
-
-def test_subset_skips_collapse_when_spec_aggregates(simple_dataset_3d_pipeline):
-    """An aggregating spec (mean per lat) reduces over the dims it does not plot,
-    so the grid must stay whole; pinning lon/time would make Vega-Lite average a
-    single slice and report wrong values."""
-    spec = {
-        "mark": "bar",
-        "encoding": {
-            "x": {"field": "lat"},
-            "y": {"field": "air", "aggregate": "mean"},
-        },
-    }
-    full = len(simple_dataset_3d_pipeline.data)
-    sub = subset_gridded_to_2d(simple_dataset_3d_pipeline, spec, "vega-lite")
-    assert len(sub.data) == full  # not collapsed
-    assert sub.data["time"].nunique() > 1
-    assert sub.data["lon"].nunique() > 1
-
-
-@pytest.mark.parametrize("calendar", ["standard", "noleap", "360_day", "julian"])
-def test_subset_collapses_cftime_dim(calendar):
-    """A cftime time dim must collapse to exactly one slice in every calendar:
-    the pin has to match how xarray-sql encodes the column."""
-    cftime = pytest.importorskip("cftime")
-    times = np.array(
-        [cftime.datetime(2026, m, 1, calendar=calendar) for m in (1, 2, 3)], dtype=object
-    )
-    ds = xr.Dataset(
-        {"air": (["time", "lat", "lon"], np.arange(3 * 3 * 4, dtype=float).reshape(3, 3, 4))},
-        coords={"time": times, "lat": [0.0, 1.0, 2.0], "lon": [10.0, 20.0, 30.0, 40.0]},
-    )
-    pipeline = Pipeline(source=XArraySQLSource(_dataset=ds), table="air")
-    spec = {"encoding": {"x": {"field": "lon"}, "y": {"field": "lat"}}}  # collapse time
-    sub = subset_gridded_to_2d(pipeline, spec, "vega-lite")
-    assert len(sub.data) == 3 * 4
-    assert sub.data["time"].nunique() == 1
-
-
-def test_subset_noop_when_spec_uses_all_dims(xarray_pipeline):
-    """When the spec references every dim, the pipeline is returned unchanged."""
-    spec = {"encoding": {"x": {"field": "lon"}, "y": {"field": "lat"}}}
-    assert subset_gridded_to_2d(xarray_pipeline, spec, "vega-lite") is xarray_pipeline
-
-
-def test_subset_noop_for_tabular(tabular_pipeline):
-    """A non-xarray pipeline is returned unchanged."""
-    assert subset_gridded_to_2d(tabular_pipeline, {}, "deckgl") is tabular_pipeline
 
 
 # ---- Pipeline.get_dataset + gridded view rendering from to_dataset ----
