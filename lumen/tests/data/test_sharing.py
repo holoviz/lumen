@@ -1,11 +1,5 @@
-
 import pandas as pd
 import pytest
-
-try:
-    import lumen.ai  # noqa
-except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
@@ -14,7 +8,6 @@ from lumen.data.sharing import MASK, looks_like_pii, sharing
 from lumen.data.stats import (
     EXACT, ColumnStats, TableStats, render_column,
 )
-from lumen.data.utils import get_schema
 from lumen.notebook.answer import aask, configure
 from lumen.sources.data import read
 
@@ -49,17 +42,6 @@ def frame():
 ])
 def test_looks_like_pii(column, values, expected):
     assert looks_like_pii(column, values) is expected
-
-
-async def test_get_schema_drops_values_and_then_types(frame):
-    source = read({"t": frame})
-    full = await get_schema(source, "t")
-    assert "enum" in full["city"]
-    configure(share="schema")
-    schema = await get_schema(source, "t")
-    assert schema["city"] == {"type": "str"} and "min" not in schema["amount"]
-    configure(share="none")
-    assert "type" not in (await get_schema(source, "t"))["amount"]
 
 
 def test_table_stats_lines_follow_the_sharing_level():

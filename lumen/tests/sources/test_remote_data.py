@@ -1,13 +1,7 @@
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
-
-try:
-    import lumen.ai  # noqa
-except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
-
-import duckdb
 
 import lumen.sources.data as data_module
 
