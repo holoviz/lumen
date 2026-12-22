@@ -1168,7 +1168,15 @@ class SQLAgent(BaseLumenAgent):
             if renamed_table in mirrors and mirrors[renamed_table] != (sources[(m.source, m.table)], m.table):
                 raise ValueError(f"Ambiguous mirrored table name {renamed_table!r}; select a single source for that name.")
             mirrors[renamed_table] = (sources[(m.source, m.table)], m.table)
-        return DuckDBSource(uri=":memory:", mirrors=mirrors), list(mirrors)
+        # The query may call functions from an extension one of the sources loaded, e.g. h3.
+        # Only extensions carry over: other set-up statements belong to their own connection.
+        initializers = [
+            init for source, _ in mirrors.values() if isinstance(source, DuckDBSource)
+            for init in source.extension_initializers
+        ]
+        return DuckDBSource(
+            uri=":memory:", mirrors=mirrors, initializers=list(dict.fromkeys(initializers))
+        ), list(mirrors)
 
     @staticmethod
     def _active_filters(pipeline: Pipeline | None) -> list[str] | None:

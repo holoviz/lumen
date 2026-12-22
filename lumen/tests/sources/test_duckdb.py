@@ -205,6 +205,14 @@ def test_duckdb_loaded_extension_is_kept_by_sql_expr_source(duckdb_source):
     assert derived.initializers[-2:] == ["INSTALL json;", "LOAD json;"]
 
 
+def test_duckdb_extension_initializers_are_the_install_and_load_statements():
+    with patch.object(DuckDBSource, "_run_initializer"):
+        source = DuckDBSource(uri=":memory:", tables={}, initializers=[
+            "SET threads TO 1;", "INSTALL h3 FROM community;", "load h3", "CREATE SECRET (TYPE s3);",
+        ])
+    assert source.extension_initializers == ["INSTALL h3 FROM community;", "load h3"]
+
+
 def test_duckdb_load_h3_extension_from_community():
     source = DuckDBSource(uri=":memory:", tables={})
     try:
