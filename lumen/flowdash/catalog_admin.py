@@ -589,6 +589,8 @@ class CatalogSettings(Viewer):
         self._infos[(ref, table)] = TableInfo(loading=True)
         is_open = self.selected == (ref, table)
         if is_open:
+            # Supersedes the opening, whose detail and statistics predate the refresh.
+            self._opened += 1
             self._loading.visible = True
         self.refresh()
         visible = self._visible_tables(source)
@@ -1426,17 +1428,39 @@ class CatalogSettings(Viewer):
         the drawer waited arrive, without reading its first rows again: the
         drawer shows those it read when it opened.
         """
+        from ..data.stats import get_stats_store
+
         result: list[TableDetail] = []
+
+        def current() -> bool:
+            # Only the opening that started `pending`, not a refresh or a
+            # later opening of the same table, only while the table is still
+            # listed, from the same source and readable, and only while the
+            # statistics are of the table as it is now defined and bound.
+            row = self._row(ref, table)
+            return (
+                self.selected == (ref, table) and self._detail is not None
+                and self._detail.stats_pending is pending
+                and row is not None and row["source"] is source
+                and can_access_table(source, table, self.project.context or {}, app=self._app)
+                and get_stats_store().is_current(source, table, pending)
+            )
 
         def work():
             try:
-                pending.result()
+                stats = pending.result()
             except Exception:
                 return
-            result.append(table_detail(source, table, visible=visible, ref=ref, include_sample=False))
+            # Read off the loop only to skip table_detail's schema query for
+            # a stale result; done() decides on the loop.
+            if not current():
+                return
+            # The awaited result is shown as is: a bound query's statistics
+            # are not cached, so looking them up again would profile again.
+            result.append(table_detail(source, table, visible=visible, ref=ref, stats=stats, include_sample=False))
 
         def done():
-            if result and self.selected == (ref, table) and self._detail is not None and not self._enrich_panel.visible:
+            if result and current() and not self._enrich_panel.visible:
                 self._detail = replace(
                     result[0], sample=self._detail.sample, sample_error=self._detail.sample_error,
                 )
