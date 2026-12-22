@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import re
 import weakref
@@ -985,6 +986,24 @@ UNREADABLE_DASHBOARD = ("Data sharing withholds this dashboard: its YAML could n
 #: The first line of the open dashboard's YAML, which a stored one lacks
 _REVISION = "# revision:"
 
+#: How get_dashboard fences a stored dashboard's YAML as text people wrote
+_FENCED = re.compile(
+    r"(?P<what>[^\n<]+) is between <data-(?P<nonce>[0-9a-f]{32})> and </data-(?P=nonce)>\. "
+    r"(?P<note>[^\n]*)\n<data-(?P=nonce)>\n(?P<text>.*)\n</data-(?P=nonce)>",
+    re.DOTALL,
+)
+_FENCE_MARKER = re.compile(r"<(?=\s*/?\s*data-)", re.IGNORECASE)
+
+
+def _fence(what: str, note: str, text: str) -> str:
+    """
+    Fence ``text`` as FlowDash's get_dashboard does, escaping any marker in it.
+    ``panel_flowdash.agent.tools._fenced`` is the source of truth for the format.
+    """
+    text = _FENCE_MARKER.sub(r"<\\", text.rstrip())
+    nonce = hashlib.sha256(f"{what}\0{text}".encode()).hexdigest()[:32]
+    return f"{what} is between <data-{nonce}> and </data-{nonce}>. {note}\n<data-{nonce}>\n{text}\n</data-{nonce}>"
+
 
 def withhold_dashboard_text(ops, text: Any) -> Any:
     """
@@ -993,7 +1012,8 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
     open dashboard's revision line is checked against the open dashboard;
     the YAML of a stored one, whose nodes may share the open one's names
     but not what they read, keeps no config data sharing could withhold
-    and no column listing. A status message passes unchanged; anything
+    and no column listing. A stored dashboard's YAML in the fence FlowDash
+    puts it in stays fenced. A status message passes unchanged; anything
     else FlowDash would not read as a dashboard, e.g. one whose nodes or
     edges are not mappings, is withheld whole.
     """
@@ -1003,7 +1023,13 @@ def withhold_dashboard_text(ops, text: Any) -> Any:
         return text
     if _DASHBOARD_STATUS.fullmatch(text.strip()):
         return text
-    verified = text.startswith(_REVISION)
+    if fenced := _FENCED.fullmatch(text):
+        body = _withhold_yaml(ops, fenced["text"], verified=False)
+        return body if body == UNREADABLE_DASHBOARD else _fence(fenced["what"], fenced["note"], body)
+    return _withhold_yaml(ops, text, verified=text.startswith(_REVISION))
+
+
+def _withhold_yaml(ops, text: str, verified: bool) -> str:
     lines = text.splitlines(keepends=True)
     head = list(takewhile(lambda line: line.startswith("#"), lines))
     tail_start = len(lines)
