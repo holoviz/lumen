@@ -173,7 +173,6 @@ async def test_lumen_serve_opens_on_ask_with_the_sessions_chips_and_suggestions(
     assert "turbines.csv" in overview and "2 rows · 4 columns" in overview and 'href="/data"' in overview
 
 
-
 @pytest.mark.skipif(not hasattr(flowdash_users, "set_session_mount"), reason="Needs FlowDash's mounts")
 async def test_the_data_link_follows_the_server_prefix_and_the_mount(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
@@ -186,6 +185,7 @@ async def test_the_data_link_follows_the_server_prefix_and_the_mount(tmp_path, m
         app = routes["/a"]()
     overview = (await app.data_overview(app.identity)).object
     assert 'href="/x/a/data"' in overview
+
 
 def test_a_host_keeps_its_own_home(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

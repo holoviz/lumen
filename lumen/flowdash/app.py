@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import param
 
-from panel_flowdash import AssetStore
+from panel_flowdash import AssetStore, users as flowdash_users
 from panel_flowdash.agent import parse_models
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.project import parse_project_data
@@ -545,6 +545,8 @@ def build_project_routes(
         ``component_libraries`` declares in ``__flowdash_agent_tools__``,
         so a library such as lumen-anndata needs no agent factory of its own.
     """
+    if mount and not hasattr(flowdash_users, "mount_gate"):
+        raise ValueError("Serving an app on a mount needs a panel-flowdash with per-app mounts.")
     root = Path(project_dir).resolve() if project_dir is not None else None
     base = root or Path.cwd()
     if project is not None and not isinstance(project, Project):
@@ -575,9 +577,7 @@ def build_project_routes(
             if project is not None or strict_project:
                 raise
             candidate = None
-    routing = {
-        **({"url_prefix": url_prefix} if url_prefix else {}), **({"mount": mount} if mount else {}),
-    }
+    routing = {k: v for k, v in (("url_prefix", url_prefix), ("mount", mount)) if v}
     if candidate is not None and "documents" in candidate:
         from panel_flowdash.editor import component_registry
 
@@ -822,7 +822,6 @@ def _lumen_session(
         if uploads is not None:
             uploads.attach(app)
             attach_source_registry(app, uploads)
-        # The link's href, under the server prefix and the mount of this session's app.
         data_url = route_url(f"/{DATA_ROUTE}") if data else None
         attach_home(app, _add_data_action(app, uploads) if data else None, data_url)
         attach_answers(app)

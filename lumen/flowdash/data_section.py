@@ -26,6 +26,7 @@ import panel as pn
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
+from panel_flowdash.routing import route_path
 from panel_flowdash.sidebar import SECTION_NAV_CLASS, SidebarSection
 from panel_flowdash.ui import BREAKPOINTS, page_column
 from panel_flowdash.ui.text import escape_markdown, text_typography
@@ -332,7 +333,7 @@ class DataPage(Viewer):
         the one shown, since navigating to the URL already open does nothing.
         """
         location = pn.state.location
-        current = f"/{(location.pathname or '').strip('/')}{location.search or ''}" if location is not None else None
+        current = f"{route_path(location)}{location.search or ''}" if location is not None else None
         if current is None or current.rstrip("?") == url or self._navigate is None:
             self.reload()
         else:

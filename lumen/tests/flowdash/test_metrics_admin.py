@@ -694,7 +694,6 @@ def test_renaming_a_metric_dashboards_use_asks_first(project):
     assert list(raw_section(project)) == ["fleet_v2"]
 
 
-
 @pytest.mark.skipif(not hasattr(flowdash_users, "set_session_mount"), reason="Needs FlowDash's mounts")
 def test_the_dashboards_a_metric_feeds_link_under_the_server_prefix_and_the_mount(monkeypatch):
     doc = Document()
@@ -703,6 +702,7 @@ def test_the_dashboards_a_metric_feeds_link_under_the_server_prefix_and_the_moun
     with set_curdoc(doc):
         html = MetricDrawer._used_html("fleet", [DashboardRef("d1", "Fleet overview")], "")
     assert '<a href="/x/a/asset/d1">Fleet overview</a>' in html
+
 
 def test_renaming_a_metric_no_dashboard_uses_saves_at_once(project):
     view, rename = _settings(project, ("Other", "capacity"))

@@ -442,9 +442,15 @@ class _MountedDocumentRoutes:
 
 @pytest.mark.skipif(not hasattr(flowdash_users, "mount_gate"), reason="Needs FlowDash's mounts")
 class TestMountedDocumentRoutes(_MountedDocumentRoutes, AsyncHTTPTestCase):
-    prefix = ""
+    pass
 
 
 @pytest.mark.skipif(not hasattr(flowdash_users, "mount_gate"), reason="Needs FlowDash's mounts")
 class TestMountedDocumentRoutesUnderPrefix(_MountedDocumentRoutes, AsyncHTTPTestCase):
     prefix = _PREFIX
+
+
+def test_a_mount_needs_a_flowdash_with_mounts(tmp_path, monkeypatch):
+    monkeypatch.delattr(flowdash_users, "mount_gate", raising=False)
+    with pytest.raises(ValueError, match="per-app mounts"):
+        build_project_routes(project_dir=tmp_path, mount="/a")

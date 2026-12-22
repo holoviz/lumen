@@ -682,11 +682,8 @@ class ProjectDocuments:
 
         self._gate = self._resolver = None
         self._mount = mount
-        if hasattr(users, "mount_gate"):
-            gate = users.mount_gate(mount)
-        else:
-            # FlowDash before mounts installs one gate per process, on the root.
-            gate = None if mount else users.installed_gate()
+        # FlowDash before mounts installs one gate per process, on the root.
+        gate = users.mount_gate(mount) if hasattr(users, "mount_gate") else users.installed_gate()
         if gate is not None and gate.url_prefix == url_prefix.rstrip("/") + mount:
             self._gate = gate
 
