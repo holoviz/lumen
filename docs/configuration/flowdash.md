@@ -365,6 +365,21 @@ If a selected file changes or loses assistant access, even an uncited one, the a
 
 If the chat fails to save, you can still inspect citations in this session. Look for **Private · Not saved** on session-only answers. These include answers in the dashboard drawer, answers without citations and chats on older FlowDash hosts without protected history. Lumen also skips saving if it detects a URL or credentials in the question or answer.
 
+#### Enable local semantic search
+
+Indexed project documents use SQLite FTS5 by default. To include related passages even when the wording differs, install one of the extras below on the POSIX server. Set `LUMEN_DOCUMENT_MODEL` to the absolute path of a trusted, read-only directory outside the project inputs and static roots. Copy the files below into that directory before starting the server, since the encoder never downloads weights.
+
+| `LUMEN_DOCUMENT_ENCODER` | Install | Model | Files in `LUMEN_DOCUMENT_MODEL` |
+| --- | --- | --- | --- |
+| `static` (default when enabled) | `lumen[docs-embed]` | `minishlab/potion-base-8M` | `tokenizer.json` and `model.safetensors` |
+| `bge` | `lumen[docs-onnx]` | `BAAI/bge-small-en-v1.5` | `tokenizer.json` and `onnx/model.onnx` copied as `model.onnx` |
+
+Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project runs one local encoder process. Every 30 seconds the scheduler checks for new chunks and builds vectors from stored text in batches of 32. If the worker can't start, check the server log. It retries after ten minutes.
+
+The search tool reports `hybrid` when it combines lexical and cosine ranks for the selected, authorized documents. It reports a `lexical:` fallback reason while the index is incomplete, if the encoder fails, if vectors and chunk IDs exceed 256 MiB per project or if semantic search takes more than two seconds. Direct PDF reads and chat model permissions don't change.
+
+Both encoders returned passages for every unanswerable question in the [offline evaluation](https://github.com/holoviz/lumen/blob/branch_2.0/tests/evals/README.md#optional-local-semantic-search). Check questions with no answer in your own documents before enabling this option.
+
 #### Attach a PDF in Explore
 
 Choose **Attach PDF** in a signed-in chat. Check who can read the destination, confirm the choice, then drop one PDF or use the file picker. The same upload groups, byte limits and quota apply as in **Data > Documents**. Choose a collection you own with assistant access already on. An admin can instead opt in to assistant access for a new private collection. You still approve each question separately.

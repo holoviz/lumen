@@ -49,6 +49,7 @@ from ..documents._pdf_viewer import pdf_components
 from ..documents.chunking import Source
 from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
+from ..documents.embeddings import SemanticIndex
 from ..documents.extractors import ocr
 from ..documents.extractors.base import mime_type, text_reader
 from ..documents.index import PassageIndex, _read, ocr_count
@@ -604,6 +605,8 @@ class ProjectDocuments:
         self._closing = False
         self._sessions = weakref.WeakSet()
         self._scheduler: asyncio.Task | None = None
+        self._backfill: asyncio.Task | None = None
+        self._semantic = SemanticIndex.configured()
         self._parsed = None
         self._last_config = config
         self._schema = (None, frozenset())
@@ -765,6 +768,10 @@ class ProjectDocuments:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self._semantic:
+            await asyncio.to_thread(self._semantic.close)
+        if self._backfill:
+            await asyncio.gather(self._backfill, return_exceptions=True)
 
     def _resume_uploads(self, session, queue):
         if self._closing or session._closed or queue.owner in self._uploads:
@@ -953,6 +960,8 @@ class ProjectDocuments:
                     self._notify()
                 for collection in due:
                     self._start_sync(collection, config)
+                if self._semantic and (not self._backfill or self._backfill.done()):
+                    self._backfill = asyncio.create_task(asyncio.to_thread(self._semantic.backfill, self._store))
             except (AssetStoreError, DocumentError, OSError, sqlite3.Error):
                 if self._last_config is not None:
                     self._last_config = None
@@ -1538,7 +1547,7 @@ class _Selection:
         session = self.chat.session
         if self.direct:
             return DocumentLibrary(session._store, launcher=session._rights.settings.launcher)
-        return IndexedLibrary(PassageIndex(session._store))
+        return IndexedLibrary(PassageIndex(session._store, semantic=session._service._semantic))
 
     async def citations(self, saved, library):
         from ..agent.citations import Citation
@@ -2159,7 +2168,7 @@ class _PrivateRequest:
         if deps is not run or model is not self.model or not selection.current():
             raise unavailable()
         session = chat.session
-        library = selection.library()
+        library = await asyncio.to_thread(selection.library)
         access = DocumentAccess(library, model, True, selection=selection)
         turn = self.turn = DocumentTurn(access, model, prompt)
         turn.run_id = run.run_id
