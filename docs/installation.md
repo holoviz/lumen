@@ -576,6 +576,8 @@ Add extras for data sources and features beyond the LLM provider:
 | `sql` | SQLAlchemy, for PostgreSQL, MySQL, SQLite, Oracle and SQL Server |
 | `snowflake` | Snowflake connector |
 | `bigquery` | Google BigQuery |
+| `databricks` | Databricks SQL warehouses |
+| `azure-sql` | Azure SQL Database and Synapse SQL |
 | `xarray` | NetCDF, Zarr and HDF5 through xarray |
 | `xarray-grib` | GRIB files, on top of `xarray` |
 | `geo` | GeoJSON, WKT and shapefiles through GeoPandas |
