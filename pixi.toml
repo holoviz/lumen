@@ -70,10 +70,11 @@ esbuild = "==0.28.1"
 # lumen serve needs FlowDash's subpath routing (panel-extensions/panel-flowdash#537) and the
 # linked selections need #579 and #582, merged on main after 0.1.0rc38 but not released yet.
 # Param 2.6 needs #633, or nodes drop the inputs FlowDash delivers to them.
+# Lumen apps served on a mount (build_project_routes(mount=...)) need #655.
 # Pinned to a commit, not a branch: FlowDash's tools are part of the dashboard agent, so the
 # scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "69a95df007a2a863b9143694b65efb31f7f443c0", extras = ["agent", "mcp"] }
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]

@@ -455,7 +455,7 @@ service = project.context["lumen.document_service"]
 patterns = document_patterns(service)
 ```
 
-Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
+Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. To serve the app below the prefix, for example next to other FlowDash apps in the same server, pass `mount="/a"` to `build_project_routes`: each project's PDF route is then admitted by the sign-in of its own mount, and the content URL becomes `/team/a/lumen/documents/...`. A loaded documents project can be served on one mount only. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
 
 Call `content_url(document_id, version)` on the document session and give the viewer the returned URL, which looks like `/team/lumen/documents/<id>/versions/<version>/content`. If you omit `version`, Lumen selects the current publication. Keep the text preview if the method returns `None` or the viewer cannot load the PDF. Never mount the blob directory as static files.
 
