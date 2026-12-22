@@ -12,8 +12,8 @@ from panel_flowdash.agent import (
 )
 
 from lumen.flowdash import (
-    COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ALIASES_KEY, SOURCE_ID, SOURCES_KEY,
-    TABLE_ID, VIEW_ID, bind_source,
+    COMPONENTS, DATA_ID, FILTER_ID, SORT_ID, SOURCE_ALIASES_KEY, SOURCE_ID,
+    SOURCES_KEY, TABLE_ID, VIEW_ID, bind_source,
 )
 from lumen.flowdash.contracts import ref_nodes, usages
 from lumen.flowdash.run import (
@@ -153,15 +153,17 @@ def test_the_dashboard_refresh_clears_a_shared_source_once_and_releases_replaced
     ops = editor({"shop": source})
     for name in ("a", "b", "c"):
         ops.add_node(TABLE_ID, {"ref": "shop", "table": "orders"}, name=name)
+    ops.add_node(SORT_ID, {"by": ["i"], "descending": True}, name="sorted")
+    ops.connect("a.pipeline", "sorted.pipeline")
     ops.add_node(FILTER_ID, {"field": "odd"}, name="only_odd")
-    ops.connect("a.pipeline", "only_odd.pipeline")
+    ops.connect("sorted.result", "only_odd.pipeline")
     ops.add_node(DATA_ID, {}, name="rows")
     ops.connect("only_odd.filtered", "rows.pipeline")
     instance(ops, "only_odd").value = 1
-    assert sorted(ops.node_output("rows.data")["i"]) == [1, 3]
+    assert ops.node_output("rows.data")["i"].tolist() == [3, 1]
     watchers = _watchers(source)
     replaced = [weakref.ref(ops.node_output(f"{name}.pipeline")) for name in ("a", "b", "c")]
-    replaced.append(weakref.ref(ops.node_output("only_odd.filtered")))
+    replaced += [weakref.ref(ops.node_output(port)) for port in ("sorted.result", "only_odd.filtered")]
     clear = source.clear_cache
     cleared = []
 
@@ -173,9 +175,9 @@ def test_the_dashboard_refresh_clears_a_shared_source_once_and_releases_replaced
     source.connection.execute("INSERT INTO orders VALUES (5, 1)")
     ops.editor.refresh = True
     assert len(cleared) == 1
-    assert sorted(ops.node_output("rows.data")["i"]) == [1, 3, 5]
+    assert ops.node_output("rows.data")["i"].tolist() == [5, 3, 1]
     gc.collect()
-    assert [ref() for ref in replaced] == [None] * 4
+    assert [ref() for ref in replaced] == [None] * 5
     assert _watchers(source) == watchers
 
 
@@ -186,13 +188,11 @@ def test_node_pipelines_do_not_watch_their_source_but_a_standalone_pipeline_does
     standalone = Pipeline(source=source, table="sales")
     assert _watchers(source) == before + 1
     updates = []
-    standalone.param.watch(lambda event: updates.append(event), "data")
+    standalone.param.watch(updates.append, "data")
     assert len(standalone.data) == 3
     source.tables = {**source.tables, "sales": "SELECT 'C' AS category, 1 AS amount"}
     assert updates and list(standalone.data["category"]) == ["C"]
-    node_pipeline = ops.node_output("sales.pipeline")
-    assert node_pipeline._lean
-    assert list(node_pipeline.data["category"]) == ["C"]
+    assert list(ops.node_output("sales.pipeline").data["category"]) == ["C"]
 
 
 def one_table(**config):

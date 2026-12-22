@@ -187,6 +187,18 @@ class DataFrame(param.DataFrame):
                 obj._data_lean_state = obj._lean_state() if val is not None else None
 
 
+def wrap_select(sql: str, alias: str, dialect: str | None, *columns: exp.Expression) -> exp.Select:
+    """
+    ``SELECT columns FROM (sql) AS alias``, with any WITH clause of
+    ``sql`` hoisted to the outer statement.
+    """
+    sub, with_clause = P.wrap_query_as_subquery(sqlglot.parse_one(sql, read=dialect), alias)
+    select = exp.select(*columns).from_(sub)
+    if with_clause is not None:
+        select.set(P.WITH_KEY, with_clause)
+    return select
+
+
 def distinct_sql(sql: str, column: str, limit: int, dialect: str | None, *, ordered: bool = True) -> str:
     """
     The statement reading at most ``limit`` distinct non-null values of
@@ -194,11 +206,7 @@ def distinct_sql(sql: str, column: str, limit: int, dialect: str | None, *, orde
     False, from one parse of ``sql``.
     """
     col_expr = exp.Column(this=exp.Identifier(this=column, quoted=True))
-    sub, with_clause = P.wrap_query_as_subquery(sqlglot.parse_one(sql, read=dialect), "_lumen_distinct")
-    query = exp.select(col_expr).from_(sub)
-    if with_clause is not None:
-        query.set(P.WITH_KEY, with_clause)
-    query = query.distinct().where(col_expr.is_(exp.Null()).not_())
+    query = wrap_select(sql, "_lumen_distinct", dialect, col_expr).distinct().where(col_expr.is_(exp.Null()).not_())
     if ordered:
         query = query.order_by(col_expr)
     return query.limit(limit).sql(dialect=dialect)
@@ -1105,12 +1113,7 @@ class Pipeline(Viewer, Component):
         return value
 
     def _wrap_select(self, sql: str, alias: str, *columns: exp.Expression) -> exp.Select:
-        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        sub, with_clause = P.wrap_query_as_subquery(sqlglot.parse_one(sql, read=dialect), alias)
-        select = exp.select(*columns).from_(sub)
-        if with_clause is not None:
-            select.set(P.WITH_KEY, with_clause)
-        return select
+        return wrap_select(sql, alias, P.normalize_dialect(getattr(self.source, "dialect", None)), *columns)
 
     def _parse_temporal(self, col: str, values: list[Any]) -> list[Any]:
         """Parse SQLite TEXT dates into the ``date``/``datetime`` the column's kind promises."""

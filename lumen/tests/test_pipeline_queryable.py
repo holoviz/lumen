@@ -944,6 +944,7 @@ class TestFiltersAreNeverDropped:
         assert column_values(p, "x", limit=2) == ["a", "b"]
 
     def test_a_filtered_copy_compiles_once_for_its_check_and_its_fetch(self, monkeypatch):
+        pytest.importorskip("duckdb")
         from lumen.data import predicates as P
         from lumen.flowdash.nodes import (
             conditioned_pipeline, fetch, table_pipeline,

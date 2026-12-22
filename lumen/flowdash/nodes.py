@@ -1057,9 +1057,7 @@ def conditioned_pipeline(pipeline: Pipeline, conditions: list[tuple[str, Any]],
             raise ValueError(" ".join(f"Cannot filter on {u.column!r}: {u.reason}." for u in unapplied))
         if any(isinstance(t, SQLLimit) for t in pipeline.sql_transforms) or not straight:
             # The filtered copy, compiled once when its predicates were checked, is the result.
-            if pipeline in _METRIC_DIMENSIONS:
-                _METRIC_DIMENSIONS[filtered] = _METRIC_DIMENSIONS[pipeline]
-            return filtered
+            return _keep_dimensions(pipeline, filtered)
         params["predicates"] = tuple(filtered.predicates)
     elif straight:
         # The source cannot compile the pipeline as a whole, e.g. a table that takes parameters:
@@ -1136,10 +1134,14 @@ def _clone(pipeline: Pipeline, **params) -> Pipeline:
     which is what pushing the filter down avoids.
     """
     values = {name: getattr(pipeline, name) for name in pipeline.param if name not in ("name", "data")}
-    clone = type(pipeline)(**dict(values, **params), _lean=True)
-    if pipeline in _METRIC_DIMENSIONS:
-        _METRIC_DIMENSIONS[clone] = _METRIC_DIMENSIONS[pipeline]
-    return clone
+    return _keep_dimensions(pipeline, type(pipeline)(**dict(values, **params), _lean=True))
+
+
+def _keep_dimensions(source: Pipeline, derived: Pipeline) -> Pipeline:
+    """``derived``, given the metric dimensions of the pipeline it derives from."""
+    if source in _METRIC_DIMENSIONS:
+        _METRIC_DIMENSIONS[derived] = _METRIC_DIMENSIONS[source]
+    return derived
 
 
 def sql_plan(pipeline: Pipeline) -> SQLPlan | None:
@@ -2998,8 +3000,10 @@ def _metric_schema(metric: Metric, query: Query, pipeline: Pipeline, timeout: fl
     its query without rows, with each measure's and dimension's ``d3_format``
     and ``description``.
     """
-    sql = sql_plan(pipeline).sql
-    frame = execute(pipeline.source, SQLLimit(limit=0, write=pipeline.source.dialect).apply(sql), timeout)
+    plan = sql_plan(pipeline)
+    if plan is None:
+        raise ValueError(f"The pipeline of metric {metric.name!r} does not compile to one SQL statement.")
+    frame = execute(pipeline.source, SQLLimit(limit=0, write=pipeline.source.dialect).apply(plan.sql), timeout)
     schema = get_dataframe_schema(_parse_temporal(pipeline, frame))["items"]["properties"]
     for name in schema:
         field = metric.measures.get(name) or metric.dimensions.get(name)
