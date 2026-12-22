@@ -231,6 +231,35 @@ def test_sql_agent_same_source_selection_keeps_all_join_tables():
     assert tables == ["customers", "orders"]
 
 
+def test_sql_agent_cross_source_query_keeps_loaded_extensions():
+    people = DuckDBSource(uri=":memory:", tables={"people": "SELECT 1 AS id, '{\"a\": 1}' AS doc"})
+    people.load_extension("json")
+    orders = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id, 10 AS amount"})
+    selected = [SimpleNamespace(source="a", table="people"), SimpleNamespace(source="b", table="orders")]
+
+    merged, tables = SQLAgent()._merge_sources({("a", "people"): people, ("b", "orders"): orders}, selected)
+
+    assert merged is not people and tables == ["people", "orders"]
+    assert merged.initializers == ["INSTALL json;", "LOAD json;"]
+    result = merged.execute(
+        "SELECT json_extract(doc, '$.a') AS a, amount FROM people JOIN orders USING (id)"
+    )
+    assert result.to_dict("records") == [{"a": "1", "amount": 10}]
+
+
+def test_sql_agent_cross_source_query_takes_only_extension_statements():
+    people = DuckDBSource(uri=":memory:", tables={"people": "SELECT 1 AS id"},
+                          initializers=["SET threads TO 1;", "INSTALL json;", "LOAD json;"])
+    orders = DuckDBSource(uri=":memory:", tables={"orders": "SELECT 1 AS id"})
+    orders.load_extension("json")
+    selected = [SimpleNamespace(source="a", table="people"), SimpleNamespace(source="b", table="orders")]
+
+    merged, _ = SQLAgent()._merge_sources({("a", "people"): people, ("b", "orders"): orders}, selected)
+
+    # Once each, and not the other set-up statements, which may only make sense on their own connection
+    assert merged.initializers == ["INSTALL json;", "LOAD json;"]
+
+
 def test_sql_agent_rejects_invalid_source_table_pair():
     source = DuckDBSource(tables={"customers": "SELECT 1"})
     selected = [SimpleNamespace(source="other", table="customers")]

@@ -115,6 +115,8 @@ class DuckDBSource(BaseSQLSource):
         r"^\s*INSTALL\s+([A-Za-z_][\w]*)(?:\s+FROM\s+community)?\s*;?\s*$", re.IGNORECASE
     )
 
+    _load_extension_pattern = re.compile(r"^\s*LOAD\s+([A-Za-z_][\w]*)\s*;?\s*$", re.IGNORECASE)
+
     _extension_name_pattern = re.compile(r"^[A-Za-z_]\w*$")
 
     def __init__(self, **params):
@@ -389,6 +391,14 @@ class DuckDBSource(BaseSQLSource):
             if statement not in self.initializers:
                 self._run_initializer(statement)
                 self.initializers = [*self.initializers, statement]
+
+    @property
+    def extension_initializers(self) -> list[str]:
+        """The ``INSTALL`` and ``LOAD`` statements among ``initializers``, e.g. from ``load_extension``."""
+        return [
+            init for init in self.initializers
+            if self._install_extension_pattern.match(init) or self._load_extension_pattern.match(init)
+        ]
 
     def _is_core_extension(self, name: str) -> bool:
         """Whether DuckDB ships the extension, under its name or an alias, rather than its community repository."""
