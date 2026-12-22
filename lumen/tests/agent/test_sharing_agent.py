@@ -558,6 +558,15 @@ async def test_withheld_pivot_headings_stay_withheld_in_every_later_call(ctx, mo
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
     assert "columns withheld" in texts[0] and "columns withheld" in texts[1]
+    # A result on the pivot is classified with the pivot's query inlined, also when no rows are read
+    from lumen.agent.authoring import add_analysis
+
+    ctx.deps.ops.editor.context["lumen.analyses"] = [PickColumn]
+    try:
+        text = await add_analysis(ctx, "follower", "PickColumn", "picked", {"column": "missing"})
+    except ModelRetry as retry:
+        text = str(retry)
+    assert leaked(text, PERSONAL) == [] and "withholds" in text, text
 
 
 @pytest.mark.parametrize("setting, sql", [
@@ -591,6 +600,38 @@ class PickColumn(Analysis):
 
     def __call__(self, pipeline, context):
         return pipeline.data
+
+
+class SpreadByEmployer(Analysis):
+    """Spread the scores into a column per employer."""
+
+    def __call__(self, pipeline, context):
+        return pipeline.data.pivot_table(columns="employer", values="score", aggfunc="sum")
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_column_names_told_from_schemas_are_never_shared_where_rows_withhold_them(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_analysis, add_table
+    from lumen.agent.data import node_disclosure
+
+    monkeypatch.setattr(sharing, *setting)
+    ops = ctx.deps.ops
+    ops.editor.context["lumen.analyses"] = [PickColumn, SpreadByEmployer]
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "plain", "SELECT employer, score FROM people")
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    await add_sql(ctx, "pivoted", "follower", "SELECT * FROM pivoted")
+    await add_metric(ctx, "pivot_pay", "pivot_metric")
+    await add_analysis(ctx, "plain", "PickColumn", "picked", {"column": "employer"})
+    await add_analysis(ctx, "plain", "SpreadByEmployer", "spread")
+    add_table(ctx, "plain", "plain_table")
+    for name in ("plain", "pivoted", "follower", "pivot_metric", "picked", "spread", "plain_table"):
+        from_schema, from_rows = data_module._schema_shown(ops, name).labels, node_disclosure(ops, name).labels
+        assert from_schema <= from_rows, name
+        if _graph.component_of(ops, name) in ("Lumen/sql", "Lumen/metric"):
+            assert from_schema == from_rows, name
+    assert all(data_module._schema_shown(ops, name).labels for name in ("plain", "picked", "plain_table"))
+    assert not any(data_module._schema_shown(ops, name).labels for name in ("pivoted", "follower", "spread"))
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none")])
@@ -1831,9 +1872,8 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     # A filter on a column a node lists keeps it, and its values where every node with the column shares them
     column = "<withheld by data sharing>" if setting == ("share", "none") else "employer"
     assert filters[1] == {"column": column, "widget": "select", "value": "<withheld by data sharing>"}
-    value = [-1000, 13] if setting == ("mask_pii", True) else "<withheld by data sharing>"
     column = "<withheld by data sharing>" if setting == ("share", "none") else "score"
-    assert filters[2] == {"column": column, "widget": "range", "value": value}
+    assert filters[2] == {"column": column, "widget": "range", "value": "<withheld by data sharing>"}
 
 
 def _dashboard_doc(text):
@@ -1951,7 +1991,7 @@ async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks
     filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
-    assert filters["score"]["value"] == [-1000, 13], text
+    assert filters["score"]["value"] == "<withheld by data sharing>", text
     # The nodes that carry the masked origin still hold it once no view shows them
     ops.remove_node("copied_table")
     ops.remove_node("heads_table")
@@ -1962,16 +2002,46 @@ async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks
     filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
-    assert filters["score"]["value"] == [-1000, 13], text
+    assert filters["score"]["value"] == "<withheld by data sharing>", text
 
 
-async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch):
+async def test_masked_filter_defaults_stay_withheld_after_source_pipelines_are_removed(ctx, monkeypatch):
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "ssns", "SELECT ssn FROM contacts")
+    ops.add_node("Lumen/derive", {"column": "copy", "expression": "ssn"}, name="copied")
+    ops.connect("ssns.result", "copied.pipeline")
+    await _graph.settled(ops, "copied")
+    add_table(ctx, "copied", "copied_table")
+    await add_metric(ctx, "staff", "heads", ["headcount"], [])
+    add_table(ctx, "heads", "heads_table")
+    ops.add_filter("copy", value=[-999, 523456789])
+    ops.add_filter("person", value=["Zebulon Quarry"])
+    # Remove the masked source pipelines and replace them with unrelated columns of the same names
+    for name in ("copied_table", "copied", "ssns", "heads_table", "heads"):
+        ops.remove_node(name)
+    await add_sql(ctx, "data", "unrelated", "SELECT score AS copy, employer AS person FROM people")
+    add_table(ctx, "unrelated", "unrelated_table")
+    text = await _dashboard_read(ctx)
+    assert "523456789" not in text and "Zebulon" not in text, text
+    filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
+    assert filters["copy"]["value"] == "<withheld by data sharing>", text
+    assert filters["person"]["value"] == "<withheld by data sharing>", text
+
+
+@pytest.mark.parametrize("share, mask_pii", [("schema", False), ("sample", True)])
+@pytest.mark.parametrize("metric_first", [False, True])
+async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch, metric_first, share, mask_pii):
     from panel_flowdash.asset_store import MemoryAssetStore
 
     from lumen.agent.authoring import add_table
     from lumen.sources.duckdb import DuckDBSource
 
-    monkeypatch.setattr(sharing, "share", "schema")
+    monkeypatch.setattr(sharing, "share", share)
+    monkeypatch.setattr(sharing, "mask_pii", mask_pii)
     await list_tables(ctx)
     ops = ctx.deps.ops
     await add_sql(ctx, "data", "rows", "SELECT employer, score FROM people")
@@ -1980,16 +2050,20 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     ops.editor.store = MemoryAssetStore()
     dashboard_id = ops.save()
     ops.new_dashboard("other")
-    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
-    add_table(ctx, "firms", "firms_table")
     calls = []
     for method in ("_fetch_df", "_execute_resolving_tables"):
         original = getattr(DuckDBSource, method)
         monkeypatch.setattr(DuckDBSource, method, lambda self, cursor, sql, *a, _o=original, **k: (
             calls.append(sql) if "sum(salary)" in sql.lower() else None, _o(self, cursor, sql, *a, **k))[1])
-    # A cold metric under the stored dashboard's node name, which nothing has computed
-    ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
-                 name="rows")
+    if metric_first:
+        ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                     name="rows")
+    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
+    add_table(ctx, "firms", "firms_table")
+    if not metric_first:
+        # A cold metric under the stored dashboard's node name, which nothing has computed
+        ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                     name="rows")
     ops.add_filter("employer", value=["Quokka Works"])
     calls.clear()
     stored = await _dashboard_read(ctx, args={"dashboard_id": dashboard_id})
@@ -1998,9 +2072,11 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     live = await _dashboard_read(ctx)
     assert "Quokka" not in live and calls == [], (calls, live)
     # A live read that checks the filter reads the cold metric's schema, not its rows
-    monkeypatch.setattr(sharing, "share", "schema")
+    monkeypatch.setattr(sharing, "share", share)
     live = await _dashboard_read(ctx)
     assert "Quokka" not in live and calls == [], (calls, live)
+    filters = yaml.safe_load(live.split("\n", 1)[1])["filters"]
+    assert filters == [{"column": "employer", "widget": "select", "value": "<withheld by data sharing>"}], live
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])

@@ -720,6 +720,13 @@ def node_disclosure(ops, name: str, depth: int = 0) -> Disclosure:
         return Disclosure()
     if depth > 8:
         return Disclosure(labels=False, values=False)
+    if sharing.share == "schema":
+        # Its query decides what a SQL or metric node shares; fetching a cold node's rows would run it on the loop
+        try:
+            if _graph.component_of(ops, name) in (SQL_ID, METRIC_ID):
+                return node_shown(ops, name, None, depth)
+        except (OperationError, ValueError, KeyError, AttributeError):
+            return Disclosure(labels=False, values=False)
     try:
         frame = _graph.output(ops, name, "data")
     except OperationError:
@@ -759,6 +766,50 @@ def _through(ops, name: str, inherited: Disclosure) -> Disclosure:
     except Exception:
         return Disclosure(labels=False, values=False)
     return Disclosure(masked=frozenset(inherited.masked | masked))
+
+
+def _schema_shown(ops, name: str, depth: int = 0) -> Disclosure:
+    """
+    What the model may read of node ``name``'s column names, as
+    :func:`node_disclosure` decides, but from the queries and schemas
+    behind it alone, so no query runs: reading a cold node's rows would run
+    its query on the event loop. Only its ``labels`` hold: what it masks
+    can take rows to tell. An analysis node that adds columns withholds
+    them, as if its input's values were all hidden.
+    """
+    if depth > 8:
+        return Disclosure(labels=False, values=False)
+    try:
+        component = _graph.component_of(ops, name)
+        if component in (SQL_ID, METRIC_ID):
+            # Its schema stands in for its rows: with masking on, headings that look like personal data count
+            return node_shown(ops, name, _schema_frame(ops, name), depth)
+        if component == ANALYSIS_ID:
+            if not (feeding := _graph.feeding_all(ops, f"{name}.pipeline")):
+                return Disclosure(labels=False, values=False)
+            node = feeding[0].split(".", 1)[0]
+            if not _schema_shown(ops, node, depth + 1).labels:
+                return Disclosure(labels=False, values=False)
+            before = _schema_frame(ops, node)
+            if _headings_from(_schema_frame(ops, name), before, list(before.columns)):
+                return Disclosure(labels=False, values=False)
+            return Disclosure(values=False)
+        feeder = _graph.upstream(ops, name)
+    except (OperationError, ValueError, KeyError, AttributeError, TypeError):
+        return Disclosure(labels=False, values=False)
+    if feeder is None or feeder == name:
+        return Disclosure(labels=False, values=False)
+    return _through(ops, name, _schema_shown(ops, feeder, depth + 1))
+
+
+def _schema_frame(ops, name: str):
+    """An empty frame with the columns of node ``name``'s pipeline, from its schema, so nothing is fetched."""
+    import pandas as pd
+
+    port = _graph.pipeline_port(ops, name)
+    if port is None:
+        raise ValueError(f"{name!r} has no pipeline")
+    return pd.DataFrame(columns=pipeline_columns(_graph.output(ops, name, port)))
 
 
 WITHHELD = "<withheld by data sharing>"
@@ -806,9 +857,9 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
     of a heading no node feeds. Unless ``verified``, i.e. ``doc`` is the
     open dashboard, nothing tells what its nodes read, so every other
     config is withheld. A global filter keeps its column where a node on
-    the open dashboard lists it and its values where every node that could
-    carry that column shares them, and each step's generated summary,
-    which may name a filter on a withheld column, is withheld, also on a
+    the open dashboard lists it, but never its values (see
+    :func:`_withhold_filter`), and each step's generated summary, which
+    may name a filter on a withheld column, is withheld, also on a
     dashboard without nodes. The widgets keep their values; only what the
     model reads changes.
     """
@@ -855,7 +906,18 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
         if isinstance(config, dict) and not (inputs.values and field not in inputs.masked):
             config.update({key: WITHHELD for key in _CONTROL_VALUES if key in config})
     if isinstance(doc.get("filters"), list):
-        doc["filters"] = [_withhold_filter(ops, nodes, entry, of, verified) for entry in doc["filters"]]
+        labels: dict[str, bool] = {}
+
+        def labeled(name: str) -> bool:
+            # Only the filter's column is checked, which needs no rows: a cold node's would run its query
+            if name not in labels:
+                try:
+                    labels[name] = shown[name].labels if name in shown else _schema_shown(ops, name).labels
+                except Exception:
+                    labels[name] = False
+            return labels[name]
+
+        doc["filters"] = [_withhold_filter(ops, nodes, entry, labeled, verified) for entry in doc["filters"]]
     for turn in doc.get("turns") or []:
         if isinstance(turn, dict) and turn.get("summary"):
             # A generated summary repeats what each step did, e.g. the column of a filter since removed
@@ -867,44 +929,39 @@ def withhold_dashboard(ops, doc: Any, verified: bool = True) -> Any:
 _FILTER_VALUES = ("value", "exclude")
 
 
-def _withhold_filter(ops, nodes: dict, entry: Any, of, verified: bool) -> Any:
+def _withhold_filter(ops, nodes: dict, entry: Any, labeled, verified: bool) -> Any:
     """
     The global filter ``entry`` with what data sharing withholds replaced
-    by :data:`WITHHELD`. Only its widget stays unless it is ``verified``,
-    a filter of the open dashboard, and sharing shares labels. Its column
-    stays where a node on the open dashboard lists it among its rows and
-    shares their labels, and its values, e.g. a default selection, where
-    every node that could carry the column shares them (see
-    :func:`_carriers`), whether or not a view shows it, since a view
-    removed later leaves the default behind.
+    by :data:`WITHHELD`. Its values, e.g. a default selection, are always
+    withheld: a filter records no origin, so nothing tells whether they
+    came from a column sharing withholds, e.g. a masked one since removed.
+    Its column stays where it is ``verified``, a filter of the open
+    dashboard, and a node on it lists the column among its rows and
+    shares their labels, as ``labeled`` tells by node name (see
+    :func:`_carriers`); otherwise only its widget stays.
     """
     if not isinstance(entry, dict):
         return WITHHELD
     redacted = {key: (value if key == "widget" else WITHHELD) for key, value in entry.items()}
     if not verified or sharing.share == "none":
-        # Nothing to check against, and nothing read: a node's rows may run a cold query
+        # Nothing to check against, and nothing read
         return redacted
     column = str(entry.get("column"))
-    carriers, complete = _carriers(ops, nodes, column)
-    if not any(own and of(name).labels for name, own in carriers):
+    if not any(own and labeled(name) for name, own in _carriers(ops, nodes, column)):
         return redacted
-    if sharing.share != "sample" or not (carriers and complete) or not all(
-        own and of(name).values and column not in of(name).masked for name, own in carriers
-    ):
-        return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
-    return entry
+    return {key: (WITHHELD if key in _FILTER_VALUES else value) for key, value in entry.items()}
 
 
-def _carriers(ops, nodes: dict, column: str) -> tuple[list[tuple[str, bool]], bool]:
+def _carriers(ops, nodes: dict, column: str) -> list[tuple[str, bool]]:
     """
     The nodes on the open dashboard whose pipeline a global filter on
     ``column`` could filter, as FlowDash decides from their schema
     without fetching rows, each with whether the column is among its rows
     rather than e.g. a metric dimension its result lacks, which was never
-    classified. And whether every node's pipeline could be read: one still
-    computing or failed may carry the column too.
+    classified. A node whose pipeline cannot be read, e.g. one still
+    computing, is left out.
     """
-    found, complete = [], True
+    found = []
     for name in nodes:
         try:
             if (port := _graph.pipeline_port(ops, name)) is None:
@@ -912,11 +969,10 @@ def _carriers(ops, nodes: dict, column: str) -> tuple[list[tuple[str, bool]], bo
             own = pipeline_columns(pipeline := _graph.output(ops, name, port))
             filterable = filter_columns(pipeline) or own
         except Exception:
-            complete = False
             continue
         if column in filterable:
             found.append((name, column in own))
-    return found, complete
+    return found
 
 
 #: What a dashboard tool returns instead of a dashboard, which carries no data
