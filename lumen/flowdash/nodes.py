@@ -81,7 +81,8 @@ from ..pipeline import Pipeline, SQLPlan, distinct_sql
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import (
-    NO_BOOLEAN_LITERALS, MetricAggregate, SQLLimit, SQLMinMax, SQLTransform,
+    NO_BOOLEAN_LITERALS, MetricAggregate, SQLCount, SQLLimit, SQLMinMax,
+    SQLTransform,
 )
 from ..util import geometry_columns, get_dataframe_schema, run_sync
 from .access import (
@@ -1313,6 +1314,23 @@ def fetch(pipeline: Pipeline, limit: int = RESULT_LIMIT, timeout: float = NODE_T
     off; that setting only affects the pipeline's own ``filters``.
     """
     return _fetch(pipeline, limit, timeout, probe=False)
+
+
+def bounded_count(pipeline: Pipeline, limit: int, timeout: float = NODE_TIMEOUT) -> int:
+    """
+    How many rows ``pipeline`` has, counting at most ``limit``: on a SQL
+    source counted by the source rather than fetched, unless its rows are
+    fetched already; elsewhere fetched.
+    """
+    parts = None if _holds_rows(pipeline, limit) else _pipeline_sql_parts(pipeline, limit)
+    if parts is None:
+        return len(fetch(pipeline, limit, timeout))
+    executed_sql, tables = parts[0], parts[1]
+    source = pipeline.source
+    with checked_read(pipeline):
+        counted = execute(source, SQLCount(read=source.dialect, write=source.dialect).apply(executed_sql), timeout)
+        record_query(source, tables=tables)
+    return int(counted.iloc[0, 0])
 
 
 def _fetch(pipeline: Pipeline, limit: int, timeout: float, *, probe: bool) -> Any:
