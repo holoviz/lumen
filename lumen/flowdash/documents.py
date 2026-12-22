@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import panel as pn
-import panel_flowdash
 
 from bokeh.embed.bundle import extension_dirs
 from bokeh.settings import settings
@@ -611,6 +610,7 @@ class ProjectDocuments:
         self._last_config = config
         self._schema = (None, frozenset())
         self._gate = self._resolver = None
+        self._mount: str | None = None
         try:
             self.check_static(static_roots)
             self._sources = {alias: LocalConnector(path).source_id for alias, path in config.roots.items()}
@@ -672,15 +672,22 @@ class ProjectDocuments:
         except (ValueError, OSError):
             raise unavailable() from None
 
-    def capture_gate(self, url_prefix: str):
-        """Pin the gate installed by this project's page factories, not a later app's."""
-        self._gate = self._resolver = None
-        if not hasattr(panel_flowdash, "RequestIdentityResolver"):
-            return
-        from panel_flowdash.users import installed_gate
+    def capture_gate(self, url_prefix: str, mount: str = ""):
+        """Pin the gate this project's page factories installed on ``mount``, not another app's.
 
-        gate = installed_gate()
-        if gate is not None and gate.url_prefix == url_prefix.rstrip("/"):
+        ``url_prefix`` is the server's prefix. Without a gate on ``mount`` the
+        hosted PDF route is not served and watched sessions are refused.
+        """
+        from panel_flowdash import users
+
+        self._gate = self._resolver = None
+        self._mount = mount
+        if hasattr(users, "mount_gate"):
+            gate = users.mount_gate(mount)
+        else:
+            # FlowDash before mounts installs one gate per process, on the root.
+            gate = None if mount else users.installed_gate()
+        if gate is not None and gate.url_prefix == url_prefix.rstrip("/") + mount:
             self._gate = gate
 
     def _auth_config(self):
@@ -1005,11 +1012,11 @@ class DocumentSession:
                 raise unavailable()
             admin = app.still_admin() is True
             if getattr(app, "_access_watched", False):
-                from panel_flowdash.users import (
-                    email_unverified, installed_gate,
-                )
+                from panel_flowdash.users import email_unverified
 
-                gate = installed_gate()
+                # The gate of this project's mount: on a worker or during another
+                # session's request, the current session's gate may be another app's.
+                gate = self._service._gate
                 if gate is None or gate.conflict or email_unverified(identity.user_info or {}):
                     raise unavailable()
                 # The gate's admin shortcut reads Panel's current document, which

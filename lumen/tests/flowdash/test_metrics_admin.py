@@ -1,11 +1,15 @@
 """The admin view's Metrics section and the setup wizard's Key numbers step, without a browser."""
 from pathlib import Path
 
+import panel as pn
 import pytest
+
+from bokeh.document import Document
+from panel.io.document import set_curdoc
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash import AssetItem, MemoryAssetStore, users as flowdash_users
 from panel_flowdash.admin import using_app
 from panel_flowdash.project import Problem
 from panel_flowdash.ui import WIDTH
@@ -13,11 +17,12 @@ from panel_flowdash.ui import WIDTH
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.contracts import METRIC_ID
+from lumen.flowdash.data import DashboardRef
 from lumen.flowdash.metrics import ProjectMetrics, read_metrics
 from lumen.flowdash.metrics_admin import (
-    NAME_KEY, KeyNumbersStep, MetricsSettings, check_metric, delete_metric,
-    join_spec, metric_usage, preview_metric, raw_section, save_metric,
-    split_spec,
+    NAME_KEY, KeyNumbersStep, MetricDrawer, MetricsSettings, check_metric,
+    delete_metric, join_spec, metric_usage, preview_metric, raw_section,
+    save_metric, split_spec,
 )
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.sources.duckdb import DuckDBSource
@@ -688,6 +693,16 @@ def test_renaming_a_metric_dashboards_use_asks_first(project):
     assert not view._dialog.open and not view._drawer.open
     assert list(raw_section(project)) == ["fleet_v2"]
 
+
+
+@pytest.mark.skipif(not hasattr(flowdash_users, "set_session_mount"), reason="Needs FlowDash's mounts")
+def test_the_dashboards_a_metric_feeds_link_under_the_server_prefix_and_the_mount(monkeypatch):
+    doc = Document()
+    monkeypatch.setitem(pn.state._base_urls, doc, "/x/")
+    flowdash_users.set_session_mount(doc, "/a")
+    with set_curdoc(doc):
+        html = MetricDrawer._used_html("fleet", [DashboardRef("d1", "Fleet overview")], "")
+    assert '<a href="/x/a/asset/d1">Fleet overview</a>' in html
 
 def test_renaming_a_metric_no_dashboard_uses_saves_at_once(project):
     view, rename = _settings(project, ("Other", "capacity"))

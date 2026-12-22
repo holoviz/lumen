@@ -25,16 +25,18 @@ def document_patterns(service: ProjectDocuments) -> list[tuple]:
     """Return Panel ``extra_patterns`` after ``build_project_routes``.
 
     Use the same prefix for both servers and page factories. Bokeh prepends
-    it to the pattern, and the project's login gate verifies it on requests.
-    Older FlowDash installations can still serve the pages without PDF access.
+    it to the pattern, which is served under the app's mount, and the gate of
+    that mount verifies the login on requests. Older FlowDash installations
+    can still serve the pages without PDF access.
     """
     resolver = getattr(panel_flowdash, "RequestIdentityResolver", None)
-    if resolver is None or service._gate is None or service._gate.conflict:
+    gate = service._gate
+    if resolver is None or gate is None or gate.conflict:
         return []
     if service._resolver is None:
-        service._resolver = resolver(service._gate, get_auth_config=service._auth_config)
+        service._resolver = resolver(gate, get_auth_config=service._auth_config)
     return [(
-        r"/lumen/documents/([0-9a-f]{32})/versions/([0-9a-f]{32})/content",
+        re.escape(service._mount or "") + r"/lumen/documents/([0-9a-f]{32})/versions/([0-9a-f]{32})/content",
         _PDFHandler, {"service": service},
     )]
 

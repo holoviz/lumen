@@ -22,6 +22,7 @@ from panel_flowdash import AssetStore
 from panel_flowdash.agent import parse_models
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.project import parse_project_data
+from panel_flowdash.routing import route_url
 
 from ..config import config
 from ..sources.base import Source, source_root
@@ -445,6 +446,7 @@ def build_project_routes(
     strict_project: bool = True,
     static_roots: Sequence[str | os.PathLike] = (),
     url_prefix: str = "",
+    mount: str = "",
     **params: Any,
 ) -> tuple[dict[str, Any], Project]:
     """
@@ -529,6 +531,11 @@ def build_project_routes(
         All directories served as static files by an embedding server.
     url_prefix
         The server prefix for FlowDash's sign-in routes and hosted PDF URLs.
+    mount
+        The path the app is served on below ``url_prefix``, e.g. ``"/a"``,
+        so that several apps share one server, each deciding sign-in for
+        its own path; ``""`` (the default) serves it on the root. Its hosted
+        PDF routes are served under the mount too.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -568,7 +575,9 @@ def build_project_routes(
             if project is not None or strict_project:
                 raise
             candidate = None
-    routing = {"url_prefix": url_prefix} if url_prefix else {}
+    routing = {
+        **({"url_prefix": url_prefix} if url_prefix else {}), **({"mount": mount} if mount else {}),
+    }
     if candidate is not None and "documents" in candidate:
         from panel_flowdash.editor import component_registry
 
@@ -593,6 +602,9 @@ def build_project_routes(
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
             candidate.context[DOCUMENT_SERVICE] = service
+        elif service._mount not in (None, mount):
+            # Its hosted PDF route and sign-in gate belong to one mount.
+            raise ProjectError([candidate.problem(("documents",), "Serve a documents project on one mount.")])
         else:
             try:
                 service.check_static(static_roots)
@@ -609,7 +621,7 @@ def build_project_routes(
             include_builtin_components=False, default_title="Lumen", **chat_options,
             **routing, **({"title": title} if title else {}),
         )
-        service.capture_gate(url_prefix)
+        service.capture_gate(url_prefix, mount)
         return {
             path: _lumen_session(factory, project_dir=directory, documents=service)
             for path, factory in routes.items()
@@ -810,7 +822,9 @@ def _lumen_session(
         if uploads is not None:
             uploads.attach(app)
             attach_source_registry(app, uploads)
-        attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
+        # The link's href, under the server prefix and the mount of this session's app.
+        data_url = route_url(f"/{DATA_ROUTE}") if data else None
+        attach_home(app, _add_data_action(app, uploads) if data else None, data_url)
         attach_answers(app)
         return app
 
