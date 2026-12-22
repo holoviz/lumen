@@ -106,9 +106,16 @@ FILE_READERS = frozenset({
 # The functions a Snowflake ``TABLE(...)`` may wrap that only make rows of the values they are given,
 # as ``FLATTEN`` (read as ``EXPLODE``) does. Any other, e.g. ``RESULT_SCAN`` or ``QUERY_HISTORY``, reads data
 # the source's tables do not hold.
-VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_table", "strtok_split_to_table"})
-# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, which hold
-# other people's queries and the names and statistics of every table, read as other data under access rules.
+VALUE_TABLE_FUNCTIONS = frozenset({
+    "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer", "unnest",
+    "json_tuple", "flatten", "generator", "split_to_table", "strtok_split_to_table", "string_split",
+    "open_j_s_o_n", "json_array_elements", "jsonb_array_elements", "json_array_elements_text",
+    "jsonb_array_elements_text", "json_each", "jsonb_each", "json_each_text", "jsonb_each_text",
+    "generate_series", "exploding_generate_series", "range",
+})
+# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, Databricks'
+# system.query.history or SQL Server's sys.dm_exec_requests, which hold other people's queries and the names and
+# statistics of every table, read as other data under access rules.
 METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
 METADATA_DIALECT_SCHEMAS = {
     "mssql": frozenset({"sys"}), "tsql": frozenset({"sys"}),
@@ -118,7 +125,7 @@ METADATA_DIALECT_SCHEMAS = {
 }
 _SQL_SERVER_DATABASES = frozenset({"master", "msdb", "model", "tempdb"})
 METADATA_DATABASES = {
-    "snowflake": frozenset({"snowflake"}),
+    "snowflake": frozenset({"snowflake"}), "databricks": frozenset({"system"}),
     "mssql": _SQL_SERVER_DATABASES, "tsql": _SQL_SERVER_DATABASES,
     "trino": frozenset({"system"}),
 }
@@ -1064,6 +1071,28 @@ def rows_function(rows: t.Any) -> str:
     return _function_name(call)
 
 
+def lateral_function(lateral: t.Any) -> str | None:
+    """
+    The name of what a ``LATERAL x`` or T-SQL ``CROSS/OUTER APPLY x`` reads that is not a subquery,
+    e.g. ``read_files`` for a table function, ``dbo.payroll`` for a table. None only when ``x`` is a
+    subquery (``(SELECT ...)``, ``(VALUES ...)``), whose own tables are checked; any other shape
+    gets a name that is not a value function, so the query check refuses it and it counts as a file read.
+    """
+    from sqlglot import exp
+
+    call = lateral.this
+    if isinstance(call, exp.Subquery):
+        return None
+    if isinstance(call, exp.Dot) and isinstance(call.expression, exp.Func):
+        call = call.expression
+    if isinstance(call, exp.Func):
+        return _function_name(call)
+    if (func := call.find(exp.Func)) is not None:
+        return _function_name(func)
+    parts = [part.name for part in (call.flatten() if isinstance(call, exp.Dot) else [call])]
+    return ".".join(parts).lower() or type(call).__name__.lower()
+
+
 def file_reads(sql: str, source: Source) -> list[str]:
     """
     The file-reading table functions (``read_parquet``, ``glob``, ...), other
@@ -1091,6 +1120,9 @@ def file_reads(sql: str, source: Source) -> list[str]:
             found[".".join(part.name for part in table.parts)] = None
     for rows in parsed.find_all(exp.TableFromRows):
         if (name := rows_function(rows)) not in VALUE_TABLE_FUNCTIONS:
+            found[name] = None
+    for lateral in parsed.find_all(exp.Lateral):
+        if (name := lateral_function(lateral)) is not None and name not in VALUE_TABLE_FUNCTIONS:
             found[name] = None
     for func in parsed.find_all(exp.Func):
         if (name := _function_name(func)) in FILE_READERS:

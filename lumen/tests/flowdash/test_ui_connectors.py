@@ -72,6 +72,36 @@ def test_connect_a_source_asks_for_the_fields_of_the_source_type(data_page):
     expect(page.locator(".flowdash-connect-account")).to_have_count(0)
 
 
+def test_cloud_connectors_ask_for_the_fields_of_their_sign_in(data_page):
+    page = data_page
+    page.locator(".lumen-data-add button").click()
+    page.locator(".flowdash-add-data-mode").get_by_text("Connect a source").click()
+
+    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
+    page.get_by_role("option", name="Azure Blob Storage or ADLS Gen2").click()
+    expect(page.locator(".flowdash-connect-account input")).to_be_visible()
+    expect(page.locator(".flowdash-connect-account-key input")).to_have_attribute("type", "password")
+    expect(page.locator(".flowdash-connect-client-secret")).to_be_hidden()
+
+    page.locator(".flowdash-connect-auth").get_by_role("combobox").click()
+    page.get_by_role("option", name="Service principal").click()
+    expect(page.locator(".flowdash-connect-tenant-id input")).to_be_visible()
+    expect(page.locator(".flowdash-connect-client-secret input")).to_have_attribute("type", "password")
+    expect(page.locator(".flowdash-connect-account-key")).to_be_hidden()
+
+    page.locator(".flowdash-connect-auth").get_by_role("combobox").click()
+    page.get_by_role("option", name="Public container").click()
+    expect(page.locator(".flowdash-connect-tenant-id")).to_be_hidden()
+    expect(page.locator(".flowdash-connect-account-key")).to_be_hidden()
+
+    page.locator(".flowdash-connect-type").get_by_role("combobox").click()
+    page.get_by_role("option", name="Databricks").click()
+    expect(page.locator(".flowdash-connect-server-hostname input")).to_be_visible()
+    expect(page.locator(".flowdash-connect-token input")).to_have_attribute("type", "password")
+    expect(page.locator(".flowdash-connect-client-id")).to_be_hidden()
+    expect(page.locator(".flowdash-connect-account")).to_have_count(0)
+
+
 def test_trino_asks_for_a_password_or_a_jwt_token(data_page):
     page = data_page
     page.locator(".lumen-data-add button").click()

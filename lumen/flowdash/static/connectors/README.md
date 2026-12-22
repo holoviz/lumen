@@ -6,12 +6,14 @@ text colour so it follows the light or dark theme. The brands' own guidelines st
 
 | File | Brand | Source |
 | --- | --- | --- |
-| `snowflake.svg` | Snowflake | Simple Icons 16.41.0, `icons/snowflake.svg` |
-| `googlebigquery.svg` | Google BigQuery | Simple Icons 16.41.0, `icons/googlebigquery.svg` |
-| `postgresql.svg` | PostgreSQL | Simple Icons 16.41.0, `icons/postgresql.svg` |
-| `dbt.svg` | dbt | Simple Icons 16.41.0, `icons/dbt.svg` |
 | `clickhouse.svg` | ClickHouse | Simple Icons 16.41.0, `icons/clickhouse.svg` |
+| `databricks.svg` | Databricks | Simple Icons 16.41.0, `icons/databricks.svg` |
+| `dbt.svg` | dbt | Simple Icons 16.41.0, `icons/dbt.svg` |
+| `googlebigquery.svg` | Google BigQuery | Simple Icons 16.41.0, `icons/googlebigquery.svg` |
+| `googlecloudstorage.svg` | Google Cloud Storage | Simple Icons 16.41.0, `icons/googlecloudstorage.svg` |
 | `mysql.svg` | MySQL | Simple Icons 16.41.0, `icons/mysql.svg` |
+| `postgresql.svg` | PostgreSQL | Simple Icons 16.41.0, `icons/postgresql.svg` |
+| `snowflake.svg` | Snowflake | Simple Icons 16.41.0, `icons/snowflake.svg` |
 | `trino.svg` | Trino | Simple Icons 16.41.0, `icons/trino.svg` |
 
 A connector whose brand Simple Icons does not have (Amazon S3, Amazon Redshift, SQL Server and other AWS and Microsoft
