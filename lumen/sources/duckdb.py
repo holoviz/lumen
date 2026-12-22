@@ -192,16 +192,12 @@ class DuckDBSource(BaseSQLSource):
                 def update(e, table=table):
                     # from_df and select_dtypes are pandas only, and a mirrored
                     # Pipeline hands over whichever library its source produced.
-                    df = as_pandas(e.new)
-                    for col in df.select_dtypes(include=['string']).columns:
-                        df[col] = df[col].astype(object)
+                    df = self._prepare_dataframe(e.new)
                     self._ingest_table(table, df)
                     self._set_cache(df, table)
                 self._mirror_watchers.append((mirror, mirror.param.watch(update, 'data')))
-            df = as_pandas(df)
+            df = self._prepare_dataframe(df)
             try:
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
@@ -533,18 +529,24 @@ class DuckDBSource(BaseSQLSource):
         table_defs = {}
         for name, df in tables.items():
             if isinstance(df, pd.DataFrame):
-                # DuckDB occasionally has issues with the new pandas string dtype
-                string_columns = df.select_dtypes(include=['string']).columns
-                if len(string_columns):
-                    df = df.copy(deep=False)
-                for col in string_columns:
-                    df[col] = df[col].astype(object)
+                df = cls._prepare_dataframe(df)
                 source._ingest_table(name, df)
             else:
                 source._connection.from_arrow(df).to_view(name)
             table_defs[name] = source.sql_expr.format(table=name)
         source.tables = table_defs
         return source
+
+    @staticmethod
+    def _prepare_dataframe(data: Any) -> pd.DataFrame:
+        """Apply DuckDB's string compatibility conversion without mutating input."""
+        df = as_pandas(data)
+        string_columns = df.select_dtypes(include=['string']).columns
+        if len(string_columns):
+            df = df.copy(deep=False)
+            for col in string_columns:
+                df[col] = df[col].astype(object)
+        return df
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any] | str) -> Source:
@@ -578,9 +580,7 @@ class DuckDBSource(BaseSQLSource):
             return source
         new_tables = {}
         for t, data in ephemeral_tables.items():
-            df = Serializer.deserialize(data)
-            for col in df.select_dtypes(include=['string']).columns:
-                df[col] = df[col].astype(object)
+            df = cls._prepare_dataframe(Serializer.deserialize(data))
             try:
                 source._connection.from_df(df).to_view(t)
             except duckdb.ParserException:
