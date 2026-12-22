@@ -13,6 +13,7 @@ import weakref
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import Future
 from typing import Any
 
 import sqlglot
@@ -50,7 +51,10 @@ PROBE_TIMEOUT = 3
 PROBE_CACHE_SIZE = 32
 
 _GUARD = threading.Lock()
-_PROBE_LOCKS: weakref.WeakKeyDictionary[BaseSQLSource, threading.Lock] = weakref.WeakKeyDictionary()
+# The last probe of each source to run, done once it has: the next one waits for it.
+_PROBE_TURNS: weakref.WeakKeyDictionary[BaseSQLSource, Future] = weakref.WeakKeyDictionary()
+# The relations a query on each source may use, with the table definitions they were read from.
+_RELATIONS: weakref.WeakKeyDictionary[BaseSQLSource, tuple[str, tuple[frozenset, frozenset]]] = weakref.WeakKeyDictionary()
 _PROBED: weakref.WeakKeyDictionary[BaseSQLSource, OrderedDict[tuple[str, str], None]] = weakref.WeakKeyDictionary()
 
 # Keys whose value makes a Vega-Lite chart fetch or link to something.
@@ -404,8 +408,14 @@ def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
     """
     The table names a query on ``source`` may use, and the table functions
     and file references it may use because a declared table is defined by
-    one, e.g. ``read_csv('orders.csv')``.
+    one, e.g. ``read_csv('orders.csv')``. They are read again once the
+    source's table definitions change or ``forget_probes`` is called.
     """
+    key = repr(source.tables)
+    with _GUARD:
+        cached = _RELATIONS.get(source)
+    if cached is not None and cached[0] == key:
+        return set(cached[1][0]), set(cached[1][1])
     names = {table.lower() for table in source.get_tables()}
     functions = set()
     tables = source.tables if isinstance(source.tables, dict) else {}
@@ -424,6 +434,8 @@ def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
                 names.add(item.name.lower())
             else:
                 functions.add(item.sql(dialect=_read(source.dialect)))
+    with _GUARD:
+        _RELATIONS[source] = (key, (frozenset(names), frozenset(functions)))
     return names, functions
 
 
@@ -810,18 +822,21 @@ async def probe_query(sql: str, source: BaseSQLSource, timeout: float | None = N
     probe = SQLLimit(limit=0, write=source.dialect, identify=False).apply(statement)
     # A table the host redefines makes the queries accepted before unknown again.
     key = (statement, repr(source.tables))
+    turn: Future = Future()
     with _GUARD:
         probed = _PROBED.setdefault(source, OrderedDict())
-        lock = _PROBE_LOCKS.setdefault(source, threading.Lock())
         if key in probed:
             probed.move_to_end(key)
             return None
+        previous = _PROBE_TURNS.get(source)
+        _PROBE_TURNS[source] = turn
     deadline = time.monotonic() + timeout
-    while not lock.acquire(blocking=False):
-        if time.monotonic() >= deadline:
-            raise QueryTimeoutError(f"The engine did not get to the query within {timeout} seconds.")
-        await asyncio.sleep(0.02)
     try:
+        if previous is not None and not previous.done():
+            # Waited for on any event loop or thread, and never cancelled: the probe after this one waits for it too.
+            waited, _ = await asyncio.wait({asyncio.wrap_future(previous)}, timeout=max(deadline - time.monotonic(), 0))
+            if not waited:
+                raise QueryTimeoutError(f"The engine did not get to the query within {timeout} seconds.")
         await source.execute_with_timeout(probe, max(deadline - time.monotonic(), 0.01))
     except QueryTimeoutError:
         raise
@@ -830,7 +845,10 @@ async def probe_query(sql: str, source: BaseSQLSource, timeout: float | None = N
     else:
         problem = None
     finally:
-        lock.release()
+        if previous is None or previous.done():
+            turn.set_result(None)
+        else:
+            previous.add_done_callback(lambda _: turn.set_result(None))
     if problem is None:
         with _GUARD:
             probed[key] = None
@@ -840,9 +858,10 @@ async def probe_query(sql: str, source: BaseSQLSource, timeout: float | None = N
 
 
 def forget_probes(source: BaseSQLSource) -> None:
-    """Forget the queries ``source``'s engine accepted, e.g. when the dashboard refreshes."""
+    """Forget the queries ``source``'s engine accepted and the tables it has, e.g. when the dashboard refreshes."""
     with _GUARD:
         _PROBED.pop(source, None)
+        _RELATIONS.pop(source, None)
 
 
 def check_unbound_sql(sql: str) -> None:

@@ -196,9 +196,21 @@ def _captioned(spec: dict[str, Any], caption: str) -> None:
     spec["title"] = title
 
 
-def has_bars(spec: dict[str, Any]) -> bool:
-    """Whether ``spec`` draws bars, so ``top_categories`` may cap them; a cheap check before reading any rows."""
-    return any(_mark(view) == "bar" for view in _views(spec))
+def may_cap_bars(spec: dict[str, Any]) -> bool:
+    """
+    Whether ``top_categories`` may cut the bars of ``spec``: bars of a
+    measure that does not add up, e.g. a mean, which FlowDash does not fold;
+    a cheap check before reading any rows.
+    """
+    for view in _views(spec):
+        if _mark(view) != "bar":
+            continue
+        encoding = {**(spec.get("encoding") or {}), **(view.get("encoding") or {})} if view is not spec \
+            else (view.get("encoding") or {})
+        for channel in (encoding.get("x"), encoding.get("y")):
+            if isinstance(channel, dict) and channel.get("type") == "quantitative" and not _folds(channel):
+                return True
+    return False
 
 
 def top_categories(spec: dict[str, Any], rows: Any, limit: int = TOP_CATEGORIES) -> tuple[dict[str, Any], Any]:
