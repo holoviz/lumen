@@ -890,3 +890,30 @@ def test_the_config_check_refuses_an_input_the_analysis_does_not_take(duck, monk
         assert check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": pd.DataFrame({"amount": [1]})}) is None
     finally:
         editor.dispose()
+
+
+def test_blocking_analysis_coroutine_leaves_other_coroutines_running():
+    import threading
+    import time
+
+    from lumen.flowdash.analysis import _run_coroutine_sync
+    from lumen.util import run_sync
+
+    release = threading.Event()
+
+    async def blocking():
+        # User code blocking the loop it runs on rather than awaiting
+        release.wait(5)
+
+    async def quick():
+        return 1
+
+    try:
+        with pytest.raises(TimeoutError):
+            _run_coroutine_sync(blocking(), 0.2)
+        begin = time.monotonic()
+        assert _run_coroutine_sync(quick(), 1) == 1
+        assert run_sync(quick(), 1) == 1
+        assert time.monotonic() - begin < 0.5
+    finally:
+        release.set()

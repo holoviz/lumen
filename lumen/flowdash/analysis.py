@@ -26,6 +26,7 @@ xarray ``Dataset``, passed on as it is) and its ``view`` output and tile body
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib
 import importlib.util
 import inspect
@@ -346,16 +347,21 @@ def build_analysis(
     return instance
 
 
+# User coroutines may block the loop they run on, so each gets a loop of its own. The pool
+# bounds the threads that analyses a timeout gave up on can hold.
+_ANALYSIS_POOL = ThreadPoolExecutor(8, thread_name_prefix="lumen-analysis")
+
+
 def _run_coroutine_sync(coro: Any, timeout: float = ANALYSIS_TIMEOUT) -> Any:
     """Run ``coro`` to completion from synchronous code without blocking an active loop."""
-    pool = ThreadPoolExecutor(1)
-    future = pool.submit(asyncio.run, coro)
+    future = _ANALYSIS_POOL.submit(contextvars.copy_context().run, asyncio.run, coro)
     try:
         return future.result(timeout)
     except FutureTimeout:
+        # Only stops a call still queued behind busy workers; a running one keeps its thread
+        if future.cancel():
+            coro.close()
         raise TimeoutError(f"Analysis did not finish within {timeout} seconds.") from None
-    finally:
-        pool.shutdown(wait=False)
 
 
 async def check_analysis_applies(entry: Any, pipeline: Pipeline) -> bool:

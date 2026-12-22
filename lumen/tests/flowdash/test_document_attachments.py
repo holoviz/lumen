@@ -1,5 +1,6 @@
 """Private chat attachments and server-side checks on PDF selection hints."""
 
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -226,3 +227,53 @@ async def test_attaching_a_non_pdf_is_refused_before_upload(uploading, name):
 ])
 def test_chip_text_is_short_and_literal(text, limit, expected):
     assert _chip_text(text, limit) == expected
+
+
+@dataclass(frozen=True)
+class Run:
+    question: str
+    scope: object
+    surface: str = 'explore'
+    model_id: str = 'model'
+    chat_id: str = 'chat'
+    identity: str = 'me'
+
+
+async def test_attaching_after_a_saved_answer_keeps_the_follow_up_context():
+    from lumen.documents import turns as saved_turns
+    from lumen.flowdash.documents import _PrivateRequest, _Selection
+
+    def file(name):
+        return SimpleNamespace(document_id=name, collection=None, version='v1', extraction_id='e', revision=1, generation=1)
+
+    old, new = file('old'), file('new')
+    scope = object()
+    chat = Mock(generation=1)
+    chat.session.chat = chat
+    chat.app.identity = 'me'
+    chat.turns.scopes = {'chat': scope}
+    chat.saved.return_value = (Mock(), (old,))
+    model = SimpleNamespace(system='s', model_name='m', base_url='u', context_window=None)
+    chat.models = {'model': model}
+    run = Run(question='your last question', scope=scope)
+    selection = _Selection(chat, run, (old,), 1, reference='saved-turn')
+    access = Mock()
+    access.selection = selection
+    access.permits = lambda m: access.selection.current()
+    assert access.permits(model)
+    chat.previous = (access, ['passage'])
+
+    wider = object()
+    chat.turns.scope.return_value = wider
+    chat.turns.scopes['chat'] = wider
+    chat.selection.return_value = (old, new)
+    chat.app.editor.dashboard.asset_id = 'chat'
+    _DocumentChat.set_scope(chat, [], extending=True)
+    previous = chat.previous
+    assert previous and previous[0].selection.reference is None
+
+    chat.followup = None
+    follow_up = _Selection(chat, replace(run, question='Compare them.', scope=wider), (old, new), 1)
+    request = _PrivateRequest(follow_up, previous, None)
+    assert saved_turns.inputs(follow_up.documents) == saved_turns.inputs(previous[0].selection.documents)
+    assert await request._prior(Mock()) == ('your last question', ['passage'], None)
