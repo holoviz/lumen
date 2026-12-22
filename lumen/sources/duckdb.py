@@ -384,6 +384,10 @@ class DuckDBSource(BaseSQLSource):
     statements to be run when initializing the connection.
     """
 
+    config = param.Dict(default={}, doc="""
+        DuckDB configuration options to open the connection with, e.g. a
+        MotherDuck token as ``motherduck_token``.""")
+
     filter_in_sql = param.Boolean(default=True, doc="""
         Whether to apply filters in SQL or in-memory.""")
 
@@ -471,7 +475,7 @@ class DuckDBSource(BaseSQLSource):
         if connection:
             self._connection = connection
         else:
-            self._connection = duckdb.connect(self.uri, read_only=self.read_only)
+            self._connection = duckdb.connect(self.uri, read_only=self.read_only, config=dict(self.config))
             for init in self.initializers:
                 self._run_initializer(init)
 
@@ -699,6 +703,10 @@ class DuckDBSource(BaseSQLSource):
 
     def _create_view(self, name: str, body: str) -> str | None:
         """Create a view `name` defined by `body`, returning its quoted name or None on failure."""
+        if isinstance(self.uri, str) and self.uri.lower().startswith(("md:", "motherduck:")):
+            # A MotherDuck database is the customer's own: a helper view would persist in it, or replace one of theirs.
+            # Temporary views are per connection, so the table is inlined into the queries that read it instead.
+            return None
         quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
         lock, created = self._views
         unquoted = quoted[1:-1].replace('""', '"')

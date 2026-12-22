@@ -37,6 +37,9 @@ MISSING_TABLE_PATTERNS = {
     "mysql": re.compile(r"Table\s+'(?:[^'.]+\.)?([^'.]+)'\s+doesn't exist"),
 }
 
+# SQLAlchemy dialects sqlglot knows by another name, e.g. ClickHouse Connect's clickhousedb://
+SQLGLOT_DIALECTS = {"clickhousedb": "clickhouse"}
+
 
 # Seconds a statement may run, set while execute_with_timeout runs one
 _STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar('_STATEMENT_TIMEOUT', default=None)
@@ -262,10 +265,11 @@ class SQLAlchemySource(BaseSQLSource):
     def dialect(self) -> str:
         """Detect and return the database dialect name."""
         try:
-            return self._url.get_dialect().name
+            name = self._url.get_dialect().name
         except Exception:
             # Fallback to dialect-agnostic (None) if detection fails.
             return None
+        return SQLGLOT_DIALECTS.get(name, name)
 
     def missing_table(self, error: Exception) -> str | None:
         pattern = MISSING_TABLE_PATTERNS.get(self.dialect)

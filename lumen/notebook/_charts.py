@@ -186,4 +186,4 @@ class ChartMixin:
         """Open the conversation's dashboard in FlowDash's Explore view."""
         if self._backend is None:
             raise ValueError("explore needs an answer from ask or chat.")
-        return self._backend.explore(self, **params)
+        return self._followup_backend().explore(self, **params)
