@@ -318,7 +318,7 @@ class Source(MultiTypeComponent):
         May be used to override the default _get_table_metadata
         implementation of the Source.""")
 
-    root = param.ClassSelector(class_=Path, precedence=-1, doc="""
+    root = param.ClassSelector(class_=Path, precedence=-1, serializable=False, doc="""
         Root folder of the cache_dir, default is config.root""")
 
     shared = param.Boolean(default=False, doc="""
@@ -344,9 +344,6 @@ class Source(MultiTypeComponent):
 
     __abstract = True
 
-    # Specification configuration
-    _internal_params: ClassVar[list[str]] = ['name', 'root']
-
     # Only reuse a cache across instances when the parameters identify the data.
     _cache_by_params: bool = False
     _annotation_params: ClassVar[tuple[str, ...]] = ('descriptions', 'metadata', 'metadata_func')
@@ -357,7 +354,7 @@ class Source(MultiTypeComponent):
     # Declare whether source supports SQL transforms
     _supports_sql: ClassVar[bool] = False
 
-    # Valid keys incude all parameters (except _internal_params)
+    # Specification configuration
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
     # Query results kept in memory; the least recently used is dropped first.
@@ -452,6 +449,7 @@ class Source(MultiTypeComponent):
         spec = spec.copy()
         src_type_name = spec.pop('type', None)
         source_type = Source._get_type(src_type_name)
+        source_type._refuse_unserializable_(spec)
         if cls is Source:
             spec['type'] = src_type_name
             return source_type.from_spec(spec)

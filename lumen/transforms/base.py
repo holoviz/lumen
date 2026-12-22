@@ -129,6 +129,7 @@ class Transform(MultiTypeComponent):
             )
         spec = dict(spec)
         transform_type = Transform._get_type(spec.pop('type', None))
+        transform_type._refuse_unserializable_(spec)
         new_spec, refs = {}, {}
         for k, v in spec.items():
             if is_ref(v):

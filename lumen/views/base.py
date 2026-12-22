@@ -55,7 +55,7 @@ from panel.util import classproperty
 from panel.viewable import Child, Viewable, Viewer
 from param.parameterized import bothmethod
 
-from ..base import MultiTypeComponent
+from ..base import MultiTypeComponent, refuse_unserializable_keys
 from ..config import _INDICATORS
 from ..downloads import Download
 from ..filters.base import Filter, ParamFilter
@@ -73,6 +73,8 @@ from ..util import (
 from ..validation import ValidationError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from bokeh.document import Document  # type: ignore
 
 DOWNLOAD_FORMATS = ['csv', 'xlsx', 'json', 'parquet']
@@ -208,7 +210,7 @@ class View(MultiTypeComponent, Viewer):
     pipeline = param.ClassSelector(class_=Pipeline, doc="""
         The data pipeline that drives the View.""")
 
-    rerender = param.Event(default=False, doc="""
+    rerender = param.Event(default=False, serializable=False, doc="""
         An event that is triggered whenever the View requests a re-render.""")
 
     selection_group = param.String(default=None, doc="""
@@ -241,7 +243,6 @@ class View(MultiTypeComponent, Viewer):
     _supports_selections: ClassVar[bool] = False
 
     # Validation attributes
-    _internal_params: ClassVar[list[str]] = ['name', 'rerender']
     _legacy_params: ClassVar[list[str]] = ['sql_transforms', 'source', 'table', 'transforms']
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
@@ -282,13 +283,50 @@ class View(MultiTypeComponent, Viewer):
             self._init_link_selections()
         self._initialized = False
 
-    @classproperty
-    def _valid_keys_(cls) -> list[str] | None:
+    @classmethod
+    def _pipeline_override_keys(cls, spec: dict[str, Any]) -> list[str]:
+        """
+        Keys of a view spec that configure the pipeline the view builds,
+        which take precedence over View parameters of the same name.
+        """
+        if 'pipeline' in spec:
+            return []
+        return [p for p in Pipeline.param if p != 'name' and p in spec]
+
+    @classmethod
+    def _spec_key_resolver(cls, spec: dict[str, Any]) -> Callable[[str], param.Parameter | None]:
+        pipeline_keys = cls._pipeline_override_keys(spec)
+        return lambda key: (
+            Pipeline._unserializable_param(key) if key in pipeline_keys
+            else cls._unserializable_param(key)
+        )
+
+    @classmethod
+    def _unserializable_param(cls, key: str) -> param.Parameter | None:
+        # Keys that are not View parameters configure the pipeline the
+        # view builds or are passed on to its pane, so the trait is
+        # checked on those too.
+        if key in cls.param:
+            return super()._unserializable_param(key)
+        pobj = Pipeline._unserializable_param(key)
+        if pobj is not None:
+            return pobj
+        panel_type = cls._panel_type_or_none()
+        pobj = panel_type.param[key] if panel_type is not None and key in panel_type.param else None
+        return pobj if pobj is not None and not pobj.serializable else None
+
+    @classmethod
+    def _panel_type_or_none(cls) -> type[Viewable] | None:
         try:
             panel_type = cls._panel_type
         except Exception:
-            panel_type = None
-        if panel_type is None or isinstance(panel_type, property):
+            return None
+        return None if isinstance(panel_type, property) else panel_type
+
+    @classproperty
+    def _valid_keys_(cls) -> list[str] | None:
+        panel_type = cls._panel_type_or_none()
+        if panel_type is None:
             return None
         valid = super()._valid_keys_
         return valid + list(panel_type.param)
@@ -379,6 +417,8 @@ class View(MultiTypeComponent, Viewer):
     def _serialize_dimension(self, dim):
         components = {}
         for name, p in dim.param.objects('existing').items():
+            if not p.serializable:
+                continue
             value = dim.param.get_value_generator(name)
             skip = value is p.default
             if not skip:
@@ -389,7 +429,7 @@ class View(MultiTypeComponent, Viewer):
             if skip:
                 continue
             components[name] = p.serialize(value)
-        if components['name'] == components['label']:
+        if 'label' in components and components.get('name') == components['label']:
             del components['label']
         return components
 
@@ -420,12 +460,11 @@ class View(MultiTypeComponent, Viewer):
                     for op in operations
                 ]
             }
-        spec = {
-            'type': f'{el_type.__module__}.{el_type.__name__}',
-            'kdims': [self._serialize_dimension(dim) for dim in obj.kdims],
-            'vdims': [self._serialize_dimension(dim) for dim in obj.vdims],
-            'data': data
-        }
+        spec = {'type': f'{el_type.__module__}.{el_type.__name__}'}
+        for dims in ('kdims', 'vdims'):
+            if obj.param[dims].serializable:
+                spec[dims] = [self._serialize_dimension(dim) for dim in getattr(obj, dims)]
+        spec['data'] = data
         if operation is not None:
             spec['operation'] = operation
         return spec
@@ -456,10 +495,10 @@ class View(MultiTypeComponent, Viewer):
                 obj, objects=objects, refs=refs, depth=depth, include_name=include_name
             )
             if isinstance(obj, Element):
-                del spec['name']
+                spec.pop('name', None)
                 spec['data'] = self._serialize_container(obj.data, objects, refs, depth)
             elif isinstance(obj, (NdMapping, ViewableTree)):
-                del spec['name']
+                spec.pop('name', None)
                 spec['data'] = [(k, self._serialize_parameterized(v, objects, refs, depth)) for k, v in obj.data.items()]
             return spec
         for ref in refs:
@@ -477,6 +516,7 @@ class View(MultiTypeComponent, Viewer):
     @classmethod
     def _materialize_dimension(cls, spec):
         spec = dict(spec)
+        refuse_unserializable_keys(Dimension, spec)
         name = (spec.pop('name'), spec.pop('label')) if 'label' in spec else spec.pop('name')
         return Dimension(name, **spec)
 
@@ -487,6 +527,7 @@ class View(MultiTypeComponent, Viewer):
         spec = dict(spec)
         spec_type = spec.pop('type')
         obj_type = resolve_spec_class(spec_type, obj_type)
+        refuse_unserializable_keys(obj_type, spec)
         if issubclass(obj_type, Dataset):
             data_spec = spec.pop('data')
             data = objects['pipeline'].data if data_spec == '$data' else data_spec
@@ -560,6 +601,7 @@ class View(MultiTypeComponent, Viewer):
         view_type = View._get_type(type_spec)
         if view_type is not cls:
             return view_type.from_spec(dict(spec, type=type_spec), source=source, filters=filters, pipeline=pipeline)
+        view_type._refuse_unserializable_(spec)
         resolved_spec, refs = {}, {}
 
         # Resolve pipeline
@@ -575,9 +617,7 @@ class View(MultiTypeComponent, Viewer):
             else:
                 resolved_spec['pipeline'] = Pipeline.from_spec(pipeline)
         else:
-            overrides = {
-                p: spec.pop(p) for p in Pipeline.param if p != 'name' and p in spec
-            }
+            overrides = {p: spec.pop(p) for p in view_type._pipeline_override_keys(spec)}
             for ts in ('transforms', 'sql_transforms'):
                 if ts in overrides:
                     overrides[ts] = [Transform.from_spec(t) for t in overrides[ts]]
@@ -626,6 +666,7 @@ class View(MultiTypeComponent, Viewer):
                     func_spec = dict(value)
                     module_ref = func_spec.pop('type')
                     func = resolve_module_reference(module_ref, param.ParameterizedFunction)
+                    refuse_unserializable_keys(func, func_spec)
                     value = func.instance(**func_spec)
             if view_type._is_list_param_function(p):
                 new_value = value.copy()
@@ -634,6 +675,7 @@ class View(MultiTypeComponent, Viewer):
                         func_spec = dict(v)
                         module_ref = func_spec.pop('type')
                         func = resolve_module_reference(module_ref, param.ParameterizedFunction)
+                        refuse_unserializable_keys(func, func_spec)
                         new_value[i] = func.instance(**func_spec)
                 value = new_value
             if view_type._is_list_component_key(p):
@@ -738,7 +780,14 @@ class View(MultiTypeComponent, Viewer):
         Declarative specification of this component.
         """
         spec = super().to_spec(context)
-        spec.update(self.kwargs)
+        if 'kwargs' not in self.param:
+            # Extra options the view passes on to its pane are flattened
+            # into the spec; a declared kwargs parameter is serialized
+            # like any other parameter.
+            spec.update({
+                k: v for k, v in self.kwargs.items()
+                if self._unserializable_param(k) is None
+            })
         if context is None:
             return spec
         for name, pipeline in context.get('pipelines', {}).items():
@@ -889,7 +938,8 @@ class Panel(View):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        spec['object'] = self._serialize_parameterized(self.object)
+        if not self._excluded_from_spec('object'):
+            spec['object'] = self._serialize_parameterized(self.object)
         return spec
 
     def get_panel(self):
@@ -937,11 +987,16 @@ class HoloViews(View):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        obj_spec = self._serialize_parameterized(self.object)
-        if obj_spec['type'] == 'panel.pane.holoviews.HoloViews':
-            obj_spec = obj_spec['object']
-        spec['object'] = obj_spec
-        spec['streaming'] = self.streaming
+        if not self._excluded_from_spec('object'):
+            obj_spec = self._serialize_parameterized(self.object)
+            if obj_spec['type'] == 'panel.pane.holoviews.HoloViews':
+                obj_spec = obj_spec.get('object')
+            if obj_spec is None:
+                spec.pop('object', None)
+            else:
+                spec['object'] = obj_spec
+        if not self._excluded_from_spec('streaming'):
+            spec['streaming'] = self.streaming
         return spec
 
     @classmethod

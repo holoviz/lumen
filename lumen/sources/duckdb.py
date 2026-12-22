@@ -1153,19 +1153,20 @@ class DuckDBSource(BaseSQLSource):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context)
-        if self.ephemeral:
-            spec['tables'] = self._serialize_tables()
-        # Handle tables that are either a list or dictionary
-        elif isinstance(self.tables, list):
-            spec['tables'] = [self._process_sql_paths(table_name) for table_name in self.tables]
-        elif isinstance(self.tables, dict):
-            # For dictionary case, process each SQL expression
-            processed_tables = {}
-            for table_name, sql_expr in self.tables.items():
-                if table_name in self._file_based_tables:
-                    sql_expr = self._file_based_tables[table_name]
-                processed_tables[table_name] = self._process_sql_paths(sql_expr)
-            spec['tables'] = processed_tables
+        if not self._excluded_from_spec('tables'):
+            if self.ephemeral:
+                spec['tables'] = self._serialize_tables()
+            # Handle tables that are either a list or dictionary
+            elif isinstance(self.tables, list):
+                spec['tables'] = [self._process_sql_paths(table_name) for table_name in self.tables]
+            elif isinstance(self.tables, dict):
+                # For dictionary case, process each SQL expression
+                processed_tables = {}
+                for table_name, sql_expr in self.tables.items():
+                    if table_name in self._file_based_tables:
+                        sql_expr = self._file_based_tables[table_name]
+                    processed_tables[table_name] = self._process_sql_paths(sql_expr)
+                spec['tables'] = processed_tables
 
         if 'mirrors' not in spec:
             return spec
@@ -1219,6 +1220,13 @@ class DuckDBSource(BaseSQLSource):
 
     @classmethod
     def from_spec(cls, spec: dict[str, Any] | str) -> Source:
+        if isinstance(spec, str):
+            return super().from_spec(spec)
+        # Mirrors are loaded below before the base loader runs, so the
+        # spec is checked against the resolved type first.
+        spec = dict(spec)
+        source_type = Source._get_type(spec['type']) if 'type' in spec else cls
+        source_type._refuse_unserializable_({k: v for k, v in spec.items() if k != 'type'})
         if spec.get('ephemeral') and 'tables' in spec:
             ephemeral_tables, tables = {}, {}
             for table, table_spec in spec['tables'].items():

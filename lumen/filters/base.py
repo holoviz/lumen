@@ -35,7 +35,7 @@ class Filter(MultiTypeComponent):
 
     label = param.String(doc="A label for the Filter.")
 
-    schema = param.Dict(doc="""
+    schema = param.Dict(serializable=False, doc="""
         The JSON schema provided by the Source declaring information
         about the data to be filtered.""")
 
@@ -55,7 +55,6 @@ class Filter(MultiTypeComponent):
     __abstract = True
 
     # Specification configuration
-    _internal_params: ClassVar[list[str]] = ['name', 'schema']
     _requires_field: ClassVar[bool] = True
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
@@ -117,6 +116,7 @@ class Filter(MultiTypeComponent):
             return source_filters[spec]
         spec = dict(spec)
         filter_type = Filter._get_type(spec.pop('type', None))
+        filter_type._refuse_unserializable_(spec)
         if not filter_type._requires_field:
             return filter_type(**spec)
         elif 'field' not in spec:
@@ -270,8 +270,6 @@ class WidgetFilter(BaseWidgetFilter):
 
     filter_type: ClassVar[str] = 'widget'
 
-    _internal_params: ClassVar[list[str]] = ['name', 'schema']
-
     def __init__(self, **params):
         wtype = params.pop('widget', None)
         self._inferred_widget = wtype is None
@@ -324,7 +322,9 @@ class WidgetFilter(BaseWidgetFilter):
 
     def to_spec(self, context: dict[str, Any] | None = None) -> dict[str, Any]:
         spec = super().to_spec(context=context)
-        if self._inferred_widget:
+        if 'widget' not in spec:
+            return spec
+        elif self._inferred_widget:
             del spec['widget']
         else:
             wtype = type(spec['widget'])

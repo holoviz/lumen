@@ -256,11 +256,11 @@ class Pipeline(Viewer, Component):
     steps.
     """
 
-    data = DataFrame(doc="The current data on this source.")
+    data = DataFrame(serializable=False, doc="The current data on this source.")
 
-    schema = _SchemaParam(doc="The schema of the input data (dict; also callable for Queryable.schema()).")
+    schema = _SchemaParam(serializable=False, doc="The schema of the input data (dict; also callable for Queryable.schema()).")
 
-    predicates = param.ClassSelector(class_=tuple, default=(), doc="""
+    predicates = param.ClassSelector(class_=tuple, default=(), serializable=False, doc="""
         Immutable tuple of typed :data:`lumen.data.predicates.SQLPredicate`
         filters attached to this pipeline via :meth:`apply_filters`. They are
         not part of ``to_spec()``, so a filtered pipeline does not round-trip
@@ -313,11 +313,10 @@ class Pipeline(Viewer, Component):
         Update event trigger (if manual update is set)."""
     )
 
-    _stale = param.Boolean(default=False, precedence=-1, doc="""
+    _stale = param.Boolean(default=False, precedence=-1, serializable=False, doc="""
         Whether the pipeline is stale."""
     )
 
-    _internal_params: ClassVar[list[str]] = ['data', 'name', 'schema', '_stale', 'predicates']
     _required_fields: ClassVar[list[str | tuple[str, str]]] = [('source', 'pipeline')]
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
@@ -1654,6 +1653,7 @@ class Pipeline(Viewer, Component):
         elif isinstance(spec, Pipeline):
             return spec
 
+        cls._refuse_unserializable_(spec)
         spec = spec.copy()
         if source is not None:
             spec['source'] = source
