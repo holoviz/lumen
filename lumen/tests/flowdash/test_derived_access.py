@@ -23,6 +23,7 @@ from panel_flowdash.editor import _current
 from panel_flowdash.util import is_failure
 
 from lumen.analysis import Analysis
+from lumen.data.stats import TableStatsStore
 from lumen.flowdash import (
     ANALYSES_KEY, CATALOG_KEY, COMPONENTS, METRICS_KEY, SOURCE_ALIASES_KEY,
     SOURCES_KEY, Catalog, authorized_metrics, authorized_sources,
@@ -410,6 +411,18 @@ async def test_no_shared_stats_descriptions_or_enrichment(session, tmp_path, mon
     assert not store.load()
     with pytest.raises(PermissionError):
         await enrich_table(s.source, "private_orders", check_admin=False, context=s.context)
+
+
+def test_document_detail_ignores_supplied_stats(session):
+    s = session()
+    other = DuckDBSource(uri=":memory:", tables={"private_orders": "SELECT 12345 AS amount"})
+    try:
+        profile = TableStatsStore(cache_dir=None).compute(other, "private_orders")
+    finally:
+        other.close()
+    detail = table_detail(s.source, "private_orders", stats=profile)
+    assert detail.stats is None and detail.rows == 2
+    assert "12345" not in repr(detail.columns)
 
 
 class Double(Analysis):
