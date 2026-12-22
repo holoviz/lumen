@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import datetime as dt
 import importlib
 import io
@@ -7,8 +9,12 @@ import json
 import os
 import re
 import sys
+import threading
 import unicodedata
 
+from concurrent.futures import (
+    Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
+)
 from functools import partial, wraps
 from logging import getLogger
 from pathlib import Path
@@ -1339,3 +1345,84 @@ def geometry_to_geojson(df, clockwise: bool = False):
             oriented = [wind(geom) for geom in df.geometry]
         df = df.assign(**{geometry: oriented})
     return json.loads(df.to_json(default=str))
+
+
+class _LoopThread:
+    """
+    An event loop running for the life of the process in a daemon thread,
+    so synchronous code can run a coroutine without starting a thread and
+    a loop each time. Its default executor has ``workers`` threads: work a
+    timeout gave up on keeps its thread until it returns, so it cannot hold
+    more than those.
+    """
+
+    def __init__(self, name: str, workers: int):
+        self._name, self._workers = name, workers
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    def _start(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None or not self._thread.is_alive():
+                loop = asyncio.new_event_loop()
+                loop.set_default_executor(ThreadPoolExecutor(self._workers, thread_name_prefix=f"{self._name}-worker"))
+                self._thread = threading.Thread(target=loop.run_forever, name=self._name, daemon=True)
+                self._thread.start()
+                self._loop = loop
+            return self._loop
+
+    def run(self, coro, timeout: float | None = None):
+        if threading.current_thread() is self._thread:
+            # Re-entered from this loop's own thread, so run on a fresh thread and loop; a timeout
+            # leaves that thread running instead of stalling this loop
+            pool = ThreadPoolExecutor(1)
+            try:
+                return pool.submit(contextvars.copy_context().run, asyncio.run, coro).result(timeout)
+            finally:
+                pool.shutdown(wait=False)
+        loop = self._start()
+        result: Future = Future()
+        tasks: list[asyncio.Task] = []
+
+        def start():
+            # Runs in the caller's context, which the task copies, so its context variables apply
+            task = loop.create_task(coro)
+            tasks.append(task)
+
+            def done(task):
+                if task.cancelled():
+                    result.cancel()
+                elif (error := task.exception()) is not None:
+                    result.set_exception(error)
+                else:
+                    result.set_result(task.result())
+            task.add_done_callback(done)
+
+        loop.call_soon_threadsafe(start, context=contextvars.copy_context())
+        try:
+            return result.result(timeout)
+        except FutureTimeout:
+            loop.call_soon_threadsafe(lambda: tasks and tasks[0].cancel())
+            raise
+
+
+# Separate loops, so work that overruns or blocks one cannot delay the others:
+_LOOPS: dict[str, _LoopThread] = {
+    # SQL queries
+    "sql": _LoopThread("lumen-sql", 32),
+    # Pipelines computing their rows in Python, whose threads a timeout cannot stop
+    "compute": _LoopThread("lumen-compute", 8),
+    # Lumen's own background coroutines (metadata enrichment, dbt conversion)
+    "tasks": _LoopThread("lumen-tasks", 8),
+}
+
+
+def run_sync(coro, timeout: float | None = None, *, loop: str = "tasks"):
+    """
+    Run ``coro`` from synchronous code on a persistent event loop, ``loop``
+    (a key of ``_LOOPS``), in the caller's context, and return its
+    result. Raises ``concurrent.futures.TimeoutError`` and cancels the
+    coroutine when ``timeout`` seconds pass first.
+    """
+    return _LOOPS[loop].run(coro, timeout)

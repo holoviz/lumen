@@ -46,7 +46,7 @@ from concurrent.futures import (
     Future, ThreadPoolExecutor, TimeoutError as FutureTimeout,
 )
 from contextlib import contextmanager
-from contextvars import ContextVar, copy_context
+from contextvars import ContextVar
 from decimal import Decimal
 from typing import Any, ClassVar
 
@@ -83,7 +83,7 @@ from ..transforms.sql import (
     NO_BOOLEAN_LITERALS, MetricAggregate, SQLDistinct, SQLLimit, SQLMinMax,
     SQLSort, SQLTransform,
 )
-from ..util import geometry_columns, get_dataframe_schema
+from ..util import geometry_columns, get_dataframe_schema, run_sync
 from .access import (
     access_denied_metric, access_denied_source, authorized_metrics,
     authorized_sources, authorized_tables, can_access_metric,
@@ -611,15 +611,11 @@ def primed_result(source: BaseSQLSource, sql: str, frame: Any) -> Iterator[None]
 
 
 def execute(source: BaseSQLSource, sql: str, timeout: float = QUERY_TIMEOUT) -> Any:
-    """Run ``sql`` on ``source`` in a worker thread, stopping it after ``timeout`` seconds."""
+    """Run ``sql`` on ``source``, stopping it after ``timeout`` seconds."""
     with checked_read(source):
         if not document_read(source) and (primed := (_PRIMED.get() or {}).pop((id(source), sql), None)) is not None:
             return primed
-        with ThreadPoolExecutor(1) as pool:
-            query = source.execute_with_timeout(sql, timeout)
-            if document_read(source):
-                return pool.submit(copy_context().run, asyncio.run, query).result()
-            return pool.submit(asyncio.run, query).result()
+        return source.execute_with_deadline(sql, timeout)
 
 
 def compile_sql(source: Source, sql: str, table: str, limit: int = RESULT_LIMIT,
@@ -1730,14 +1726,10 @@ def forget(pipeline: Any) -> None:
 
 def _compute(pipeline: Pipeline, timeout: float) -> Any:
     # Pipeline offers no public way to compute its rows that raises on failure.
-    pool = ThreadPoolExecutor(1)
-    future = pool.submit(pipeline._compute_data)
     try:
-        return future.result(timeout)
+        return run_sync(asyncio.to_thread(pipeline._compute_data), timeout, loop="compute")
     except FutureTimeout:
         raise TimeoutError(f"Fetching the rows did not finish within {timeout} seconds.") from None
-    finally:
-        pool.shutdown(wait=False)
 
 
 def default_table(sql: str) -> str:

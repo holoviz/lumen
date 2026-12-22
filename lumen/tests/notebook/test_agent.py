@@ -1902,7 +1902,7 @@ async def test_a_change_through_another_lumen_source_misses_the_cache(tmp_path, 
     first = await aask(source, "Total?", llm=model.model)
     if via == "replaced view":
         twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
-        source.create_sql_expr_source({"orders": twos}, materialize=False)
+        DuckDBSource(_connection=source._connection, tables={"orders": twos})
     elif via == "another source on the file":
         DuckDBSource(uri=source.uri, read_only=False, tables=["orders"]).execute("UPDATE orders SET amount = 2")
     else:
@@ -2256,11 +2256,11 @@ async def test_a_chat_switched_to_another_model_runs_every_call_on_it(source):
 SECRET = "dummy-secret-0123456789"
 
 
-@pytest.mark.parametrize("path", ["initializer", "execute", "polars", "resolving tables"])
+@pytest.mark.parametrize("path", ["initializer", "execute", "polars"])
 def test_sql_creating_a_secret_is_never_logged(caplog, path):
     import logging
 
-    name = f"probe_{path.replace(' ', '_')}"
+    name = f"probe_{path}"
     statement = f"CREATE SECRET {name} (TYPE s3, KEY_ID 'id', SECRET '{SECRET}')"
     caplog.set_level(logging.DEBUG)
     if path == "initializer":
@@ -2268,11 +2268,7 @@ def test_sql_creating_a_secret_is_never_logged(caplog, path):
     else:
         source = DuckDBSource(uri=":memory:", tables=TABLES, dataframe_backend="polars" if path == "polars" else "pandas")
         before = source._revision()
-        if path == "resolving tables":
-            with source._connection.cursor() as cursor:
-                source._execute_resolving_tables(cursor, statement)
-        else:
-            source.execute(statement)
+        source.execute(statement)
         assert source._revision() != before
     assert source._connection.execute("SELECT count(*) FROM duckdb_secrets() WHERE name = ?", [name]).fetchone()[0] == 1
     assert SECRET not in caplog.text
@@ -2285,11 +2281,11 @@ async def test_replacing_a_view_in_any_spelling_misses_the_cache(cached, made, f
         source = DuckDBSource(uri=":memory:", tables=["orders"], initializers=[f"CREATE VIEW {first} AS {TABLES['orders']}"])
     else:
         source = DuckDBSource(uri=":memory:", tables=["orders"])
-        source.create_sql_expr_source({first: TABLES["orders"]}, materialize=False)
+        DuckDBSource(_connection=source._connection, tables={first: TABLES["orders"]})
     model = Scripted(DESCRIBE, *total_turn("35.", "a"), DESCRIBE, *total_turn("6.", "b"))
     before = await aask(source, "Total?", llm=model.model)
     twos = "SELECT region, 2 AS amount FROM (VALUES ('north'), ('south'), ('north')) AS t(region)"
-    source.create_sql_expr_source({second: twos}, materialize=False)
+    DuckDBSource(_connection=source._connection, tables={second: twos})
     answer = await aask(source, "Total?", llm=model.model)
     assert before.pipeline.data["total"][0] == 35
     assert not answer.cached and answer.pipeline.data["total"][0] == 6
@@ -2813,12 +2809,7 @@ async def test_a_table_reads_its_current_definition_and_never_its_parents(owner,
         reader = parent.create_sql_expr_source({"orders": definition}, materialize=False)
     assert await _totals(reader) == [900] * 4
     if reader is not parent:
-        if shape in ("select", "table function") and owner != "derived from select":
-            # The derived SELECT replaces the connection's view, as on branch_2.0, and
-            # a parent without a definition of its own reads it from then on
-            assert parent.execute(TOTAL)["total"][0] == 900
-        else:
-            assert await _totals(parent) == [35] * 4
+        assert await _totals(parent) == [35] * 4
         assert _show_tables(parent) == catalog
         assert await _totals(reader) == [900] * 4
 
@@ -2847,8 +2838,7 @@ def test_a_definition_sqlglot_cannot_parse_is_read_as_on_its_own():
     assert source.get("revoke")["amount"].sum() == source.execute("SELECT SUM(amount) AS total FROM revoke")["total"][0] == 35
 
 
-def test_a_derived_definition_reading_itself_raises_and_leaves_its_parent_alone(source):
+def test_a_derived_definition_reading_itself_reads_its_parents_table_and_leaves_it_alone(source):
     child = source.create_sql_expr_source({"orders": "SELECT * FROM orders WHERE region = 'north'"}, materialize=False)
-    with pytest.raises(duckdb.BinderException, match="'orders' cannot be read through its current definition"):
-        child.execute(TOTAL)
+    assert child.execute(TOTAL)["total"][0] == 15
     assert source.get("orders")["amount"].sum() == source.execute(TOTAL)["total"][0] == 35

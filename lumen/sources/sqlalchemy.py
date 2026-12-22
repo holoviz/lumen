@@ -401,6 +401,12 @@ class SQLAlchemySource(BaseSQLSource):
         finally:
             _STATEMENT_TIMEOUT.reset(token)
 
+    def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False) -> DataFrame:
+        if self._thread_bound:
+            # Only the calling thread reaches its data, so the timeout cannot apply.
+            return self.fetch(sql_query) if fetch else self.execute(sql_query)
+        return super().execute_with_deadline(sql_query, timeout, fetch)
+
     def _statement_timeout_sql(self) -> str | None:
         """
         The statement that makes the engine stop this transaction's query

@@ -600,16 +600,16 @@ class DuckDBStatsAdapter(StatsAdapter):
         return sorted(names)
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
-        # A cursor per statement so interrupt() only stops this one.
-        cursor = self.source._connection.cursor()
+        from ..sources.base import QueryTimeoutError
+        from ..sources.duckdb import interrupt_at
 
-        def run():
-            return (cursor.execute(sql, params) if params else cursor.execute(sql)).fetch_df()
-
+        deadline = time.monotonic() + timeout if timeout else None
         try:
-            return _run_interruptible(run, timeout, cursor.interrupt)
-        finally:
-            cursor.close()
+            # The source's own cursor, which reads its derived tables and snapshots
+            with self.source._statement(sql) as (cursor, statement), interrupt_at(cursor, deadline):
+                return (cursor.execute(statement, params) if params else cursor.execute(statement)).fetch_df()
+        except QueryTimeoutError as e:
+            raise StatementTimeout(f"statement exceeded {timeout:g}s") from e
 
     def columns(self, table, relation, timeout):
         df = self.execute(f"DESCRIBE SELECT * FROM {relation}", self.params(table), timeout)
@@ -1231,32 +1231,6 @@ def _run_abandonable(fn, timeout: float | None, pool: str = "default"):
     except FutureTimeout as e:
         future.cancel()
         raise StatementTimeout(f"statement exceeded {timeout:g}s") from e
-
-
-def _run_interruptible(fn, timeout: float | None, interrupt):
-    """Run `fn` in this thread and call `interrupt` from a timer once `timeout` passes."""
-    if not timeout:
-        return fn()
-    fired = threading.Event()
-
-    def fire():
-        fired.set()
-        try:
-            interrupt()
-        except Exception:
-            pass
-
-    timer = threading.Timer(timeout, fire)
-    timer.daemon = True
-    timer.start()
-    try:
-        return fn()
-    except Exception as e:
-        if fired.is_set():
-            raise StatementTimeout(f"statement exceeded {timeout:g}s") from e
-        raise
-    finally:
-        timer.cancel()
 
 
 def _is_pg_timeout(error: Exception) -> bool:

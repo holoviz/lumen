@@ -11,7 +11,6 @@ onto ``Source.descriptions``, which ``Source.get_metadata()`` and the agent's
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import json
 import logging
@@ -667,16 +666,8 @@ async def enrich_table(
 
 def enrich_table_sync(source: Source, table: str, **kwargs: t.Any) -> TableEnrichment:
     """
-    :func:`enrich_table` from synchronous code. In a worker thread it runs
-    its own event loop; ``in_background`` runs work inline outside a served
-    session, possibly inside a running loop, so it then uses a thread.
+    :func:`enrich_table` from synchronous code, also inside a running loop,
+    as ``in_background`` may call it outside a served session.
     """
-    coro = enrich_table(source, table, **kwargs)
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    from concurrent.futures import ThreadPoolExecutor
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    from ..util import run_sync
+    return run_sync(enrich_table(source, table, **kwargs))
