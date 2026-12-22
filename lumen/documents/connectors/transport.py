@@ -98,6 +98,8 @@ def _check_response(status, fields, method, limit):
     if status in (408, 429) or status >= 500:
         delay = fields.get('retry-after', '')
         raise TransientError(int(delay) if delay.isdecimal() and len(delay) <= 6 else 0)
+    if status in (404, 410):
+        raise DocumentError('missing', 'Remote document not found.')
     if status == 412:
         raise DocumentError('changed', 'Document changed during download.')
     if status not in (200, 206, 304):
@@ -167,6 +169,7 @@ class Response:
     status: int
     headers: httpx.Headers
     _events: AsyncIterator
+    redirected: bool
 
     async def chunks(self) -> AsyncIterator[bytes]:
         async for chunk in self._events:
@@ -179,6 +182,10 @@ class Transport:
     def __init__(self, policy, origin):
         self._policy = policy
         self._origin = origin
+
+    @property
+    def max_bytes(self):
+        return self._policy.max_bytes
 
     def sdk(self, credentials: Mapping[str, str]):
         """Delegate to an isolated SDK client. Never construct a default client."""
@@ -201,8 +208,8 @@ class Transport:
             raise ConnectionDenied()
         limit = self._policy.max_bytes if max_bytes is None else min(max_bytes, self._policy.max_bytes)
         async with aclosing(self._events(method, url, headers or {}, limit)) as events:
-            status, fields = await anext(events)
-            yield Response(status, fields, events)
+            status, fields, redirected = await anext(events)
+            yield Response(status, fields, events, redirected)
 
     async def _events(self, method, url, headers, limit):
         # Limit each await, not the consumer's task while it processes a chunk.
@@ -285,10 +292,13 @@ class Transport:
                         raise ConnectionDenied()
                     if _origin(url) != _origin(target):
                         headers = {}
+                    else:
+                        # Validators belong to the requested URI, not a redirect target.
+                        headers = {k: v for k, v in headers.items() if k.lower() not in ('if-none-match', 'if-modified-since')}
                     url = target
                     continue
                 _check_response(status, fields, method, limit)
-                yield status, fields
+                yield status, fields, bool(hop)
                 while isinstance(chunk := await _event(wire, reader), h11.Data):
                     limit -= len(chunk.data)
                     if limit < 0:

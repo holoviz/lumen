@@ -48,13 +48,13 @@ import asyncio
 
 from contextlib import closing
 
-from lumen.agent import AgentSession
+from lumen.agent import DocumentAgentSession
 from lumen.documents import DocumentLibrary
 
 
 async def ask():
     with DocumentLibrary.from_folder("reports") as library, closing(
-        AgentSession(None, "ollama:gpt-oss:20b", documents=library, allow_document_text=True)
+        DocumentAgentSession("ollama:gpt-oss:20b", library, allow_document_text=True)
     ) as session:
         turn = await session.ask("What final value does the report give on page 8?")
         print(turn.error or turn.output)
@@ -65,7 +65,7 @@ async def ask():
 asyncio.run(ask())
 ```
 
-The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
+The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only, build no dashboard and do not record raw model traces.
 
 Direct search scans five pages at a time. Search ignores case, accents and ligature differences, but the citation quotes the extracted text. For two-column pages Lumen looks for a repeated gap between columns and reads down the left column first, restarting at headings that span the gap. Running headers, footers and page numbers remain on the page but don't contribute search hits when detected.
 
@@ -131,7 +131,7 @@ with LocalConnector("reports") as folder:
         print(asyncio.run(library.list()))
 ```
 
-Pass `library` to `AgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
+Pass `library` to `DocumentAgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
 
 If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages or sections commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
 
@@ -298,6 +298,26 @@ As a named admin, choose **Connect folder**, an approved root alias and optional
 
 Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
 
+#### Sync a PDF from a URL
+
+Set `FLOWDASH_SECRET_KEY` and list the approved HTTPS origins in the server environment before starting the [signed-in project](#enable-documents-in-a-signed-in-project). Separate origins with spaces and include each redirect destination. For example:
+
+```bash
+export LUMEN_DOCUMENT_HTTPS_ORIGINS="https://files.example.org https://cdn.example.org"
+```
+
+The default is no remote access. To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Plain HTTP accepts neither credentials nor query strings. Never use it for private files. See [outbound policy](#connect-a-remote-document-worker) for the network checks.
+
+As a named admin, open **Data > Documents > Connect remote**. Enter one PDF URL and, for HTTPS, an optional bearer token. Choose a size limit and a manual, hourly, daily or weekly schedule. The server must return an uncompressed `application/pdf` response.
+
+For HTTPS, **Test connection** requests the first byte with GET so you can use a URL signed for GET. Lumen reads the total size from `Content-Range` or, if the server ignores the range, from `Content-Length` when available. For plain HTTP, it uses HEAD instead. In both cases Lumen closes the connection after reading the headers. The smaller of the chosen limit, the worker limit and 64 MiB applies even if the server doesn't report a size.
+
+If the [connection is blocked](../assets/images/web-pdf-blocked.png), check the approved origins, public address, credentials and server key. Once you see the [transfer estimate](../assets/images/web-pdf-estimate.png), choose **Save and sync** to create a private collection with assistant access off by default. Lumen stores the URL and credentials encrypted and lists the [synced file](../assets/images/web-pdf-sync.png) as `Remote document.pdf`. It doesn't follow links in the file.
+
+Use **Edit connection** to change the schedule or replace the token. A blank token keeps the saved one. A different URL or size limit requires a new connection.
+
+**Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
+
 #### Upload private documents
 
 Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
@@ -333,7 +353,17 @@ Turn on **Allow assistant access** for the collection. Ask lists only documents 
 
 Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
 
-Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
+Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open.
+
+#### Reopen a private answer
+
+In **Chats**, reopen the conversation and select a citation number to inspect the passage. Choose **Follow up** to select the same documents, then ask your question. Check the model and approve the request again. The model gets the earlier question and the verified passages with new citation markers, not the earlier answer or tool history.
+
+FlowDash saves only a reference in the chat. Lumen keeps the question, verified answer and source locations in private project storage. Only the original reader can reopen them with the same model and access to the full selection. If you select different documents, earlier answers stay hidden until you return to the original selection.
+
+If a selected file changes or loses assistant access, even an uncited one, the answer and follow-ups that used it become unavailable. Deleting the chat removes its private records. Revocation can't recall copies already sent to a model, browser or download.
+
+If the chat fails to save, you can still inspect citations in this session. Look for **Private · Not saved** on session-only answers. These include answers in the dashboard drawer, answers without citations and chats on older FlowDash hosts without protected history. Lumen also skips saving if it detects a URL or credentials in the question or answer.
 
 #### Attach a PDF in Explore
 
