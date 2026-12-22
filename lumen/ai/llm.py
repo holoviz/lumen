@@ -211,7 +211,7 @@ IMAGE_TYPES = (bytes, Image, pn.pane.image.ImageBase)
 
 def _format_exception(exc: Exception, limit: int = 0) -> str:
     """An exception and its traceback as HTML, for a status message."""
-    e_msg = str(exc).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
+    e_msg = html.escape(str(exc)).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
     tb = html.escape('\n'.join(traceback.format_exception(exc, limit=limit))).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
     return f'<b>{type(exc).__name__}</b>: {e_msg}\n<pre style="overflow-y: auto">{tb}</pre>'
 

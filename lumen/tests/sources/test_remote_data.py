@@ -1,7 +1,8 @@
-import duckdb
 import numpy as np
 import pandas as pd
 import pytest
+
+duckdb = pytest.importorskip("duckdb")
 
 import lumen.sources.data as data_module
 

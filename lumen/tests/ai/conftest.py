@@ -3,10 +3,8 @@ import sys
 import param
 import pytest
 
-try:
-    import lumen.ai  # noqa
-except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
+pytest.importorskip("instructor")
+pytest.importorskip("duckdb")
 
 from pydantic import BaseModel
 

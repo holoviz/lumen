@@ -67,7 +67,6 @@ def test_the_mcp_clients_import_in_a_pixi_environment():
 
 
 def test_lumen_does_not_import_flowdash_or_agent():
-    pytest.importorskip("lumen.ai")
     pytest.importorskip("pydantic_evals")
     code = (
         "import sys, lumen, lumen.ai.tool_trace, lumen.ai.usage, lumen.evals.runner, lumen.evals.bird; "
