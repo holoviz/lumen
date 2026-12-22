@@ -2544,3 +2544,48 @@ def test_graphic_walker_reads_a_materialized_derived_table():
     derived = source.create_sql_expr_source({"answer": "SELECT id FROM orders WHERE id > 7"})
     view = GraphicWalker(pipeline=Pipeline(source=derived, table="answer"))
     assert sorted(view._get_params()["object"].df()["id"].tolist()) == [8, 9]
+
+
+def _edit_in_place(pipeline):
+    pipeline.data.loc[0, 'amount'] = 1
+    pipeline.param.trigger('data')
+
+
+def _restore(pipeline):
+    original = pipeline.data
+    edited = original.copy()
+    edited['amount'] = 1
+    pipeline.data = edited
+    pipeline.data = original
+
+
+@pytest.mark.parametrize('update', [
+    _edit_in_place,
+    _restore,
+    lambda pipeline: setattr(pipeline, 'data', pd.DataFrame({'amount': pd.Series([10, 20, 5], dtype=object)})),
+    lambda pipeline: setattr(pipeline, 'data', pd.DataFrame({'amount': [10, 20, 5]}, dtype='int32')),
+], ids=['trigger', 'restore', 'object', 'retyped'])
+def test_a_mirrored_pipeline_is_read_as_it_is_now(update):
+    upstream = DuckDBSource(uri=':memory:', tables={'orders': 'SELECT * FROM (VALUES (10), (20), (5)) AS t(amount)'})
+    pipeline = Pipeline(source=upstream, table='orders')
+    mirror = DuckDBSource(uri=':memory:', mirrors={'orders': pipeline}, tables={'orders': 'SELECT * FROM orders'})
+    update(pipeline)
+    expected = pd.to_numeric(pipeline.data['amount']).sum()
+    assert mirror.execute('SELECT SUM(amount::INTEGER) AS total FROM orders')['total'][0] == expected
+
+
+def test_categorical_mirror_keeps_its_current_category_order():
+    upstream = DuckDBSource(uri=':memory:', tables={'orders': "SELECT * FROM (VALUES ('a'), ('b')) AS t(region)"})
+    pipeline = Pipeline(source=upstream, table='orders')
+    mirror = DuckDBSource(uri=':memory:', mirrors={'orders': pipeline}, tables={'orders': 'SELECT * FROM orders'})
+    pipeline.data = pd.DataFrame({'region': pd.Categorical(['a', 'b'], categories=['b', 'a'])})
+    assert mirror.execute('SELECT region FROM orders ORDER BY region')['region'].tolist() == ['b', 'a']
+
+
+def test_a_derived_table_is_read_through_its_snapshot_and_the_current_definitions():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+    derived = source.create_sql_expr_source({"answer": "SELECT id FROM orders WHERE id > 7"})
+    assert derived.execute("SELECT id FROM answer ORDER BY id")["id"].tolist() == [8, 9]
+    source.tables = {"orders": "SELECT * FROM range(5) AS t(id)"}
+    assert source.execute("SELECT COUNT(*) AS n FROM orders")["n"][0] == 5
+    assert derived.execute("SELECT id FROM answer ORDER BY id")["id"].tolist() == [8, 9]

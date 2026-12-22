@@ -18,8 +18,9 @@ from ..documents.chunking import Section
 from ..documents.models import Page
 from ..documents.text import TextEvidence
 from .access_editor import document_access_editor
-from .add_documents import AddDocuments
+from .add_documents import AddDocuments, AddRemote
 from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
+from .document_connections import SCHEDULE
 from .documents import PAGE_SIZE, Folder
 
 _ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
@@ -82,7 +83,9 @@ def _confirmation(title, question, button, note, action, cancel):
 
 
 class _ScanCard:
-    def __init__(self, scan, control):
+    def __init__(self, scan, control, remote):
+        self.remote = remote
+        self.edit = _button("Edit connection", lambda _: remote.open(self.scan), variant="text", visible=False)
         self.heading = pn.ui.Typography("", variant="subtitle1", margin=0)
         self.summary = pn.ui.Typography("", variant="body2", margin=0)
         self.progress = pn.ui.LinearProgress(value=0, margin=0, sizing_mode="stretch_width")
@@ -90,11 +93,14 @@ class _ScanCard:
         self.buttons = {key: _button(label, partial(control, scan.collection, key), variant="outlined")
                         for key, label in _ACTIONS.items()}
         self.layout = pn.ui.Paper(
-            self.heading, self.summary, self.progress, self.problems, _flex(*self.buttons.values()),
+            self.heading, self.summary, self.progress, self.problems, _flex(*self.buttons.values(), self.edit),
             variant="outlined", margin=0, sizing_mode="stretch_width", sx={"p": 2, "gap": 1},
         )
 
     def update(self, scan):
+        self.scan = scan
+        self.edit.visible = bool(scan.remote and scan.remote.kind in self.remote.providers)
+        self.edit.disabled = not self.remote.editable(scan)
         state = scan.state
         held = state.startswith("held_")
         stage = "Paused" if held else "Awaiting confirmation" if state == "paused" else state.capitalize()
@@ -108,7 +114,10 @@ class _ScanCard:
         if state == "paused":
             problems.append("This folder exceeds the discovery limit. Confirm to continue, or cancel and narrow the folder.")
         elif state == "failed" and not problems:
-            problems.append("Discovery stopped. Check the mount and folder access, then sync again.")
+            if scan.remote:
+                problems.append("Check the destination, credentials, PDF type and size limit, then sync again.")
+            else:
+                problems.append("Discovery stopped. Check the mount and folder access, then sync again.")
         self.problems.object = "\n\n".join(map(escape_markdown, problems))
         self.problems.visible = bool(problems)
         if state == "paused":
@@ -229,6 +238,7 @@ class DocumentsView(pn.viewable.Viewer):
         self.jobs = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
         self.rows = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
         self.upload = AddDocuments(self)
+        self.remote = AddRemote(self)
         self.add = _button("Connect folder", self._toggle, icon="create_new_folder", visible=False)
         self._build_form()
         self.search = pn.ui.TextInput(label="Find by name", size="small", width=190)
@@ -244,8 +254,10 @@ class DocumentsView(pn.viewable.Viewer):
         self.next = _button("Next", partial(self._move, PAGE_SIZE), variant="text")
         self.range = pn.ui.Typography("", variant="caption")
         self.library = pn.ui.Column(
-            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.trash, self.add, self.upload.button),
-            self.upload.dialog, self.form, self.summary, self.jobs, _flex(self.search, self.collection, self.kind, self.status),
+            _flex(pn.ui.Typography("Documents", variant="h5", margin=0), pn.ui.HSpacer(), self.trash, self.add,
+                  self.remote.button, self.upload.button),
+            self.remote.dialog, self.upload.dialog, self.form, self.summary, self.jobs,
+            _flex(self.search, self.collection, self.kind, self.status),
             self._collection_access.layout, self.rows, _flex(self.previous, self.range, self.next),
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
@@ -323,9 +335,7 @@ class DocumentsView(pn.viewable.Viewer):
         self.root = pn.ui.Select(label="Approved root", options=[], width=180, size="small")
         self.folder = pn.ui.TextInput(label="Relative subfolder", max_length=512, width=200, size="small")
         self.patterns = pn.ui.TextInput(label="Filename globs", placeholder="*.pdf, *.PDF", width=200, size="small")
-        self.schedule = pn.ui.Select(label="Schedule", width=160, size="small", options={
-            "Manual": 0, "Hourly": 3600, "Daily": 86400, "Weekly": 604800,
-        })
+        self.schedule = pn.ui.Select(label="Schedule", width=160, size="small", options=SCHEDULE)
         self.auto_ocr = pn.ui.Checkbox(label="Run local OCR on scans during sync")
         self.language = ocr_language()
         self.auto_ocr.link(self.language, value="visible")
@@ -380,7 +390,10 @@ class DocumentsView(pn.viewable.Viewer):
         try:
             await self.session.control(collection, action)
         except _ERRORS:
-            self.message.object = "Cannot change this sync. Check the mount and your access."
+            if collection in self._cards and self._cards[collection].scan.remote:
+                self.message.object = "Cannot change this sync. Check the connection and your access."
+            else:
+                self.message.object = "Cannot change this sync. Check the mount and your access."
         self._refresh()
 
     def _cancel_ocr(self, event=None):
@@ -460,7 +473,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._generation += 1
         self._clear_detail()
         self._collection_access.clear()
-        self.upload.dialog.open = False
+        self.upload.dialog.open = self.remote.dialog.open = False
         self.message.object = _UNAVAILABLE
         self._layout[:] = [self.message]
 
@@ -499,7 +512,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._active = False
         self._clear_detail()
         self._collection_access.clear()
-        self.upload.dialog.open = False
+        self.upload.dialog.open = self.remote.dialog.open = False
         self._cancel_ocr()
         self._generation += 1
         self.session.on_change = self.session.on_close = None
@@ -616,6 +629,7 @@ class DocumentsView(pn.viewable.Viewer):
         self.trash.visible = snapshot.admin or bool(snapshot.destinations)
         self._collection_access.update(snapshot)
         self.upload.update(snapshot)
+        self.remote.update(snapshot)
         self.add.visible = bool(snapshot.roots)
         if self.root.options != list(snapshot.roots):
             self.root.options = list(snapshot.roots)
@@ -630,7 +644,7 @@ class DocumentsView(pn.viewable.Viewer):
         self.summary.object = " · ".join(map(escape_markdown, summary))
         cards = {}
         for scan in snapshot.scans:
-            card = cards[scan.collection] = self._cards.get(scan.collection) or _ScanCard(scan, self._control)
+            card = cards[scan.collection] = self._cards.get(scan.collection) or _ScanCard(scan, self._control, self.remote)
             card.update(scan)
         if list(cards) != list(self._cards):
             self.jobs[:] = [card.layout for card in cards.values()]

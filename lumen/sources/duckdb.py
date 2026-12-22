@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import re
 import shutil
@@ -24,7 +25,9 @@ from ..config import config
 from ..pipeline import Pipeline
 from ..serializers import Serializer
 from ..transforms import Filter
-from ..transforms.sql import SQLCount, SQLFilter, SQLLimit
+from ..transforms.sql import (
+    SQLCount, SQLFilter, SQLLimit, SQLSelectFrom,
+)
 from ..util import (
     as_pandas, detect_file_encoding, geometry_columns, log,
     normalize_table_name, try_import,
@@ -114,6 +117,40 @@ def _close(connection, timeout: float = 2) -> None:
     log.warning("A DuckDB connection was left open: a statement on it did not stop within %s seconds.", timeout)
 
 
+@functools.lru_cache(maxsize=4096)
+def _definition_body(name: str, definition: str, sql_expr: str, dialect: str) -> tuple[str, bool | None]:
+    """
+    The query reading table `name` through `definition`, exactly as get runs
+    it, and whether that query reads `name` itself, i.e. the relation of the
+    same name it would replace, or None when sqlglot cannot parse it and so
+    cannot tell. A name qualified by a schema or catalog is not the table
+    itself, and one a CTE defines is the CTE.
+    """
+    body = SQLSelectFrom(sql_expr=sql_expr, read=dialect).apply(definition)
+    try:
+        parsed = sqlglot.parse_one(body, read='duckdb')
+    except sqlglot.errors.SqlglotError:
+        return body, None
+    ctes = {_fold_ident(cte.alias_or_name) for cte in parsed.find_all(sqlglot.exp.CTE)}
+    reads = {
+        _fold_ident(table.name) for table in parsed.find_all(sqlglot.exp.Table)
+        if table.name and not table.db and not table.catalog
+    }
+    return body, _fold_ident(name) in reads - ctes
+
+
+@functools.lru_cache(maxsize=256)
+def _name_pattern(names: tuple[str, ...]) -> re.Pattern:
+    """
+    Every mention of one of `names` in SQL text, quoted or not, in any case.
+    It may match more than SQL resolves (a column or a string of the same
+    name), which only binds a definition a query does not read.
+    """
+    spellings = {spelling for name in names for spelling in (name, name.replace('"', '""'))}
+    alternatives = '|'.join(re.escape(spelling) for spelling in sorted(spellings, key=len, reverse=True))
+    return re.compile(rf'(?<![\w$])(?:{alternatives})(?![\w$])', re.IGNORECASE)
+
+
 def _only_reads(connection, sql: str) -> bool:
     """
     Whether every statement in sql is a SELECT, which includes DESCRIBE, SHOW
@@ -197,7 +234,8 @@ def _quote_ident(ident: str) -> str:
 def _table_body(sql_expr: str) -> str | None:
     """The query a SQL table expression stands for: a complete query or a table function call."""
     stripped = sql_expr.strip()
-    if stripped.upper().startswith('SELECT'):
+    # SELECT as a word: a table named selected_data is not a query
+    if re.match(r'SELECT(?![\w$])', stripped, re.IGNORECASE):
         return sql_expr
     if TABLE_FUNCTION.match(stripped):
         return f"SELECT * FROM {stripped}"
@@ -422,6 +460,8 @@ class DuckDBSource(BaseSQLSource):
         self._logical: frozenset[str] = frozenset(
             self.normalize_table(name) for name in logical or ()
         ) if derived else frozenset()
+        # The body of each view this source exposed on the connection, by folded name
+        self._published: dict[str, str] = {}
         if connection:
             self._connection = connection
         else:
@@ -661,6 +701,7 @@ class DuckDBSource(BaseSQLSource):
         try:
             with lock:
                 if (previous := created.get(key)) == body:
+                    self._published[key] = body
                     return quoted
                 with self._connection.cursor() as cursor:
                     # Counted as a write unless the view is provably new: another source,
@@ -675,7 +716,7 @@ class DuckDBSource(BaseSQLSource):
                         new = False
                     with nullcontext() if new else self._writing():
                         cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
-                created[key] = body
+                created[key] = self._published[key] = body
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -745,6 +786,7 @@ class DuckDBSource(BaseSQLSource):
         """A cursor of its own for ``sql``, as it runs on the connection, with the snapshots it reads."""
         sql, snapshots = self._resolve(sql)
         with self._connection.cursor() as cursor, _running_on(self._connection, cursor):
+            self._bind_definitions(cursor, sql)
             for name, table in snapshots:
                 cursor.register(name, table)
             yield cursor, sql
@@ -753,6 +795,91 @@ class DuckDBSource(BaseSQLSource):
         if isinstance(table, str) and (snapshot := self._snapshots.get(_fold_ident(self.normalize_table(table)))):
             return self.sql_expr.format(table=_quote_ident(snapshot[0]))
         return super().get_sql_expr(table)
+
+    def _bind_definitions(self, cursor, sql: str) -> None:
+        """
+        Bind the current definition of every table `sql` reads, directly or
+        through another definition, as a TEMP view on `cursor`.
+
+        A view on the connection is shared by every source on it and holds
+        whichever definition was exposed last, by this source or one derived
+        from it, and none for a definition that is not a plain SELECT. A
+        cursor is a connection of its own, so a TEMP view on it shadows the
+        shared relation of the same name for this query only and vanishes
+        with the cursor. A definition whose shared view already has exactly
+        its body is not bound again.
+
+        A definition sqlglot cannot parse is not bound, since it may read its
+        own name and DuckDB does not always refuse such a view; the query
+        reads it as it would on its own. A definition that cannot be bound,
+        because DuckDB refuses it as a view
+        or because it reads its own name while the view of that name holds a
+        definition this source exposed, makes a query reading it raise rather
+        than read the relation it was meant to replace.
+        """
+        # The tables as assigned, also where a subclass's descriptor hides them
+        tables = param.Parameter.__get__(type(self).param['tables'], self, type(self))
+        if not isinstance(tables, dict):
+            return
+        # A snapshot or an inlined logical table is read through the cursor's registration or the
+        # query's inlined CTE, which a view of the same name must not shadow
+        unbound = self._snapshots.keys() | {_fold_ident(name) for name in self._logical_tables()}
+        definitions = {
+            _fold_ident(name): (name, definition) for name, definition in tables.items()
+            if isinstance(definition, str) and definition.strip() and _fold_ident(name) not in unbound
+        }
+        if not definitions:
+            return
+        pattern = _name_pattern(tuple(name for name, _ in definitions.values()))
+
+        def reads(text: str) -> set[str]:
+            return {key for match in pattern.findall(text) if (key := _fold_ident(match.replace('""', '"'))) in definitions}
+
+        file_based = {_fold_ident(name) for name in self._file_based_tables}
+        lock, created = self._views
+        bodies, blocked = {}, {}
+        seen, pending = set(), reads(sql)
+        while pending:
+            key = pending.pop()
+            seen.add(key)
+            name, definition = definitions[key]
+            body, self_reference = _definition_body(name, definition, self.sql_expr, self.dialect)
+            pending |= reads(body) - seen - {key}
+            with lock:
+                shared = created.get(key)
+            if self_reference is None:
+                continue
+            elif self_reference:
+                if key not in file_based and shared is not None and shared == self._published.get(key):
+                    blocked[key] = "it reads a table of its own name, and the view of that name holds a definition of this source"
+            elif shared is None or shared != _table_body(definition):
+                bodies[key] = body
+        while bodies:
+            failed = {}
+            for key, body in bodies.items():
+                try:
+                    cursor.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(definitions[key][0])} AS {body}")
+                except duckdb.Error as e:
+                    failed[key] = e
+            if len(failed) == len(bodies):
+                break
+            bodies = {key: bodies[key] for key in failed}
+        else:
+            failed = {}
+        if failed:
+            existing = {
+                _fold_ident(name) for (name,) in cursor.execute(
+                    "SELECT table_name FROM duckdb_tables() WHERE NOT temporary "
+                    "UNION ALL SELECT view_name FROM duckdb_views() WHERE NOT temporary AND NOT internal"
+                ).fetchall()
+            }
+            # Without a relation of the same name, the query fails to find the table as it would on its own
+            blocked.update({key: f"DuckDB refused it: {e}" for key, e in failed.items() if key in existing})
+        if blocked:
+            key, reason = next(iter(blocked.items()))
+            raise duckdb.BinderException(
+                f"Table {definitions[key][0]!r} cannot be read through its current definition: {reason}"
+            )
 
     def missing_table(self, error: Exception) -> str | None:
         if not isinstance(error, duckdb.CatalogException) or not (match := MISSING_TABLE.search(str(error))):

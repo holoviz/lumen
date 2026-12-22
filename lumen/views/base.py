@@ -154,14 +154,28 @@ def _force_light_theme():
         _FORCE_LIGHT_THEME.reset(token)
 
 
-def _theme_views_changed(*events: param.parameterized.Event) -> None:
-    # A single watcher on the global config avoids pinning every VegaLiteView
+def _theme_views_changed() -> None:
+    # A single hook on the global config avoids pinning every VegaLiteView
     # (and its pipeline and data) in memory for the life of the process.
     for view in list(_VEGA_THEME_VIEWS):
-        view._on_theme_change(*events)
+        view._on_theme_change()
 
 
-pn.config.param.watch(_theme_views_changed, '_theme')
+def _follow_config_theme() -> None:
+    # config.theme is a property over per-session overrides, so no Parameter
+    # event fires when it changes. Panel does pass every assignment, in a
+    # session or not, through config._theme_hook before the value lands.
+    # That hook is private to Panel, which has no public way to observe
+    # config.theme changes; drop this once it does.
+    def _theme_hook(value):
+        _theme_views_changed()
+        return value
+
+    # Bypasses config.__setattr__, which only accepts config parameters.
+    object.__setattr__(pn.config, '_theme_hook', _theme_hook)
+
+
+_follow_config_theme()
 
 
 class View(MultiTypeComponent, Viewer):
@@ -1749,19 +1763,18 @@ class VegaLiteView(View):
             self._doc = pn.state.curdoc
         return super().__panel__()
 
-    def _on_theme_change(self, *events: param.parameterized.Event) -> None:
+    def _on_theme_change(self) -> None:
         if self.theme != 'auto' or not self._initialized:
             return
         curdoc = pn.state.curdoc
         if curdoc is not self._doc:
-            # pn.config watchers fire for every session.
+            # The pn.config hook runs for every session.
             return
         if self._theme_update_scheduled:
             return
         self._theme_update_scheduled = True
         if curdoc is not None:
-            # Panel validates config.theme by setting and restoring _theme, so
-            # watchers fire before the new value lands. Defer to read it.
+            # The hook runs before the new value lands. Defer to read it.
             pn.state.execute(self._apply_theme_change, schedule=True)
             return
         try:
