@@ -117,8 +117,18 @@ VALUE_TABLE_FUNCTIONS = frozenset({
 # system.query.history or SQL Server's sys.dm_exec_requests, which hold other people's queries and the names and
 # statistics of every table, read as other data under access rules.
 METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
-METADATA_DIALECT_SCHEMAS = {"mssql": frozenset({"sys"}), "tsql": frozenset({"sys"})}
-METADATA_DATABASES = {"snowflake": frozenset({"snowflake"}), "databricks": frozenset({"system"})}
+METADATA_DIALECT_SCHEMAS = {
+    "mssql": frozenset({"sys"}), "tsql": frozenset({"sys"}),
+    "clickhouse": frozenset({"system"}),
+    "duckdb": frozenset({"md_information_schema"}),
+    "mysql": frozenset({"mysql", "performance_schema", "sys"}),
+}
+_SQL_SERVER_DATABASES = frozenset({"master", "msdb", "model", "tempdb"})
+METADATA_DATABASES = {
+    "snowflake": frozenset({"snowflake"}), "databricks": frozenset({"system"}),
+    "mssql": _SQL_SERVER_DATABASES, "tsql": _SQL_SERVER_DATABASES,
+    "trino": frozenset({"system"}),
+}
 # Characters of a table name that make DuckDB read it as a file path (``FROM 'data.csv'``).
 _PATH_CHARS = frozenset("./\\*:?")
 

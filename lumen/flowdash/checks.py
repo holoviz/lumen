@@ -88,21 +88,47 @@ DENIED_FUNCTIONS = frozenset({
     "is_rolemember", "current_request_id", "current_transaction_id", "certencoded", "certprivatekey",
     "cert_id", "key_id", "key_guid", "key_name", "asymkey_id", "signbycert", "signbyasymkey",
     "pwdcompare", "pwdencrypt",
+    # MySQL and MariaDB: files on the database server and the session
+    "load_file", "connection_id", "system_user",
+    # SQL Server: the login, the server and object definitions
+    "suser_name", "suser_sname", "suser_id", "suser_sid",
+    "serverproperty", "databasepropertyex", "connectionproperty",
+    "objectproperty", "objectpropertyex",
+    "columnproperty", "schema_name", "type_id", "type_name",
+    "typeproperty", "indexproperty", "indexkey_property",
+    # ClickHouse: the session, the server's settings and files
+    "currentuser", "currentdatabase", "currentschemas", "currentprofiles", "currentroles",
+    "enabledprofiles", "enabledroles", "defaultprofiles", "defaultroles", "getsetting",
+    "getsettingordefault", "getmacro", "getserverport", "hostname", "fqdn", "serveruuid", "displayname",
+    "getclienthttpheader", "file",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
 # query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
 # and pg_file_unlink, lo_import and lo_export, dblink_exec, Databricks' ai_* model functions,
-# SQL Server's suser_sid and suser_sname logins, decryptbykey and decryptbycert, and its
-# serverproperty, loginproperty, sessionproperty, objectpropertyex and other *property readers.
-DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_", "suser_", "decryptby")
+# SQL Server's suser_sid and suser_sname logins, decryptbykey and decryptbycert, its serverproperty,
+# loginproperty, sessionproperty, objectpropertyex and other *property readers, or ClickHouse's dictGet and
+# dictGetString, which read dictionaries the query does not name.
+DENIED_PREFIXES = (
+    "pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_", "suser_", "decryptby",
+    "dictget", "dicthas", "dictisin", "joinget", "filesystem",
+    # ClickHouse's structure probes
+    "hascolumnin",
+)
 DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema", "property", "propertyex")
 
 
 def denied_function(name: str) -> bool:
     """Whether a query may not call the scalar function ``name`` (lowercase)."""
-    return name in DENIED_FUNCTIONS or name.startswith(DENIED_PREFIXES) or name.endswith(DENIED_SUFFIXES)
+    return (
+        name in DENIED_FUNCTIONS
+        or name.startswith(DENIED_PREFIXES)
+        or name.endswith(DENIED_SUFFIXES)
+        or "setting" in name
+    )
 
+
+_MYSQL_EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)", re.IGNORECASE)
 _CANDIDATE_BINDINGS_RE = re.compile(r'Candidate bindings:\s*(?::\s*)?"([^"]+)"')
 _LINE_BLOCK_RE = re.compile(
     r"(?m)^(?P<prefix>LINE\s+(?P<line>\d+):\s?)(?P<snippet>[^\n]*)\n(?P<carets>[ \t]*\^+)"
@@ -458,6 +484,12 @@ def check_query(
     """
     validate_read_only_sql(sql, source.dialect)
     dialect = _read(source.dialect)
+    if dialect == "mysql" and _MYSQL_EXECUTABLE_COMMENT_RE.search(sql):
+        # MySQL and MariaDB run the body of /*! ... */, /*M! ... */ and optimizer-hint comments, which sqlglot
+        # parses as plain comments, so nothing inside them has been checked.
+        raise _DiagnosticError(CheckDiagnostic(
+            "The query has a comment MySQL executes (/*! ... */, /*M! ... */ or /*+ ... */).", field="sql",
+        ))
     parsed = sqlglot.parse_one(sql, read=dialect)
     ctes = {cte.alias_or_name.lower(): cte.this for cte in parsed.find_all(exp.CTE)}
     if not _reads_a_table(parsed, ctes):
@@ -482,12 +514,19 @@ def check_query(
             name = var.name if var else ""
             line, column, end_column = _locate_token(sql, f"@@{name}", dialect=dialect)
             raise _DiagnosticError(CheckDiagnostic(
-                f"The query reads @@{name}, which reads the engine's settings or session.",
+                f"The query reads @@{name}, a setting or variable of the engine.",
                 line=line,
                 column=column,
                 end_column=end_column,
                 field="sql",
             ))
+    if any(select.args.get("settings") for select in parsed.find_all(exp.Select)):
+        # ClickHouse's SELECT ... SETTINGS changes the engine's settings for the query.
+        raise _DiagnosticError(CheckDiagnostic("The query changes the engine's settings.", field="sql"))
+    if any(select.args.get("format") for select in parsed.find_all(exp.Select)):
+        raise _DiagnosticError(CheckDiagnostic("The query sets the output format.", field="sql"))
+    if any(select.args.get("locks") for select in parsed.find_all(exp.Select)):
+        raise _DiagnosticError(CheckDiagnostic("The query locks rows (FOR UPDATE or FOR SHARE).", field="sql"))
     names, functions = _relations(source)
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Identifier):

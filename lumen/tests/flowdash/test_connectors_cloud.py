@@ -695,7 +695,7 @@ def test_lateral_value_functions_and_subqueries_of_the_listed_tables_pass(cls, t
     (_AzureSQL, MS, "SELECT id FROM dbo.orders WHERE @@SPID > 1"),
 ])
 def test_functions_reading_the_engines_settings_or_secrets_are_refused(cls, tables, sql):
-    with pytest.raises(ValueError, match=r"which reads|reads the engine's"):
+    with pytest.raises(ValueError, match=r"which reads|reads the engine.s|reads @@"):
         check_query(sql, cls(tables=tables))
 
 
