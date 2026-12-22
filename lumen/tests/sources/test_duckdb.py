@@ -2484,7 +2484,7 @@ def test_close_interrupts_statements_still_running_on_the_connection(derived):
         except Exception as e:
             errors.append(e)
 
-    thread = threading.Thread(target=run)
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     time.sleep(0.2)
     begin = time.monotonic()
@@ -2536,6 +2536,23 @@ def test_relation_reads_derived_tables(materialize):
         relation = derived.relation(derived.get_sql_expr(table))
         assert sorted(relation.df()["id"].tolist()) == expected
     assert _views_on(source) == ["orders"]
+
+
+def test_relation_reads_the_current_definitions():
+    source = DuckDBSource(uri=":memory:", tables={"orders": "SELECT * FROM range(10) AS t(id)"})
+
+    def counts(reader, table):
+        sql = f"SELECT COUNT(*) AS n FROM {table}"
+        return reader.relation(sql).fetchone()[0], reader.execute(sql)["n"][0]
+
+    assert counts(source, "orders") == (10, 10)
+    source.tables = {"orders": "SELECT * FROM range(5) AS t(id)"}
+    assert counts(source, "orders") == (5, 5)
+    derived = source.create_sql_expr_source({"big": "SELECT id FROM orders WHERE id > 2"}, materialize=False)
+    assert counts(derived, "big") == (2, 2)
+    # The view bound for an earlier relation does not outlive its definition
+    source.tables = {"orders": "SELECT * FROM range(10) AS t(id)"}
+    assert counts(source, "orders") == (10, 10)
 
 
 def test_graphic_walker_reads_a_materialized_derived_table():

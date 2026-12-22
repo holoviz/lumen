@@ -97,6 +97,18 @@ def _close(connection, timeout: float = 2) -> None:
     ``timeout`` seconds, or that runs on a cursor Lumen did not open, leaves
     the connection open for the garbage collector rather than raising.
     """
+    def interrupt(*extra):
+        with _running_lock:
+            cursors = list(_running.get(connection, ()))
+        for cursor in (*extra, *cursors):
+            try:
+                cursor.interrupt()
+            except duckdb.Error:
+                pass
+
+    # DuckDB 1.x closes a connection while its cursors still run a statement
+    # and leaves those running, so they are interrupted before the first attempt
+    interrupt()
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -105,14 +117,8 @@ def _close(connection, timeout: float = 2) -> None:
         except _CONNECTION_BUSY:
             if time.monotonic() >= deadline:
                 break
-            with _running_lock:
-                cursors = list(_running.get(connection, ()))
             # The connection itself runs the statements of relations read from it
-            for cursor in (connection, *cursors):
-                try:
-                    cursor.interrupt()
-                except duckdb.Error:
-                    pass
+            interrupt(connection)
             time.sleep(0.01)
     log.warning("A DuckDB connection was left open: a statement on it did not stop within %s seconds.", timeout)
 
@@ -765,18 +771,20 @@ class DuckDBSource(BaseSQLSource):
     def relation(self, sql: str) -> duckdb.DuckDBPyRelation:
         """
         A lazy DuckDB relation for ``sql`` read as this source reads it,
-        with its logical tables inlined and its snapshots visible, which
-        stays readable after this call returns, for consumers such as
-        GraphicWalker that take a relation rather than a DataFrame.
+        with its logical tables inlined, its snapshots visible and its tables
+        read through their current definitions, which stays readable after
+        this call returns, for consumers such as GraphicWalker that take a
+        relation rather than a DataFrame.
         """
         sql, snapshots = self._resolve(sql)
-        if not snapshots:
-            return self._connection.query(sql)
-        # A relation reads through the cursor it came from, so the snapshots
-        # are registered on one this source keeps open rather than one per statement
+        # A relation reads through the cursor it came from, so the definitions
+        # and snapshots are bound on one this source keeps open rather than one per statement
         with self._reader_lock:
             if self._reader is None:
                 self._reader = self._connection.cursor()
+            bound = self._bind_definitions(self._reader, sql, reused=True)
+            if not snapshots and not bound:
+                return self._connection.query(sql)
             for name, table in snapshots:
                 self._reader.register(name, table)
             return self._reader.query(sql)
@@ -796,10 +804,11 @@ class DuckDBSource(BaseSQLSource):
             return self.sql_expr.format(table=_quote_ident(snapshot[0]))
         return super().get_sql_expr(table)
 
-    def _bind_definitions(self, cursor, sql: str) -> None:
+    def _bind_definitions(self, cursor, sql: str, reused: bool = False) -> set[str]:
         """
         Bind the current definition of every table `sql` reads, directly or
-        through another definition, as a TEMP view on `cursor`.
+        through another definition, as a TEMP view on `cursor`, and return
+        the folded names of those it bound.
 
         A view on the connection is shared by every source on it and holds
         whichever definition was exposed last, by this source or one derived
@@ -816,11 +825,15 @@ class DuckDBSource(BaseSQLSource):
         or because it reads its own name while the view of that name holds a
         definition this source exposed, makes a query reading it raise rather
         than read the relation it was meant to replace.
+
+        A `reused` cursor may still hold a view an earlier query bound, so
+        every definition read is bound again even where the shared view
+        matches it, and the view of one left unbound is dropped.
         """
         # The tables as assigned, also where a subclass's descriptor hides them
         tables = param.Parameter.__get__(type(self).param['tables'], self, type(self))
         if not isinstance(tables, dict):
-            return
+            return set()
         # A snapshot or an inlined logical table is read through the cursor's registration or the
         # query's inlined CTE, which a view of the same name must not shadow
         unbound = self._snapshots.keys() | {_fold_ident(name) for name in self._logical_tables()}
@@ -829,7 +842,7 @@ class DuckDBSource(BaseSQLSource):
             if isinstance(definition, str) and definition.strip() and _fold_ident(name) not in unbound
         }
         if not definitions:
-            return
+            return set()
         pattern = _name_pattern(tuple(name for name, _ in definitions.values()))
 
         def reads(text: str) -> set[str]:
@@ -852,8 +865,9 @@ class DuckDBSource(BaseSQLSource):
             elif self_reference:
                 if key not in file_based and shared is not None and shared == self._published.get(key):
                     blocked[key] = "it reads a table of its own name, and the view of that name holds a definition of this source"
-            elif shared is None or shared != _table_body(definition):
+            elif reused or shared is None or shared != _table_body(definition):
                 bodies[key] = body
+        bound = set()
         while bodies:
             failed = {}
             for key, body in bodies.items():
@@ -861,11 +875,16 @@ class DuckDBSource(BaseSQLSource):
                     cursor.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(definitions[key][0])} AS {body}")
                 except duckdb.Error as e:
                     failed[key] = e
+                else:
+                    bound.add(key)
             if len(failed) == len(bodies):
                 break
             bodies = {key: bodies[key] for key in failed}
         else:
             failed = {}
+        if reused:
+            for key in seen - bound:
+                cursor.execute(f"DROP VIEW IF EXISTS temp.main.{_quote_ident(definitions[key][0])}")
         if failed:
             existing = {
                 _fold_ident(name) for (name,) in cursor.execute(
@@ -880,6 +899,7 @@ class DuckDBSource(BaseSQLSource):
             raise duckdb.BinderException(
                 f"Table {definitions[key][0]!r} cannot be read through its current definition: {reason}"
             )
+        return bound
 
     def missing_table(self, error: Exception) -> str | None:
         if not isinstance(error, duckdb.CatalogException) or not (match := MISSING_TABLE.search(str(error))):
