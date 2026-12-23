@@ -1,82 +1,263 @@
 ---
 hide:
+  - navigation
   - toc
 ---
 
-# Ask your data, check the answer, build the dashboard
+<div class="lumen-landing" markdown>
 
-**Lumen is the data and AI layer for [FlowDash](https://panel-extensions.github.io/panel-flowdash/).** It connects to your sources, runs SQL where the data lives and works with the LLM you choose. Ask a question in plain words, look at the chart, the rows and the SQL behind the answer, and add it to a dashboard or a report.
+<section class="lumen-hero" markdown>
 
-[Get started](#quickstart){ .md-button .md-button--primary }
-[Examples](examples/tutorials/index.md){ .md-button }
+![231,990,842 AIS ship positions in US waters in March 2024, each pixel coloured by the most common vessel type](assets/images/landing/ship-traffic-national.webp){ .lumen-hero__map }
 
-![Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button](assets/images/lumen-explore-light.webp#only-light){ .lumen-shot }
-![Explore answering 'Which states added the most wind capacity since 2010?' with a bar chart of the top 10 states, with Chart, Data and SQL tabs and an Add to button](assets/images/lumen-explore-dark.webp#only-dark){ .lumen-shot }
+<div class="lumen-hero__copy" markdown>
 
-!!! note "Lumen 2.0"
-    This page describes Lumen 2.0, which is not released yet. Until it is, run it from the `branch_2.0` branch as the [Quickstart](#quickstart) shows. The [Lumen AI explorer](getting_started/using_lumen_ai.md) of Lumen 1.x is still served by `lumen-ai serve`.
+<p class="lumen-eyebrow">Lumen 2.0 · the data and AI layer for FlowDash</p>
 
-## What you can do
+# Ask your data, **check the answer**, build the dashboard
 
-<div class="grid cards" markdown>
+Lumen connects to your sources, runs SQL where the data lives and works with the model you choose. Dashboards draw hundreds of millions of points with datashader, and every chart, card and map answers the same brush.
 
--   :material-chat-question-outline:{ .lg .middle } **Ask in plain words**
+[:material-play: Get started](quick_start.md){ .md-button .md-button--primary }
+[Explore 232M ship positions](https://panel-extensions.github.io/panel-flowdash/examples/ship-traffic/){ .md-button }
 
-    ---
-
-    ![The Ask home page with a question box, a wind_turbines data chip, suggested questions and a Your data card](assets/images/lumen-home-light.webp#only-light){ .lumen-shot }
-    ![The Ask home page with a question box, a wind_turbines data chip, suggested questions and a Your data card](assets/images/lumen-home-dark.webp#only-dark){ .lumen-shot }
-
-    Explore suggests questions from your tables. Each answer shows its chart or table, the rows behind it, the SQL it ran and the steps the agent took, and is kept as a chat.
-
-    [:octicons-arrow-right-24: The FlowDash app](configuration/flowdash.md)
-
--   :material-view-dashboard-outline:{ .lg .middle } **Turn answers into dashboards**
-
-    ---
-
-    ![A dashboard made from four answers: turbine count and capacity KPIs, two bar charts and a table of the largest projects](assets/images/lumen-dashboard-light.webp#only-light){ .lumen-shot }
-    ![A dashboard made from four answers: turbine count and capacity KPIs, two bar charts and a table of the largest projects](assets/images/lumen-dashboard-dark.webp#only-dark){ .lumen-shot }
-
-    Add an answer to a dashboard or a report, or make one from a whole chat. The assistant edits a dashboard from a request, such as "show the totals as KPIs at the top".
-
-    [:octicons-arrow-right-24: Dashboards and reports in FlowDash](https://panel-extensions.github.io/panel-flowdash/)
-
--   :material-graph-outline:{ .lg .middle } **Edit the graph behind it**
-
-    ---
-
-    ![The same dashboard in edit mode: a graph of Lumen Source, SQL, Vega-Lite, Aggregate and KPI nodes](assets/images/lumen-editor-light.webp#only-light){ .lumen-shot }
-    ![The same dashboard in edit mode: a graph of Lumen Source, SQL, Vega-Lite, Aggregate and KPI nodes](assets/images/lumen-editor-dark.webp#only-dark){ .lumen-shot }
-
-    A dashboard is a graph of Lumen nodes: sources, tables, filters, SQL, metrics and charts. Filters and aggregations run in the source's own engine, and every SQL node is checked before it runs.
-
-    [:octicons-arrow-right-24: Nodes](configuration/flowdash.md#nodes)
-
--   :material-database-outline:{ .lg .middle } **Share one set of definitions**
-
-    ---
-
-    ![The Data section listing two metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-light.webp#only-light){ .lumen-shot }
-    ![The Data section listing two metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-dark.webp#only-dark){ .lumen-shot }
-
-    Metrics are named queries in `flowdash.yaml`, checked against the data when the app starts, and used by every dashboard and the agent. Analyses are plain Python.
-
-    [:octicons-arrow-right-24: Metrics](configuration/flowdash.md#metrics)
+```bash
+pip install lumen
+```
 
 </div>
 
+<div class="lumen-hero__stats"><div><b>231,990,842</b>AIS positions</div><div><b>39,183</b>vessels</div><div><b>20 to 50 ms</b>per pan or zoom</div></div>
+
+<div class="lumen-hero__caption">
+<b>232 million ship positions, rendered and brushed live</b>
+<span>Every AIS report NOAA published for US waters around the Key Bridge collapse, March 2024. Each pixel shows the most common vessel type.</span>
+<span class="lumen-legend"><span><i style="background:#4FC3F7"></i>Cargo</span><span><i style="background:#FF9F43"></i>Tanker</span><span><i style="background:#5BE584"></i>Passenger</span><span><i style="background:#E86BF0"></i>Tug and tow</span><span><i style="background:#FFD84D"></i>Fishing</span><span><i style="background:#FF5C6C"></i>Pleasure</span></span>
+</div>
+
+</section>
+
+<section class="lumen-band" markdown>
+
+## What you can do
+
+<p class="lumen-sub">One app for asking, checking and sharing, on the data you already have, at the size it already is.</p>
+
+<div class="lumen-features" markdown>
+
+<div class="lumen-card lumen-card--wide" markdown>
+
+![The Every ship in US waters dashboard with a box brushed over the Gulf coast: 111,553,784 positions, 14,992 vessels, a bar chart by vessel type and a speed histogram](assets/images/landing/ship-traffic-brush-light.webp#only-light)
+![The Every ship in US waters dashboard with a box brushed over the Gulf coast: 111,553,784 positions, 14,992 vessels, a bar chart by vessel type and a speed histogram](assets/images/landing/ship-traffic-brush-dark.webp#only-dark)
+
+<div markdown>
+
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-blur:</span>[Scale](how-to/dashboards/large-point-maps.md)</p>
+
+Maps aggregate every row on the server with datashader, so a month of ship positions draws at full resolution. Drag a box over the Gulf and the cards, bars, histogram and daily counts switch to the 111 million positions inside.
+
+<div class="lumen-stats"><div><b>232M</b>points on one map</div><div><b>~2 s</b>to update every linked chart</div><div><b>20 to 50 ms</b>per pan or zoom</div><div><b>10 GB</b>held on the server, capped by you</div></div>
+
+</div>
+
+</div>
+
+<div class="lumen-card" markdown>
+
+![The Ask home page with a question box, suggested questions and recent chats](assets/images/lumen-home-light.webp#only-light)
+![The Ask home page with a question box, suggested questions and recent chats](assets/images/lumen-home-dark.webp#only-dark)
+
+<p class="lumen-card__title" markdown>[Ask in plain words](how-to/chat/check-an-answer.md)</p>
+
+Questions are suggested from your tables. Each answer is kept as a chat, with its chart, rows and SQL.
+
+</div>
+
+<div class="lumen-card" markdown>
+
+![A chat answer quoting a PDF with a numbered source and its citation popover](assets/images/landing/document-citation.webp){ .lumen-shot--dim }
+
+<p class="lumen-card__title" markdown>[Chat with your documents](configuration/flowdash.md#enable-documents-in-a-signed-in-project)</p>
+
+Ask about PDFs and get numbered sources. Every quote is checked against the page it cites.
+
+</div>
+
+<div class="lumen-card" markdown>
+
+![The NYC flight operations dashboard with KPI cards, a line chart of flights by month and delay charts by airport](assets/images/landing/nyc-dashboard-light.webp#only-light)
+![The NYC flight operations dashboard with KPI cards, a line chart of flights by month and delay charts by airport](assets/images/landing/nyc-dashboard-dark.webp#only-dark)
+
+<p class="lumen-card__title" markdown>[Turn answers into dashboards](how-to/dashboards/reports.md)</p>
+
+Add an answer to a dashboard or a report, or ask the assistant to build one from a chat.
+
+</div>
+
+<div class="lumen-card" markdown>
+
+![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-light.webp#only-light)
+![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-dark.webp#only-dark)
+
+<p class="lumen-card__title" markdown>[Share one set of definitions](configuration/flowdash.md#metrics)</p>
+
+Metrics live in `flowdash.yaml`, are checked when the app starts and are used by every dashboard and the assistant.
+
+</div>
+
+</div>
+
+</section>
+
+<section class="lumen-band" markdown>
+
+## Hundreds of millions of points, live
+
+<p class="lumen-sub">Real captures from running apps. Each one links to the page that builds it.</p>
+
+<div class="lumen-gallery" markdown>
+
+<div class="lumen-tile" markdown>
+
+![Ship traffic along the Gulf coast, zoomed from the national map](assets/images/landing/ship-traffic-gulf.webp)
+
+<div class="lumen-tile__body" markdown>
+<p class="lumen-tile__kicker">Ship traffic</p>
+<p class="lumen-tile__title">The Gulf coast, lane by lane</p>
+<p class="lumen-tile__text">Zoomed from the national map: Houston, the Mississippi and every offshore route, re-aggregated as you zoom.</p>
+<p class="lumen-tile__link" markdown>[Ship traffic example](https://panel-extensions.github.io/panel-flowdash/examples/ship-traffic/)</p>
+</div>
+
+</div>
+
+<div class="lumen-tile" markdown>
+
+![Baltimore harbour coloured by period, before the Key Bridge collapse in blue and after in orange](assets/images/landing/ship-traffic-baltimore-light.webp#only-light)
+![Baltimore harbour coloured by period, before the Key Bridge collapse in blue and after in orange](assets/images/landing/ship-traffic-baltimore-dark.webp#only-dark)
+
+<div class="lumen-tile__body" markdown>
+<p class="lumen-tile__kicker">Linked selections</p>
+<p class="lumen-tile__title">Baltimore after the Key Bridge</p>
+<p class="lumen-tile__text">Before in blue, after in orange. Brush the harbour and the charts beside it follow.</p>
+<p class="lumen-tile__link" markdown>[Brush a large point map](how-to/dashboards/large-point-maps.md)</p>
+</div>
+
+</div>
+
+<div class="lumen-tile" markdown>
+
+![The 2010 US census, one point per person, each pixel shaded by the predominant group](assets/images/landing/census-2010.webp)
+
+<span class="lumen-tile__badge">Proposed example</span>
+
+<div class="lumen-tile__body" markdown>
+<p class="lumen-tile__kicker">US census 2010</p>
+<p class="lumen-tile__title">306.7 million people</p>
+<p class="lumen-tile__text">One point per person, each pixel shaded by the predominant group in OKLCH.</p>
+<p class="lumen-tile__link" markdown>[Census example](examples/index.md#us-census-2010)</p>
+</div>
+
+</div>
+
+<div class="lumen-tile" markdown>
+
+![Five million synthetic points around New York aggregated in the browser with WebGPU](assets/images/landing/webgpu-points.webp)
+
+<span class="lumen-tile__badge">Synthetic points</span>
+
+<div class="lumen-tile__body" markdown>
+<p class="lumen-tile__kicker">In the browser</p>
+<p class="lumen-tile__title">5 million points on the GPU</p>
+<p class="lumen-tile__text">datashader-js aggregates a 2880 × 1800 grid with WebGPU in 311 ms.</p>
+<p class="lumen-tile__link" markdown>[How the map aggregates](concepts/queries.md)</p>
+</div>
+
+</div>
+
+</div>
+
+</section>
+
+<section class="lumen-band" markdown>
+
+## Find your way
+
+<p class="lumen-sub">The docs are organised by what you want to do.</p>
+
+<div class="lumen-tasks" markdown>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-rocket-launch-outline:</span>Install and run</p>
+<p markdown>Serve a CSV with a model in one command, then your own data.</p>
+<p class="lumen-card__links" markdown>[Install and run](quick_start.md) [First dashboard](get-started/first-dashboard.md)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-database-outline:</span>Connect data</p>
+<p markdown>Files, DuckDB, PostgreSQL, Snowflake, BigQuery, metrics and the catalog.</p>
+<p class="lumen-card__links" markdown>[SQL databases](configuration/sources.md#database-connections) [Metrics](configuration/flowdash.md#metrics) [Catalog](how-to/data/catalog.md)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-forum-outline:</span>Chat with data and documents</p>
+<p markdown>Ask, check the steps and SQL, and cite PDFs page by page.</p>
+<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](configuration/flowdash.md#upload-private-pdfs)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-view-dashboard-outline:</span>Dashboards and reports</p>
+<p markdown>Lumen's nodes, datashaded maps, brushing, global filters and reports.</p>
+<p class="lumen-card__links" markdown>[Lumen nodes](configuration/flowdash.md#nodes) [Large point maps](how-to/dashboards/large-point-maps.md) [Reports](how-to/dashboards/reports.md)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-shield-account-outline:</span>Share, permissions and deploy</p>
+<p markdown>Access rules per source, table and metric; sign-in; a cloud deploy.</p>
+<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Deploy](how-to/share/deploy.md)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-brain:</span>Models and providers</p>
+<p markdown>OpenAI, Anthropic, OpenRouter or a local model through Ollama.</p>
+<p class="lumen-card__links" markdown>[Choose models](configuration/llm_providers.md) [Local models](configuration/local_models.md)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-puzzle-outline:</span>Extend</p>
+<p markdown>Analyses in Python, new sources, tools through MCP, your own components.</p>
+<p class="lumen-card__links" markdown>[Write an analysis](configuration/analyses.md) [Embed](configuration/flowdash.md#in-your-own-app)</p>
+</div>
+
+<div class="lumen-card" markdown>
+<p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-code-braces:</span>Reference</p>
+<p markdown>Command line, project file sections, nodes and the Python API.</p>
+<p class="lumen-card__links" markdown>[CLI](configuration/cli.md) [API](reference/api.md)</p>
+</div>
+
+</div>
+
+</section>
+
+<section class="lumen-band lumen-quickstart" markdown>
+
+<div markdown>
+
 ## Quickstart
 
-Lumen 2.0 needs an unreleased FlowDash, so for now run it from a clone with [pixi](https://pixi.sh):
+<p class="lumen-sub">Pick your model, point Lumen at a file, folder, URL or connection string, and open Ask.</p>
+
+!!! info "Lumen 1.x"
+    The `lumen-ai serve` explorer and YAML dashboards are documented in the [1.x docs](https://lumen.holoviz.org/en/docs/1.4.0/). [Moving from 1.x](configuration/flowdash.md#whats-removed-in-20) lists what changed.
+
+Until Lumen 2.0 is released, `pip install lumen` gets 1.x. Lumen 2.0 also needs an unreleased panel-flowdash, which builds its components with esbuild, so install both from git with Node.js and `esbuild` on your `PATH`:
 
 ```bash
-git clone -b branch_2.0 https://github.com/holoviz/lumen
-cd lumen
-pixi run -e test-314 install
+pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@b64ec738b07e88d8e6e92a2b714bb6f8412f15c5" "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
 ```
 
-Then serve your data with `pixi run -e test-314 lumen serve ...`. Once Lumen 2.0 is released, `pip install lumen` is enough. Pick your model and your data:
+</div>
+
+<div markdown>
 
 === "OpenAI"
 
@@ -91,105 +272,39 @@ Then serve your data with `pixi run -e test-314 lumen serve ...`. Once Lumen 2.0
     ```bash
     pip install anthropic
     export ANTHROPIC_API_KEY=sk-ant-...
-    lumen serve penguins.csv --agent-model anthropic:claude-sonnet-5-5
+    lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv --agent-model anthropic:claude-sonnet-5-5
     ```
 
 === "OpenRouter"
 
     ```bash
     export OPENROUTER_API_KEY=sk-or-...
-    lumen serve penguins.csv --agent-model openrouter:openai/gpt-6-luna
+    lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv --agent-model openrouter:openai/gpt-6-luna
     ```
 
 === "Local (Ollama)"
 
     ```bash
+    pip install ollama
     ollama pull gpt-oss:20b
-    lumen serve penguins.csv --agent-model ollama:gpt-oss:20b
+    lumen serve https://datasets.holoviz.org/penguins/v1/penguins.csv --agent-model ollama:gpt-oss:20b
     ```
-
-    No data leaves your machine. See [Running with local models](configuration/local_models.md) for the context size the assistant needs and how well each model does.
-
-=== "Several"
-
-    ```bash
-    lumen serve penguins.csv \
-      --agent-model openai:gpt-6-luna=Luna \
-      --agent-model ollama:gpt-oss:20b=Local
-    ```
-
-    People pick the model below the chat's input. Without `--agent-model` the app serves dashboards and the data views without an agent.
-
-The data arguments take files, folders, URLs and connection strings:
-
-=== "Files"
-
-    ```bash
-    lumen serve sales.csv orders.parquet
-    lumen serve data/  # every CSV, Parquet and JSON file in a folder
-    ```
-
-    The files go into one DuckDB source, and each file is a table named after it.
-
-=== "DuckDB or SQLite"
-
-    ```bash
-    lumen serve warehouse.db          # detects DuckDB or SQLite
-    lumen serve duckdb:///warehouse.db
-    ```
-
-=== "PostgreSQL and SQLAlchemy"
-
-    ```bash
-    pip install sqlalchemy psycopg2-binary
-    lumen serve postgresql://user:pass@localhost:5432/shop
-    ```
-
-    Any database SQLAlchemy supports, such as MySQL, Oracle or SQL Server.
-
-=== "Snowflake and BigQuery"
-
-    An admin connects them under **Admin, Sources**, with the credentials stored encrypted. From Python, pass the source to `build_routes`:
-
-    ```python
-    import panel as pn
-    from lumen.flowdash.app import build_routes
-    from lumen.sources.snowflake import SnowflakeSource
-
-    source = SnowflakeSource(account="...", database="...", authenticator="externalbrowser")
-    pn.serve(build_routes([source], agent_model="openai:gpt-6-luna"))
-    ```
-
-    See [Data sources](configuration/sources.md) for every source and its options.
-
-## Who it's for
-
-<div class="grid cards" markdown>
-
--   **Analysts**
-
-    Ask questions, check the SQL and keep the answers that matter on a dashboard or in a report. Start with the [FlowDash app](configuration/flowdash.md).
-
--   **Data teams**
-
-    Connect the [sources](configuration/sources.md), define [metrics](configuration/flowdash.md#metrics) once and choose which tables the assistant may read.
-
--   **Developers**
-
-    Write [analyses](configuration/analyses.md) in Python and embed the app in your own with [`build_routes`](configuration/flowdash.md#in-your-own-app).
 
 </div>
 
-## More
+</section>
 
-<div class="grid cards" markdown>
+<section class="lumen-flowdash" markdown>
 
--   :material-graph-outline: **[FlowDash](https://panel-extensions.github.io/panel-flowdash/)**
+<div class="lumen-layers"><div><b>FlowDash</b><span>app, editor, sharing</span></div><div class="lumen-layers__lumen"><b>Lumen</b><span>data, SQL, agent, documents</span></div><div><b>Your data</b><span>files, warehouses</span></div></div>
 
-    The UI underneath: a [Panel](https://panel.holoviz.org) framework and app for dashboards, reports and Explore, whose components are plain Python with typed ports.
+<div markdown>
+<p class="lumen-card__title">Built on FlowDash</p>
+<p>The app, the dashboard editor, sign-in, comments and scheduling are FlowDash's, and its docs cover them. These docs cover what Lumen adds: sources, SQL, metrics, the assistant and documents.</p>
+</div>
 
--   :fontawesome-brands-github: **[GitHub](https://github.com/holoviz/lumen)**
+[FlowDash docs :material-arrow-top-right:](https://panel-extensions.github.io/panel-flowdash/){ .md-button }
 
-    Source, issues and [release notes](releases.md). Ask questions on the [HoloViz Discourse](https://discourse.holoviz.org/c/lumen/) or [Discord](https://discord.com/invite/rb6gPXbdAr), and read the [contributing guide](contributing.md).
+</section>
 
 </div>

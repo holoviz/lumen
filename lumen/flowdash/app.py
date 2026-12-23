@@ -18,10 +18,11 @@ from urllib.parse import parse_qsl, urlsplit
 
 import param
 
-from panel_flowdash import AssetStore
+from panel_flowdash import AssetStore, users as flowdash_users
 from panel_flowdash.agent import parse_models
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.project import parse_project_data
+from panel_flowdash.routing import route_url
 
 from ..config import config
 from ..sources.base import Source, source_root
@@ -445,6 +446,7 @@ def build_project_routes(
     strict_project: bool = True,
     static_roots: Sequence[str | os.PathLike] = (),
     url_prefix: str = "",
+    mount: str = "",
     **params: Any,
 ) -> tuple[dict[str, Any], Project]:
     """
@@ -529,6 +531,11 @@ def build_project_routes(
         All directories served as static files by an embedding server.
     url_prefix
         The server prefix for FlowDash's sign-in routes and hosted PDF URLs.
+    mount
+        The path the app is served on below ``url_prefix``, e.g. ``"/a"``,
+        so that several apps share one server, each deciding sign-in for
+        its own path; ``""`` (the default) serves it on the root. Its hosted
+        PDF routes are served under the mount too.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -538,6 +545,8 @@ def build_project_routes(
         ``component_libraries`` declares in ``__flowdash_agent_tools__``,
         so a library such as lumen-anndata needs no agent factory of its own.
     """
+    if mount and not hasattr(flowdash_users, "mount_gate"):
+        raise ValueError("Serving an app on a mount needs a panel-flowdash with per-app mounts.")
     root = Path(project_dir).resolve() if project_dir is not None else None
     base = root or Path.cwd()
     if project is not None and not isinstance(project, Project):
@@ -568,11 +577,16 @@ def build_project_routes(
             if project is not None or strict_project:
                 raise
             candidate = None
-    routing = {"url_prefix": url_prefix} if url_prefix else {}
+    routing = {k: v for k, v in (("url_prefix", url_prefix), ("mount", mount)) if v}
     if candidate is not None and "documents" in candidate:
+        from panel_flowdash.editor import component_registry
+
         # Register the drop zone model before Bokeh sends the initial document.
         from . import add_documents  # noqa: F401
+        from .analysis import AnalysisNode
+        from .contracts import TABLE_ID
         from .documents import ProjectDocuments, document_app
+        from .nodes import SourceNode, SQLNode, TableNode
 
         if (
             data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
@@ -588,6 +602,9 @@ def build_project_routes(
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
             candidate.context[DOCUMENT_SERVICE] = service
+        elif service._mount not in (None, mount):
+            # Its hosted PDF route and sign-in gate belong to one mount.
+            raise ProjectError([candidate.problem(("documents",), "Serve a documents project on one mount.")])
         else:
             try:
                 service.check_static(static_roots)
@@ -595,13 +612,16 @@ def build_project_routes(
                 problem = candidate.problem(("documents",), "Check private document storage and input roots.")
                 raise ProjectError([problem]) from None
         _with_data_section(routing)
+        registry = component_registry({
+            SOURCE_ID: SourceNode, TABLE_ID: TableNode, SQL_ID: SQLNode, ANALYSIS_ID: AnalysisNode,
+        }, builtins=False)
         routes = app_class.build_routes(
-            project_dir=str(directory), project=candidate, registry={},
+            project_dir=str(directory), project=candidate, registry=registry,
             store=AssetStore(str(db_path)),
             include_builtin_components=False, default_title="Lumen", **chat_options,
             **routing, **({"title": title} if title else {}),
         )
-        service.capture_gate(url_prefix)
+        service.capture_gate(url_prefix, mount)
         return {
             path: _lumen_session(factory, project_dir=directory, documents=service)
             for path, factory in routes.items()
@@ -802,7 +822,8 @@ def _lumen_session(
         if uploads is not None:
             uploads.attach(app)
             attach_source_registry(app, uploads)
-        attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
+        data_url = route_url(f"/{DATA_ROUTE}") if data else None
+        attach_home(app, _add_data_action(app, uploads) if data else None, data_url)
         attach_answers(app)
         return app
 
@@ -816,9 +837,12 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
     """
     from panel_flowdash.home import DataAction
 
-    from .access import is_admin
+    from .access import session_is_admin
 
-    if uploads is None or not (uploads.offered(app) or is_admin(app)):
+    if uploads is None:
+        return None
+    admin = session_is_admin(app=app)
+    if not (admin or uploads.offered(app, admin=admin)):
         return None
     return DataAction(label="Add data", action=f"/{DATA_ROUTE}?add=1", icon="add")
 

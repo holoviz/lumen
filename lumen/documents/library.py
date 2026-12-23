@@ -11,6 +11,7 @@ from uuid import UUID, uuid5
 from . import worker
 from .connectors.local import LocalFolder
 from .extractors import ocr
+from .extractors.pdf import LAYOUT
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, PDFTables
 from .models import (
@@ -21,7 +22,7 @@ from .strategy import ReadPolicy, Tier
 
 def _profile():
     try:
-        return f"layout-v2:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}:scan-v1"
+        return f"layout-v{LAYOUT}:pypdfium2-{version('pypdfium2')}:pypdf-{version('pypdf')}:scan-v1"
     except PackageNotFoundError as exc:
         raise DocumentError('missing_extra', 'Install lumen[docs] to read PDF pages.') from exc
 

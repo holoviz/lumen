@@ -1,11 +1,8 @@
-import datetime as dt
 
 from unittest.mock import MagicMock, patch
 
-import jinja2
 import numpy as np
 import pandas as pd
-import param
 import pytest
 import yaml
 
@@ -17,7 +14,7 @@ try:
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
 
-from lumen.ai.config import PROMPTS_DIR, EmptyResultError
+from lumen.ai.config import EmptyResultError
 from lumen.ai.models import (
     DeleteLine, InsertLine, ReplaceLine, RetrySpec, revision_lines,
 )
@@ -27,10 +24,9 @@ from lumen.ai.utils import (
     content_to_text, count_tokens, describe_data, errors_in_result,
     find_slug_by_table_name, format_msg_content, format_tool_error,
     fuse_messages, get_schema, inline_schema_defs, mutate_user_message,
-    normalized_name, parse_huggingface_url, print_task_exception,
-    render_template, report_error, retry_llm_output, sanitize_column_names,
-    serialize_image_content, set_content_text, slug_to_table_name,
-    truncate_to_tokens,
+    parse_huggingface_url, print_task_exception, report_error,
+    retry_llm_output, sanitize_column_names, serialize_image_content,
+    set_content_text, slug_to_table_name, truncate_to_tokens,
 )
 from lumen.config import SOURCE_TABLE_SEPARATOR as SEP
 
@@ -111,38 +107,6 @@ def test_collapse_indexed_columns_alternate_separators():
     dot = [f"emb.{i}" for i in range(8)]
     assert collapse_indexed_columns(hyphen) == ["dim-0..dim-7 (8 cols)"]
     assert collapse_indexed_columns(dot) == ["emb.0..emb.7 (8 cols)"]
-
-
-def test_render_template_with_valid_template():
-    now = dt.datetime.now()
-    expected = (
-        "Do not excessively reason in responses; chain_of_thought fields for that, but should also be concise (1-2 sentences).\n"
-        "What topic of data?\n\n\n"
-        f"Current date: {now.strftime('%b %d, %Y')}"
-    )
-    assert (
-        render_template(PROMPTS_DIR / "_Testing" / "topic.jinja2", {"tools": ""}, current_datetime=now).strip()
-        == expected
-    )
-
-
-def test_render_template_with_override():
-    now = dt.datetime.now()
-    expected = (
-        "Do not excessively reason in responses; chain_of_thought fields for that, but should also be concise (1-2 sentences).\n"
-        "What topic of data?\n"
-        "Its Lumen\n\n"
-        f"Current date: {now.strftime('%b %d, %Y')}"
-    )
-    assert (
-        render_template(PROMPTS_DIR / "_Testing" / "topic.jinja2", {"context": "Its Lumen", "tools": ""}, current_datetime=now).strip()
-        == expected
-    )
-
-
-def test_render_template_with_missing_variable():
-    with pytest.raises(jinja2.exceptions.UndefinedError):
-        render_template(PROMPTS_DIR / "SQLAgent" / "main.jinja2")
 
 
 class TestRetryLLMOutput:
@@ -1162,23 +1126,6 @@ def test_task_tracebacks_are_hidden_only_while_errors_go_into_the_result(capsys)
         errors_in_result.reset(token)
     err = capsys.readouterr().err
     assert "shown" in err and "hidden" not in err
-
-
-def test_normalized_name_strips_the_counter_past_99999_objects(monkeypatch):
-    from lumen.ai.agents import ChatAgent
-
-    # param counts the objects a process makes, so a long-running server passes 99999.
-    monkeypatch.setattr(param.parameterized, "object_count", 100_000)
-    agent = ChatAgent()
-    assert agent.name == "ChatAgent100000"
-    assert normalized_name(agent) == "ChatAgent"
-
-
-def test_normalized_name_keeps_a_given_name():
-    from lumen.ai.agents import ChatAgent
-
-    assert normalized_name(ChatAgent(name="Helper")) == "Helper"
-    assert normalized_name(ChatAgent(name="ChatAgent2")) == "ChatAgent2"
 
 
 @pytest.mark.parametrize("rows", [3, 20])

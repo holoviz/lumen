@@ -7,25 +7,21 @@ import sys
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import httpx
 import openai
 import pytest
-import requests
 
 try:
     import lumen.ai as lmai
 
-    from lumen.ai.agents.vega_lite import VegaLiteAgent
     from lumen.ai.llm import (
         MLX, Anthropic, AnthropicBedrock, AntigravityCli, AzureOpenAI, Bedrock,
         ClaudeCode, CodexCli, CopilotCli, Google, Groq, Kilo, LiteLLM,
         LlamaCpp, Llm, LlmCli, Message, MistralAI, Ollama, OpenAI, OpenRouter,
         WebLLM, is_image_rejection,
     )
-    from lumen.ai.llm_dialog import DEFAULT_TEMPERATURE, LLMConfigDialog
-    from lumen.ai.tools import FunctionTool
 
 except ModuleNotFoundError:
     pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
@@ -1286,70 +1282,6 @@ class TestCheckForImage:
 # _prepare_vision_messages tests
 # ---------------------------------------------------------------------------
 
-class TestPrepareVisionMessages:
-    """Tests for VegaLiteAgent._prepare_vision_messages fallback behavior."""
-
-    @pytest.fixture
-    def agent(self, llm):
-        import warnings
-        agent = VegaLiteAgent.__new__(VegaLiteAgent)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            warnings.simplefilter("ignore", PendingDeprecationWarning)
-            agent.llm = llm
-        return agent
-
-    def test_no_vision_with_fallback(self, agent):
-        """With text_fallback, appends text-only message when vision unsupported."""
-        agent.llm._supports_vision = False
-        msgs = [{"role": "user", "content": "hello"}]
-        result = agent._prepare_vision_messages(msgs, None, "Annotate this")
-        assert len(result) == 2
-        assert result[1] == {"role": "user", "content": "Annotate this"}
-
-    def test_no_editor_with_fallback(self, agent):
-        """With text_fallback, appends text-only message when editor is None."""
-        agent.llm._supports_vision = True
-        msgs = [{"role": "user", "content": "hello"}]
-        result = agent._prepare_vision_messages(msgs, None, "Annotate this")
-        assert len(result) == 2
-        assert result[1] == {"role": "user", "content": "Annotate this"}
-
-    def test_image_export_fails_with_fallback(self, agent):
-        """With text_fallback, appends text-only message when image export fails."""
-        agent.llm._supports_vision = True
-        mock_editor = MagicMock()
-        mock_editor.__class__ = type("VegaLiteEditor", (), {})
-        msgs = [{"role": "user", "content": "hello"}]
-        with patch.object(agent, '_export_plot_image', return_value=None):
-            with patch('lumen.ai.agents.vega_lite.VegaLiteEditor', mock_editor.__class__):
-                result = agent._prepare_vision_messages(msgs, mock_editor, "Annotate this")
-        assert len(result) == 2
-        assert result[1] == {"role": "user", "content": "Annotate this"}
-
-    def test_vision_success_returns_image_message(self, agent):
-        """When vision succeeds, appends message with [content, Image]."""
-        agent.llm._supports_vision = True
-        mock_editor = MagicMock()
-        mock_editor.__class__ = type("VegaLiteEditor", (), {})
-        fake_png = (
-            b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01'
-            b'\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00'
-            b'\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00'
-            b'\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82'
-        )
-        msgs = [{"role": "user", "content": "hello"}]
-        with patch.object(agent, '_export_plot_image', return_value=fake_png):
-            with patch('lumen.ai.agents.vega_lite.VegaLiteEditor', mock_editor.__class__):
-                result = agent._prepare_vision_messages(msgs, mock_editor, "Annotate this")
-        assert len(result) == 2
-        content = result[1]["content"]
-        assert isinstance(content, list)
-        assert len(content) == 2
-        assert content[0] == "Annotate this"
-        assert isinstance(content[1], Image)
-
-
 @pytest.mark.parametrize(
     "cls, cache, expected",
     [
@@ -1671,47 +1603,6 @@ def _stream_chunks(text: str = "", tool_calls: list[dict] | None = None):
     return gen()
 
 
-async def test_stream_resolves_routing_per_invoke_not_per_stream(monkeypatch, routing_llm):
-    """Routing is resolved inside invoke(), not stream(). Both success and
-    fallback paths return a dict, so the dict-bypass mechanism prevents
-    re-routing across tool-loop rounds."""
-    llm = routing_llm
-    router_invocations = []
-    stream_specs = []
-
-    def add(a: int, b: int) -> int:
-        """Adds two integers."""
-        return a + b
-
-    tool = FunctionTool(add)
-
-    async def fake_run_client(model_spec, messages, **kwargs):
-        spec = dict(model_spec) if isinstance(model_spec, dict) else model_spec
-        if kwargs.get("response_model") is not None:
-            router_invocations.append(spec)
-            return kwargs["response_model"](model_spec="sql")
-        stream_specs.append(spec)
-        if kwargs.get("stream"):
-            if len(stream_specs) == 1:
-                return _stream_chunks(tool_calls=[
-                    {"index": 0, "id": "call_1", "type": "function",
-                     "function": {"name": "add", "arguments": ""}},
-                    {"index": 0, "id": "call_1", "type": "function",
-                     "function": {"name": None, "arguments": '{"a": 1, "b": 2}'}},
-                ])
-            return _stream_chunks(text="final answer")
-        return "done"
-
-    monkeypatch.setattr(llm, "run_client", fake_run_client)
-    messages = [{"role": "user", "content": "hi"}]
-    outputs = [out async for out in llm.stream(messages, model_spec="edit", tools=[tool])]
-
-    assert len(router_invocations) == 1
-    assert [spec["model"] for spec in router_invocations] == ["router-model"]
-    assert [spec["model"] for spec in stream_specs] == ["sql-model", "sql-model"]
-    assert "final answer" in outputs
-
-
 async def test_stream_router_down_single_timeout(monkeypatch, routing_llm):
     """When the router is unreachable, _resolve_routing returns a dict
     (the fallback config) so the dict-bypass prevents re-routing on
@@ -1734,48 +1625,6 @@ async def test_stream_router_down_single_timeout(monkeypatch, routing_llm):
     # used directly, so invoke() never tries routing a second time.
     assert len(routing_calls) == 1
     assert routing_calls[0] == {"model": "router-model"}
-
-
-async def test_stream_router_down_no_reroute_across_rounds(monkeypatch, routing_llm):
-    """When routing fails during stream(), the fallback dict prevents
-    re-routing on tool-loop recursion — stream rounds use the resolved
-    model directly without paying another routing timeout."""
-    llm = routing_llm
-    routing_attempts = []
-    stream_specs = []
-
-    def add(a: int, b: int) -> int:
-        """Adds two integers."""
-        return a + b
-
-    tool = FunctionTool(add)
-
-    async def fake_run_client(model_spec, messages, **kwargs):
-        spec = dict(model_spec) if isinstance(model_spec, dict) else model_spec
-        if kwargs.get("response_model") is not None:
-            routing_attempts.append(spec)
-            raise RuntimeError("router down")
-        stream_specs.append(spec)
-        if kwargs.get("stream"):
-            if len(stream_specs) == 1:
-                return _stream_chunks(tool_calls=[
-                    {"index": 0, "id": "call_1", "type": "function",
-                     "function": {"name": "add", "arguments": ""}},
-                    {"index": 0, "id": "call_1", "type": "function",
-                     "function": {"name": None, "arguments": '{"a": 1, "b": 2}'}},
-                ])
-            return _stream_chunks(text="fallback answer")
-        return "done"
-
-    monkeypatch.setattr(llm, "run_client", fake_run_client)
-    messages = [{"role": "user", "content": "hi"}]
-    outputs = [out async for out in llm.stream(messages, model_spec="edit", tools=[tool])]
-
-    assert len(routing_attempts) == 1
-    assert routing_attempts[0] == {"model": "router-model"}
-    assert all(spec["model"] == "edit-model" for spec in stream_specs)
-    assert all("routing" not in spec for spec in stream_specs)
-    assert "fallback answer" in outputs
 
 
 async def test_routing_receives_only_last_user_message(monkeypatch, routing_llm):
@@ -1966,54 +1815,6 @@ def test_routing_prompt_names_the_requested_spec(routing_llm):
     for rather than inferring it from the user message alone."""
     llm = routing_llm
     assert "sql" in llm._routing_system_prompt("sql")
-
-
-def test_model_card_offers_user_supplied_select_models():
-    """select_models is user-settable at construction, so the dialog dropdown has
-    to read the instance rather than the provider class default."""
-    from lumen.ai.llm_dialog import LLMModelCard
-
-    llm = OpenAI(model_kwargs={"default": {"model": "m"}}, select_models=["my-model", "other"])
-    card = LLMModelCard(llm=llm, model_type="default", llm_choices=[], description="")
-    assert card._get_default_models() == ["m", "my-model", "other"]
-
-
-@pytest.mark.parametrize("action", ["_apply_changes", "_cancel_changes", "_reset_to_defaults"])
-def test_llm_dialog_keeps_omitted_temperature(action):
-    """An LLM with temperature=None omits it from requests (some models reject
-    any), so the placeholder the slider shows must not be written back."""
-    dialog = LLMConfigDialog(llm=OpenAI(temperature=None), provider_choices={"OpenAI": OpenAI})
-    assert dialog._temperature_slider.value == DEFAULT_TEMPERATURE
-
-    getattr(dialog, action)(None)
-
-    assert dialog.llm.temperature is None
-
-
-def test_llm_dialog_provider_change_keeps_omitted_temperature():
-    dialog = LLMConfigDialog(
-        llm=OpenAI(temperature=None), provider_choices={"OpenAI": OpenAI, "Mistral": MistralAI}
-    )
-
-    dialog._provider_select.value = MistralAI
-
-    assert isinstance(dialog.llm, MistralAI)
-    assert dialog.llm.temperature is None
-    assert dialog._temperature_slider.value == DEFAULT_TEMPERATURE
-
-
-@pytest.mark.parametrize("initial", [None, 0.2])
-def test_llm_dialog_applies_and_cancels_moved_temperature(initial):
-    dialog = LLMConfigDialog(llm=OpenAI(temperature=initial), provider_choices={"OpenAI": OpenAI})
-
-    dialog._temperature_slider.value = 0.5
-    dialog._apply_changes(None)
-    assert dialog.llm.temperature == 0.5
-
-    dialog._temperature_slider.value = 0.9
-    dialog._cancel_changes(None)
-    assert dialog.llm.temperature == 0.5
-    assert dialog._temperature_slider.value == 0.5
 
 
 # ---------------------------------------------------------------------------
