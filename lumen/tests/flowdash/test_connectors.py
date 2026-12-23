@@ -16,7 +16,9 @@ from lumen.data.stats import (
 )
 from lumen.flowdash import SOURCES_KEY, connectors as connectors_module, nodes
 from lumen.flowdash.access import file_reads
-from lumen.flowdash.add_data import AddDataDialog, _groups
+from lumen.flowdash.add_data import (
+    TILE_FILTER_THRESHOLD, AddDataDialog, _groups,
+)
 from lumen.flowdash.catalog import hidden_reads
 from lumen.flowdash.checks import check_query
 from lumen.flowdash.connectors import (
