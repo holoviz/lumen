@@ -11,7 +11,7 @@ A decision model answers closed questions about some state, such as a support ti
 `instructions` is optional when the criteria say what is asked. Two providers answer them: `Jev` through TypeSafe's SDK (`pip install lumen[ai-typesafe]`, key in `TYPESAFE_API_KEY`) and `OpenRouterDecisionModel` through OpenRouter's Decisions router (key in `OPENROUTER_API_KEY`, no extra package).
 
 ``` python
-from lumen.ai import Choice, Noul, OpenRouterDecisionModel
+from lumen.decision_models import Choice, Noul, OpenRouterDecisionModel
 
 model = OpenRouterDecisionModel()
 result = await model.invoke(

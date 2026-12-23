@@ -38,7 +38,6 @@ dependencies = [
     "jinja2 >3.0",
     "jsonschema",
     "markdown-it-py",
-    "markitdown",
     "narwhals >=2",
     "nbformat",
     "numpy",

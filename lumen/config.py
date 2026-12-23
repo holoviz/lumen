@@ -43,11 +43,7 @@ class SessionCache:
     @property
     def _curcontext(self):
         if state.curdoc:
-            if state.curdoc in self._session_contexts:
-                context = self._session_contexts[state.curdoc]
-            else:
-                self._session_contexts[state.curdoc] = context = {}
-            return context
+            return self._session_contexts.setdefault(state.curdoc, {})
         else:
             return self._global_context
 
@@ -124,11 +120,7 @@ class _config(param.Parameterized):
     @root.setter
     def root(self, root):
         if pn.state.curdoc:
-            if pn.state.curdoc in self._session_config:
-                session_config = self._session_config[pn.state.curdoc]
-            else:
-                self._session_config[pn.state.curdoc] = session_config = {}
-            session_config['root'] = root
+            self._session_config.setdefault(pn.state.curdoc, {})['root'] = root
         else:
             self._root = root
 

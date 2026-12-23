@@ -183,6 +183,7 @@ _COPY_ROWS: weakref.WeakKeyDictionary[Pipeline, int] = weakref.WeakKeyDictionary
 # it: as a WeakKeyDictionary value it kept every pipeline and its DuckDB threads alive.
 _RESULT_ATTR = "_flowdash_result_source"
 _RESULT_PIPELINES: weakref.WeakSet[Pipeline] = weakref.WeakSet()
+_RESULT_LOCK = threading.Lock()
 
 
 def _set_result_entry(pipeline: Pipeline, entry: list) -> None:
@@ -708,7 +709,12 @@ def result_source(pipeline: Pipeline) -> BaseSQLSource | None:
     if entry is None:
         return None
     if entry[1] is None:
-        entry[1] = derive(*entry[0], read=document_read(pipeline))
+        source = derive(*entry[0], read=document_read(pipeline))
+        # Nodes resolve in parallel: keep the first source derived, so they
+        # all share it and what is cached by its identity.
+        with _RESULT_LOCK:
+            if entry[1] is None:
+                entry[1] = source
     return entry[1]
 
 
