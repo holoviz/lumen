@@ -7,11 +7,10 @@ The dialog previews what it would add before adding it: the source's
 name, its tables and, for the first tables, each column's type and first
 values, read off the event loop. Someone the uploads settings let upload
 gets the upload alone; an admin can also connect a source, picking a
-connector from tiles grouped by ``Connector.group``: a database, database
-file or data file by its path, URL or connection string, as ``lumen serve``
-takes them, or a warehouse. A
-connector whose driver is missing keeps its tile, muted, saying what to
-install. Either may keep the new tables from the assistant.
+connector from tiles grouped by ``Connector.group``: a warehouse, database,
+lake or object store, semantic layer, or a file, URL or connection string
+as ``lumen serve`` takes them. A connector whose driver is missing keeps its
+tile, muted, saying what to install. Either may keep the new tables from the assistant.
 """
 from __future__ import annotations
 
@@ -75,18 +74,27 @@ _GLYPHS = {
 }
 _DATABASE_GLYPH = "M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"
 
+# Simple Icons' brand colours of the vendored logos (see static/connectors/README.md).
+BRAND_COLOURS = {
+    "clickhouse.svg": "#FFCC01", "databricks.svg": "#FF3621", "dbt.svg": "#FF694B",
+    "googlebigquery.svg": "#669DF6", "googlecloudstorage.svg": "#AECBFA", "mysql.svg": "#4479A1",
+    "postgresql.svg": "#4169E1", "snowflake.svg": "#29B5E8", "trino.svg": "#DD00A1",
+}
+
 _TILE_CSS = """
-.tile { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 12px; box-sizing: border-box;
-  text-align: left; color: var(--mui-palette-text-primary); }
-.logo { display: inline-flex; flex: none; }
-.logo svg { width: 24px; height: 24px; fill: currentColor; }
+.tile { display: flex; align-items: center; gap: 12px; height: 100%; min-height: 68px; padding: 8px 12px;
+  box-sizing: border-box; text-align: left; color: var(--mui-palette-text-primary); }
+.logo { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 32px; height: 32px;
+  border-radius: var(--fd-radius-md, 8px); background: var(--brand, var(--mui-palette-action-selected));
+  color: var(--on-brand, var(--mui-palette-text-secondary)); }
+.logo svg { width: 20px; height: 20px; fill: currentColor; }
 .text { display: flex; flex-direction: column; min-width: 0; }
-.name { font-size: 0.875rem; font-weight: 500; line-height: 1.3; }
-.needs { font-size: 0.75rem; line-height: 1.3; color: var(--mui-palette-text-secondary); }
-.muted .logo { opacity: 0.45; }
+.name { font-size: 0.8125rem; font-weight: 500; line-height: 20px; overflow-wrap: anywhere; }
+.needs { font-size: 0.75rem; line-height: 16px; color: var(--mui-palette-text-secondary); }
+.muted .logo { filter: grayscale(1); opacity: 0.5; }
 .muted .name { color: var(--mui-palette-text-secondary); }
-.heading { display: flex; align-items: center; gap: 10px; color: var(--mui-palette-text-primary); }
-.heading .name { font-size: 1rem; }
+.heading { display: flex; align-items: center; gap: 12px; color: var(--mui-palette-text-primary); }
+.heading .name { font-size: 1rem; line-height: 24px; }
 """
 
 
@@ -107,6 +115,23 @@ def connector_logo(connector: Connector) -> str:
     return f'<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="{path}"/></svg>'
 
 
+def _luminance(hex_colour: str) -> float:
+    channels = [int(hex_colour.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def logo_chip(connector: Connector) -> str:
+    """``connector``'s logo on a chip of its brand colour, its mark white or black, whichever contrasts more."""
+    colour = BRAND_COLOURS.get(connector.icon) if _logo_file(connector.icon) else None
+    style = ""
+    if colour:
+        # Below a relative luminance of 0.179 white contrasts more with the chip than black does.
+        on = "#FFFFFF" if _luminance(colour) < 0.179 else "#000000"
+        style = f' style="--brand: {colour}; --on-brand: {on}"'
+    return f'<span class="logo"{style}>{connector_logo(connector)}</span>'
+
+
 def needs(connector: Connector) -> str:
     """What ``connector`` lacks here, short enough for its tile, e.g. "Needs lumen[snowflake]", or ""."""
     if connector.available():
@@ -122,7 +147,7 @@ def tile_html(connector: Connector) -> str:
     hint = f'<span class="needs">{esc(needs(connector))}</span>' if missing else ""
     title = f' title="{esc(missing)}"' if missing else ""
     return (
-        f'<div class="tile{" muted" if missing else ""}"{title}><span class="logo">{connector_logo(connector)}</span>'
+        f'<div class="tile{" muted" if missing else ""}"{title}>{logo_chip(connector)}'
         f'<span class="text"><span class="name">{esc(connector.label)}</span>{hint}</span></div>'
     )
 
@@ -366,12 +391,15 @@ class AddDataDialog(Viewer):
 
     def _tile(self, connector: Connector) -> t.Any:
         slug = re.sub(r"\W+", "-", connector.name).strip("-")
+        missing = bool(connector.missing())
         tile = pn.ui.Clickable(
             pn.ui.HTML(tile_html(connector), margin=0, sizing_mode="stretch_both", stylesheets=[_TILE_CSS]),
-            margin=0, sizing_mode="stretch_width",
+            margin=0, sizing_mode="stretch_both",
             css_classes=["flowdash-connector-tile", f"flowdash-connector-tile-{slug}"],
             sx={
-                "border": "1px solid", "borderColor": "divider", "borderRadius": 1,
+                # A connector whose driver is missing reads as not installed: dashed, its logo grey.
+                "border": "1px dashed" if missing else "1px solid", "borderColor": "divider",
+                "borderRadius": "var(--fd-radius-md, 8px)",
                 "&:hover": {"backgroundColor": "action.hover"},
                 "&.Mui-focusVisible": {"outline": "2px solid", "outlineColor": "primary.main", "outlineOffset": "2px"},
             },
@@ -392,7 +420,11 @@ class AddDataDialog(Viewer):
                 pn.ui.Typography(group, variant="overline", margin=0, sx={"color": "text.secondary", "lineHeight": 2}),
                 pn.ui.Row(
                     *(self._tiles[c.name] for c in members), margin=0, sizing_mode="stretch_width",
-                    sx={"display": "grid", "gridTemplateColumns": "repeat(auto-fill, minmax(200px, 1fr))", "gap": "8px"},
+                    sx={
+                        # Four columns at the dialog's usual width, two at 480px.
+                        "display": "grid", "gridTemplateColumns": "repeat(auto-fill, minmax(min(100%, 176px), 1fr))",
+                        "gridAutoRows": "minmax(68px, auto)", "gap": "8px",
+                    },
                 ),
                 margin=0, sizing_mode="stretch_width", css_classes=["flowdash-connect-group"],
             )
@@ -462,7 +494,7 @@ class AddDataDialog(Viewer):
         with pn.io.hold():
             self._tiles_pane.visible, self._form_pane.visible = False, True
             self._heading.object = (
-                f'<div class="heading"><span class="logo">{connector_logo(connector)}</span>'
+                f'<div class="heading{" muted" if connector.missing() else ""}">{logo_chip(connector)}'
                 f'<span class="name">{esc(connector.label)}</span></div>'
             )
             self._form[:] = [widgets[field.name] for field in connector.fields]
@@ -509,8 +541,8 @@ class AddDataDialog(Viewer):
         labels = [f.label for f in allowed.values()]
         types = f"{', '.join(labels[:-1])} or {labels[-1]}" if len(labels) > 1 else (labels[0] if labels else "No file types")
         self._limits.object = (
-            "A database, a database file or a data file, as lumen serve takes them, or a warehouse such as "
-            "Snowflake or BigQuery." if self.connecting
+            "A warehouse, database, lake or object store, semantic layer, or a file, URL or connection string as "
+            "lumen serve takes them." if self.connecting
             else f"{escape_markdown(types)}, up to {escape_markdown(self.uploads.settings().max_mb)} MB."
         )
 
