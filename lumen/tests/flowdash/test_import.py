@@ -85,11 +85,10 @@ def test_the_mcp_clients_import_in_a_pixi_environment():
 
 
 def test_lumen_does_not_import_flowdash_or_agent():
-    pytest.importorskip("lumen.ai")
     pytest.importorskip("pydantic_evals")
     code = (
-        "import sys, lumen, lumen.ai.decisions, lumen.ai.tool_trace, lumen.ai.usage, lumen.evals.runner, lumen.evals.bird; "
-        "from lumen.ai import Choice, Jev, Noul, OpenRouterDecisionModel; "
+        "import sys, lumen, lumen.ai.tool_trace, lumen.ai.usage, lumen.evals.runner, lumen.evals.bird; "
+        "from lumen.decision_models import Choice, Jev, Noul, OpenRouterDecisionModel; "
         "print(sorted(m for m in sys.modules if m.split('.')[:2] in (['lumen', 'flowdash'], ['lumen', 'agent']) "
         "or m.startswith('panel_flowdash')))"
     )

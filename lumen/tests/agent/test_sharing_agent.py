@@ -244,7 +244,7 @@ async def test_set_config_sends_a_kelvin_column_compared_with_celsius_back_once(
 async def test_add_analysis_shares_rows_only_at_sample(share):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Passthrough(Analysis):
         """Return the rows as they are."""
@@ -444,7 +444,7 @@ async def test_the_notice_does_not_say_the_user_sees_the_result(ctx, monkeypatch
 async def test_masking_reaches_a_metric_dimension_and_an_analysis(session, ctx, monkeypatch):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     await list_tables(ctx)
@@ -751,7 +751,7 @@ async def test_none_leaves_out_the_metric_advice(ctx, monkeypatch):
 @pytest.fixture
 def analysis_session(source):
     pytest.importorskip("instructor")
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Passthrough(Analysis):
         """Return the rows as they are."""
@@ -1141,7 +1141,7 @@ async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_t
 ):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Prefixed(Analysis):
         """Pivot the salaries and prefix the headings."""
@@ -2237,7 +2237,7 @@ async def test_a_filter_control_reply_names_shared_values(ctx):
 async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, setting, normalize):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class OneRow(Analysis):
         """Pivot the salaries by person."""
