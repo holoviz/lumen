@@ -19,6 +19,7 @@ test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "ge
 test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
+test-314t = ["py314t", "flowdash-314t", "test-core", "test-314t"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
 docs-embed = ["py314", "flowdash", "test-core", "test", "ai", "sql", "evals", "docs-embed", "docs-onnx"]
 build = ["py312", "build"]
@@ -76,6 +77,14 @@ esbuild = "==0.28.1"
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
 
+# fastmcp's dependencies (caio) have no free-threaded build, so the 3.14t env installs
+# panel-flowdash without the mcp extra. test_import.py checks the rev matches the flowdash feature.
+[feature.flowdash-314t.dependencies]
+esbuild = "==0.28.1"
+
+[feature.flowdash-314t.pypi-dependencies]
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent"] }
+
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
 dbt-sl-sdk = { version = ">=0.11.0", extras = ["async"] }
@@ -97,6 +106,15 @@ python = "3.14.*"
 
 [feature.py314.activation.env]
 COVERAGE_CORE = "sysmon"
+
+# Free-threaded CPython with the GIL forced off. lumen/tests/free_threading.py fails the
+# session when it loaded an extension module that would turn the GIL back on.
+[feature.py314t.dependencies]
+python-freethreading = "3.14.*"
+
+[feature.py314t.activation.env]
+COVERAGE_CORE = "sysmon"
+PYTHON_GIL = "0"
 
 [feature.ai.dependencies]
 chardet = "*"
@@ -170,6 +188,12 @@ pytest-timeout = "*"
 
 [feature.test-core.tasks]
 test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
+
+# Only packages whose extension modules run without the GIL; tests needing the rest skip.
+# No DuckDB: its cp314t build re-enables the GIL (duckdb/duckdb-python#76 was closed unmerged).
+[feature.test-314t.dependencies]
+cryptography = "*"
+sqlalchemy = "*"
 
 [feature.test.tasks]
 eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'

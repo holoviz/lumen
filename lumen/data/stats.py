@@ -2907,9 +2907,10 @@ _DEFAULT_STORE: dict[str, TableStatsStore] = {}
 
 def get_stats_store() -> TableStatsStore:
     """The process-wide store agents and metasets share."""
-    if "store" not in _DEFAULT_STORE:
-        _DEFAULT_STORE["store"] = TableStatsStore()
-    return _DEFAULT_STORE["store"]
+    if (store := _DEFAULT_STORE.get("store")) is None:
+        # setdefault, so concurrent first callers share one store.
+        store = _DEFAULT_STORE.setdefault("store", TableStatsStore())
+    return store
 
 
 def set_stats_store(store: TableStatsStore | None) -> None:
