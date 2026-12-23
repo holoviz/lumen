@@ -131,6 +131,37 @@ class VectorStoreTestKit:
         assert {result["text"] for result in results} == {"global and alpha", "global alpha beta"}
 
     @pytest.mark.asyncio
+    async def test_query_with_boolean_filter(self, empty_store):
+        await empty_store.add([
+            {"text": "active doc", "metadata": {"active": True}},
+            {"text": "inactive doc", "metadata": {"active": False}},
+        ])
+        results = await empty_store.query("doc", top_k=10, filters={"active": True})
+        assert [result["text"] for result in results] == ["active doc"]
+
+    @pytest.mark.asyncio
+    async def test_query_with_scalar_filter_on_list_metadata(self, empty_store):
+        await empty_store.add([
+            {"text": "python doc", "metadata": {"tags": ["python", "rag"]}},
+            {"text": "java doc", "metadata": {"tags": ["java"]}},
+        ])
+        results = await empty_store.query("doc", top_k=10, filters={"tags": "python"})
+        assert [result["text"] for result in results] == ["python doc"]
+
+    @pytest.mark.asyncio
+    async def test_query_with_special_chars_in_filter_key(self, empty_store):
+        await empty_store.add([
+            {"text": "matching doc", "metadata": {"doc-type": "guide", "user's key": "yes"}},
+            {"text": "other doc", "metadata": {"doc-type": "note", "user's key": "no"}},
+        ])
+        results = await empty_store.query(
+            "doc",
+            top_k=10,
+            filters={"doc-type": "guide", "user's key": "yes"},
+        )
+        assert [result["text"] for result in results] == ["matching doc"]
+
+    @pytest.mark.asyncio
     async def test_query_1_threshold(self, store_with_three_docs):
         text = "Food: $10, Drinks: $5, Total: $15"
         metadata = {"title": "receipt", "department": "accounting"}
