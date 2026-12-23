@@ -974,7 +974,9 @@ class Pipeline(Viewer, Component):
         if self.source.source_type != "duckdb":
             return False
         # Loading the extension is up to the host, never a side effect of a brush.
-        with self.source.connection.cursor() as cursor:
+        from .sources import _duckdb_threads as duckdb_threads
+
+        with duckdb_threads.cursor(self.source.connection) as cursor:
             return bool(cursor.execute(
                 "SELECT 1 FROM duckdb_extensions() WHERE extension_name = 'spatial' AND loaded"
             ).fetchone())

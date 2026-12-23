@@ -80,6 +80,7 @@ from ..data.utils import ANSI_ESCAPE
 from ..pipeline import (
     ROW_CEILING, Pipeline, SQLPlan, distinct_sql,
 )
+from ..sources import _duckdb_threads as duckdb_threads
 from ..sources.base import BaseSQLSource, QueryTimeoutError, Source
 from ..sources.duckdb import DuckDBSource
 from ..transforms.sql import (
@@ -390,8 +391,9 @@ def add_legacy_tables(source: Source, names: Mapping[str, str]) -> None:
     connection = getattr(source, "_connection", None)
     if connection is None or not names:
         return
-    for name, table in names.items():
-        connection.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM "{table}"')
+    with duckdb_threads.lock(connection):
+        for name, table in names.items():
+            connection.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM "{table}"')
     source.tables = {**source.tables, **{name: f'SELECT * FROM "{table}" {LEGACY_TABLE}' for name, table in names.items()}}
 
 

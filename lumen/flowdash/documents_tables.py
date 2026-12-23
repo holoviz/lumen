@@ -38,6 +38,7 @@ from ..documents.models import DocumentError, TableCandidate
 from ..documents.policy import unavailable
 from ..documents.publications import Publication, Publications, TableReview
 from ..pipeline import DataFrame, Pipeline, _SchemaParam
+from ..sources import _duckdb_threads as duckdb_threads
 from ..sources.base import Source
 from ..sources.duckdb import DuckDBSource
 from .audit import record_document
@@ -82,7 +83,7 @@ def confined(source: Source) -> bool:
     if connection in _CONFINED:
         return True
     try:
-        with connection.cursor() as cursor:
+        with duckdb_threads.cursor(connection) as cursor:
             settings = cursor.execute("""
                 SELECT current_setting('lock_configuration'), current_setting('enable_external_access'),
                        current_setting('allowed_directories'), current_setting('allowed_paths'),
