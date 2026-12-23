@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import sqlite3
 
+from contextlib import closing
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -122,23 +124,22 @@ class TestPredicateStructsAndDialects:
 
     def test_contains_escapes_wildcards_and_respects_case_in_duckdb_and_sqlite(self):
         # SQLite execution (LIKE in SQLite is case-insensitive, so INSTR must handle case-sensitivity)
-        scon = sqlite3.connect(":memory:")
-        scon.execute("CREATE TABLE t (id INT, s TEXT)")
-        scon.executemany(
-            "INSERT INTO t VALUES (?, ?)",
-            [(1, "100% pure"), (2, "1000 pure"), (3, "a_b"), (4, "axb"), (5, "Alpha"), (6, None)],
-        )
-        for pred, expected in [
-            (Contains("s", "100%"), [1]),
-            (Contains("s", "a_b"), [3]),
-            (Contains("s", "Alpha", case_sensitive=True), [5]),
-            (Contains("s", "alpha", case_sensitive=True), []),
-            (Contains("s", "alpha", case_sensitive=False), [5]),
-        ]:
-            sql = apply_predicates_to_sql("SELECT id FROM t", [pred], dialect="sqlite")
-            got = [r[0] for r in scon.execute(sql).fetchall()]
-            assert got == expected, f"SQLite failed for {pred}: {sql}"
-        scon.close()
+        with closing(sqlite3.connect(":memory:")) as scon:
+            scon.execute("CREATE TABLE t (id INT, s TEXT)")
+            scon.executemany(
+                "INSERT INTO t VALUES (?, ?)",
+                [(1, "100% pure"), (2, "1000 pure"), (3, "a_b"), (4, "axb"), (5, "Alpha"), (6, None)],
+            )
+            for pred, expected in [
+                (Contains("s", "100%"), [1]),
+                (Contains("s", "a_b"), [3]),
+                (Contains("s", "Alpha", case_sensitive=True), [5]),
+                (Contains("s", "alpha", case_sensitive=True), []),
+                (Contains("s", "alpha", case_sensitive=False), [5]),
+            ]:
+                sql = apply_predicates_to_sql("SELECT id FROM t", [pred], dialect="sqlite")
+                got = [r[0] for r in scon.execute(sql).fetchall()]
+                assert got == expected, f"SQLite failed for {pred}: {sql}"
 
         if duckdb is None:
             return
@@ -397,14 +398,13 @@ class TestPreAggregationAndGrainPushdown:
                 assert pushed.upper().index("WHERE") < pushed.upper().index("GROUP BY")
                 assert execute(pushed) == expected, f"{dialect} {pred}: {pushed}"
 
-        scon = sqlite3.connect(":memory:")
-        scon.execute("CREATE TABLE t (online_date TEXT, mw REAL)")
-        scon.executemany("INSERT INTO t VALUES (?, ?)", rows)
-        check(
-            "SELECT DATE(online_date, 'weekday 0', '-6 days') AS online, SUM(mw) AS total FROM t GROUP BY 1",
-            "sqlite", lambda q: sum(r[1] for r in scon.execute(q).fetchall()),
-        )
-        scon.close()
+        with closing(sqlite3.connect(":memory:")) as scon:
+            scon.execute("CREATE TABLE t (online_date TEXT, mw REAL)")
+            scon.executemany("INSERT INTO t VALUES (?, ?)", rows)
+            check(
+                "SELECT DATE(online_date, 'weekday 0', '-6 days') AS online, SUM(mw) AS total FROM t GROUP BY 1",
+                "sqlite", lambda q: sum(r[1] for r in scon.execute(q).fetchall()),
+            )
 
         if duckdb is None:
             return

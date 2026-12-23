@@ -343,10 +343,10 @@ class _Watchdog:
         when its deadline has passed, so it opens no cursor.
         """
         with self._cond:
-            watch.started = True
             if watch.deadline is not None and time.monotonic() >= watch.deadline:
                 watch.fired = True
                 raise QueryTimeoutError("The query did not start before its deadline.")
+            watch.started = True
 
     def expire(self, watch: _Watch) -> None:
         """Interrupt ``watch``'s statement now, or stop it from starting."""

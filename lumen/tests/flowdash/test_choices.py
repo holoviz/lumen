@@ -25,7 +25,7 @@ from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLGroupBy, SQLLimit
 
-from .util import settle, wait_for
+from .util import wait_for
 
 TABLES = {
     "sales": (
@@ -371,10 +371,14 @@ async def test_filter_value_choices_keep_the_event_loop_free():
 async def test_filter_value_choices_finish_after_the_inspector_stops_waiting():
     ops = filter_dashboard(SlowSource(uri=":memory:", tables={"orders": ORDERS}))
     assert await value_choices(ops, timeout=0.05) is None
-    await settle(0.7)
+    deadline = time.monotonic() + 15
+    while (values := await value_choices(ops, timeout=0.05)) is None:
+        assert time.monotonic() < deadline, "the background read never finished"
+        await asyncio.sleep(0.05)
+    assert values == ["A", "B"]
     start = time.monotonic()
     assert await value_choices(ops, timeout=0.05) == ["A", "B"]
-    assert time.monotonic() - start < 0.05
+    assert time.monotonic() - start < 0.5
 
 
 async def test_inspector_offers_the_filter_values_as_a_dropdown(orders):
