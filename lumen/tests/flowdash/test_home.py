@@ -263,6 +263,8 @@ async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, 
     async def impatient(what, ref, key, func, *args):
         # Only give up early on the held read: a loaded runner can take longer
         # than any short timeout to start the reads which should succeed.
+        # Swapping the global per call is safe because _off_loop reads
+        # SOURCE_TIMEOUT before its first await.
         monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.1 if key == read and not release.is_set() else 30)
         return await off_loop(what, ref, key, func, *args)
 
@@ -375,12 +377,13 @@ async def test_your_data_never_holds_up_the_page(context, monkeypatch):
 
     from lumen.flowdash import catalog, home
 
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     calls = []
 
     def slow(*args, **kwargs):
         calls.append(args)
-        release.wait(5)
+        entered.set()
+        release.wait(30)
         return [], {}
 
     monkeypatch.setattr(catalog, "catalog_tables", slow)
@@ -388,6 +391,7 @@ async def test_your_data_never_holds_up_the_page(context, monkeypatch):
     try:
         assert await data_overview(context, Identity("bob")) is None
         assert await data_overview(context, Identity("alice")) is None
+        assert entered.wait(10)
         assert len(calls) == 1
         parked = home._IN_FLIGHT[("overview", id(context))]
     finally:

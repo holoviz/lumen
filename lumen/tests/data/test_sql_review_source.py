@@ -136,6 +136,25 @@ async def test_a_review_probes_only_the_tables_it_is_allowed(monkeypatch):
     assert probed and not any("others" in sql for sql in probed), probed
 
 
+def shorten_probing(monkeypatch, seconds):
+    """
+    Gives the probes ``seconds`` from when probing starts, or the review's own
+    deadline when ``seconds`` is None. The review's deadline also covers the
+    reads before probing, which a loaded runner can stretch, so tests that
+    need a short deadline shorten only what is left for probing.
+    """
+    from lumen.data import sql_review
+
+    results_by = sql_review.results_by
+
+    async def short_probing(work, deadline):
+        now = asyncio.get_running_loop().time()
+        assert now < deadline <= now + 30
+        return await results_by(work, deadline if seconds is None else now + seconds)
+
+    monkeypatch.setattr(sql_review, "results_by", short_probing)
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypatch, cancel):
     from lumen.data import sql_review
@@ -153,17 +172,8 @@ async def test_a_slow_probe_keeps_the_facts_of_the_probes_that_finished(monkeypa
             stopped.append(sql)
             raise
 
-    results_by = sql_review.results_by
-
-    async def short_probing(work, deadline):
-        # The review's deadline also covers the reads before probing, which a
-        # loaded runner can stretch, so shorten only what is left for probing.
-        now = asyncio.get_running_loop().time()
-        assert deadline <= now + 30
-        return await results_by(work, deadline if cancel else now + 0.3)
-
     monkeypatch.setattr(sql_review, "_probed_geometry", probed)
-    monkeypatch.setattr(sql_review, "results_by", short_probing)
+    shorten_probing(monkeypatch, None if cancel else 0.3)
     review = areview_source_sql("SELECT a.n FROM places a, places b, others c", MixedPlaces(), timeout=30)
     if cancel:
         task = asyncio.ensure_future(review)
@@ -190,7 +200,8 @@ async def test_a_probe_that_returns_after_the_deadline_is_dropped(monkeypatch):
             return {"geometry": True}
 
     monkeypatch.setattr(sql_review, "_probed_geometry", probed)
-    facts = await sql_review.source_table_facts(MixedPlaces(), ["places", "others"], timeout=0.3)
+    shorten_probing(monkeypatch, 0.3)
+    facts = await sql_review.source_table_facts(MixedPlaces(), ["places", "others"], timeout=30)
     assert facts["places"].geometry == {"geometry": True}
     assert facts["others"].geometry == {}
 

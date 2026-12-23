@@ -714,17 +714,24 @@ def test_postgres_names_either_driver_when_neither_is_installed(monkeypatch):
 
 @pytest.fixture
 def offline_s3(monkeypatch):
-    """S3 sources whose initializers run for real, without the views that would read the bucket."""
+    """
+    S3 sources whose initializers run for real, without the views that would
+    read the bucket. The table SQL is only parsed, not bound. ``INSTALL httpfs``
+    still downloads the extension when DuckDB has not cached it.
+    """
     from types import SimpleNamespace
 
-    duckdb = pytest.importorskip("lumen.sources.duckdb")
-    source = duckdb.DuckDBSource
+    duckdb = pytest.importorskip("duckdb")
+    duckdb_sources = pytest.importorskip("lumen.sources.duckdb")
+    source = duckdb_sources.DuckDBSource
 
     def build(*, tables, **kwargs):
-        source(tables={}, **kwargs)
+        for sql in tables.values():
+            duckdb.extract_statements(sql)
+        source(tables={}, **kwargs).close()
         return SimpleNamespace(tables=tables, **kwargs)
 
-    monkeypatch.setattr(duckdb, "DuckDBSource", build)
+    monkeypatch.setattr(duckdb_sources, "DuckDBSource", build)
 
 
 def test_s3_reads_each_file_as_a_table_with_its_key_as_a_duckdb_secret(offline_s3):

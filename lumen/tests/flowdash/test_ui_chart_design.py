@@ -75,7 +75,8 @@ def _hovered(page, chart, key, value=None):
     """
     The tooltip of each bar under the mouse, ``value`` (or the first other
     row) by ``key``. Each bar is pointed at directly: sweeping the mouse over
-    the plot took most of a minute on CI.
+    the plot took most of a minute on CI. Needs vega's SVG renderer, which
+    draws each bar as its own path.
     """
     bars = chart.locator("g.mark-rect.role-mark path")
     bars.first.wait_for()
