@@ -3,10 +3,14 @@ import inspect
 
 from html import escape
 
+import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
 
+from bokeh.document import Document
+from panel.io.document import set_curdoc
+from panel_flowdash import users as flowdash_users
 from panel_flowdash.auth import Identity, Permission
 from panel_flowdash.home import DataAction, read_chips, read_questions
 
@@ -167,6 +171,20 @@ async def test_lumen_serve_opens_on_ask_with_the_sessions_chips_and_suggestions(
     assert inspect.iscoroutinefunction(app.data_overview)
     overview = (await app.data_overview(app.identity)).object
     assert "turbines.csv" in overview and "2 rows · 4 columns" in overview and 'href="/data"' in overview
+
+
+@pytest.mark.skipif(not hasattr(flowdash_users, "set_session_mount"), reason="Needs FlowDash's mounts")
+async def test_the_data_link_follows_the_server_prefix_and_the_mount(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap\nAlta,CA,2010,6\n")
+    routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", url_prefix="/x", mount="/a")
+    doc = Document()
+    monkeypatch.setitem(pn.state._base_urls, doc, "/x/")
+    with set_curdoc(doc):
+        app = routes["/a"]()
+    overview = (await app.data_overview(app.identity)).object
+    assert 'href="/x/a/data"' in overview
 
 
 def test_a_host_keeps_its_own_home(tmp_path, monkeypatch):

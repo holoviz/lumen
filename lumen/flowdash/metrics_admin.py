@@ -39,6 +39,7 @@ from panel_flowdash.admin import (
 from panel_flowdash.project import (
     Problem, Project, ProjectError, parse_project_data,
 )
+from panel_flowdash.routing import route_url
 from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, WIDTH, DataTable, chip as ui_chip,
     column_label, style_chip,
@@ -982,7 +983,7 @@ class MetricDrawer(Viewer):
     @staticmethod
     def _used_html(name: str, used: Sequence[DashboardRef], effect: str) -> str:
         links = ", ".join(
-            f'<a href="/asset/{esc(ref.dashboard_id)}">{esc(ref.title)}</a>' for ref in used[:10]
+            f'<a href="{esc(route_url(f"/asset/{ref.dashboard_id}"))}">{esc(ref.title)}</a>' for ref in used[:10]
         ) + (f" and {len(used) - 10} more" if len(used) > 10 else "")
         n = len(used)
         return (
