@@ -1,5 +1,4 @@
 import asyncio
-import itertools
 import os
 import signal
 import sys
@@ -425,25 +424,62 @@ class Encoder:
         return [0, 1]
 
 
-def test_a_request_that_waited_out_its_deadline_for_the_encoder_leaves_the_worker_running(monkeypatch):
-    # Another session's search held the shared encoder for almost all of
-    # this one's deadline: it gives up without sending, and the worker,
-    # which every session uses, keeps running.
+class SignallingLock:
+    """The encoder's lock, signalling when a caller starts waiting for it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.waiting = threading.Event()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if blocking:
+            self.waiting.set()
+        return self.lock.acquire(blocking, timeout)
+
+    def release(self):
+        self.lock.release()
+
+
+@pytest.mark.parametrize(('held_for', 'timeout', 'stopped'), [
+    (None, 0.05, True),
+    (1.0, 2.0, True),
+    (1.99, 2.0, False),
+], ids=['free worker, short deadline', 'waited, then the query hung', 'waited out the deadline'])
+def test_only_a_query_that_times_out_in_the_worker_stops_it(monkeypatch, held_for, timeout, stopped):
+    # The worker is shared by every session: a hung query must stop it, but a
+    # caller that used up its deadline waiting for another session's query
+    # must give up without touching it.
+    now = [100.0]
+    monkeypatch.setattr(embeddings.time, 'monotonic', lambda: now[0])
     encoder = LocalEncoder.__new__(LocalEncoder)
-    encoder._lock = threading.Lock()
+    encoder._lock = lock = SignallingLock()
     encoder.fingerprint = 'model'
     encoder.profile = SimpleNamespace(dimensions=2)
     encoder._channel = Mock()
-    # What a socket timeout raises, had the request been sent.
+    # What the socket raises when the worker does not answer in time.
     encoder._channel.recv.side_effect = TimeoutError
     encoder._stop = Mock()
-    clock = itertools.chain([100.0], itertools.repeat(101.99))
-    monkeypatch.setattr(embeddings.time, 'monotonic', lambda: next(clock))
+    errors = []
 
-    with pytest.raises(TimeoutError):
-        encoder.encode(['text'], 'model', 2.0)
+    def search():
+        try:
+            encoder.encode(['text'], 'model', timeout)
+        except BaseException as e:
+            errors.append(e)
 
-    encoder._stop.assert_not_called()
-    encoder._channel.sendall.assert_not_called()
-    assert encoder.fingerprint == 'model'
-    assert not encoder._lock.locked()
+    if held_for is None:
+        search()
+    else:
+        lock.lock.acquire()
+        caller = threading.Thread(target=search)
+        caller.start()
+        assert lock.waiting.wait(5)
+        now[0] += held_for
+        lock.lock.release()
+        caller.join(5)
+        assert not caller.is_alive()
+
+    assert [type(e) for e in errors] == [TimeoutError]
+    assert encoder._channel.sendall.called is stopped
+    assert encoder._stop.called is stopped
+    assert not lock.lock.locked()

@@ -91,6 +91,45 @@ def test_a_session_reading_as_soon_as_the_cache_file_appears_gets_the_writers_fr
     assert seen == [pl.DataFrame]
 
 
+@pytest.mark.parametrize('unreadable', ['parquet', 'sidecar'])
+def test_a_cache_file_another_session_is_replacing_is_a_miss(tmp_path, monkeypatch, unreadable):
+    # Windows refuses to open a file while another session moves its
+    # replacement into place. The read must not fail or come back as pandas.
+    pytest.importorskip('pyarrow')
+    pl = pytest.importorskip('polars')
+    csv = tmp_path / 'test.csv'
+    pd.DataFrame({'a': [1, 2]}).to_csv(csv, index=False)
+    source = FileSource(tables={'test': str(csv)}, cache_dir=str(tmp_path / 'cache'), root=tmp_path)
+    source._set_cache(pl.DataFrame({'a': [1, 2]}), 'test')
+    source._cache.clear()
+
+    def sharing_violation(*args, **kwargs):
+        raise PermissionError(32, 'The process cannot access the file')
+
+    if unreadable == 'parquet':
+        monkeypatch.setattr(pl, 'read_parquet', sharing_violation)
+        monkeypatch.setattr(pd, 'read_parquet', sharing_violation)
+    else:
+        monkeypatch.setattr(base.Path, 'read_text', sharing_violation)
+
+    assert source._get_cache('test') == (None, True)
+
+
+def test_a_cache_written_by_a_library_no_longer_installed_reads_as_pandas(tmp_path):
+    pytest.importorskip('pyarrow')
+    csv = tmp_path / 'test.csv'
+    pd.DataFrame({'a': [1, 2]}).to_csv(csv, index=False)
+    source = FileSource(tables={'test': str(csv)}, cache_dir=str(tmp_path / 'cache'), root=tmp_path)
+    source._set_cache(pd.DataFrame({'a': [1, 2]}), 'test')
+    source._cache.clear()
+    path = tmp_path / 'cache' / f'{source._get_key("test")}.backend'
+    path.write_text('uninstalled-library')
+
+    data, _ = source._get_cache('test')
+
+    pd.testing.assert_frame_equal(data, pd.DataFrame({'a': [1, 2]}))
+
+
 def test_clear_cache_removes_scratch_files_left_by_a_killed_write(tmp_path):
     csv = tmp_path / 'test.csv'
     pd.DataFrame({'a': [1]}).to_csv(csv, index=False)

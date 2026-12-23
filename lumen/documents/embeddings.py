@@ -173,7 +173,7 @@ def _drain_stderr(stream, tail):
             tail.append(data)
 
 
-# The least time left after taking the encoder for a request to be worth sending.
+# The least time a caller that waited for the encoder needs left to send a request.
 _MIN_REQUEST_SECONDS = 0.1
 
 
@@ -248,18 +248,20 @@ class LocalEncoder:
 
     def encode(self, texts, fingerprint, timeout):
         deadline = time.monotonic() + timeout
-        if not self._lock.acquire(timeout=timeout):
+        waited = not self._lock.acquire(blocking=False)
+        if waited and not self._lock.acquire(timeout=timeout):
             raise TimeoutError
         try:
             if fingerprint != self.fingerprint or not fingerprint:
                 raise RuntimeError('Encoder changed.')
-            # Waiting for another session's request can use up the deadline.
-            # Give up before sending: a timeout after sending stops the worker,
-            # which every session shares.
-            if (remaining := deadline - time.monotonic()) < _MIN_REQUEST_SECONDS:
+            # A timeout after sending means the worker is hung and stops it,
+            # for every session. A caller that spent its deadline waiting for
+            # another session's request gives up before sending instead.
+            remaining = deadline - time.monotonic()
+            if waited and remaining < _MIN_REQUEST_SECONDS:
                 raise TimeoutError
             try:
-                self._channel.settimeout(remaining)
+                self._channel.settimeout(max(0, remaining))
                 self._channel.sendall(json.dumps(texts).encode() + b'\n')
                 data = self._receive(len(texts) * self.profile.dimensions * 4, deadline)
             except OSError:

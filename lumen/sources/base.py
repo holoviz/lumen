@@ -175,6 +175,24 @@ def _write_atomically(path: Path, write: Callable[[Path], Any]) -> None:
         _remove_path(tmp)
 
 
+def _read_cache_file(path: Path) -> DataFrame:
+    # A sidecar records which dataframe library wrote the file, so a warm
+    # cache hands back the same kind of frame the cold path produced rather
+    # than silently switching everything to pandas.
+    sidecar = path.with_suffix('.backend')
+    backend = sidecar.read_text() if sidecar.is_file() else None
+    if backend is not None:
+        try:
+            nw.Implementation.from_backend(backend).to_native_namespace()
+        except Exception:
+            # The library that wrote this cache is no longer installed.
+            # Parquet is portable, so read it as pandas.
+            backend = None
+    if backend is None:
+        return pd.read_parquet(path)
+    return nw.read_parquet(str(path), backend=backend).to_native()
+
+
 def _schema_locks(source):
     locks = _SCHEMA_LOCKS.get(source)
     if locks is None:
@@ -637,24 +655,13 @@ class Source(MultiTypeComponent):
         elif self._disk_cache_enabled:
             path = self.root / self.cache_dir / f'{key}.parq'
             if path.is_file():
-                # A sidecar records which dataframe library wrote the file, so
-                # a warm cache hands back the same kind of frame the cold path
-                # produced rather than silently switching everything to pandas.
-                backend = path.with_suffix('.backend')
-                if backend.is_file():
-                    try:
-                        return (
-                            nw.read_parquet(
-                                str(path), backend=backend.read_text()
-                            ).to_native(),
-                            not bool(query)
-                        )
-                    except Exception:
-                        # The library that wrote this cache is no longer
-                        # installed. Parquet is portable, so read it as pandas
-                        # rather than treating the cache as a miss.
-                        pass
-                return pd.read_parquet(path), not bool(query)
+                try:
+                    return _read_cache_file(path), not bool(query)
+                except Exception as e:
+                    # On Windows another session replacing the file makes it
+                    # briefly unreadable; recompute rather than fail.
+                    self.param.warning(f"Could not read cached '{table}' from parquet file: {e}")
+                    return None, not bool(query)
             if self.cache_with_dask and path.is_dir():
                 try:
                     import dask.dataframe as dd
