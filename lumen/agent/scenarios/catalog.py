@@ -376,23 +376,19 @@ SCENARIOS: list[Scenario] = [
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # A Lumen table view has no title option, so the model finds no way to give the table a title
     # and renames the dashboard with set_title instead, leaving the table as it was.
-    "rename_table": {"1/node_title": "W1"},
+    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
     # The demo Y lapses the guard does not yet catch: a top airline picked from a handful of
-    # flights, and a metric whose inner join drops SJU.
+    # flights, a metric whose inner join drops SJU, and a mean delay taken over the airports'
+    # means rather than over their flights.
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
-    # Failures of the latest recording that vary from one live run to the next (earlier runs
-    # passed these and failed other checks of their own): capacities left in MW when asked for
-    # GW, unit KPIs placed anew instead of edited, a quake count over the model's own filter
-    # (845 rather than 901), a summer flight count summed from a monthly metric across airports,
-    # and a one-go penguin dashboard that ran out of requests before its last charts and table.
-    "units_gw": {"1/numbers": "W2"},
-    "kpi_penguin_units": {"2/in_place": "W2"},
+    "mean_across_airports": {"1/kpi_values": "W6"},
+    # A failure of the latest recording that varies from one live run to the next (earlier runs
+    # passed it and failed other checks of their own): a quake count over the model's own filter
+    # (845 rather than 901).
     "kpi_quakes_row": {"1/kpi_values": "W4"},
-    "summer_dashboard": {"1/kpi_values": "W6"},
-    "penguin_batch": {"1/chart_visible": "W1", "1/table_visible": "W1"},
 }
 
 for _scenario in SCENARIOS:

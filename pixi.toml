@@ -15,11 +15,12 @@ PYTHONIOENCODING = "utf-8"
 [environments]
 test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
+test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals", "docs-embed"]
 test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
+docs-embed = ["py314", "flowdash", "test-core", "test", "ai", "sql", "evals", "docs-embed", "docs-onnx"]
 build = ["py312", "build"]
 lint = ["py312", "lint"]
 homepage = ["homepage"]
@@ -68,10 +69,12 @@ esbuild = "==0.28.1"
 [feature.flowdash.pypi-dependencies]
 # lumen serve needs FlowDash's subpath routing (panel-extensions/panel-flowdash#537) and the
 # linked selections need #579 and #582, merged on main after 0.1.0rc38 but not released yet.
+# Param 2.6 needs #633, or nodes drop the inputs FlowDash delivers to them.
+# Lumen apps served on a mount (build_project_routes(mount=...)) need #655.
 # Pinned to a commit, not a branch: FlowDash's tools are part of the dashboard agent, so the
 # scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
-panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "54d5f0e77dea7fd768354ea8749b5ca5ab9f5620", extras = ["agent", "mcp"] }
+panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -98,19 +101,15 @@ COVERAGE_CORE = "sysmon"
 [feature.ai.dependencies]
 chardet = "*"
 duckdb = ">=1.2.0"
-griffe = "<2"
 # instructor (PyPI) caps jiter below 0.19.
 jiter = "<0.19"
 markitdown = "!=0.1.1"
 nbformat = "*"
 openai = ">=3.50.0"
 pydantic = ">=2.8.0"
-pydantic-extra-types = "*"
-semchunk = "*"
 tiktoken = "*"
 tabulate = "*"
 vl-convert-python = "*"
-panel-splitjs = ">=0.4.0"
 panel-graphic-walker = ">=0.6.4"
 
 [feature.ai.pypi-dependencies]
@@ -120,6 +119,20 @@ instructor = ">=1.17.0"
 [feature.sql.dependencies]
 duckdb = "*"
 sqlalchemy = "*"
+# The drivers of the database and warehouse connectors, tested without a live service
+clickhouse-connect = "*"
+pymssql = "*"
+pymysql = "*"
+redshift_connector = "*"
+sqlalchemy-redshift = "*"
+trino-python-client = "*"
+
+[feature.docs-embed.pypi-dependencies]
+model2vec = ">=0.7,<0.8"
+tokenizers = ">=0.20,<1"
+
+[feature.docs-onnx.pypi-dependencies]
+onnxruntime = ">=1.20"
 
 [feature.evals.dependencies]
 pydantic-evals = ">=2.60"

@@ -1,4 +1,5 @@
 import argparse
+import gc
 import json
 import os
 import re
@@ -6,9 +7,10 @@ import sqlite3
 import sys
 import traceback
 
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import bokeh.command.subcommands.serve as bokeh_serve
 import panel as pn
@@ -51,15 +53,23 @@ def output(ops, name, port):
 
 @pytest.fixture(autouse=True)
 def close_sources(monkeypatch):
-    """Close the DuckDB sources a test makes: each keeps ~90 threads until closed, which starves later tests."""
+    """
+    Close the sources a test makes: DuckDB keeps ~90 threads per source until closed,
+    and a dropped SQLAlchemy pool raises ResourceWarning from whichever test triggers gc.
+    """
     made = []
-    init = DuckDBSource.__init__
+    classes = [DuckDBSource]
+    if find_spec("sqlalchemy"):
+        from lumen.sources.sqlalchemy import SQLAlchemySource
 
-    def tracked(self, *args, **kwargs):
-        init(self, *args, **kwargs)
-        made.append(self)
+        classes.append(SQLAlchemySource)
 
-    monkeypatch.setattr(DuckDBSource, "__init__", tracked)
+    for cls in classes:
+        def tracked(self, *args, _init=cls.__init__, **kwargs):
+            _init(self, *args, **kwargs)
+            made.append(self)
+
+        monkeypatch.setattr(cls, "__init__", tracked)
     yield
     monkeypatch.undo()
     for source in made:
@@ -323,6 +333,8 @@ def test_serve_keeps_data_and_dashboard_paths_relative_to_the_caller(csv, filena
 def test_the_flowdash_flag_is_still_accepted(csv):
     args = parse(str(csv), "--flowdash", "--db-path", str(csv.parent / "dash.db"))
     command = LumenServe(argparse.ArgumentParser())
+    # pytest.warns re-raises unrelated warnings, including those for other tests' garbage.
+    gc.collect()
     with patch.object(Serve, "invoke", return_value=True), pytest.warns(FutureWarning, match="--flowdash is no longer needed"):
         assert command.invoke(args) is True
     assert "/" in command._flowdash_apps
@@ -558,7 +570,7 @@ def test_retired_explorer_options_are_refused_without_their_values(csv, monkeypa
     assert not base_invoke.called
     out, err = capsys.readouterr()
     assert SECRET not in out and SECRET not in err
-    assert "lumen-ai serve" in err
+    assert "--agent-model" in err
     assert "--api-key" in err or "--provider-endpoint" in err
 
 
@@ -726,6 +738,48 @@ def test_document_source_key_keeps_each_title_and_quote_on_one_line():
     assert answer.split("\n\n") == [
         r"Growth \[1\]", "**Sources**", r"\[1\] Results \[final\]\.pdf, page 8", r"“Net growth was \*28\* percent\.”",
     ]
+
+
+async def test_local_document_chat_sends_no_request_on_a_closed_library():
+    from panel_flowdash import MemoryAssetStore
+    from panel_flowdash.asset_store import CHAT_KIND
+    from panel_flowdash.home import set_chat_scope
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from lumen.agent.documents import STALE, DocumentAccess
+    from lumen.documents import DocumentLibrary
+    from lumen.documents.library import Repository
+    from lumen.flowdash.app import lumen_explore_agent
+
+    requests = []
+
+    def respond(messages, info):
+        requests.append(messages)
+        return ModelResponse([TextPart("Answer")])
+
+    async def stream(messages, info):
+        requests.append(messages)
+        yield "Answer"
+
+    agent = lumen_explore_agent(FunctionModel(respond, stream_function=stream), documents=True)
+    # A repository rather than a folder, which needs POSIX.
+    repository = Mock(spec=Repository)
+    library = DocumentLibrary(repository)
+    store = MemoryAssetStore()
+    chat = store.create_asset("local", "Ask about local PDFs", kind=CHAT_KIND)
+    set_chat_scope(chat, [documents._FOLDER])
+    editor = FlowDash(user="local", store=store, dashboard=chat, history=False)
+    runner = documents._DocumentRunner(editor, agent, DocumentAccess(library, agent.model, allowed=True))
+    finish = runner.state.finish = Mock(wraps=runner.state.finish)
+    try:
+        library.close()
+        await runner.run("What is the final value?")
+    finally:
+        runner.close()
+    assert requests == []
+    assert repository.method_calls == []
+    finish.assert_called_once_with(STALE)
 
 
 def test_document_steps_remain_distinct_when_provider_reuses_ids():

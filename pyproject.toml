@@ -30,7 +30,6 @@ dependencies = [
     "chardet",
     "duckdb >=1.2.0",
     "lxml",
-    "griffe <2",
     "h11 >=0.16",
     "holoviews >=1.17.0",
     "httpx",
@@ -48,19 +47,17 @@ dependencies = [
     "pandas",
     "panel >=1.11.3a0",
     # lumen serve needs panel_flowdash.routing and panel_flowdash.editor.component_registry
-    # with builtins=False, both new after rc38. Raise to >=0.1.0rc39 once it is out.
-    "panel-flowdash[agent] >=0.1.0rc38",
+    # with builtins=False, and pipelines push edge sorts and groups down through its
+    # LazyQueryable protocol, all new in rc39.
+    "panel-flowdash[agent] >=0.1.0rc39",
     "panel-graphic-walker[kernel] >=0.6.4",
-    "panel-splitjs >=0.4.0",
     "param >=2.5.0",
     "pillow >=13.0.0",
     "platformdirs",
     "pyarrow >=14",
     "pydantic >=2.8.0",
-    "pydantic-extra-types",
     "pyyaml",
     "requests",
-    "semchunk",
     "sqlglot[c] >=26.26.0",
     "tabulate",
     "tiktoken",
@@ -77,6 +74,8 @@ HoloViz = "https://holoviz.org/"
 [project.optional-dependencies]
 docs = ['panel-pdf>=0.1.0', 'pypdfium2>=5', 'pypdf>=6.8']
 docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
+docs-embed = ['lumen[docs]', 'model2vec>=0.7,<0.8', 'tokenizers>=0.20,<1']
+docs-onnx = ['lumen[docs]', 'onnxruntime>=1.20', 'tokenizers>=0.20,<1']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',
@@ -87,27 +86,31 @@ ai-openai = ['openai']
 ai-typesafe = ['typesafe-sdk']
 ai-openrouter = ['lumen[ai-openai]']
 ai-mistralai = ['mistralai']
-ai-monty = ['pydantic-monty>=1.0.0']
 ai-bedrock = ['boto3>=1.42.23']
 ai-anthropic = ['anthropic']
-ai-transformers = ['lumen[ai-local]', 'sentence_transformers>=2.7.0', 'transformers>=4.51.0']  # for embeddings
 ai-llama = ['lumen[ai-local]', 'llama-cpp-python >=0.3.15']
 ai-google = ['google-genai>=1.56.0', 'jsonref', 'opentelemetry-instrumentation-google-genai']
 ai-litellm = ['litellm !=1.107.0']
 ai-ollama = ['ollama']
-chromadb = ['chromadb']
+dbt = ['dbt-sl-sdk[async]>=0.11.0; python_version < "3.14"']
 bigquery = ['google-cloud-bigquery', 'sqlalchemy-bigquery']
+databricks = ['databricks-sqlalchemy']
+azure-sql = ['sqlalchemy', 'pymssql']
 xarray = ['xarray', 'xarray-sql >=0.4.0', 'netCDF4', 'zarr']
 xarray-grib = ['lumen[xarray]', 'cfgrib', 'eccodes']
 geo = ['datashader', 'geopandas', 'geoviews']
 snowflake = ['snowflake-connector-python', 'cryptography']
+mysql = ['sqlalchemy', 'pymysql']
+sqlserver = ['sqlalchemy', 'pymssql']
+redshift = ['sqlalchemy', 'sqlalchemy-redshift', 'redshift-connector']
+clickhouse = ['sqlalchemy', 'clickhouse-connect']
+trino = ['trino[sqlalchemy]']
 ae5 = ['ae5-tools']
 mcp = ['fastmcp', 'panel-flowdash[mcp]']
 evals = ['pydantic-evals >=2.60']
 
 [project.scripts]
 lumen = "lumen.command:main"
-lumen-ai = "lumen.command.ai:main"
 
 [tool.hatch.version]
 source = "vcs"

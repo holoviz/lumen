@@ -1,4 +1,3 @@
-import datetime
 
 import holoviews as hv
 import numpy as np
@@ -11,10 +10,8 @@ from hvplot.ui import hvDataFrameExplorer, hvGridExplorer
 xr = pytest.importorskip("xarray")
 pytest.importorskip("xarray_sql")
 
-from lumen.ai.config import PROMPTS_DIR
 from lumen.ai.utils import (
-    _spec_field_references, get_gridded_metadata, render_template,
-    subset_gridded_to_2d,
+    _spec_field_references, get_gridded_metadata, subset_gridded_to_2d,
 )
 from lumen.notebook.answer import Answer
 from lumen.pipeline import Pipeline
@@ -148,132 +145,6 @@ def test_gridded_metadata_handles_cftime_coord():
 
 # ---- Prompt rendering tests ----
 
-def _base_context(gridded=None):
-    """Minimal context required to render BaseViewAgent/main.jinja2."""
-    class _FakeSource:
-        dialect = None
-
-    class _FakePipeline:
-        table = "air"
-        source = _FakeSource()
-
-    class _FakeMemory(dict):
-        pass
-
-    memory = _FakeMemory({
-        "pipeline": _FakePipeline(),
-        "data": "lat,lon,air\n0,10,1.0",
-    })
-    return dict(
-        memory=memory,
-        doc="hvPlotUIView description",
-        gridded=gridded,
-        current_datetime=datetime.datetime(2026, 1, 1),
-        actor_name="hvPlotAgent",
-    )
-
-
-def test_baseview_prompt_includes_gridded_block():
-    gridded = {
-        "source_type": "xarray",
-        "dims": ["lat", "lon"],
-        "coords": {"lat": [3], "lon": [4]},
-        "data_vars": ["air"],
-    }
-    rendered = render_template(
-        PROMPTS_DIR / "BaseViewAgent" / "main.jinja2",
-        **_base_context(gridded=gridded),
-    )
-    assert "xarray dataset" in rendered
-    assert "lat, lon" in rendered
-    assert "air" in rendered
-    # The base prompt must stay agent-agnostic: no hvPlot-specific kind
-    # values, since VegaLite and DeckGL inherit this template too.
-    assert "kind=" not in rendered
-    assert "quadmesh" not in rendered
-    assert "heatmap" not in rendered
-
-
-def test_baseview_prompt_no_gridded_block_for_tabular():
-    rendered = render_template(
-        PROMPTS_DIR / "BaseViewAgent" / "main.jinja2",
-        **_base_context(gridded=None),
-    )
-    assert "xarray dataset" not in rendered
-    assert "gridded plot kinds" not in rendered
-
-
-def test_hvplot_prompt_recommends_image_for_regular_grid():
-    gridded = {
-        "source_type": "xarray",
-        "dims": ["lat", "lon"],
-        "coords": {"lat": [3], "lon": [4]},
-        "data_vars": ["air"],
-        "regular": True,
-    }
-    rendered = render_template(
-        PROMPTS_DIR / "hvPlotAgent" / "main.jinja2",
-        **_base_context(gridded=gridded),
-    )
-    assert "kind='image'" in rendered
-    assert "regularly-spaced coordinates" in rendered
-    assert "Do NOT use 'image'" not in rendered
-
-
-def test_hvplot_prompt_recommends_quadmesh_for_irregular_grid():
-    gridded = {
-        "source_type": "xarray",
-        "dims": ["lat", "lon"],
-        "coords": {"lat": [3], "lon": [4]},
-        "data_vars": ["air"],
-        "regular": False,
-    }
-    rendered = render_template(
-        PROMPTS_DIR / "hvPlotAgent" / "main.jinja2",
-        **_base_context(gridded=gridded),
-    )
-    assert "kind='quadmesh'" in rendered
-    assert "irregularly-spaced coordinates" in rendered
-    assert "Do NOT use 'image'" in rendered
-
-
-def test_hvplot_prompt_pages_remaining_dims_with_groupby():
-    """The hvPlot prompt lists the raw dims (no lon/lat prescription) and tells
-    the LLM to page any remaining dimension with groupby."""
-    gridded = {
-        "source_type": "xarray",
-        "dims": ["time", "lat", "lon"],
-        "coords": {"time": [2], "lat": [3], "lon": [4]},
-        "data_vars": ["air"],
-        "regular": True,
-    }
-    rendered = render_template(
-        PROMPTS_DIR / "hvPlotAgent" / "main.jinja2",
-        **_base_context(gridded=gridded),
-    )
-    assert "time, lat, lon" in rendered
-    assert "groupby='time'" in rendered
-    # no hard-coded spatial-axis prescription any more
-    assert "spatial axes" not in rendered
-
-
-def test_hvplot_prompt_offers_line_option():
-    """The gridded hvPlot prompt supports a 1D line/time-series, not only 2D maps."""
-    gridded = {
-        "source_type": "xarray",
-        "dims": ["time", "lat", "lon"],
-        "coords": {"time": [2], "lat": [3], "lon": [4]},
-        "data_vars": ["air"],
-        "regular": True,
-    }
-    rendered = render_template(
-        PROMPTS_DIR / "hvPlotAgent" / "main.jinja2",
-        **_base_context(gridded=gridded),
-    )
-    assert "kind='line'" in rendered
-    assert "time-series" in rendered
-
-
 def test_hvplot_line_from_gridded_not_pivoted(simple_dataset_3d_pipeline):
     """A line kind renders from the long-form frame; the gridded pivot is only for
     the 2D field kinds, so line/time-series plots work off an xarray grid."""
@@ -373,14 +244,6 @@ def test_subset_noop_when_spec_uses_all_dims(xarray_pipeline):
 def test_subset_noop_for_tabular(tabular_pipeline):
     """A non-xarray pipeline is returned unchanged."""
     assert subset_gridded_to_2d(tabular_pipeline, {}, "deckgl") is tabular_pipeline
-
-
-def test_hvplot_prompt_no_gridded_rules_for_tabular():
-    rendered = render_template(
-        PROMPTS_DIR / "hvPlotAgent" / "main.jinja2",
-        **_base_context(gridded=None),
-    )
-    assert "For gridded xarray data" not in rendered
 
 
 # ---- Pipeline.get_dataset + gridded view rendering from to_dataset ----

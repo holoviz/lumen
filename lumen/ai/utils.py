@@ -13,7 +13,7 @@ import textwrap
 import time
 import traceback
 
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable
 from contextvars import ContextVar
 from functools import reduce, wraps
 from operator import getitem
@@ -43,7 +43,6 @@ from .._vegalite import (  # noqa: F401
     FACET_CHANNELS, VIEW_COMPOSITION_KEYS, is_compound_vegalite,
     prepare_vegalite_spec, vegalite_field_references,
 )
-from ..config import dump_yaml
 from ..data.sharing import mask_frame, shares_values, sharing
 from ..data.utils import (  # noqa: F401
     _OBJECT_DTYPE_CASTS, _TOKEN_ENCODER_CACHE, ANSI_ESCAPE,
@@ -57,22 +56,20 @@ from ..data.utils import (  # noqa: F401
 )
 from ..filters.base import ConstantFilter
 from ..pipeline import Pipeline
-from ..sources.base import Source
 from ..sources.xarray_sql import XArraySQLSource
 from ..util import (
     as_narwhals, as_pandas, is_lazyframe, is_narwhals, log, try_import,
     try_import_xarray,
 )
 from .config import (  # noqa: F401
-    PROMPTS_DIR, SOURCE_TABLE_SEPARATOR, UNRECOVERABLE_ERRORS, VEGA_MAP_LAYER,
-    VEGA_ZOOMABLE_MAP_ITEMS, MissingContextError, RetriesExceededError,
+    PROMPTS_DIR, SOURCE_TABLE_SEPARATOR, UNRECOVERABLE_ERRORS,
+    MissingContextError, RetriesExceededError,
 )
 
 if TYPE_CHECKING:
     from narwhals.stable.v2.typing import Frame, IntoFrame
     from panel.chat.step import ChatStep
 
-    from .editors import VegaLiteEditor
     from .models import (
         DeleteLine, InsertLine, LineEdit, ReplaceLine,
     )
@@ -1384,77 +1381,6 @@ def sanitize_column_names(df: pd.DataFrame) -> pd.DataFrame:
     return df.rename(columns=lambda col: re.sub(r'[^\w]', '', col.replace(' ', '_')))
 
 
-def result_to_dataframe(result) -> pd.DataFrame | None:
-    """
-    Normalize a raw function return value into a DataFrame.
-
-    Handles the common shapes returned by Python API clients:
-    DataFrame, iterator/generator of model objects, list[dict],
-    single model object, dict.
-    """
-    if isinstance(result, pd.DataFrame):
-        return result
-    if isinstance(result, Source):
-        return None
-
-    # SourceResult from controls — extract the DataFrame from the first source.
-    # Deferred: the controls package reaches .editors, which imports this module.
-    from .controls.ingest.result import SourceResult
-    if isinstance(result, SourceResult):
-        if not result.sources or not result.table:
-            return None
-        src = result.sources[0]
-        table = result.table
-        try:
-            # Declared pd.DataFrame, and callers concat it and read .empty.
-            return as_pandas(src.get(table))
-        except Exception:
-            return None
-
-    # Materialise iterators / generators
-    if isinstance(result, (Iterator, Generator)):
-        try:
-            result = list(result)
-        except Exception as exc:
-            log.warning(f"result_to_dataframe: failed to materialise iterator: {exc}")
-            return None
-
-    if isinstance(result, list):
-        if not result:
-            return pd.DataFrame()
-        first = result[0]
-        if isinstance(first, dict):
-            return pd.json_normalize(result)
-        if isinstance(first, (str, int, float, bool)):
-            return pd.DataFrame({"value": result})
-        # Typed model objects — try __dict__, fall back to vars()
-        rows = []
-        for obj in result:
-            if isinstance(obj, dict):
-                rows.append(obj)
-            else:
-                try:
-                    rows.append(vars(obj))
-                except TypeError:
-                    rows.append({"value": str(obj)})
-        return pd.json_normalize(rows)
-
-    if isinstance(result, dict):
-        try:
-            return pd.json_normalize(result)
-        except Exception:
-            return pd.DataFrame([result])
-
-    # Single model object — try vars() for __slots__ support
-    if not isinstance(result, (str, int, float, bool, type(None))):
-        try:
-            return pd.json_normalize([vars(result)])
-        except TypeError:
-            return None
-
-    return None
-
-
 def get_gridded_metadata(pipeline: Pipeline) -> dict[str, Any] | None:
     """Return gridded metadata for an xarray-backed pipeline, else None.
 
@@ -1594,188 +1520,6 @@ def subset_gridded_to_2d(
         ConstantFilter(field=dim, value=_pin_value(grid, dim)) for dim in collapse
     ]
     return pipeline.chain(filters=filters)
-
-
-def category_palette(ncolors: int = 20) -> list[str]:
-    """
-    Colors used for categorical encodings a plot did not color itself.
-
-    Glasbey seeded on category10, so the first ten entries are visually the same
-    as Vega's own default (largest total RGB difference is 3 out of 765). Charts
-    with ten categories or fewer are unchanged; only the ones that used to
-    recycle colors differ. hvPlot reaches for the same palette when it picks a
-    colormap itself, so the two agree. The b_ prefix is the hex form, since
-    colorcet.glasbey_category10 gives float RGB tuples that cannot be
-    serialized into a spec.
-    """
-    import colorcet as cc
-
-    return cc.b_glasbey_category10[:ncolors]
-
-
-def has_categorical_color(spec: Any) -> bool:
-    """
-    Whether anything in the Vega-Lite spec maps a field to color by category.
-
-    Only those charts can use the palette, so only they are worth adding it to.
-    Layered, concatenated and faceted specs nest their encodings, hence the
-    walk rather than a single lookup.
-    """
-    if isinstance(spec, dict):
-        color = spec.get("encoding", {}).get("color")
-        if isinstance(color, dict) and "field" in color and color.get("type") in ("nominal", "ordinal"):
-            return True
-        return any(has_categorical_color(value) for value in spec.values())
-    if isinstance(spec, list):
-        return any(has_categorical_color(item) for item in spec)
-    return False
-
-
-def normalize_vegalite_spec(
-    vega_spec: dict[str, Any], *, editor_type: type[VegaLiteEditor] | None = None
-) -> dict[str, Any]:
-    """Normalize and validate a parsed Vega-Lite spec without an agent instance.
-
-    Injects ``$schema``, defaults ``width``/``height`` to ``"container"``
-    (skipping compound charts such as ``hconcat``/``vconcat``/``concat``/
-    ``facet``/``repeat`` and charts faceted by a ``row``, ``column`` or
-    ``facet`` channel), validates the spec via ``editor_type.validate_spec``
-    and adds geographic pan/zoom interactivity for maps. The spec dict is
-    mutated in place and returned wrapped in the view metadata Lumen expects.
-
-    Pure helper: no LLM, no UI and no agent instance are required. ``editor_type``
-    defaults to ``VegaLiteEditor`` when not provided.
-    """
-    if editor_type is None:
-        # Imported lazily to avoid an editors -> utils import cycle.
-        from .editors import VegaLiteEditor
-        editor_type = VegaLiteEditor
-
-    prepare_vegalite_spec(vega_spec)
-    editor_type.validate_spec(vega_spec)
-    _thin_band_labels(vega_spec)
-    _fix_comma_number_formats(vega_spec)
-
-    # using string comparison because these keys could be in different nested levels
-    vega_spec_str = dump_yaml(vega_spec)
-    # Handle different types of interactive controls based on chart type
-    if "latitude:" in vega_spec_str or "longitude:" in vega_spec_str:
-        vega_spec = _add_geographic_items(vega_spec, vega_spec_str)
-    # elif ("point: true" not in vega_spec_str or "params" not in vega_spec) and vega_spec_str.count("encoding:") == 1:
-    #     # add pan/zoom controls to all plots except geographic ones and points overlaid on line plots
-    #     # because those result in an blank plot without error
-    #     vega_spec["params"] = [{"bind": "scales", "name": "grid", "select": "interval"}]
-    return {"spec": vega_spec, "sizing_mode": "stretch_both", "min_height": 200}
-
-
-def _fix_comma_number_formats(spec: Any) -> None:
-    """Rewrite a bare ``,`` number format to ``,~r`` wherever the spec has one.
-
-    Vega pairs ``,`` with a precision of its own and prints 6000 as 6e+3, while
-    ``,~r`` rounds to significant digits and trims zeros. The model writes the
-    bare form on axes, legends, tooltips and config however deep they sit, so
-    every nesting is walked. Only the exact string is touched, so time formats
-    and a ``data.format`` object are left alone.
-    """
-    if isinstance(spec, list):
-        for item in spec:
-            _fix_comma_number_formats(item)
-    elif isinstance(spec, dict):
-        for key, value in spec.items():
-            if key in ("format", "numberFormat") and value == ",":
-                spec[key] = ",~r"
-            else:
-                _fix_comma_number_formats(value)
-
-
-def _thin_band_labels(spec: Any) -> None:
-    """Let heatmap axes drop overlapping labels.
-
-    Vega-Lite prints one label per band on discrete axes, so a rect heatmap of
-    a gridded dataset with 50 longitudes gets 50 labels rotated into an
-    unreadable strip. Parity thinning drops every other label until they fit.
-    Only rect marks are touched: on a bar chart each label names a bar.
-    """
-    if isinstance(spec, list):
-        for item in spec:
-            _thin_band_labels(item)
-        return
-    if not isinstance(spec, dict):
-        return
-    mark = spec.get("mark")
-    if (mark.get("type") if isinstance(mark, dict) else mark) == "rect":
-        _thin_rect_axes(spec.get("encoding", {}))
-    for value in spec.values():
-        _thin_band_labels(value)
-
-
-def _thin_rect_axes(encodings: dict) -> None:
-    """Set parity label thinning on the discrete x/y axes of a rect mark."""
-    for channel in ("x", "y"):
-        encoding = encodings.get(channel)
-        if not isinstance(encoding, dict) or encoding.get("type") not in ("ordinal", "nominal"):
-            continue
-        if "axis" in encoding and not isinstance(encoding["axis"], dict):
-            continue  # axis: null hides the axis entirely
-        axis = encoding.setdefault("axis", {})
-        axis.setdefault("labelOverlap", "parity")
-        if channel == "x":
-            axis.setdefault("labelAngle", 0)
-
-
-def _add_zoom_params(vega_spec: dict) -> None:
-    """Add zoom parameters to vega spec."""
-    if "params" not in vega_spec:
-        vega_spec["params"] = []
-
-    existing_param_names = {
-        p.get("name") for p in vega_spec["params"]
-        if isinstance(p, dict) and "name" in p
-    }
-
-    for p in VEGA_ZOOMABLE_MAP_ITEMS["params"]:
-        if p.get("name") not in existing_param_names:
-            vega_spec["params"].append(p)
-
-
-def _setup_projection(vega_spec: dict) -> None:
-    """Setup map projection settings."""
-    if "projection" not in vega_spec:
-        vega_spec["projection"] = {"type": "mercator"}
-    vega_spec["projection"].update(VEGA_ZOOMABLE_MAP_ITEMS["projection"])
-
-
-def _handle_map_compatibility(vega_spec: dict, vega_spec_str: str) -> None:
-    """Handle map projection compatibility and add geographic outlines."""
-    has_world_map = "world-110m.json" in vega_spec_str
-    uses_albers_usa = vega_spec["projection"]["type"] == "albersUsa"
-
-    if has_world_map and uses_albers_usa:
-        # albersUsa incompatible with world map
-        vega_spec["projection"] = "mercator"
-    elif not has_world_map and not uses_albers_usa:
-        # Add world map outlines if needed
-        if "layer" not in vega_spec:
-            vega_spec["layer"] = [{
-                "mark": vega_spec.pop("mark", {})
-            }]
-        vega_spec["layer"].insert(0, VEGA_MAP_LAYER["world"])
-
-
-def _add_geographic_items(vega_spec: dict, vega_spec_str: str) -> dict:
-    """Add geographic visualization items to vega spec."""
-    _add_zoom_params(vega_spec)
-    _setup_projection(vega_spec)
-
-    # Remove projection from individual layers to prevent conflicts
-    # All layers must inherit the top-level projection for zoom/pan to work correctly
-    if "layer" in vega_spec:
-        for layer in vega_spec["layer"]:
-            if isinstance(layer, dict) and "projection" in layer:
-                del layer["projection"]
-
-    _handle_map_compatibility(vega_spec, vega_spec_str)
-    return vega_spec
 
 
 def _root_expression(node) -> exp.Expression | None:
