@@ -8,11 +8,11 @@ import pytest
 
 duckdb = pytest.importorskip('duckdb')
 
-import lumen  # noqa: E402
+import lumen
 
-from lumen.sources import _duckdb_threads as duckdb_threads  # noqa: E402
-from lumen.sources.duckdb import DuckDBSource, _close  # noqa: E402
-from lumen.tests.threads import hammer  # noqa: E402
+from lumen.sources import _duckdb_threads as duckdb_threads
+from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.threads import hammer
 
 LUMEN = Path(lumen.__file__).parent
 
@@ -77,7 +77,8 @@ def test_an_exposed_frame_is_read_as_it_was_when_exposed():
     df = pd.DataFrame({'a': [1, 2]})
     duckdb_threads.expose(connection, 't', df)
 
-    df['a'] = [10, 20]
+    df.loc[0, 'a'] = 99
+    df['a'] += 10
     df['b'] = 1
 
     with duckdb_threads.cursor(connection) as cursor:
@@ -101,7 +102,7 @@ def test_threads_exposing_frames_on_one_connection_while_others_query_it():
 
 
 @needs_duckdb_2
-def test_closing_a_connection_while_threads_open_cursors_on_it():
+def test_closing_a_connection_while_threads_expose_frames_on_it():
     connections = []
 
     def open_connection():
@@ -109,15 +110,13 @@ def test_closing_a_connection_while_threads_open_cursors_on_it():
 
     def run(index, round_):
         connection = connections[round_]
-        if index == 0:
-            # Retries while a cursor still runs a statement, which DuckDB 2 refuses to close under
-            _close(connection)
-            return
         try:
-            with duckdb_threads.cursor(connection) as cursor:
-                assert cursor.execute('SELECT sum(range) FROM range(1000)').fetchall() == [(499500,)]
-        except (duckdb.ConnectionException, duckdb.InvalidInputException):
-            # Closing the connection closed this cursor before or while it ran
+            if index == 0:
+                duckdb_threads.close(connection)
+            else:
+                duckdb_threads.expose(connection, f't{index}', pd.DataFrame({'a': range(1000)}))
+        except duckdb.ConnectionException:
+            # Exposed after the close
             pass
 
     hammer(run, rounds=100, before_round=open_connection)

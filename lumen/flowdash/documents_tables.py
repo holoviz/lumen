@@ -470,7 +470,8 @@ class DocumentTables:
             if not read.catalog_allows(source, prospective):
                 return
             data = self._publications.read(publication)
-            source.connection.from_arrow(data).create(table)
+            with duckdb_threads.lock(source.connection):
+                source.connection.from_arrow(data).create(table)
             source.tables = {table: source.sql_expr.format(table=table)}
             if (self._policy(context, ref, publication.version) != read.revision or
                     not read.catalog_allows(source, prospective)):

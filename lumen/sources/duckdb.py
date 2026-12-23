@@ -91,6 +91,11 @@ _running_lock = threading.Lock()
 _CONNECTION_BUSY = getattr(duckdb, 'ResourceInUseException', ())
 
 
+def _on_cursor(connection, cursor=None):
+    """``cursor``, or a new cursor of ``connection`` closed after use when it is None."""
+    return nullcontext(cursor) if cursor is not None else duckdb_threads.cursor(connection)
+
+
 @contextmanager
 def _running_on(connection, cursor):
     with _running_lock:
@@ -1033,23 +1038,25 @@ class DuckDBSource(BaseSQLSource):
             geom_expr(c) if c in geom_cols else _quote_ident(c)
             for c in df.columns
         )
-        connection = self._connection
-        with duckdb_threads.lock(connection):
-            connection.execute('INSTALL spatial;\nLOAD spatial;')
-            self._set_axis_order()
-            connection.register(f'{name}__wkb', duckdb_threads.own(wkb))
+        # On a cursor of its own, so other queries on the source don't wait for
+        # the extension install or the copy; the extension, the setting and
+        # the table are database-wide, so every cursor sees them.
+        with duckdb_threads.cursor(self._connection) as cursor, _running_on(self._connection, cursor):
+            cursor.execute('INSTALL spatial;\nLOAD spatial;')
+            self._set_axis_order(cursor)
+            cursor.register(f'{name}__wkb', duckdb_threads.own(wkb))
             try:
-                self._drop_relation('VIEW', name)
+                self._drop_relation('VIEW', name, cursor)
                 # Materialized as a real table: a view over the registered frame
                 # would be invisible to the cursors queries run on.
-                connection.execute(
+                cursor.execute(
                     f'CREATE OR REPLACE TABLE {_quote_ident(name)} AS '
                     f'SELECT {selected} FROM {_quote_ident(name + "__wkb")}'
                 )
             finally:
-                connection.unregister(f'{name}__wkb')
+                cursor.unregister(f'{name}__wkb')
 
-    def _drop_relation(self, kind: str, name: str):
+    def _drop_relation(self, kind: str, name: str, cursor=None):
         """Drop a leftover `kind` under `name` so a re-ingest can flip between
         view (plain frame) and table (geometry frame), e.g. a mirrored
         Pipeline whose update gains or loses geometry columns: CREATE OR
@@ -1058,12 +1065,12 @@ class DuckDBSource(BaseSQLSource):
         then the name holds the kind CREATE OR REPLACE replaces anyway.
         """
         try:
-            with duckdb_threads.lock(self._connection):
-                self._connection.execute(f'DROP {kind} IF EXISTS {_quote_ident(name)}')
+            with _on_cursor(self._connection, cursor) as on:
+                on.execute(f'DROP {kind} IF EXISTS {_quote_ident(name)}')
         except duckdb.CatalogException:
             pass
 
-    def _set_axis_order(self) -> None:
+    def _set_axis_order(self, cursor=None) -> None:
         """
         Keep the spatial extension's pre-2.0 axis order, (latitude, longitude)
         for the sphere and spheroid functions, whatever the DuckDB version.
@@ -1072,8 +1079,8 @@ class DuckDBSource(BaseSQLSource):
         queries Lumen advises wrong without an error. Global, so cursors see it.
         """
         try:
-            with duckdb_threads.lock(self._connection):
-                self._connection.execute('SET GLOBAL geometry_always_xy = false')
+            with _on_cursor(self._connection, cursor) as on:
+                on.execute('SET GLOBAL geometry_always_xy = false')
         except duckdb.Error:
             # Versions before 2.0 have no such setting
             pass

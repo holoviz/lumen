@@ -18,9 +18,9 @@ binding with one process-wide lock when the GIL is off; Lumen enables it and
 takes its per-connection locks from it, so FlowDash and Lumen hold the same
 lock for a connection they share.
 
-duckdb 1 neither refuses a concurrent call nor is guarded by panel-flowdash,
-and these locks deadlocked sessions ingesting and querying one connection on
-duckdb 1.4, so there ``lock`` is a no-op and connections are shared as before.
+duckdb 1 waits for a concurrent call instead of refusing it and is not
+guarded by panel-flowdash, so there ``lock`` is a no-op and connections are
+shared as before.
 """
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from contextlib import nullcontext
 from typing import Any
 
 import duckdb
+import pandas as pd
 
 _SERIALIZE = int(duckdb.__version__.partition('.')[0]) >= 2
 
@@ -69,22 +70,25 @@ def close(connection) -> None:
         connection.close()
 
 
+def _copy_on_write() -> bool:
+    return int(pd.__version__.partition('.')[0]) >= 3 or pd.options.mode.copy_on_write is True
+
+
 def own(data: Any) -> Any:
     """
     ``data`` as DuckDB may keep reading it: a pandas frame is copied, so
-    the caller changing its frame later never changes what DuckDB reads
-    (with copy-on-write, pandas 3's default, the copy shares the data until
-    either side writes). Arrow and polars data is immutable already.
+    the caller changing its frame later, even in place, never changes what
+    DuckDB reads. With copy-on-write (always on from pandas 3) a shallow copy
+    is enough, since a write then copies the written column; without it the
+    copy has to be deep. Arrow and polars data is immutable already.
     """
-    import pandas as pd
     if isinstance(data, pd.DataFrame):
-        return data.copy(deep=False)
+        return data.copy(deep=not _copy_on_write())
     return data
 
 
 def expose(connection, name: str, data: Any) -> None:
     """Make ``data``, a frame or Arrow object, readable as the view ``name`` on ``connection``."""
-    import pandas as pd
     with lock(connection):
         relation = connection.from_df(own(data)) if isinstance(data, pd.DataFrame) else connection.from_arrow(data)
         relation.to_view(name)

@@ -391,9 +391,9 @@ def add_legacy_tables(source: Source, names: Mapping[str, str]) -> None:
     connection = getattr(source, "_connection", None)
     if connection is None or not names:
         return
-    with duckdb_threads.lock(connection):
+    with duckdb_threads.cursor(connection) as cursor:
         for name, table in names.items():
-            connection.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM "{table}"')
+            cursor.execute(f'CREATE OR REPLACE VIEW "{name}" AS SELECT * FROM "{table}"')
     source.tables = {**source.tables, **{name: f'SELECT * FROM "{table}" {LEGACY_TABLE}' for name, table in names.items()}}
 
 
