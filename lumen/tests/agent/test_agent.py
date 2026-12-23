@@ -7,6 +7,8 @@ import pytest
 pytest.importorskip("duckdb")
 
 from panel_flowdash import AssetModel
+from panel_flowdash.agent import NotApplied, OutputUnavailable
+from panel_flowdash.agent.ops import NothingChanged
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
@@ -15,7 +17,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, _graph, assistant
+from lumen.agent import (
+    AgentSession, _graph, assistant, data as data_module,
+)
 from lumen.agent.assistant import (
     INSTRUCTIONS, MAX_TOKENS, MODEL_SETTINGS, OTHER_MODEL_SETTINGS,
     REASONING_MAX_TOKENS, create_agent, model_settings_for,
@@ -1523,3 +1527,25 @@ async def test_add_sql_in_explore_passes_on_a_refused_source_node_with_a_hint(em
     with pytest.raises(PermissionError, match="Query a source node already on the dashboard"):
         await add_sql(SimpleNamespace(deps=FlowDashDeps(explored)), "energy", "plant_total", "SELECT SUM(mw) AS mw FROM plants")
     assert explored.nodes() == [] and empty.ops.nodes() == []
+
+
+@pytest.mark.parametrize("error, prefix", [
+    (NotApplied("the chart is in the top bar"), "Not applied: the chart is in the top bar"),
+    (OutputUnavailable("totals", "pending", "it is running"), "Not available: 'totals' is still updating"),
+    (NothingChanged("the chart already shows that"), "the chart already shows that"),
+    (PermissionError("the dashboard is read-only"), "Refused: the dashboard is read-only"),
+], ids=["not-applied", "unavailable", "nothing-changed", "refused"])
+async def test_lumen_tools_report_what_asking_again_cannot_fix_without_a_retry(monkeypatch, error, prefix):
+    def fail(ops):
+        raise error
+
+    monkeypatch.setattr(data_module, "placed_nodes", fail)
+    model, requests = script([ToolCallPart("list_tables", {})], [TextPart("Done.")])
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model)
+    try:
+        turn = await session.ask("What is on the dashboard?")
+    finally:
+        session.close()
+    assert turn.error is None and len(requests) == 2
+    [returned] = [part for part in requests[1].parts if isinstance(part, (ToolReturnPart, RetryPromptPart))]
+    assert isinstance(returned, ToolReturnPart) and returned.content.startswith(prefix), returned

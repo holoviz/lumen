@@ -311,13 +311,20 @@ def test_no_selection_warnings(spec):
 
 def test_agent_that_can_place_filter_nodes_is_told_how_to_link_selections(monkeypatch):
     pytest.importorskip("pydantic_ai")
+    from panel_flowdash.agent import TOOLS
+    from panel_flowdash.agent.assistant import Offer
+
     from lumen.agent import assistant
 
     given = []
-    monkeypatch.setattr(
-        assistant, "create_flowdash_agent",
-        lambda *args, **kwargs: given.append(kwargs["instructions"]) or assistant.Agent("test"),
-    )
+
+    def offered(*args, **kwargs):
+        # The instructions of a run offered every FlowDash tool the agent is created with.
+        tools = {tool.__name__ for tool in TOOLS} if kwargs["tools"] is None else set(kwargs["tools"])
+        given.append(kwargs["instructions"](Offer(frozenset(tools))))
+        return assistant.Agent("test")
+
+    monkeypatch.setattr(assistant, "create_flowdash_agent", offered)
     assistant.create_agent("test")
     assistant.create_agent("test", dashboard_tools="layout")
     assistant.create_agent("test", dashboard_tools=None)

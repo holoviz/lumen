@@ -10,6 +10,7 @@ import traceback
 
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -126,28 +127,40 @@ def test_local_sql_cases_check_rows_and_tables(name):
     }[name]).values.tolist(), key=str) == sorted(expected.rows, key=str)
 
 
-def test_parallel_bird_runner_checkpoints_in_order_and_times_out(tmp_path):
-    from tests.evals.__main__ import run_all_bird
+def test_parallel_bird_runner_checkpoints_in_order_and_times_out(tmp_path, monkeypatch):
+    from tests.evals import __main__ as runner
 
     cases = [Case(name=f"case_{index}", inputs=Inputs([str(index)])) for index in range(1, 4)]
     dataset = Dataset(name="bird_test", cases=cases)
     questions = tmp_path / "questions.json"
     questions.write_text("[]")
     output = tmp_path / "result.json"
-    started = time.monotonic()
-    # The limit includes worker startup, and importing lumen in a spawned
-    # worker takes several seconds on a loaded machine.
-    summary = run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", False, 2,
-                           worker=simulated_bird_case_process, case_timeout=30)
+    wait, clock = runner.wait, [0.0]
+    delivered = []
+
+    def wait_and_expire(receivers, timeout):
+        # Once the two other workers have reported, move past the hung one's
+        # limit instead of waiting it out.
+        # A hung worker sends nothing, so only a bounded wait reaches its limit.
+        assert timeout is not None and timeout <= 1
+        readable = wait(receivers, timeout=timeout)
+        delivered.extend(readable)
+        if len(delivered) == 2:
+            clock[0] = 3600.0
+        return readable
+
+    monkeypatch.setattr(runner, "wait", wait_and_expire)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock[0]))
+    summary = runner.run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", False, 2,
+                                  worker=simulated_bird_case_process, case_timeout=3600)
     saved = json.loads(output.read_text())
-    assert time.monotonic() - started < 120
     assert [case["name"] for case in saved["cases"]] == [case.name for case in cases]
     assert saved["cases"][1]["assertions"] == {}
     assert "wall-clock limit" in saved["cases"][1]["error"]
     assert summary["completed"] == 3
     assert summary["unscorable"] == 1
-    assert run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", True, 2,
-                        worker=simulated_bird_case_process, case_timeout=30) == summary
+    assert runner.run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", True, 2,
+                               worker=simulated_bird_case_process, case_timeout=3600) == summary
 
 
 def test_parallel_bird_runner_rejects_resume_with_other_settings(tmp_path):

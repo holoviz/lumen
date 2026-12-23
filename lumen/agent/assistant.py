@@ -8,8 +8,10 @@ from collections.abc import Collection
 from typing import Any
 
 from panel_flowdash.agent import (
-    LAYOUT_TOOLS, FlowDashDeps, create_agent as create_flowdash_agent,
+    LAYOUT_TOOLS, DashboardToolCalls, FlowDashDeps,
+    create_agent as create_flowdash_agent,
 )
+from panel_flowdash.agent.assistant import Offer
 from pydantic_ai import (
     Agent, FunctionToolset, ModelRetry, RunContext,
 )
@@ -34,7 +36,6 @@ from .local import OllamaContext, resolve_model
 from .notices import register as register_notices
 from .report import REPORT_INSTRUCTIONS
 from .step_text import register as register_step_text
-from .tool_calls import FlowDashToolCalls
 
 # The instructions stay the same for a whole conversation and for every
 # source, so a provider that caches prompts by itself keeps them (for
@@ -317,14 +318,18 @@ Place a Lumen/source node only when several tables or SQL nodes need the same so
 and then connect it to their source inputs instead of setting ref.
 """
 
-# Dashboard layout guidance for agents with place_tile.
+# Dashboard layout guidance for runs offered place_tile.
 LAYOUT_INSTRUCTIONS = """
 ## Laying out the dashboard
 Show each headline number with add_kpi, which puts it in the top bar; a SQL node is not a view.
 Put charts two to a row and tables below them.{arrange} Check the layout each tool returns.
 {filters}
 """
-# Added for an agent offered FlowDash's templates, i.e. new_dashboard_from_template.
+# What an agent that lays out dashboards is told instead in a run not offered place_tile, e.g. editing a report.
+KPI_INSTRUCTIONS = """
+Show a headline number with add_kpi, like any other view.
+"""
+# Added for a run offered FlowDash's templates, i.e. new_dashboard_from_template.
 TEMPLATE_INSTRUCTIONS = """
 ## Starting a dashboard
 - Build on the open dashboard. Start one from a template only when the user asks for a new
@@ -333,13 +338,13 @@ TEMPLATE_INSTRUCTIONS = """
 - Open or create the dashboard before placing any node; when none is open and no template
   fits, ask the user to open or create one.
 """
-# FlowDash's instructions send filters to the global filter bar where add_filter is offered.
+# FlowDash's instructions send filters to the global filter bar in a run offered add_filter.
 GLOBAL_FILTER = 'Build a filter with add_filter_control only when the user asks for one on particular views, e.g. "only for this chart".'
 LOCAL_FILTER = ("Add a filter, dropdown or slider the user asks for with add_filter_control on the node the views read; "
                 "it filters the views you list, or every view reading that node.")
 
 # FlowDash's run_pending tool tells the model to build the answer with add_node and connect,
-# which a Lumen agent replaces with its own data and authoring tools.
+# which a Lumen agent replaces with its own data and authoring tools; said in runs offered run_pending.
 RUN_PENDING_INSTRUCTIONS = """
 - When answering a pending report question after calling run_pending, build the answer
   with Lumen's tools (add_sql, add_metric, add_analysis, add_chart, add_table, add_map)
@@ -477,22 +482,29 @@ DASHBOARD_TOOLS = {
 DATA_DASHBOARD_TOOLS = DASHBOARD_TOOLS["data"]
 
 
-@dataclasses.dataclass
-class _LayoutInstructions(AbstractCapability[FlowDashDeps]):
-    """Keep the dashboard prompt intact, including its position before FlowDash's safety rules."""
-
-    layout: str
-
-    async def before_model_request(self, ctx, request_context):
-        if ctx.deps.profile == "dashboard_edit":
-            return request_context
-        params = request_context.model_request_parameters
-        guidance = "Show a headline number with add_kpi, like any other view."
-        parts = [
-            dataclasses.replace(part, content=part.content.replace(self.layout, guidance))
-            for part in params.instruction_parts
-        ]
-        return dataclasses.replace(request_context, model_request_parameters=dataclasses.replace(params, instruction_parts=parts))
+def offered_instructions(text: str, offer: Offer, lays_out: bool = False) -> str:
+    """
+    Lumen's instructions ``text`` with the guidance for the FlowDash tools
+    the run is offered, ``offer``: linking selections and reading tables
+    with add_node, citing numbers in a report with edit_report or
+    set_report, templates, pending report questions and, for an agent that
+    ``lays_out`` dashboards, laying out tiles with place_tile, or else
+    placing headline numbers.
+    """
+    if offer.has("add_node"):
+        text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
+    if offer.has("edit_report") or offer.has("set_report"):
+        text += REPORT_INSTRUCTIONS
+    if offer.has("new_dashboard_from_template"):
+        text += TEMPLATE_INSTRUCTIONS
+    if offer.has("run_pending"):
+        text += RUN_PENDING_INSTRUCTIONS
+    if lays_out and offer.has("place_tile"):
+        arrange = " arrange_tiles does that, keeping place_tile sizes." if offer.has("arrange_tiles") else ""
+        text += LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=GLOBAL_FILTER if offer.has("add_filter") else LOCAL_FILTER)
+    elif lays_out:
+        text += KPI_INSTRUCTIONS
+    return text
 
 
 def create_document_agent(model: Any, *, instructions: str = "", model_settings: dict | None = None):
@@ -559,7 +571,8 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     dashboard_tools
         The FlowDash dashboard tools to offer: a name in ``DASHBOARD_TOOLS``
         (``"data"``, the default, or ``"layout"``), tool names, or None for
-        all of them.
+        all of them. Each run is offered those its profile has, and its
+        instructions name only those (``offered_instructions``).
     dashboard_instructions
         Whether to add FlowDash's instructions about the dashboard YAML and
         its tools and its component catalogue, which an agent with all the
@@ -601,11 +614,11 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     toolsets = [*own, *kwargs.pop("toolsets", [])]
     text = base_instructions + (f"\n{instructions}" if instructions else "")
     editing = [name for toolset in own[1:] for name in toolset.tools]
-    calls = FlowDashToolCalls([*data.tools, *editing], editing=editing)
-    guard = TurnGuard()
+    calls = DashboardToolCalls(data.tools, editing=editing)
     review = REVIEW_TURNS if review is None else review
+    guard = TurnGuard(review=review)
     # Capabilities given here wrap the tools outside CheckedConfig, so e.g. a refusal comes before a test run.
-    # The guard wraps the others, so it sees the refusals FlowDashToolCalls makes of permission errors.
+    # The guard wraps the others, so it sees the refusals DashboardToolCalls makes of permission errors.
     capabilities = [
         ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state), guard, calls,
         *kwargs.pop("capabilities", []), KeepTileSlots(name for name in authoring.tools if name != "update_chart"),
@@ -616,25 +629,17 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     kwargs.setdefault("retries", {"tools": 3, "output": 3})
     if dashboard_instructions is None:
         dashboard_instructions = dashboard_tools is None
-    if dashboard_tools is None or "add_node" in dashboard_tools:
-        text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
-    if dashboard_tools is None or {"edit_report", "set_report"} & set(dashboard_tools):
-        text += REPORT_INSTRUCTIONS
-    if dashboard_tools is None or "new_dashboard_from_template" in dashboard_tools:
-        text += TEMPLATE_INSTRUCTIONS
-    if dashboard_tools is None or "run_pending" in dashboard_tools:
-        text += RUN_PENDING_INSTRUCTIONS
-    if dashboard_tools is not None and "place_tile" in dashboard_tools:
-        arrange = " arrange_tiles does that, keeping place_tile sizes." if "arrange_tiles" in dashboard_tools else ""
-        filters = GLOBAL_FILTER if "add_filter" in dashboard_tools else LOCAL_FILTER
-        layout = LAYOUT_INSTRUCTIONS.format(arrange=arrange, filters=filters)
-        text += layout
-        capabilities.append(_LayoutInstructions(layout.strip()))
+    # FlowDash's own instructions cover laying out an agent with every dashboard tool.
+    lumen_layout = dashboard_tools is not None and "place_tile" in dashboard_tools
+
+    def compose(offer: Offer) -> str:
+        return offered_instructions(text, offer, lays_out=lumen_layout)
+
     if lays_out:
         kwargs.setdefault("local_filter", "add_filter_control")
     instrument = kwargs.pop("instrument", False)
     agent = create_flowdash_agent(
-        model, instructions=text, toolsets=toolsets, tools=dashboard_tools, model_settings=settings,
+        model, instructions=compose, toolsets=toolsets, tools=dashboard_tools, model_settings=settings,
         default_instructions=dashboard_instructions, catalogue="full" if dashboard_instructions else "none",
         capabilities=capabilities, **kwargs,
     )
@@ -653,7 +658,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
             raise ModelRetry(UNPLACED)
         if shape_check and needs_shape_check(ctx.messages) and not single_value(ctx.deps.ops, ctx.messages):
             raise ModelRetry(SHAPE_CHECK)
-        if review and (message := guard.review(ctx)) is not None:
+        if (message := guard.review(ctx)) is not None:
             raise ModelRetry(message)
         return output
 
