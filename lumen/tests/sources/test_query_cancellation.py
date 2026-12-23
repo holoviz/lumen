@@ -23,6 +23,7 @@ from lumen.sources.sqlalchemy import _STATEMENT_TIMEOUT, SQLAlchemySource
 def bigquery_source_type(monkeypatch):
     """BigQuerySource with the Google client libraries stubbed out, which the test environments lack."""
     modules = {
+        'google': {},
         'google.auth': {'default': MagicMock()},
         'google.auth.credentials': {'Credentials': object},
         'google.auth.exceptions': {'DefaultCredentialsError': Exception},
@@ -35,6 +36,8 @@ def bigquery_source_type(monkeypatch):
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
         monkeypatch.setitem(sys.modules, name, module)
+    sys.modules['google'].auth = sys.modules['google.auth']
+    sys.modules['google'].cloud = sys.modules['google.cloud']
     sys.modules['google.cloud'].bigquery = sys.modules['google.cloud.bigquery']
     sys.modules['google.cloud'].exceptions = sys.modules['google.cloud.exceptions']
     monkeypatch.delitem(sys.modules, 'lumen.sources.bigquery', raising=False)
@@ -65,6 +68,10 @@ def bigquery_job(finishes: bool, done_delay: float | threading.Event = 0, downlo
     job = MagicMock()
     job.done.side_effect = done
     job.to_dataframe.side_effect = to_dataframe
+    # The mock records a call before running its side effect, so once this is set
+    # the call is fully recorded; polling ``job.cancel.called`` can catch it halfway.
+    job.cancelled = threading.Event()
+    job.cancel.side_effect = lambda: job.cancelled.set()
     return job
 
 
@@ -81,7 +88,7 @@ def bigquery_client(job, submit_delay: float | threading.Event = 0):
 async def cancelled(job) -> bool:
     """Whether the job is cancelled, which happens in a worker thread, within a second."""
     for _ in range(100):
-        if job.cancel.called:
+        if job.cancelled.is_set():
             return True
         await asyncio.sleep(0.01)
     return False

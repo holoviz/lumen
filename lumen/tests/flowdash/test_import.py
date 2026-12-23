@@ -3,6 +3,7 @@ import importlib.metadata
 import os
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import tomllib
 
@@ -59,6 +60,10 @@ def test_the_pixi_flowdash_feature_installs_the_mcp_clients():
 
 
 @pytest.mark.skipif("PIXI_ENVIRONMENT_NAME" not in os.environ, reason="Only pixi environments promise the MCP clients.")
+@pytest.mark.skipif(
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+    reason="fastmcp's dependencies have no free-threaded build, so the 3.14t environment goes without the MCP clients.",
+)
 def test_the_mcp_clients_import_in_a_pixi_environment():
     import fastmcp  # noqa: F401
     import panel_flowdash.agent.mcp  # noqa: F401
