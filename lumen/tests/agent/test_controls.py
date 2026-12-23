@@ -7,7 +7,10 @@ import yaml
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash.agent import TOOLS as FLOWDASH_TOOLS, OperationError
+from panel_flowdash.agent import (
+    TOOLS as FLOWDASH_TOOLS, FlowDashDeps, OperationError,
+)
+from panel_flowdash.agent.assistant import Offer
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse, RetryPromptPart, TextPart, ToolCallPart,
@@ -878,8 +881,10 @@ def _surface(monkeypatch, **kwargs):
     (create_explore_agent if kwargs.pop("explore", False) else create_agent)("test", **kwargs)
     offered = {name for toolset in given["toolsets"] for name in toolset.tools}
     fd = given["tools"]
-    offered |= {tool.__name__ for tool in FLOWDASH_TOOLS} if fd is None else set(fd)
-    return given["instructions"], offered
+    configured = {tool.__name__ for tool in FLOWDASH_TOOLS} if fd is None else set(fd)
+    offered |= configured
+    # The instructions of a run offered every FlowDash tool the agent has
+    return given["instructions"](Offer(frozenset(configured))), offered
 
 
 TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS} | {
@@ -925,6 +930,23 @@ def test_instructions_name_only_tools_the_agent_has(monkeypatch, kwargs):
     text, offered = _surface(monkeypatch, **kwargs)
     problems = prompt_tool_problems(text, offered)
     assert not problems, f"The instructions name tools the agent cannot call: {', '.join(problems)}"
+
+
+@pytest.mark.parametrize("tools", ["data", "layout", None], ids=["data", "layout", "all"])
+@pytest.mark.parametrize("profile", ["chat", "explore", "dashboard_edit", "report_edit", "report_insert"])
+async def test_each_run_is_told_only_of_the_tools_it_is_offered(monkeypatch, profile, tools):
+    monkeypatch.setattr(FlowDashDeps, "profile", property(lambda self: profile))
+    seen = []
+    model = FunctionModel(lambda messages, info: seen.append(info) or ModelResponse(parts=[TextPart("ok")]))
+    agent = create_agent(model, dashboard_tools=tools)
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=agent)
+    try:
+        await agent.run("Hi", deps=session.deps)
+    finally:
+        session.close()
+    [info] = seen
+    problems = prompt_tool_problems(info.instructions, {tool.name for tool in info.function_tools})
+    assert not problems, f"The instructions name tools the run cannot call: {', '.join(problems)}"
 
 
 def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch):
