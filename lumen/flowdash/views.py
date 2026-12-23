@@ -96,9 +96,9 @@ def capped_bars(spec: dict[str, Any], frame: Any) -> tuple[dict[str, Any], Any]:
     """
     import narwhals as nw
 
-    from .chart_design import has_bars, top_categories
+    from .chart_design import may_cap_bars, top_categories
 
-    if not has_bars(spec):
+    if not may_cap_bars(spec):
         return spec, frame
     rows = frame.to_pandas()
     capped, kept = top_categories(spec, rows)

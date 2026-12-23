@@ -110,3 +110,29 @@ def test_notes_name_dates_typed_as_numbers():
     frame = pd.DataFrame({"day": ["2024-01-01", "2024-01-02"], "quakes": [1, 2]})
     spec = {"mark": "line", "encoding": {"x": {"field": "day", "type": "quantitative"}, "y": {"field": "quakes", "type": "quantitative"}}}
     assert chart_notes(spec, frame) == ["'day' holds dates but x types it quantitative; type it temporal."]
+
+
+@pytest.mark.parametrize("aggregate, converted", [(None, False), ("count", False), ("sum", False), ("mean", True)])
+def test_capped_bars_reads_the_rows_only_of_a_chart_it_may_cut(aggregate, converted):
+    import narwhals as nw
+
+    from lumen.flowdash.views import capped_bars
+
+    class Frame:
+        """A frame recording whether it was converted to pandas."""
+
+        def __init__(self):
+            self.converted = False
+
+        def to_pandas(self):
+            self.converted = True
+            return pd.DataFrame({"c": list("ab"), "v": [1.0, 2.0]})
+
+    measure = {"field": "v", "type": "quantitative"}
+    if aggregate:
+        measure["aggregate"] = aggregate
+    spec = {"mark": "bar", "encoding": {"x": {"field": "c", "type": "nominal"}, "y": measure}}
+    frame = Frame()
+    out_spec, out = capped_bars(spec, frame)
+    assert frame.converted is converted and out_spec is spec
+    assert out is frame or isinstance(out, nw.DataFrame)

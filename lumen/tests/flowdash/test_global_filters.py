@@ -171,7 +171,9 @@ class TestColumnValues:
         # Besides the schema queries a pipeline makes once, one query, which fetches no rows.
         fetched = data_queries(executed)
         assert len(fetched) == 1
-        assert 'SELECT DISTINCT "n"' in fetched[0] and fetched[0].endswith("LIMIT 11")
+        # NULL is left out in the query, so it takes none of the ``limit`` places.
+        assert 'SELECT DISTINCT "n"' in fetched[0] and 'NOT "n" IS NULL' in fetched[0]
+        assert fetched[0].endswith("LIMIT 10")
 
     def test_values_follow_the_pipeline_filters_but_not_its_row_limit(self, duckdb_source):
         pipeline = globally_filtered(table_pipeline(duckdb_source, "sales", limit=1), {

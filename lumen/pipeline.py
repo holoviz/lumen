@@ -7,7 +7,7 @@ import re
 import weakref
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
     TYPE_CHECKING, Any, ClassVar, Literal,
@@ -34,8 +34,8 @@ from .sources.base import BaseSQLSource, Source
 from .state import state
 from .transforms.base import Columns, Filter as FilterTransform, Transform
 from .transforms.sql import (
-    MetricAggregate, SQLColumns, SQLGroupBy, SQLLimit, SQLPreFilter,
-    SQLTransform,
+    MetricAggregate, SQLAggregate, SQLColumns, SQLGroupBy, SQLLimit, SQLOrder,
+    SQLOverride, SQLPreFilter, SQLSelect, SQLTransform,
 )
 from .util import (
     DATAFRAME_BACKENDS, as_narwhals, as_pandas, catch_and_notify, collect_lazy,
@@ -47,9 +47,9 @@ if TYPE_CHECKING:
     from panel_flowdash.queryable import ColumnMeta, Predicate, UnappliedFilter
     from pydantic_ai.models import Model
 
-    from .ai.answer import Answer, Answers
     from .ai.llm import Llm
     from .data.predicates import ColumnType, SQLPredicate
+    from .notebook.answer import Answer, Answers
 
 
 
@@ -66,8 +66,7 @@ class _PipelineSchema(dict):
     def _invalidate(self) -> None:
         owner = self._owner() if self._owner is not None else None
         if owner is not None:
-            owner._column_meta_cache = None
-            owner._base_column_meta_cache = None
+            owner._forget_columns()
 
     def __call__(self) -> dict[str, ColumnMeta]:
         owner = self._owner() if self._owner is not None else None
@@ -118,8 +117,7 @@ class _SchemaParam(param.Dict):
             val = _PipelineSchema(val, owner=obj)
         super().__set__(obj, val)
         if obj is not None:
-            obj._column_meta_cache = None
-            obj._base_column_meta_cache = None
+            obj._forget_columns()
 
 
 
@@ -187,6 +185,72 @@ class DataFrame(param.DataFrame):
             obj._last_sql, obj._pending_sql = obj._pending_sql, None
             if obj._lean:
                 obj._data_lean_state = obj._lean_state() if val is not None else None
+
+
+def wrap_select(sql: str, alias: str, dialect: str | None, *columns: exp.Expression) -> exp.Select:
+    """
+    ``SELECT columns FROM (sql) AS alias``, with any WITH clause of
+    ``sql`` hoisted to the outer statement.
+    """
+    sub, with_clause = P.wrap_query_as_subquery(sqlglot.parse_one(sql, read=dialect), alias)
+    select = exp.select(*columns).from_(sub)
+    if with_clause is not None:
+        select.set(P.WITH_KEY, with_clause)
+    return select
+
+
+def distinct_sql(sql: str, column: str, limit: int, dialect: str | None, *, ordered: bool = True) -> str:
+    """
+    The statement reading at most ``limit`` distinct non-null values of
+    ``column`` from the rows of ``sql``, in order unless ``ordered`` is
+    False, from one parse of ``sql``.
+    """
+    col_expr = exp.Column(this=exp.Identifier(this=column, quoted=True))
+    query = wrap_select(sql, "_lumen_distinct", dialect, col_expr).distinct().where(col_expr.is_(exp.Null()).not_())
+    if ordered:
+        query = query.order_by(col_expr)
+    return query.limit(limit).sql(dialect=dialect)
+
+
+# The row ceiling of a pipeline's lazy sort and grouping: a trailing row limit
+# this high only caps what is read, so they run before it; a lower one is the
+# pipeline's own result, e.g. a top N, so they read that instead.
+ROW_CEILING = 100_000
+
+# The JSON schema type of a grouped column by how it is reduced; None keeps the column's own.
+_GROUP_TYPES: dict[str, dict[str, str] | None] = {
+    'sum': None, 'mean': {'type': 'number'}, 'min': None, 'max': None,
+    'count': {'type': 'integer'}, 'size': {'type': 'integer'},
+}
+
+
+@dataclass(frozen=True)
+class SQLPlan:
+    """
+    One compilation of a pipeline that runs as one statement on its
+    source: ``sql`` holds every step and predicate but the trailing row
+    limits, which are ``trailing``; a limit earlier in the chain is part of
+    ``sql``, since it changes what the steps after it read.
+    """
+
+    sql: str
+    trailing: tuple[SQLLimit, ...]
+    unapplied: tuple[tuple[SQLPredicate, str], ...]
+    dialect: str | None
+
+    @property
+    def caps(self) -> tuple[int, ...]:
+        """The row limits of the trailing steps."""
+        return tuple(step.limit for step in self.trailing if step.limit is not None)
+
+    def capped(self, limit: int | None = None) -> str:
+        """``sql`` under its trailing limits and, if given, ``limit``."""
+        sql = self.sql
+        for step in self.trailing:
+            sql = step.apply(sql)
+        if limit is not None:
+            sql = SQLLimit(limit=limit, read=self.dialect, write=self.dialect).apply(sql)
+        return sql
 
 
 class Pipeline(Viewer, Component):
@@ -295,6 +359,7 @@ class Pipeline(Viewer, Component):
         self._component_watchers: list[tuple[param.Parameterized, param.parameterized.Watcher]] = []
         self._column_meta_cache: dict[str, ColumnMeta] | None = None
         self._base_column_meta_cache: dict[str, ColumnMeta] | None = None
+        self._plan_memo: tuple[Any, SQLPlan | None] | None = None
         super().__init__(source=source, table=table, filters=filters, schema=schema, **params)
         self._initialized = True
         if _lean and self._param__private.values.get('data') is not None:
@@ -357,8 +422,7 @@ class Pipeline(Viewer, Component):
                     transform.param[fp].objects = list(self.schema)
 
     def _sync_source(self, event):
-        self._column_meta_cache = None
-        self._base_column_meta_cache = None
+        self._forget_columns()
         event.old.param.unwatch(self._source_watcher)
         self._source_watcher = self.source.param.watch(self._update_data, self.source._reload_params)
         self._update_data()
@@ -375,8 +439,8 @@ class Pipeline(Viewer, Component):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import ask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import ask
         return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
@@ -388,8 +452,8 @@ class Pipeline(Viewer, Component):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import aask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import aask
         return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
@@ -400,8 +464,8 @@ class Pipeline(Viewer, Component):
         Ask this pipeline's table several independent questions at once and return their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import ask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import ask_many
         return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
@@ -412,8 +476,8 @@ class Pipeline(Viewer, Component):
         Ask this pipeline's table several independent questions at once and await their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from .ai.answer import aask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from .notebook.answer import aask_many
         return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def __panel__(self) -> Viewer:
@@ -676,7 +740,8 @@ class Pipeline(Viewer, Component):
         """Return ``(pushable_col_types, blocked_cols)`` for columns absent from output."""
         pushable: dict[str, ColumnType | None] = {}
         blocked: set[str] = set()
-        if not self._is_lean_sql() or self._base_sql(dialect) is None:
+        # Only filters that do not compile leave the pipeline without base SQL.
+        if not self._is_lean_sql() or (self._filter_query() and self._base_sql(dialect) is None):
             return pushable, blocked
 
         base_meta = self._base_column_meta()
@@ -721,6 +786,31 @@ class Pipeline(Viewer, Component):
                             blocked.add(str(col))
         return pushable, blocked
 
+    def _forget_columns(self) -> None:
+        """Drop what the pipeline knows of its columns and the plan compiled with it."""
+        self._column_meta_cache = None
+        self._base_column_meta_cache = None
+        self._plan_memo = None
+
+    def _sql_plan(self) -> SQLPlan | None:
+        """
+        The pipeline compiled to one statement on its source, or None when it
+        does not compile to one. A pipeline compiles once per state: the
+        plan is kept until its source reloads or a step, filter, predicate or
+        its schema changes.
+        """
+        if not self._is_lean_sql():
+            return None
+        key = (self._lean_state(), id(self._param__private.values.get('schema')))
+        memo = self._plan_memo
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        sql, unapplied, trailing = self._compile_chain()
+        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
+        plan = None if sql is None else SQLPlan(sql, tuple(trailing), tuple(unapplied), dialect)
+        self._plan_memo = (key, plan)
+        return plan
+
     def _compile_sql(
         self, *, limit: int | None = None, include_limit: bool = True, until: int | None = None,
     ) -> tuple[str | None, list[tuple[SQLPredicate, str]]]:
@@ -730,15 +820,32 @@ class Pipeline(Viewer, Component):
         With ``until``, stop at ``sql_transforms[until]``: the SQL is that of the
         rows the step reads, with the predicates that filter them before it.
         """
-        if not self._is_lean_sql():
+        if until is not None:
+            if not self._is_lean_sql():
+                return None, []
+            sql, unapplied, _ = self._compile_chain(until=until)
+            return sql, unapplied
+        plan = self._sql_plan()
+        if plan is None:
             return None, []
+        return (plan.capped(limit) if include_limit else plan.sql), list(plan.unapplied)
 
+    def _compile_chain(
+        self, until: int | None = None,
+    ) -> tuple[str | None, list[tuple[SQLPredicate, str]], list[SQLLimit]]:
+        """
+        The SQL of every step but the trailing limits, with the predicates
+        it could not apply and the trailing limits; with ``until``, of the
+        rows ``sql_transforms[until]`` reads. Column types are only looked
+        up when a predicate or a filter needs them.
+        """
         dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        output_names = set(self._queryable_schema())
-        col_types = self._column_types(dialect)
+        typed = bool(self.predicates or self._filter_query())
+        output_names = set(self._queryable_schema()) if self.predicates else set()
+        col_types = self._column_types(dialect) if typed else {}
         sql = self._base_sql(dialect, col_types)
         if sql is None:
-            return None, []
+            return None, [], []
         pending: list[SQLPredicate] = list(self.predicates)
         unapplied: list[tuple[SQLPredicate, str]] = []
 
@@ -777,7 +884,7 @@ class Pipeline(Viewer, Component):
                     )
                     unapplied += dropped
             if index == until:
-                return sql, unapplied
+                return sql, unapplied, []
             if isinstance(transform, SQLPreFilter) and transform.prefilter_tables and pending:
                 sql, pending, dropped = Q.apply_prefilter_predicates(
                     sql, transform, pending, dialect, col_types, output_names
@@ -786,7 +893,7 @@ class Pipeline(Viewer, Component):
             else:
                 sql = transform.apply(sql)
         if until is not None:
-            return None, unapplied
+            return None, unapplied, []
 
         # The two coordinates have to be available on the same side of an aggregation.
         blocked = [p for p in pending if isinstance(p, P.Within) and not p.columns <= output_names]
@@ -798,13 +905,7 @@ class Pipeline(Viewer, Component):
                 sql, pending, dialect=dialect, column_types=col_types,
             )
             unapplied += dropped
-
-        if include_limit:
-            for transform in trailing:
-                sql = transform.apply(sql)
-            if limit is not None:
-                sql = SQLLimit(limit=limit, read=dialect, write=dialect).apply(sql)
-        return sql, unapplied
+        return sql, unapplied, trailing
 
     def compiled_sql(self, *, limit: int | None = None, include_limit: bool = True) -> str | None:
         """
@@ -994,7 +1095,9 @@ class Pipeline(Viewer, Component):
             return self, unapplied
 
         filtered = self._with_predicates((*self.predicates, *applied))
-        sql, dropped = filtered._compile_sql()
+        # The plan is kept on the copy, so fetching it does not compile it again.
+        plan = filtered._sql_plan()
+        sql, dropped = (None, []) if plan is None else (plan.sql, list(plan.unapplied))
         if sql is None:
             dropped.extend((p, "cannot push this shape into SQL") for p in applied if isinstance(p, P.Within))
         if dropped:
@@ -1022,12 +1125,7 @@ class Pipeline(Viewer, Component):
         return value
 
     def _wrap_select(self, sql: str, alias: str, *columns: exp.Expression) -> exp.Select:
-        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        sub, with_clause = P.wrap_query_as_subquery(sqlglot.parse_one(sql, read=dialect), alias)
-        select = exp.select(*columns).from_(sub)
-        if with_clause is not None:
-            select.set(P.WITH_KEY, with_clause)
-        return select
+        return wrap_select(sql, alias, P.normalize_dialect(getattr(self.source, "dialect", None)), *columns)
 
     def _parse_temporal(self, col: str, values: list[Any]) -> list[Any]:
         """Parse SQLite TEXT dates into the ``date``/``datetime`` the column's kind promises."""
@@ -1062,16 +1160,7 @@ class Pipeline(Viewer, Component):
             vals = NarwhalsQueryable(self.to_frame()).distinct_values(col, limit=limit)
             return self._parse_temporal(col, vals)
 
-        dialect = P.normalize_dialect(getattr(self.source, "dialect", None))
-        col_expr = exp.Column(this=exp.Identifier(this=col, quoted=True))
-        query = (
-            self._wrap_select(sql, "_lumen_distinct", col_expr)
-            .distinct()
-            .where(col_expr.is_(exp.Null()).not_())
-            .order_by(col_expr)
-            .limit(limit)
-            .sql(dialect=dialect)
-        )
+        query = distinct_sql(sql, col, limit, P.normalize_dialect(getattr(self.source, "dialect", None)))
 
         def run() -> tuple[Any, ...]:
             df = self.source.execute(query)
@@ -1230,6 +1319,154 @@ class Pipeline(Viewer, Component):
             return lo, hi
 
         return self._cached_query("span", query, run)
+
+    def _pushed_down(
+        self, steps: Sequence[SQLTransform], schema: dict[str, Any], ceiling: int | None = None
+    ) -> Pipeline | None:
+        """
+        A copy of the pipeline that runs ``steps`` in its query, after its
+        filters, predicates and steps and before its trailing row limits,
+        with ``schema`` as its columns; None when the pipeline does not run
+        as one statement on its source, a predicate does not compile, or,
+        given a ``ceiling``, a trailing limit below it keeps fewer rows, so
+        the steps would read rows the pipeline does not return.
+        """
+        plan = self._sql_plan()
+        if plan is None or plan.unapplied:
+            return None
+        if ceiling is not None and any(cap < ceiling for cap in plan.caps):
+            return None
+        for step in steps:
+            step.param.update(read=plan.dialect, write=plan.dialect)
+        transforms = list(self.sql_transforms)
+        chain = transforms[:len(transforms) - len(plan.trailing)]
+        filters, predicates = list(self.filters), self.predicates
+        if predicates:
+            # Predicates filter the result of the chain, so the steps read them compiled into it.
+            chain = [SQLOverride(override=plan.sql, read=plan.dialect, write=plan.dialect)]
+            filters, predicates = [], ()
+        return type(self)(
+            source=self.source,
+            table=self.table,
+            schema=schema,
+            filters=filters,
+            sql_transforms=[*chain, *steps, *plan.trailing],
+            dataframe_backend=self.dataframe_backend,
+            sql_pushdown=self.sql_pushdown,
+            predicates=predicates,
+            _lean=True,
+        )
+
+    def _columns_schema(self, columns: Sequence[str]) -> dict[str, Any] | None:
+        """The JSON schema of ``columns``, None if the pipeline's schema lacks one of them."""
+        raw = self.schema or {}
+        if any(column not in raw for column in columns):
+            return None
+        return {column: raw[column] for column in columns}
+
+    def _with_length(self, schema: dict[str, Any]) -> dict[str, Any]:
+        """``schema`` with the pipeline's row count, for a copy that keeps its rows."""
+        if '__len__' in (self.schema or {}):
+            schema['__len__'] = self.schema['__len__']
+        return schema
+
+    def _frame_queryable(self) -> Any:
+        from panel_flowdash.queryable import NarwhalsQueryable
+
+        return NarwhalsQueryable(self.to_frame())
+
+    def selected_pipeline(self, columns: Sequence[str]) -> Pipeline | None:
+        """
+        The pipeline limited to ``columns``, in that order, with the
+        columns it lacks left out, as one query; None if it does not run as
+        one query on its source.
+        """
+        names = list(self._queryable_schema())
+        keep = list(dict.fromkeys(str(c) for c in columns if str(c) in names))
+        if not keep or keep == names:
+            return self
+        schema = self._columns_schema(keep)
+        if schema is None:
+            return None
+        return self._pushed_down([SQLSelect(columns=keep)], self._with_length(schema))
+
+    def sorted_pipeline(
+        self, order: Sequence[tuple[str, bool]], ceiling: int = ROW_CEILING
+    ) -> Pipeline | None:
+        """
+        The pipeline sorted by ``(column, descending)`` pairs, nulls last,
+        before its row limit, as one query; None if it does not run as one
+        query on its source or a trailing limit below ``ceiling`` is its
+        own. Columns it lacks are left out.
+        """
+        names = self._queryable_schema()
+        order = [(str(c), bool(d)) for c, d in order if str(c) in names]
+        if not order:
+            return self
+        schema = self._columns_schema(list(names))
+        if schema is None:
+            return None
+        schema = self._with_length(schema)
+        step = SQLOrder(by=[c for c, _ in order], descending=[d for _, d in order], nulls_last=True)
+        return self._pushed_down([step], schema, ceiling)
+
+    def grouped_pipeline(
+        self, by: str, column: str, how: str, top: int = 0, ceiling: int = ROW_CEILING
+    ) -> Pipeline | None:
+        """
+        One row per non-null value of ``by`` with ``column`` reduced by
+        ``how``, largest first and ties by ``by``, at most ``top`` rows if
+        positive, as one query before the pipeline's row limit; None if it
+        does not run as one query on its source or a trailing limit below
+        ``ceiling`` is its own. See ``grouped``.
+        """
+        if top < 0:
+            raise ValueError(f"top must be non-negative, got {top!r}.")
+        names = self._queryable_schema()
+        missing = next((c for c in (by, column) if c not in names), None)
+        if missing is not None:
+            raise KeyError(missing)
+        if how not in _GROUP_TYPES:
+            raise ValueError(f"Unsupported grouping {how!r}; expected one of {tuple(_GROUP_TYPES)}.")
+        schema = self._columns_schema([by, column])
+        if schema is None or by == column:
+            return None
+        kept = {k: v for k, v in schema[column].items() if k in ('type', 'format')}
+        reduced = _GROUP_TYPES[how] or kept
+        if how == 'sum' and kept.get('type') != 'integer':
+            reduced = {'type': 'number'}
+        steps = [
+            SQLAggregate(by=[by], columns=[column], method=how, drop_null_keys=True),
+            SQLOrder(by=[column, by], descending=[True, False], nulls_last=True, limit=top or None),
+        ]
+        return self._pushed_down(steps, {by: schema[by], column: reduced}, ceiling)
+
+    def select(self, columns: Sequence[str]) -> Any:
+        """
+        The ``LazyQueryable`` projection of FlowDash: the pipeline limited to
+        ``columns`` as one query, see ``selected_pipeline``, or else its rows
+        limited to them.
+        """
+        pushed = self.selected_pipeline(columns)
+        return pushed if pushed is not None else self._frame_queryable().select(columns)
+
+    def sorted(self, order: Sequence[tuple[str, bool]]) -> Any:
+        """
+        The ``LazyQueryable`` sort of FlowDash: the pipeline sorted by
+        ``(column, descending)`` pairs as one query, see ``sorted_pipeline``,
+        or else its rows sorted.
+        """
+        pushed = self.sorted_pipeline(order)
+        return pushed if pushed is not None else self._frame_queryable().sorted(order)
+
+    def grouped(self, by: str, column: str, how: str, top: int = 0) -> Any:
+        """
+        The ``LazyQueryable`` grouping of FlowDash: ``column`` reduced by
+        ``how`` per non-null value of ``by``, largest first, as one query,
+        see ``grouped_pipeline``, or else over its rows.
+        """
+        pushed = self.grouped_pipeline(by, column, how, top)
+        return pushed if pushed is not None else self._frame_queryable().grouped(by, column, how, top)
 
     def _fetch_frame(self, sql: str) -> nw.DataFrame[Any]:
         def run() -> nw.DataFrame[Any]:
@@ -1469,8 +1706,7 @@ class Pipeline(Viewer, Component):
             return
         if any(e.name in ('sql_transforms', 'table') or isinstance(e.obj, SQLTransform) for e in events):
             # They change the columns the result has, not only its rows.
-            self._column_meta_cache = None
-            self._base_column_meta_cache = None
+            self._forget_columns()
         if not force and not self.auto_update and not self.update:
             self._stale = True
             return
@@ -1705,8 +1941,7 @@ class Pipeline(Viewer, Component):
                 transform.param[fparam].objects = fields
         if isinstance(transform, SQLTransform):
             self.sql_transforms.append(transform)
-            self._column_meta_cache = None
-            self._base_column_meta_cache = None
+            self._forget_columns()
         else:
             self.transforms.append(transform)
         self._component_watchers.append(

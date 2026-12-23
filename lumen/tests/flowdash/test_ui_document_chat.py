@@ -132,9 +132,9 @@ def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports, cl
     expect(key).to_be_visible()
     expect(page.get_by_text("“Net growth was 28 percent.”", exact=True)).to_be_visible()
     summary = page.locator(".pa-step-list-summary button").first
-    expect(summary).to_contain_text("Listed the PDFs")
+    expect(summary).to_contain_text("Listed the documents")
     summary.click()
-    expect(page.get_by_text("Read a page", exact=True)).to_be_visible()
+    expect(page.get_by_text("Read a passage", exact=True)).to_be_visible()
     expect(page.get_by_text("Open the trace")).to_have_count(0)
     _ask(page, "How much was that?")
     expect(page.get_by_text("Net growth was 28 percent [1]", exact=True)).to_be_visible(timeout=30000)
@@ -164,6 +164,7 @@ def test_missing_fact_or_unreadable_pdf(page, monkeypatch, requests, reports, co
     _ask(page, "Does the report mention a dividend?")
     expected = "corrupt PDF" if corrupt else "No matches found"
     expect(page.get_by_text(expected)).to_be_visible(timeout=30000)
+    expect(page.locator(".pa-step-list-summary button").first).to_contain_text("Searched the documents")
     expect(page.get_by_text("Searched the local PDFs for “dividend”.")).to_be_visible()
     expect(page.get_by_text("Sources", exact=True)).to_have_count(0)
 

@@ -115,6 +115,7 @@ class TableCandidate:
     header_rows: int = 1
     pages: tuple[int, ...] = ()
     columns: tuple[float, ...] = ()
+    caption_locator: str | None = None
 
     @property
     def data_rows(self):
