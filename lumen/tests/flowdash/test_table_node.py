@@ -65,7 +65,7 @@ def test_a_table_node_reads_a_table_of_the_source_its_ref_names(source):
     ops = editor({"shop": source})
     ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
     ops.add_node(VIEW_ID, {"spec": BAR}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     pipeline = ops.node_output("sales.pipeline")
     assert isinstance(pipeline, Pipeline) and pipeline.source is source and pipeline.table == "sales"
     assert sorted(pipeline.data["amount"]) == [5, 10, 20]
@@ -201,11 +201,11 @@ def one_table(**config):
         "nodes": {
             "sales": {"component": "Lumen/table", "config": {"ref": "data", "table": "sales", **config}},
             "only_a": {"component": "Lumen/filter", "config": {"field": "category"}},
-            "chart": {"component": "Lumen/view", "config": {"spec": BAR}},
+            "chart": {"component": "Views/VegaLite", "config": {"spec": BAR}},
         },
         "edges": [
             {"from": "sales.pipeline", "to": "only_a.pipeline"},
-            {"from": "only_a.filtered", "to": "chart.pipeline"},
+            {"from": "only_a.filtered", "to": "chart.data"},
         ],
     }
 
@@ -245,6 +245,18 @@ def test_run_binds_a_table_nodes_ref(source, tmp_path):
     assert report.exit_code == CONTRACT
     assert {"node": "only_a", "message": "Table 'sales' has no column 'category'."} in report.problems
     assert run_dashboard("flowdash: 99\n").exit_code == USAGE
+
+
+def test_run_draws_a_former_lumen_chart_as_a_flowdash_chart(tmp_path):
+    doc = one_table()
+    doc["nodes"]["chart"]["component"] = "Lumen/view"
+    doc["edges"] = [*doc["edges"][:-1], {"from": "only_a.filtered", "to": "chart.pipeline"}]
+    path = tmp_path / "sales.csv"
+    path.write_text("category,amount\nA,1\nB,2\n")
+    report = run_dashboard(yaml.safe_dump(doc), sources={"data": str(path)})
+    assert report.exit_code == OK, report
+    assert report.nodes["chart"]["component"] == VIEW_ID
+    assert report.nodes["chart"]["status"] == "ok"
 
 
 def test_table_nodes_list_after_filters_and_data(source):

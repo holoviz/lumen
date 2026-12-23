@@ -1,7 +1,8 @@
 """
 A chat whose answer is a chart on a SQL node opens again with the chart on
 its query's result, whether the chat was saved by this build or, as in the
-fixture below, by an earlier one.
+fixture below, by an earlier one, once ``lumen serve`` has rewritten its
+former Lumen view to FlowDash's.
 """
 import panel as pn
 import pytest
@@ -19,7 +20,7 @@ from pydantic_ai import Agent
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.flowdash import SOURCES_KEY
+from lumen.flowdash import SOURCES_KEY, migrate_former_views
 from lumen.sources.duckdb import DuckDBSource
 
 TABLES = {
@@ -106,6 +107,7 @@ def store(tmp_path):
 
 def test_a_chat_saved_by_an_earlier_build_opens_with_its_chart_on_its_query(store, monkeypatch):
     chat_id = _old_chat(store)
+    assert migrate_former_views(store) == 1
 
     app, feed = _open(store, monkeypatch, chat_id)
 

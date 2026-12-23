@@ -1,8 +1,9 @@
 """
 Dashboards saved before the view nodes shared a base load and save unchanged,
 but for the SQL nodes' ``pipeline`` edges, saved under its current name
-``result``, and the Lumen view nodes, saved as FlowDash's built-in views
-with their ``pipeline`` input under its current name ``data``.
+``result``, and the Lumen view nodes, which Lumen rewrites to FlowDash's
+built-in views with their ``pipeline`` input under its current name
+``data`` when it loads them.
 
 The fixtures were saved by ``lumen.flowdash`` at the Lumen FlowDash stack
 top before ``LumenViewNode`` existed: a YAML export (``flowdash: 1``) and the
@@ -24,10 +25,15 @@ from panel_flowdash import FlowDash
 from panel_flowdash.agent import (
     DashboardOps, dashboard_from_yaml, dashboard_to_yaml,
 )
+from panel_flowdash.asset_store import AssetModel, AssetStore
 from panel_flowdash.settings import DashboardSettings
-from panel_flowdash.views import VegaLite
+from panel_flowdash.views import Table, VegaLite
 
-from lumen.flowdash import COMPONENTS, FORMER_VIEW_IDS, bind_source
+from lumen.flowdash import (
+    COMPONENTS, TABLE_VIEW_ID, VIEW_ID, bind_source, current_views,
+    migrate_former_views,
+)
+from lumen.flowdash.views import FORMER_VIEW_IDS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -35,7 +41,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 def _loaded(source, dashboard):
     editor = FlowDash(components=COMPONENTS)
     bind_source(editor, source)
-    editor.import_dashboard(dashboard)
+    editor.import_dashboard(current_views(dashboard))
     return DashboardOps(editor)
 
 
@@ -180,3 +186,97 @@ def test_saved_dashboard_model_loads_and_saves_unchanged(source):
     exported = json.loads(json.dumps(ops.editor.export_dashboard(), default=str))
     assert _as_saved(model, exported) == _renamed(model)
     assert model["version"] == 4
+
+
+def _stored(store):
+    """The LUAD demo's dashboards, report and chats and the fraud demo's dashboards, saved in ``store``."""
+    for asset in json.loads((FIXTURES / "luad_dashboards.json").read_text()):
+        store.save_asset(AssetModel.from_dict({"version": 4, **asset, "user_id": "luad"}))
+    for name, doc in json.loads((FIXTURES / "fraud_dashboards.json").read_text()).items():
+        store.save_asset(AssetModel.from_dict({**dashboard_from_yaml(yaml.safe_dump(doc)), "asset_id": name, "user_id": "fraud"}))
+    return {model.asset_id: model.to_dict() for model in store.all_assets()}
+
+
+def _former(model):
+    return {item["instance_id"] for item in model["items"] if item["component_id"] in FORMER_VIEW_IDS}
+
+
+def test_a_store_saves_its_former_views_as_flowdash_views(tmp_path):
+    store = AssetStore(str(tmp_path / "dashboards.db"))
+    before = _stored(store)
+    former = {asset_id: views for asset_id, model in before.items() if (views := _former(model))}
+    assert len(former) > 1 and any(model.get("kind") == "chat" for model in before.values())
+
+    assert migrate_former_views(store) == len(former)
+
+    after = {model.asset_id: model.to_dict() for model in store.all_assets()}
+    assert after.keys() == before.keys()
+    for asset_id, model in before.items():
+        views = former.get(asset_id, set())
+        saved = {item["instance_id"]: item for item in after[asset_id]["items"]}
+        for item in model["items"]:
+            current = FORMER_VIEW_IDS[item["component_id"]] if item["instance_id"] in views else item["component_id"]
+            assert saved[item["instance_id"]] == {**item, "component_id": current}
+        assert after[asset_id]["edges"] == [
+            {**edge, "target_port": "data"} if edge["target"] in views and edge["target_port"] == "pipeline" else edge
+            for edge in model["edges"]
+        ]
+    assert migrate_former_views(store) == 0
+
+
+def test_a_stored_luad_dashboard_loads_its_former_views_as_flowdash_views(tmp_path):
+    store = AssetStore(str(tmp_path / "dashboards.db"))
+    before = _stored(store)
+    asset_id, model = next(
+        (asset_id, model) for asset_id, model in before.items()
+        if asset_id in {a["asset_id"] for a in json.loads((FIXTURES / "luad_dashboards.json").read_text())}
+        and model.get("kind", "dashboard") == "dashboard" and _former(model)
+    )
+    views = {item["instance_id"]: item["component_id"] for item in model["items"] if item["instance_id"] in _former(model)}
+    migrate_former_views(store)
+
+    editor = FlowDash(components=COMPONENTS, notifications=False)
+    try:
+        editor.import_dashboard(store.get_asset(asset_id).to_dict())
+        for name, former in views.items():
+            assert isinstance(editor.node_component(name), {VIEW_ID: VegaLite, TABLE_VIEW_ID: Table}[FORMER_VIEW_IDS[former]])
+        assert sorted((e["source"], e["target"]) for e in editor.export_dashboard()["edges"] if e["target"] in views) == sorted(
+            (e["source"], e["target"]) for e in model["edges"] if e["target"] in views
+        )
+    finally:
+        editor.dispose()
+
+
+def test_a_read_only_store_keeps_its_former_views():
+    class ReadOnly:
+        read_only = True
+
+        def all_assets(self):
+            raise AssertionError("a read-only store is not read")
+
+    assert migrate_former_views(ReadOnly()) == 0
+
+
+def test_a_yaml_dashboard_names_flowdash_views_once_loaded():
+    doc = {"flowdash": 1, "nodes": {
+        "totals": {"component": "Lumen/sql", "config": {"sql": "SELECT 1 AS x"}},
+        "chart": {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}},
+        "map": {"component": "Lumen/deckgl", "config": {}},
+    }, "edges": [
+        {"from": "totals.pipeline", "to": "chart.pipeline"},
+        {"from": "totals.pipeline", "to": "map.pipeline"},
+        {"from": "chart.selection", "to": "map.filter_selection"},
+    ]}
+
+    current = current_views(doc)
+
+    assert {name: node["component"] for name, node in current["nodes"].items()} == {
+        "totals": "Lumen/sql", "chart": VIEW_ID, "map": FORMER_VIEW_IDS["Lumen/deckgl"]}
+    assert current["edges"] == [
+        {"from": "totals.pipeline", "to": "chart.data"},
+        {"from": "totals.pipeline", "to": "map.data"},
+        {"from": "chart.selection", "to": "map.filter_selection"},
+    ]
+    assert doc["nodes"]["chart"]["component"] == "Lumen/view"
+    unchanged = {"flowdash": 1, "nodes": {"totals": {"component": "Lumen/sql"}}, "edges": []}
+    assert current_views(unchanged) is unchanged

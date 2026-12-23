@@ -7,14 +7,16 @@ query and fetches only the columns its spec reads.
 
 Dashboards saved while Lumen drew these with view nodes of its own name them
 ``Lumen/view``, ``Lumen/table_view`` and ``Lumen/deckgl``, with the input
-``pipeline``. ``alias_former_views`` declares those as former names of the
-built-in views, so such a dashboard loads with the built-in views and saves
-under their ids; the configs are the same.
+``pipeline``. ``current_views`` rewrites such a dashboard, and
+``migrate_former_views`` the dashboards, reports and chats of a store, to the
+built-in views and their ``data`` input; the configs are the same.
 """
 from __future__ import annotations
 
+import logging
+
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from panel_flowdash.views import (
@@ -24,6 +26,8 @@ from panel_flowdash.views import (
     table_fields,
 )
 
+logger = logging.getLogger(__name__)
+
 # The ids Lumen's own view nodes had, and the built-in views that replaced them.
 FORMER_VIEW_IDS = {
     "Lumen/view": VIEW_ID,
@@ -31,8 +35,9 @@ FORMER_VIEW_IDS = {
     "Lumen/deckgl": DECKGL_ID,
 }
 
-# The former name of the views' data input.
+# The former name of the views' data input, and its current name.
 FORMER_INPUT = "pipeline"
+VIEW_INPUT = "data"
 
 
 def _check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
@@ -71,14 +76,9 @@ VIEW_KINDS = {
 }
 
 
-def current_view_id(component: Any) -> Any:
-    """The current id of a view ``component`` a saved dashboard may name by its former Lumen id."""
-    return FORMER_VIEW_IDS.get(component, component) if isinstance(component, str) else component
-
-
 def view_kind(component: Any) -> ViewKind | None:
-    """The built-in view of ``component``, by its current or former id, or None for any other component."""
-    return VIEW_KINDS.get(current_view_id(component))
+    """The built-in view of ``component``, or None for any other component."""
+    return VIEW_KINDS.get(component) if isinstance(component, str) else None
 
 
 def view_fields(component: Any) -> Callable[[Any], set[str]] | None:
@@ -112,17 +112,110 @@ def register_chart_hooks() -> None:
     register_chart_design_hook(capped_bars)
 
 
-def alias_former_views() -> None:
+def current_views(doc: Any) -> Any:
     """
-    Declare Lumen's former view ids and their ``pipeline`` input as aliases
-    of the built-in views, so dashboards saved with them load and save under
-    the built-in ids. Running it again changes nothing.
+    The dashboard ``doc``, in FlowDash's model (``items``) or YAML
+    (``nodes``) form, with its former Lumen view nodes under the ids of the
+    built-in views and their ``pipeline`` edges on the views' ``data``
+    input. ``doc`` itself when it names no former view; anything that is
+    not such a dashboard is returned as it is.
     """
-    for former, current in FORMER_VIEW_IDS.items():
-        metadata = VIEW_KINDS[current].cls.__panel_app_metadata__
-        if former not in metadata.aliases:
-            metadata.aliases.append(former)
-        metadata.port_aliases.setdefault(FORMER_INPUT, "data")
+    if not isinstance(doc, dict) or not isinstance(edges := doc.get("edges", []), list):
+        return doc
+    if isinstance(items := doc.get("items"), list):
+        views = {
+            item.get("instance_id") for item in items
+            if isinstance(item, dict) and item.get("component_id") in FORMER_VIEW_IDS
+        }
+        if not views:
+            return doc
+        items = [
+            {**item, "component_id": FORMER_VIEW_IDS[item["component_id"]]}
+            if isinstance(item, dict) and item.get("instance_id") in views else item
+            for item in items
+        ]
+        edges = [
+            {**edge, "target_port": VIEW_INPUT}
+            if isinstance(edge, dict) and edge.get("target") in views and edge.get("target_port") == FORMER_INPUT
+            else edge
+            for edge in edges
+        ]
+        return {**doc, "items": items, "edges": edges}
+    if isinstance(nodes := doc.get("nodes"), dict):
+        views = {
+            name for name, node in nodes.items()
+            if isinstance(node, dict) and node.get("component") in FORMER_VIEW_IDS
+        }
+        if not views:
+            return doc
+        nodes = {
+            name: {**node, "component": FORMER_VIEW_IDS[node["component"]]} if name in views else node
+            for name, node in nodes.items()
+        }
+        former = {f"{name}.{FORMER_INPUT}": f"{name}.{VIEW_INPUT}" for name in views}
+        edges = [
+            {**edge, "to": former[edge["to"]]}
+            if isinstance(edge, dict) and isinstance(edge.get("to"), str) and edge["to"] in former else edge
+            for edge in edges
+        ]
+        return {**doc, "nodes": nodes, "edges": edges}
+    return doc
+
+
+def _current_model(model: Any) -> Any:
+    """The stored ``model`` with its former view nodes rewritten, or ``model`` itself if it has none."""
+    nodes = model.nodes()
+    views = {item.instance_id for item in nodes if item.component_id in FORMER_VIEW_IDS}
+    if not views:
+        return model
+    items = [
+        replace(item, component_id=FORMER_VIEW_IDS[item.component_id]) if item.instance_id in views else item
+        for item in nodes
+    ]
+    edges = [
+        replace(edge, target_port=VIEW_INPUT)
+        if edge.target in views and edge.target_port == FORMER_INPUT else edge
+        for edge in model.all_edges()
+    ]
+    # Store listings may share their models, so the rewrite goes on a copy.
+    updated = replace(model)
+    updated.replace_nodes(items, edges)
+    return updated
+
+
+def migrate_former_views(store: Any) -> int:
+    """
+    Save every dashboard, report and chat of ``store`` that names a former
+    Lumen view with the built-in views instead, and return how many it
+    saved. The saved format stays the same. A read-only store is left as it
+    is, and so is an asset another writer saved since it was read.
+    """
+    from panel_flowdash.asset_store import AssetConflictError
+
+    if store is None or getattr(store, "read_only", False):
+        return 0
+    try:
+        models = store.all_assets()
+    except Exception:
+        logger.exception("Could not list the assets to rewrite former Lumen views in")
+        return 0
+    count = 0
+    # Oldest first, so assets saved at once keep their order.
+    for model in reversed(models):
+        updated = _current_model(model)
+        if updated is model:
+            continue
+        try:
+            store.save_asset(updated)
+        except (AssetConflictError, PermissionError):
+            continue
+        except Exception:
+            logger.exception("Could not rewrite the former Lumen views of asset %r", model.asset_id)
+            continue
+        count += 1
+    if count:
+        logger.info("Rewrote former Lumen views in %d assets", count)
+    return count
 
 
 __all__ = [
@@ -133,9 +226,9 @@ __all__ = [
     "VIEW_ID",
     "VIEW_KINDS",
     "ViewKind",
-    "alias_former_views",
     "capped_bars",
-    "current_view_id",
+    "current_views",
+    "migrate_former_views",
     "register_chart_hooks",
     "view_fields",
     "view_kind",

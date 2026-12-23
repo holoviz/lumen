@@ -529,9 +529,9 @@ def test_pointing_a_sql_node_at_the_metric_gives_the_metric_node_its_tile(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state"}, name="by_state")
     ops.connect("src.source", "by_state.source")
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("by_state.pipeline", "chart.pipeline")
+    ops.connect("by_state.pipeline", "chart.data")
     ops.place_tile("by_state", visible=True, index=0, width=50)
     draft = derive_draft(ctx_of(ops, ops.instance_id("by_state")))
     assert draft.structured and draft.dimensions == ["t_state"]
@@ -657,9 +657,9 @@ def test_rows_from_ad_hoc_queries_are_labelled_ad_hoc(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state"}, name="by_state")
     ops.connect("src.source", "by_state.source")
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("by_state.pipeline", "chart.pipeline")
+    ops.connect("by_state.pipeline", "chart.data")
     provenance, by = ops.editor.node_provenance(ops.instance_id("chart"))
     assert by == ops.instance_id("by_state") and provenance.kind == "ad hoc"
     assert f"{provenance.label}: {provenance.detail}" == (
@@ -681,8 +681,8 @@ def test_rows_a_query_only_picks_are_not_labelled(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT p_name, t_state, t_cap FROM turbines"}, name="picked")
     ops.connect("src.source", "picked.source")
-    ops.add_node("Lumen/table_view", {}, name="table")
-    ops.connect("picked.pipeline", "table.pipeline")
+    ops.add_node("Views/Table", {}, name="table")
+    ops.connect("picked.pipeline", "table.data")
     assert ops.editor.node_provenance(ops.instance_id("table")) is None
     ops.add_node("Widgets/KPI", {"label": "Total"}, name="total")
     ops.connect("picked.data", "total.value", [{"op": "column", "column": "t_cap"}, {"op": "aggregate", "how": "sum"}])
@@ -706,9 +706,9 @@ def test_a_query_controlling_a_filter_does_not_label_what_it_passes_on(ops, port
     ops.connect(f"states.{port}", "pick.value")
     metric = state_mw_metric(ops)
     ops.connect(f"{metric}.pipeline", "pick.pipeline")
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("pick.filtered", "chart.pipeline")
+    ops.connect("pick.filtered", "chart.data")
     assert ops.editor.node_provenance(ops.instance_id("chart"))[0].label == "Metric: state_mw"
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "mean"}, name="mean_mw")
     ops.connect("pick.filtered", "mean_mw.pipeline")
@@ -903,9 +903,9 @@ def test_deleting_a_metric_relabels_the_open_dashboards_views(ops):
 
     editor = ops.editor
     state_mw_metric(ops)
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("state_mw_metric.pipeline", "chart.pipeline")
+    ops.connect("state_mw_metric.pipeline", "chart.data")
     editor.editable = True
     editor._rebuild_tile_grid()
 

@@ -56,7 +56,9 @@ from .transforms import AGGREGATE_ID
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
 )
-from .views import DECKGL_ID, TABLE_VIEW_ID, VIEW_ID
+from .views import (
+    DECKGL_ID, TABLE_VIEW_ID, VIEW_ID, migrate_former_views,
+)
 
 LIBRARY = "lumen.flowdash"
 
@@ -699,10 +701,12 @@ def build_project_routes(
     data = _with_data_section(params)
     if data:
         _with_moved_admin_sections(params)
+    store = AssetStore(str(db_path))
+    migrate_former_views(store)
     routes = FlowDashApp.build_routes(
         project_dir=str(directory),
         registry={},
-        store=AssetStore(str(db_path)),
+        store=store,
         component_libraries=[LIBRARY, *params.pop("component_libraries", [])],
         editor_options=editor_options,
         agent_sensitive_components=list(params.pop("agent_sensitive_components", [])),

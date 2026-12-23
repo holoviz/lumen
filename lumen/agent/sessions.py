@@ -28,7 +28,7 @@ from pydantic_evals import Case
 from ..evals.cases import Expected, Inputs
 from ..evals.results import MAX_ROWS
 from ..flowdash import (
-    COMPONENTS, METRICS_KEY, SOURCE_ID, TABLE_ID, bind_source,
+    COMPONENTS, METRICS_KEY, SOURCE_ID, TABLE_ID, bind_source, current_views,
 )
 from . import _graph
 from ._graph import node_sql
@@ -92,7 +92,7 @@ def rerun(dashboard: str, source: Any, metrics: Any = None) -> FlowDash:
     table nodes bound to ``source``, and ``metrics``.
     """
     editor = FlowDash(components=COMPONENTS, context={METRICS_KEY: metrics} if metrics else {})
-    doc = dashboard_from_yaml(dashboard)
+    doc = current_views(dashboard_from_yaml(dashboard))
     refs = [
         item["config"]["ref"] for item in doc["items"]
         if item["component_id"] in (SOURCE_ID, TABLE_ID) and (item.get("config") or {}).get("ref")

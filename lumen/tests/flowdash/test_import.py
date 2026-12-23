@@ -145,7 +145,7 @@ def test_project_loaders_register_sections_on_first_access():
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
-def test_component_discovery_registers_sections_and_former_views():
+def test_component_discovery_registers_sections():
     pytest.importorskip("duckdb")
     code = textwrap.dedent("""
         from panel_flowdash.component_library import library_components
@@ -157,8 +157,8 @@ def test_component_discovery_registers_sections_and_former_views():
         assert vars(fd)['__flowdash_components__'] is fd.COMPONENTS
         assert set(entries) == set(fd.COMPONENTS)
         assert {fd.ANALYSIS_ID, fd.DERIVE_ID, fd.SOURCE_ID} <= entries.keys()
-        for former, current in fd.FORMER_VIEW_IDS.items():
-            assert former in fd.VIEW_KINDS[current].cls.__panel_app_metadata__.aliases
+        for kind in fd.VIEW_KINDS.values():
+            assert not kind.cls.__panel_app_metadata__.aliases
         for name in fd.__all__:
             getattr(fd, name)
     """)
