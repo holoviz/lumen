@@ -3,7 +3,8 @@ import pytest
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash.agent import OperationError
+from panel_flowdash.agent import TOOLS, OperationError
+from panel_flowdash.agent.assistant import Offer
 from pydantic_ai.messages import ModelResponse, TextPart
 from pydantic_ai.models.function import FunctionModel
 
@@ -179,11 +180,20 @@ async def test_get_report_appends_lumens_context(ctx, session):
     assert "- paid_chart (chart): bar x=region, y=total" in catalogue
 
 
+TOOL_NAMES = frozenset(tool.__name__ for tool in TOOLS)
+
+
+def _offered(kwargs):
+    """The instructions of a run offered every FlowDash tool the agent is created with."""
+    tools = kwargs["tools"]
+    return kwargs["instructions"](Offer(frozenset(TOOL_NAMES if tools is None else tools)))
+
+
 def test_only_agents_with_report_tools_get_report_instructions(monkeypatch):
     given = []
     monkeypatch.setattr(
         assistant, "create_flowdash_agent",
-        lambda *args, **kwargs: given.append(kwargs["instructions"]) or assistant.Agent("test"),
+        lambda *args, **kwargs: given.append(_offered(kwargs)) or assistant.Agent("test"),
     )
     assistant.create_agent("test")
     assistant.create_agent("test", dashboard_tools="layout")
@@ -197,7 +207,7 @@ def test_layout_agent_gets_run_pending_wording(monkeypatch):
     given = []
     monkeypatch.setattr(
         assistant, "create_flowdash_agent",
-        lambda *args, **kwargs: given.append(kwargs["instructions"]) or assistant.Agent("test"),
+        lambda *args, **kwargs: given.append(_offered(kwargs)) or assistant.Agent("test"),
     )
     assistant.create_agent("test")
     assistant.create_explore_agent("test")
@@ -209,6 +219,31 @@ def test_layout_agent_gets_run_pending_wording(monkeypatch):
     assert "add_sql" in wording and "add_chart" in wording
     assert wording not in data and wording not in explore and wording not in custom
     assert wording in layout and wording in full
+
+
+async def test_report_guidance_follows_the_report_tools_a_run_is_offered():
+    seen = []
+
+    def capture(messages, info):
+        seen.append(info)
+        return ModelResponse(parts=[TextPart("ok")])
+
+    model = FunctionModel(capture)
+    agent = assistant.create_agent(model, dashboard_tools="layout")
+    sess = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=agent)
+    try:
+        # A dashboard without a report of its own is offered no report tools
+        await agent.run("Hi", deps=sess.deps)
+        sess.ops.ask_in_report("What is paid revenue by region?")
+        await agent.run("Hi", deps=sess.deps)
+    finally:
+        sess.close()
+    without, with_report = seen
+    for info, has_report in ((without, False), (with_report, True)):
+        offered = {tool.name for tool in info.function_tools}
+        assert ("run_pending" in offered) is ("edit_report" in offered) is has_report
+        assert (assistant.RUN_PENDING_INSTRUCTIONS.strip() in info.instructions) is has_report
+        assert (REPORT_INSTRUCTIONS.strip() in info.instructions) is has_report
 
 
 async def test_layout_agent_answers_pending_report_question_with_lumen_tools():

@@ -293,6 +293,59 @@ async def test_evaluator_rejects_wrong_result():
     assert report.cases[0].assertions["rows"].value is False
 
 
+@pytest.mark.parametrize(("name", "answer", "matches"), [
+    ("sales_followup", "The total is 35.", True),
+    ("sales_followup", "The total is **$35.00**.", True),
+    ("sales_followup", "The total is 135.", False),
+    ("sales_followup", "The total is 350.", False),
+    ("sales_followup", "The total is 35.75.", False),
+    ("sales_followup", "The total is -35.", False),
+    ("sales_followup", "The total is -$35.", False),
+    ("sales_followup", "The total is $-35.", False),
+    ("sales_followup", "The total is 0.35.", False),
+    ("sales_followup", "The total is 35,000.", False),
+    ("sales_followup", None, False),
+    ("agent_sql_chat", "Category B accounts for 120.", False),
+])
+@pytest.mark.asyncio
+async def test_numeric_answer_contains_in_sales_cases(name, answer, matches):
+    """Only a complete value in the final answer satisfies the sales check."""
+    case = next(case for case in DATASET.cases if case.name == name)
+    dataset = Dataset(name="sales", cases=[case], evaluators=[CheckResult()])
+    turns = [Turn(prompt, "success", "35", [], [], None, None, None, None, []) for prompt in case.inputs.prompts]
+    turns[-1].answer = answer
+    report = await dataset.evaluate(lambda inputs: Output(turns))
+    assert report.cases[0].assertions["answer"].value is matches
+
+
+@pytest.mark.parametrize(("expected", "answer", "matches"), [
+    ("35", "135", True),
+    ("sale", "sales", True),
+    ("sales", "Sales", False),
+    (True, "1", False),
+    (False, "0", False),
+    (35, "30-35", True),
+    (35, "30\u221235", True),
+    (-35, "30-35", False),
+    (35, "35USD", True),
+    (35, "35k", False),
+    (-1234.5, "Balance: -1,234.50", True),
+    (1234.5, "Balance: -1,234.50", False),
+    (3, "As of 2024-03-15.", False),
+    (15, "As of 2024-03-15.", False),
+    (35, "Updated at 10:35.", False),
+    (35, "Updated 2024-03-15T10:35:00, total 35.", True),
+])
+@pytest.mark.asyncio
+async def test_answer_contains(expected, answer, matches):
+    """Strings are literal substrings and numbers are compared by value."""
+    case = Case(name="answer", inputs=Inputs(["total"]), metadata=Expected(answer_contains=expected))
+    dataset = Dataset(name="answer", cases=[case], evaluators=[CheckResult()])
+    turn = Turn("total", "success", answer, [], [], None, None, None, None, [])
+    report = await dataset.evaluate(lambda inputs: Output([turn]))
+    assert report.cases[0].assertions["answer"].value is matches
+
+
 @pytest.mark.asyncio
 async def test_evaluator_accepts_unordered_rows():
     """SQL results without ORDER BY are compared as row sets."""

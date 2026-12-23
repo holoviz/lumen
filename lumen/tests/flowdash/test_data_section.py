@@ -10,7 +10,7 @@ pytest.importorskip("duckdb")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash import AssetItem, MemoryAssetStore, routing
 from panel_flowdash.admin import admin_sections
 from panel_flowdash.ui import column_label, page_column
 
@@ -626,7 +626,7 @@ def test_a_connector_source_offers_its_fields_again_without_its_secrets(project,
     assert "snowflake://LUMEN@acme/ANALYTICS" in _text(view) and "hunter2" not in _text(view)
     view.reconnect(next(s for s in view.sources if s.ref == "sales"))
     dialog = view.catalog._upload_dialog
-    assert dialog.connecting and dialog._connector.value == "snowflake" and dialog._ref.value == "sales"
+    assert dialog.connecting and dialog.connector.name == "snowflake" and dialog._ref.value == "sales"
     assert dialog.values()["account"] == "acme" and dialog.values()["password"] == ""
 
 
@@ -865,3 +865,17 @@ def test_a_source_filter_keeps_the_tables_and_what_they_read(project):
     # Drawn again after the data changed, the tables are read again.
     view.reload()
     assert view.catalog is not catalog
+
+
+@pytest.mark.parametrize("root", ["", "/a", "/x/a"])
+def test_a_change_to_the_page_shown_draws_it_again_under_a_mount(project, monkeypatch, root):
+    view = page(project, admin=True)
+    reloads = []
+    monkeypatch.setattr(view, "reload", lambda **_: reloads.append(1))
+    location = SimpleNamespace(pathname=f"{root}/data", path="/data", root=root, search="")
+    monkeypatch.setattr(routing, "_served", lambda _location: True)
+    monkeypatch.setattr(pn.state, "_location", location)
+    view._changed("/data")
+    assert (reloads, view.opened) == ([1], [])
+    view._changed("/data?source=shop")
+    assert view.opened == ["/data?source=shop"]

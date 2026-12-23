@@ -131,7 +131,7 @@ def test_source_overview_calls_the_llm_once(messy_source):
 
 
 async def test_overview_says_when_its_statistics_are_from_a_sample(messy_source, monkeypatch):
-    from lumen.ai.table_stats import ColumnStats, TableStats
+    from lumen.data.stats import ColumnStats, TableStats
     from lumen.notebook import overview as overview_module
 
     class SampledStore:

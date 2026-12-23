@@ -244,7 +244,7 @@ async def test_set_config_sends_a_kelvin_column_compared_with_celsius_back_once(
 async def test_add_analysis_shares_rows_only_at_sample(share):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Passthrough(Analysis):
         """Return the rows as they are."""
@@ -444,7 +444,7 @@ async def test_the_notice_does_not_say_the_user_sees_the_result(ctx, monkeypatch
 async def test_masking_reaches_a_metric_dimension_and_an_analysis(session, ctx, monkeypatch):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     await list_tables(ctx)
@@ -658,7 +658,7 @@ async def test_classifying_a_metric_result_derives_no_source(ctx, monkeypatch):
     await list_tables(ctx)
     await add_metric(ctx, "pivot_pay", "pivot_metric")
     pipeline = _graph.output(ctx.deps.ops, "pivot_metric", "pipeline")
-    nodes._RESULT_SOURCES[pipeline][1] = None
+    nodes._result_entry(pipeline)[1] = None
 
     def derive(*args, **kwargs):
         raise AssertionError("derived a source to classify a result")
@@ -751,7 +751,7 @@ async def test_none_leaves_out_the_metric_advice(ctx, monkeypatch):
 @pytest.fixture
 def analysis_session(source):
     pytest.importorskip("instructor")
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Passthrough(Analysis):
         """Return the rows as they are."""
@@ -1141,7 +1141,7 @@ async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_t
 ):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Prefixed(Analysis):
         """Pivot the salaries and prefix the headings."""
@@ -1983,10 +1983,9 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
     add_table(ctx, "firms", "firms_table")
     calls = []
-    for method in ("_fetch_df", "_execute_resolving_tables"):
-        original = getattr(DuckDBSource, method)
-        monkeypatch.setattr(DuckDBSource, method, lambda self, cursor, sql, *a, _o=original, **k: (
-            calls.append(sql) if "sum(salary)" in sql.lower() else None, _o(self, cursor, sql, *a, **k))[1])
+    original = DuckDBSource._fetch_df
+    monkeypatch.setattr(DuckDBSource, "_fetch_df", lambda self, cursor, sql, *a, **k: (
+        calls.append(sql) if "sum(salary)" in sql.lower() else None, original(self, cursor, sql, *a, **k))[1])
     # A cold metric under the stored dashboard's node name, which nothing has computed
     ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
                  name="rows")
@@ -2238,7 +2237,7 @@ async def test_a_filter_control_reply_names_shared_values(ctx):
 async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, setting, normalize):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class OneRow(Analysis):
         """Pivot the salaries by person."""

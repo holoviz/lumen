@@ -122,8 +122,14 @@ def require_access(value: Any, context: Mapping[str, Any] | None = None) -> None
 
 
 def make_pipeline(*, source: Source, **params) -> Pipeline:
+    """
+    A pipeline a node owns. It watches neither its source nor its steps: the
+    dashboard's refresh and a changed node build a new one, and reading its
+    data recomputes it once its source reloads (see ``Pipeline._held_is_valid``),
+    so a replaced pipeline and its rows are freed as soon as nothing refers to it.
+    """
     cls = _DocumentPipeline if document_read(source) else Pipeline
-    return cls(source=source, **params)
+    return cls(source=source, _lean=True, **params)
 
 
 @contextmanager

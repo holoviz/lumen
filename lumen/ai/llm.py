@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextvars
+import html
 import inspect
 import json
 import logging
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Any, Literal, NotRequired, TypedDict,
+    Any, Literal, NotRequired, TypedDict,
 )
 from urllib.parse import urlsplit
 
@@ -36,11 +37,16 @@ from instructor.processing.multimodal import Image
 from openai import OpenAI as OpenAIClient
 from pydantic import BaseModel, ValidationError, create_model
 
+from ..data.utils import (
+    format_msg_content, format_tool_error, format_unknown_name, log_debug,
+    truncate_string,
+)
 from .config import UNRECOVERABLE_ERRORS
 from .interceptor import Interceptor
 from .services import (
     PROVIDER_ENV_VARS, AnthropicMixin, AzureMistralAIMixin, AzureOpenAIMixin,
     BedrockMixin, GenAIMixin, LlamaCppMixin, MistralAIMixin, OpenAIMixin,
+    from_environment, remember_environment,
 )
 from .tool_trace import (
     ModelCall, ToolCall, capture_trace, is_tracing, record_trace,
@@ -48,14 +54,7 @@ from .tool_trace import (
 from .usage import (
     UsageCollector, capture_usage, meter_method, parse_usage, record_usage,
 )
-from .utils import (
-    format_exception, format_msg_content, format_tool_error,
-    format_unknown_name, log_debug, truncate_string,
-)
 
-if TYPE_CHECKING:
-    from .tools import FunctionTool
-    from .tools.mcp import MCPTool
 
 class Message(TypedDict):
     role: Literal["system", "user", "assistant", "tool"]
@@ -208,6 +207,14 @@ REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
 # Every content shape a message may carry an image in, before and after
 # _check_for_image normalises it.
 IMAGE_TYPES = (bytes, Image, pn.pane.image.ImageBase)
+
+
+def _format_exception(exc: Exception, limit: int = 0) -> str:
+    """An exception and its traceback as HTML, for a status message."""
+    e_msg = html.escape(str(exc)).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
+    tb = html.escape('\n'.join(traceback.format_exception(exc, limit=limit))).replace('\033[1m', '<b>').replace('\033[0m', '</b>')
+    return f'<b>{type(exc).__name__}</b>: {e_msg}\n<pre style="overflow-y: auto">{tb}</pre>'
+
 
 # How OpenAI-compatible APIs and gateways say a model cannot read images at all.
 IMAGE_CAPABILITY_ERROR = re.compile(
@@ -422,7 +429,7 @@ class Llm(param.Parameterized):
         Default tools that are always available to this LLM instance.
         These are combined with any tools passed directly to invoke()
         or stream() calls. Accepts the same types as the tools argument
-        on those methods (dicts, FunctionTool, or MCPTool instances).""")
+        on those methods (dicts or tool objects).""")
 
     logfire_tags = param.List(default=None, doc="""
         Whether to log LLM calls and responses to logfire.
@@ -851,7 +858,7 @@ class Llm(param.Parameterized):
         response_model: type[BaseModel] | None = None,
         allow_partial: bool = False,
         model_spec: str | dict = "default",
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None = None,
+        tools: list[Any] | None = None,
         submit_tool: SubmitTool | None = None,
         **input_kwargs,
     ) -> BaseModel | str:
@@ -869,8 +876,8 @@ class Llm(param.Parameterized):
         allow_partial: bool
             Whether to allow the LLM to only partially fill
             the provided response_model.
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None
-            Tool definitions, FunctionTool, or MCPTool instances to pass through.
+        tools: list[Any] | None
+            Tool definitions or tool objects to pass through.
             When ``response_model`` is also given, the client runs tool calls in a loop
             until none are requested, then requests the structured response (tools may be unused).
             Tool errors, unknown tools and invalid arguments are returned to the model as
@@ -1062,7 +1069,7 @@ class Llm(param.Parameterized):
 
     async def _run_tool_round(
         self,
-        tool_instances: dict[str, FunctionTool | MCPTool],
+        tool_instances: dict[str, Any],
         tool_calls: list[Any],
         tool_contexts: dict[str, Any],
         messages: list[Message],
@@ -1108,8 +1115,8 @@ class Llm(param.Parameterized):
 
     def _combine_tools(
         self,
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None,
-    ) -> list[dict[str, Any] | FunctionTool | MCPTool] | None:
+        tools: list[Any] | None,
+    ) -> list[Any] | None:
         """Combine instance-level ``self.tools`` with per-call *tools*.
 
         ``tools=None`` means "use instance tools"; an explicit empty list opts
@@ -1127,9 +1134,9 @@ class Llm(param.Parameterized):
     @classmethod
     def _normalize_tools(
         cls,
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None,
-    ) -> tuple[list[dict[str, Any]] | None, dict[str, FunctionTool | MCPTool], dict[str, Any]]:
-        tool_instances: dict[str, FunctionTool | MCPTool] = {}
+        tools: list[Any] | None,
+    ) -> tuple[list[dict[str, Any]] | None, dict[str, Any], dict[str, Any]]:
+        tool_instances: dict[str, Any] = {}
         tool_contexts: dict[str, Any] = {}
         if not tools:
             return None, tool_instances, tool_contexts
@@ -1140,21 +1147,21 @@ class Llm(param.Parameterized):
                 tool = tool.get("tool")
             else:
                 tool_context = None
-            if callable(tool) and hasattr(tool, "__lumen_tool_annotations__"):
-                # Deferred: .tools -> .tools.base -> .actor -> .llm is a cycle.
-                from .tools import FunctionTool
-                tool = FunctionTool(tool)
             if hasattr(tool, "_model"):
                 tool_instances[tool.name] = tool  # type: ignore[assignment]
                 if tool_context is not None:
                     tool_contexts[tool.name] = tool_context
                 tool_specs.append(cls._tool_spec_from_tool(tool))  # type: ignore[arg-type]
+            elif isinstance(tool, dict):
+                tool_specs.append(tool)
             else:
-                tool_specs.append(tool)  # type: ignore[arg-type]
+                raise TypeError(
+                    f"Tools must be spec dicts or objects with an argument model, got {type(tool).__name__}."
+                )
         return tool_specs, tool_instances, tool_contexts
 
     @classmethod
-    def _tool_spec_from_tool(cls, tool: FunctionTool | MCPTool) -> dict[str, Any]:
+    def _tool_spec_from_tool(cls, tool: Any) -> dict[str, Any]:
         schema = tool._model.model_json_schema()
         description = tool.purpose or schema.get("description") or ""
         return {
@@ -1347,7 +1354,7 @@ class Llm(param.Parameterized):
         return name, args or {}, call_id, error
 
     @staticmethod
-    def _describe_tool_parameters(tool: FunctionTool | MCPTool) -> str:
+    def _describe_tool_parameters(tool: Any) -> str:
         schema = tool._model.model_json_schema()
         required = set(schema.get("required", []))
         params = [
@@ -1357,7 +1364,7 @@ class Llm(param.Parameterized):
         return ", ".join(params) or "none"
 
     @classmethod
-    def _validate_tool_arguments(cls, tool: FunctionTool | MCPTool, arguments: dict[str, Any]) -> str | None:
+    def _validate_tool_arguments(cls, tool: Any, arguments: dict[str, Any]) -> str | None:
         """Check model-supplied arguments against the tool's pydantic model before running it."""
         model = getattr(tool, "_model", None)
         if model is None:
@@ -1404,20 +1411,19 @@ class Llm(param.Parameterized):
         state.answer = answer
         return None
 
-    async def _execute_tool(self, tool: FunctionTool | MCPTool, arguments: dict[str, Any]) -> Any:
-        # Deferred: .tools -> .tools.base -> .actor -> .llm is a cycle.
-        from .tools import FunctionTool, MCPTool
-        if isinstance(tool, MCPTool):
-            return await tool.execute(**arguments)
-        if isinstance(tool, FunctionTool):
-            if inspect.iscoroutinefunction(tool.function):
-                return await tool.function(**arguments)
-            return await asyncio.to_thread(tool.function, **arguments)
+    async def _execute_tool(self, tool: Any, arguments: dict[str, Any]) -> Any:
+        if (execute := getattr(tool, "execute", None)) is not None:
+            result = execute(**arguments)
+            return await result if inspect.isawaitable(result) else result
+        if (function := getattr(tool, "function", None)) is not None:
+            if inspect.iscoroutinefunction(function):
+                return await function(**arguments)
+            return await asyncio.to_thread(function, **arguments)
         raise TypeError(f"Unsupported tool type for {tool.name!r}: {type(tool)!r}")
 
     async def _run_tool_calls(
         self,
-        tool_instances: dict[str, FunctionTool | MCPTool],
+        tool_instances: dict[str, Any],
         tool_calls: list[Any],
         tool_contexts: dict[str, Any],
         messages: list[Message],
@@ -1558,7 +1564,7 @@ class Llm(param.Parameterized):
         response_model: type[BaseModel] | None = None,
         field: str | None = None,
         model_spec: str | dict = "default",
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None = None,
+        tools: list[Any] | None = None,
         **kwargs,
     ):
         """
@@ -1574,8 +1580,8 @@ class Llm(param.Parameterized):
             A Pydantic model that the LLM should materialize.
         field: str
             The field in the response_model to stream.
-        tools: list[dict[str, Any] | FunctionTool | MCPTool] | None
-            Tool definitions, FunctionTool, or MCPTool instances to pass through.
+        tools: list[Any] | None
+            Tool definitions or tool objects to pass through.
         model: Literal['default' | 'reasoning' | 'sql']
             The model as listed in the model_kwargs parameter
             to invoke to answer the query.
@@ -3902,9 +3908,11 @@ class AINavigator(OpenAI):
             The API endpoint; should include the full address, including the port.""")
 
     def __init__(self, **params):
-        if "endpoint" not in params:
-            params["endpoint"] = os.environ.get("AINAVIGATOR_BASE_URL", "http://localhost:8080/v1")
+        taken = from_environment(
+            params, endpoint=lambda: os.environ.get("AINAVIGATOR_BASE_URL", "http://localhost:8080/v1"),
+        )
         super().__init__(**params)
+        remember_environment(self, taken)
 
     mode = param.Selector(default=Mode.JSON_SCHEMA)
 
@@ -3932,17 +3940,26 @@ class AICatalyst(OpenAI):
     mode = param.Selector(default=Mode.JSON_SCHEMA)
 
     def __init__(self, **params):
-        if "api_key" not in params:
-            params["api_key"] = os.environ.get("AI_CATALYST_API_KEY")
-        if "endpoint" not in params:
-            params["endpoint"] = os.environ.get("AI_CATALYST_BASE_URL")
+        taken = from_environment(
+            params, api_key=lambda: os.environ.get("AI_CATALYST_API_KEY"),
+            endpoint=lambda: os.environ.get("AI_CATALYST_BASE_URL"),
+        )
         super().__init__(**params)
+        remember_environment(self, taken)
 
     model_kwargs = param.Dict(default={
         "default": {"model": "ai_catalyst"},
     })
 
     select_models = param.List(default=["ai_catalyst"], constant=True, doc="Available models for selection dropdowns")
+
+
+def _ollama_host() -> str | None:
+    """The endpoint OLLAMA_HOST names, if set. Ollama accepts "host", "host:port" or a full URL there."""
+    if not (host := os.environ.get("OLLAMA_HOST")):
+        return None
+    url = urlsplit(host if "://" in host else f"http://{host}")
+    return f"{url.scheme}://{url.hostname}:{url.port or 11434}/v1"
 
 
 class Ollama(OpenAI):
@@ -3978,11 +3995,9 @@ class Ollama(OpenAI):
     temperature = param.Number(default=0.25, bounds=(0, None), allow_None=True, constant=True)
 
     def __init__(self, **params):
-        if "endpoint" not in params and (host := os.environ.get("OLLAMA_HOST")):
-            # Ollama accepts "host", "host:port" or a full URL here.
-            url = urlsplit(host if "://" in host else f"http://{host}")
-            params["endpoint"] = f"{url.scheme}://{url.hostname}:{url.port or 11434}/v1"
+        taken = from_environment(params, endpoint=_ollama_host)
         super().__init__(**params)
+        remember_environment(self, taken)
 
     def models(self, endpoint: str | None = None) -> set[str]:
         """Return the set of available model identifiers from Ollama."""
@@ -4363,7 +4378,7 @@ class WebLLM(Llm):
             self._status.param.update(
                 status="failed",
                 name="LLM Not Connected",
-                description='❌ '+(format_exception(e, limit=3) if log_level == 'DEBUG' else "Failed to connect to LLM"),
+                description='❌ '+(_format_exception(e, limit=3) if log_level == 'DEBUG' else "Failed to connect to LLM"),
             )
             raise e
         else:

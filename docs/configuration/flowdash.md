@@ -29,7 +29,7 @@ lumen serve penguins.csv \
 
 A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run Ask on a model on your own machine, see [Running with local models](local_models.md).
 
-The Lumen AI explorer of Lumen 1.x is served by `lumen-ai serve` until it is retired; its options (`--provider`, `--api-key`, `--model`, `--temperature` and the like) apply only there. Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
+The Lumen AI explorer of Lumen 1.x and its `lumen-ai serve` command are removed; `lumen serve` refuses their options (`--provider`, `--api-key`, `--model`, `--temperature` and the like). Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
 
 ## Sources
 
@@ -298,6 +298,26 @@ As a named admin, choose **Connect folder**, an approved root alias and optional
 
 Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
 
+#### Sync a PDF from a URL
+
+Set `FLOWDASH_SECRET_KEY` and list the approved HTTPS origins in the server environment before starting the [signed-in project](#enable-documents-in-a-signed-in-project). Separate origins with spaces and include each redirect destination. For example:
+
+```bash
+export LUMEN_DOCUMENT_HTTPS_ORIGINS="https://files.example.org https://cdn.example.org"
+```
+
+The default is no remote access. To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Plain HTTP accepts neither credentials nor query strings. Never use it for private files. See [outbound policy](#connect-a-remote-document-worker) for the network checks.
+
+As a named admin, open **Data > Documents > Connect remote**. Enter one PDF URL and, for HTTPS, an optional bearer token. Choose a size limit and a manual, hourly, daily or weekly schedule. The server must return an uncompressed `application/pdf` response.
+
+For HTTPS, **Test connection** requests the first byte with GET so you can use a URL signed for GET. Lumen reads the total size from `Content-Range` or, if the server ignores the range, from `Content-Length` when available. For plain HTTP, it uses HEAD instead. In both cases Lumen closes the connection after reading the headers. The smaller of the chosen limit, the worker limit and 64 MiB applies even if the server doesn't report a size.
+
+If the [connection is blocked](../assets/images/web-pdf-blocked.png), check the approved origins, public address, credentials and server key. Once you see the [transfer estimate](../assets/images/web-pdf-estimate.png), choose **Save and sync** to create a private collection with assistant access off by default. Lumen stores the URL and credentials encrypted and lists the [synced file](../assets/images/web-pdf-sync.png) as `Remote document.pdf`. It doesn't follow links in the file.
+
+Use **Edit connection** to change the schedule or replace the token. A blank token keeps the saved one. A different URL or size limit requires a new connection.
+
+**Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
+
 #### Upload private documents
 
 Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
@@ -333,7 +353,32 @@ Turn on **Allow assistant access** for the collection. Ask lists only documents 
 
 Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
 
-Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
+Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open.
+
+#### Reopen a private answer
+
+In **Chats**, reopen the conversation and select a citation number to inspect the passage. Choose **Follow up** to select the same documents, then ask your question. Check the model and approve the request again. The model gets the earlier question and the verified passages with new citation markers, not the earlier answer or tool history.
+
+FlowDash saves only a reference in the chat. Lumen keeps the question, verified answer and source locations in private project storage. Only the original reader can reopen them with the same model and access to the full selection. If you select different documents, earlier answers stay hidden until you return to the original selection.
+
+If a selected file changes or loses assistant access, even an uncited one, the answer and follow-ups that used it become unavailable. Deleting the chat removes its private records. Revocation can't recall copies already sent to a model, browser or download.
+
+If the chat fails to save, you can still inspect citations in this session. Look for **Private · Not saved** on session-only answers. These include answers in the dashboard drawer, answers without citations and chats on older FlowDash hosts without protected history. Lumen also skips saving if it detects a URL or credentials in the question or answer.
+
+#### Enable local semantic search
+
+Indexed project documents use SQLite FTS5 by default. To include related passages even when the wording differs, install one of the extras below on the POSIX server. Set `LUMEN_DOCUMENT_MODEL` to the absolute path of a trusted, read-only directory outside the project inputs and static roots. Copy the files below into that directory before starting the server, since the encoder never downloads weights.
+
+| `LUMEN_DOCUMENT_ENCODER` | Install | Model | Files in `LUMEN_DOCUMENT_MODEL` |
+| --- | --- | --- | --- |
+| `static` (default when enabled) | `lumen[docs-embed]` | `minishlab/potion-base-8M` | `tokenizer.json` and `model.safetensors` |
+| `bge` | `lumen[docs-onnx]` | `BAAI/bge-small-en-v1.5` | `tokenizer.json` and `onnx/model.onnx` copied as `model.onnx` |
+
+Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project runs one local encoder process. Every 30 seconds the scheduler checks for new chunks and builds vectors from stored text in batches of 32. If the worker can't start, check the server log. It retries after ten minutes.
+
+The search tool reports `hybrid` when it combines lexical and cosine ranks for the selected, authorized documents. It reports a `lexical:` fallback reason while the index is incomplete, if the encoder fails, if vectors and chunk IDs exceed 256 MiB per project or if semantic search takes more than two seconds. Direct PDF reads and chat model permissions don't change.
+
+Both encoders returned passages for every unanswerable question in the [offline evaluation](https://github.com/holoviz/lumen/blob/branch_2.0/tests/evals/README.md#optional-local-semantic-search). Check questions with no answer in your own documents before enabling this option.
 
 #### Attach a PDF in Explore
 
@@ -410,7 +455,7 @@ service = project.context["lumen.document_service"]
 patterns = document_patterns(service)
 ```
 
-Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
+Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. To serve the app below the prefix, for example next to other FlowDash apps in the same server, pass `mount="/a"` to `build_project_routes`: each project's PDF route is then admitted by the sign-in of its own mount, and the content URL becomes `/team/a/lumen/documents/...`. A loaded documents project can be served on one mount only. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
 
 Call `content_url(document_id, version)` on the document session and give the viewer the returned URL, which looks like `/team/lumen/documents/<id>/versions/<version>/content`. If you omit `version`, Lumen selects the current publication. Keep the text preview if the method returns `None` or the viewer cannot load the PDF. Never mount the blob directory as static files.
 
@@ -564,7 +609,7 @@ The agent's `list_tables` lists the app's metrics with their descriptions, forma
 
 ## What's removed in 2.0
 
-Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is no converter for 1.x YAML specs: rebuild a dashboard in the FlowDash editor, or with Lumen's agent. The Python data APIs (`Source`, `Pipeline`, the SQL transforms, `ConstantFilter`, `WidgetFilter`, `ParamFilter`, `Columns`, `Iloc`, `Range` and the views) stay, as does the Lumen AI explorer served by `lumen-ai serve`.
+Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is no converter for 1.x YAML specs: rebuild a dashboard in the FlowDash editor, or with Lumen's agent. The Python data APIs (`Source`, `Pipeline`, the SQL transforms, `ConstantFilter`, `WidgetFilter`, `ParamFilter`, `Columns`, `Iloc`, `Range` and the views) stay. The Lumen AI explorer and its `lumen-ai serve` command are removed too: ask questions in the FlowDash app's Ask or with the notebook API.
 
 | Removed | Replacement |
 | --- | --- |
@@ -580,4 +625,5 @@ Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is 
 | `Pipeline.precache` | None. Source caching (`cache_dir`, `cache_per_query`) stays. |
 | Full-table downloads in a dashboard (`Download` in a layout, CSV, JSON, XLSX and Parquet) | A node's data preview downloads its rows as CSV; reports export to HTML, PDF, DOCX, Markdown and notebooks. |
 | The REST provider (`panel serve --rest-provider lumen`, `lumen.rest.publish`) | None. |
+| The Lumen AI explorer: the `lumen-ai serve` command and its options (`--provider`, `--api-key`, `--model`, `--agents` and the rest), `ExplorerUI`, `ChatUI`, and the `lumen.ai` agents, coordinators, tools, source controls, reports, stories, embeddings and vector stores | Ask in the FlowDash app served by `lumen serve`, whose agent takes its models from `--agent-model` or the project file's `ai:` section, and the notebook API (`lumen.read(...).ask(...)`). |
 | `IntakeSource`, `IntakeSQLSource`, `IntakeDremioSource` and `IntakeDremioSQLSource` | None. Materialize the data to files or a database Lumen reads (DuckDB, SQLAlchemy, Snowflake, BigQuery). |

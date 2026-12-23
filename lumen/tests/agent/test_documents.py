@@ -200,6 +200,24 @@ async def test_hosted_refuses_before_sending_the_prompt(hosted, bad):
     assert 'CANARY' not in repr(host.agent_session.explore_runner.state.events)
 
 
+async def test_hosted_search_reports_lexical_fallback_with_scoped_evidence(hosted, tmp_path):
+    from lumen.documents.embeddings import LocalEncoder, SemanticIndex
+    from lumen.flowdash.home import COLLECTION_PREFIX
+
+    host = hosted.open('bob')
+    _scope(host, COLLECTION_PREFIX + hosted.key)
+    semantic = hosted.service._semantic = SemanticIndex(LocalEncoder(tmp_path / 'missing'))
+    await asyncio.to_thread(semantic.backfill, hosted.service._store)
+    hosted.steps.extend([
+        ('search_documents', {'query': 'revenue'}),
+        lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
+    ])
+    await _ask(host)
+    result = hosted.calls[1][0][-1].parts[-1].content
+    assert result['retrieval'].startswith('lexical:')
+    assert [hit['document_id'] for hit in result['passages']] == [hosted.first]
+
+
 async def test_read_passage_redirects_to_search_for_indexed_sections(hosted):
     from lumen.agent.documents import (
         DocumentAccess, DocumentTurn, read_passage, search_documents,

@@ -1,6 +1,8 @@
 import json
 import logging
 
+from dataclasses import replace
+
 import param
 import pytest
 
@@ -12,9 +14,11 @@ from lumen.data.stats import (
     _ADAPTERS as STATS_ADAPTERS, BigQueryStatsAdapter, SnowflakeStatsAdapter,
     StatsAdapter, get_adapter, register_stats_adapter,
 )
-from lumen.flowdash import SOURCES_KEY, connectors as connectors_module
+from lumen.flowdash import SOURCES_KEY, connectors as connectors_module, nodes
 from lumen.flowdash.access import file_reads
-from lumen.flowdash.add_data import AddDataDialog
+from lumen.flowdash.add_data import (
+    TILE_FILTER_THRESHOLD, AddDataDialog, _groups,
+)
 from lumen.flowdash.catalog import hidden_reads
 from lumen.flowdash.checks import check_query
 from lumen.flowdash.connectors import (
@@ -264,7 +268,7 @@ def test_a_manifest_written_before_connectors_still_reads(project, tmp_path):
 def _dialog(project, connector):
     dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
     dialog.open("connect")
-    dialog._connector.value = connector
+    dialog.pick(connector)
     return dialog
 
 
@@ -276,7 +280,7 @@ def test_the_dialog_shows_the_fields_of_the_source_type_picked(project):
     dialog._fields["snowflake"]["auth"].value = "key_pair"
     assert "Private key (PEM)" in shown() and "Password" not in shown()
     assert "Private key passphrase (optional)" in shown()
-    dialog._connector.value = "location"
+    dialog.pick("location")
     assert [w.label for w in dialog._form] == ["File, URL or connection string"]
 
 
@@ -348,18 +352,196 @@ def test_the_dialog_says_when_a_driver_is_missing(project, monkeypatch):
                                  describe=lambda v: "", requires=("no_such_driver",)))
     dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
     dialog.open("connect")
-    dialog._connector.value = "nodriver"
+    dialog.pick("nodriver")
     assert dialog._read.disabled and "no_such_driver" in dialog._alert.object and dialog._alert.visible
+
+
+def _tile_names(dialog):
+    return [
+        [tile.css_classes[-1].removeprefix("flowdash-connector-tile-") for tile in group[1]]
+        for group in dialog._tiles_grid
+    ]
+
+
+def test_connecting_shows_a_tile_per_connector_grouped(project):
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    assert dialog.picking and dialog._tiles_pane.visible and not dialog._form_pane.visible
+    headings = [group[0].object for group in dialog._tiles_grid]
+    expected = _groups(connectors().values())
+    assert headings == list(expected)
+    assert headings.index("Files and URLs") == 0
+    assert _tile_names(dialog) == [[c.name for c in members] for members in expected.values()]
+    assert {"snowflake", "bigquery"} <= set(_tile_names(dialog)[headings.index("Warehouses")])
+    assert dialog._filter.visible == (len(connectors()) > TILE_FILTER_THRESHOLD) and dialog._submit.disabled
+
+
+def _read_while_picking_back(project, monkeypatch, back):
+    pending = []
+    monkeypatch.setattr(nodes, "in_background", lambda work, done, pool=None: pending.append((work, done)))
+    dialog = _dialog(project, "warehouse")
+    for name, value in VALUES.items():
+        dialog._fields["warehouse"][name].value = value
+    dialog._refresh_preview()
+    assert dialog._previewing.visible
+    back(dialog)
+    for work, done in pending:
+        work()
+        done()
+    return dialog
+
+
+@pytest.mark.parametrize("back", [
+    lambda dialog: dialog.pick(None),
+    lambda dialog: dialog.pick("location"),
+    lambda dialog: dialog.pick("postgres"),
+], ids=["tiles", "form", "other-tile"])
+def test_a_read_finishing_after_the_connector_changed_is_dropped(project, secret_key, warehouse, monkeypatch, back):
+    dialog = _read_while_picking_back(project, monkeypatch, back)
+    uploads = project.context[UPLOADS_KEY]
+    before = dict(uploads.sources)
+    assert dialog._preview is None and dialog._source is None and not dialog._preview_pane.object
+    assert dialog._submit.disabled and not dialog._previewing.visible
+    assert dialog.submit() is None and uploads.sources == before
+
+
+def test_adding_while_picking_a_connector_adds_nothing(project):
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    uploads = project.context[UPLOADS_KEY]
+    before = dict(uploads.sources)
+    dialog._preview = object()
+    with pytest.raises(UploadError, match="Pick a source"):
+        dialog._add()
+    assert dialog.submit() is None and uploads.sources == before
+
+
+def test_the_tiles_follow_a_connector_registered_again_under_the_same_name(project, monkeypatch):
+    monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    register_connector(replace(connectors()["postgres"], label="Postgres, renamed"))
+    dialog.pick(None)
+    assert "Postgres, renamed" in dialog._tiles["postgres"].object.object
+
+
+def test_picking_a_tile_shows_its_form_and_back_shows_the_tiles(project):
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    dialog._tiles["postgres"].clicks += 1
+    assert dialog.connector.name == "postgres" and dialog._form_pane.visible and not dialog._tiles_pane.visible
+    assert "PostgreSQL" in dialog._heading.object and "<svg" in dialog._heading.object
+    assert "Host" in [w.label for w in dialog._form]
+    dialog._back.param.trigger("clicks")
+    assert dialog.picking and dialog._tiles_pane.visible and not dialog._form_pane.visible
+
+
+@pytest.mark.parametrize("name", ["snowflake", "bigquery", "postgres"])
+def test_a_connector_tile_shows_its_vendored_logo(name):
+    from lumen.flowdash.add_data import LOGOS, connector_logo
+
+    connector = connectors()[name]
+    assert (LOGOS / connector.icon).is_file()
+    svg = connector_logo(connector)
+    assert svg.startswith('<svg aria-hidden="true"') and "<title>" not in svg and "<path" in svg
+
+
+EXPECTED_TILES = {
+    "Files and URLs": {"location"},
+    "Warehouses": {"snowflake", "bigquery", "databricks", "synapse", "redshift", "clickhouse", "trino", "motherduck"},
+    "Databases": {"postgres", "mysql", "sqlserver", "azure_sql"},
+    "Lakes and object storage": {"s3", "azure_storage", "gcs"},
+    "Semantic layers": {"dbt"},
+}
+
+
+def test_every_connector_on_branch_2_0_is_a_tile_in_its_group_with_a_search_field(project):
+    from lumen.flowdash.add_data import BRAND_COLOURS, connector_logo
+
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    tiles = dict(zip([group[0].object for group in dialog._tiles_grid], _tile_names(dialog), strict=True))
+    for group, names in EXPECTED_TILES.items():
+        assert names <= set(tiles[group])
+        for name in names:
+            connector = connectors()[name]
+            assert connector_logo(connector).startswith("<svg") and connector.icon in {"", *BRAND_COLOURS}
+    assert dialog._filter.visible and "Snowflake or BigQuery" not in dialog._limits.object
+    assert "semantic layer" in dialog._limits.object
+
+
+@pytest.mark.parametrize(("icon", "on"), [("postgresql.svg", "#FFFFFF"), ("clickhouse.svg", "#000000"),
+                                          ("googlecloudstorage.svg", "#000000"), ("mysql.svg", "#FFFFFF")])
+def test_a_vendored_logo_sits_on_its_brand_colour_with_the_mark_that_contrasts_more(icon, on):
+    from lumen.flowdash.add_data import BRAND_COLOURS, logo_chip
+
+    connector = Connector("x", "X", (), build=lambda v: None, describe=lambda v: "", icon=icon)
+    assert f'style="--brand: {BRAND_COLOURS[icon]}; --on-brand: {on}"' in logo_chip(connector)
+
+
+def test_every_vendored_logo_has_a_brand_colour():
+    from lumen.flowdash.add_data import BRAND_COLOURS, LOGOS
+
+    assert {path.name for path in LOGOS.glob("*.svg")} == set(BRAND_COLOURS)
+
+
+def test_a_glyph_sits_on_a_neutral_chip():
+    from lumen.flowdash.add_data import logo_chip
+
+    connector = Connector("x", "X", (), build=lambda v: None, describe=lambda v: "", icon="missing.svg")
+    assert logo_chip(connector).startswith('<span class="logo"><svg')
+
+
+@pytest.mark.parametrize("icon", ["", "missing.svg", "../connectors.py", "snowflake.png", "/etc/passwd"])
+def test_a_connector_without_a_vendored_logo_gets_its_group_glyph(icon):
+    from lumen.flowdash.add_data import connector_logo
+
+    connector = Connector("x", "X", (), build=lambda v: None, describe=lambda v: "", group="Warehouses", icon=icon)
+    assert connector_logo(connector).startswith('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24"')
+
+
+def test_a_tile_whose_driver_is_missing_stays_and_says_what_to_install(project, monkeypatch):
+    from lumen.flowdash.add_data import tile_html
+
+    monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
+    register_connector(Connector("nodriver", "No driver", (Field("x", "X"),), build=lambda v: None,
+                                 describe=lambda v: "", requires=("no_such_driver",), extra="nodriver"))
+    html = tile_html(connectors()["nodriver"])
+    assert 'class="tile muted"' in html and "Needs lumen[nodriver]" in html
+    assert "pip install &#x27;lumen[nodriver]&#x27;" in html
+    assert 'class="tile"' in tile_html(connectors()["location"]) and "Needs" not in tile_html(connectors()["location"])
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    assert _tile_names(dialog)[-1] == ["nodriver"] and dialog._tile_groups["Other"].visible
+    assert dialog._tiles["nodriver"].sx["border"] == "1px dashed" and dialog._tiles["location"].sx["border"] == "1px solid"
+    dialog._tiles["nodriver"].clicks += 1
+    assert dialog._read.disabled and "no_such_driver" in dialog._alert.object and dialog._alert.visible
+    assert 'class="heading muted"' in dialog._heading.object
+
+
+def test_many_connectors_get_a_search_field(project, monkeypatch):
+    monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
+    for n in range(10):
+        register_connector(Connector(f"db{n}", f"Database {n}", (), build=lambda v: None, describe=lambda v: "",
+                                     group="Databases"))
+    dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
+    dialog.open("connect")
+    assert dialog._filter.visible
+    dialog._filter._process_events({"value_input": "snow"})
+    assert [name for name, tile in dialog._tiles.items() if tile.visible] == ["snowflake"]
+    assert [group for group, column in dialog._tile_groups.items() if column.visible] == ["Warehouses"]
+    dialog._filter._process_events({"value_input": "databases"})
+    assert dialog._tile_groups["Databases"].visible and not dialog._tile_groups["Warehouses"].visible
 
 
 def test_reopening_fills_the_connector_fields_in_again(project):
     dialog = AddDataDialog(project.context[UPLOADS_KEY], Admin())
     dialog.open("connect", name="sales", connector="snowflake", values={"account": "acme", "auth": "key_pair"})
-    assert dialog._connector.value == "snowflake" and dialog._ref.value == "sales"
+    assert dialog.connector.name == "snowflake" and dialog._ref.value == "sales"
     assert dialog.values()["account"] == "acme" and dialog.values()["private_key"] == ""
     assert dialog._fields["snowflake"]["private_key"].visible
     dialog.open("connect", location="plant.db")
-    assert dialog._connector.value == "location" and dialog._location.value == "plant.db"
+    assert dialog.connector.name == "location" and dialog._location.value == "plant.db"
 
 
 # ---------------------------------------------------------------------------

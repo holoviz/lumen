@@ -16,7 +16,6 @@ from collections import OrderedDict
 from typing import Any
 
 import sqlglot
-import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
 from pydantic_ai import RunContext
@@ -189,7 +188,7 @@ def dashboard_state(ops) -> str | None:
     from .data import withhold_dashboard
 
     try:
-        doc = withhold_dashboard(ops, yaml.safe_load(ops.get_dashboard()) or {})
+        doc = withhold_dashboard(ops, _graph.snapshot(ops).document)
     except (PermissionError, OperationError):
         return None
     nodes = doc.get("nodes") or {}

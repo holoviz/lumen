@@ -1,5 +1,5 @@
 """
-Model-free helpers shared by :mod:`lumen.data` and :mod:`lumen.ai`.
+Model-free helpers shared by :mod:`lumen.data`, :mod:`lumen.agent` and :mod:`lumen.ai`.
 
 They render values, errors, schemas and SQL for a language model to read,
 and size text in tokens, without importing any LLM library.
@@ -12,7 +12,7 @@ import math
 import re
 
 from shutil import get_terminal_size
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 import pandas as pd
 import sqlglot
@@ -21,14 +21,9 @@ from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources.base import Source
 from ..transforms import SQLRemoveSourceSeparator
 from ..util import log
-from .sharing import shares_values, sharing
+from .sharing import sharing
 
-if TYPE_CHECKING:
-    from ..pipeline import Pipeline
-
-# Rows beyond which a frame is sampled before being profiled. Shared by
-# describe_data_sync and lint_data so the summary an LLM reads and the findings
-# it is asked to act on are drawn from the same amount of data.
+# Rows beyond which lint_data samples a frame before profiling it.
 PROFILE_SAMPLE_ROWS = 5000
 
 # Terminal colour codes, which sqlglot puts in its error messages
@@ -184,209 +179,6 @@ async def results_by(
     }
 
 
-def process_enums(spec, num_cols, limit=None, include_enum=True, reduce_enums=True, include_empty_fields=False):
-    """
-    Process enum values in a schema field specification.
-
-    Parameters
-    ----------
-    spec : dict
-        The specification dictionary for this field
-    num_cols : int
-        The total number of columns in the schema (used for enum reduction calculation)
-    limit : int, optional
-        The limit used in schema generation
-    include_enum : bool, default True
-        Whether to include enum values
-    reduce_enums : bool, default True
-        Whether to reduce the number of enum values for readability
-    include_empty_fields : bool, default False
-        Whether to include fields that are empty
-
-    Returns
-    -------
-    tuple[dict, bool]
-        The updated spec dictionary and a boolean indicating if this field is empty
-    """
-    is_empty = False
-
-    if "enum" not in spec:
-        return spec, is_empty
-
-    # Scale max_enums based on average enum length (inverse relationship)
-    # Short enums (categories) = show more, long enums (text) = show fewer
-    if reduce_enums:
-        enum_values = spec["enum"]
-        # Calculate average length, excluding None values
-        non_none_values = [v for v in enum_values if v is not None]
-        if non_none_values:
-            avg_length = sum(len(str(v)) for v in non_none_values) / len(non_none_values)
-        else:
-            avg_length = 0
-
-        # Exponential decay: short enums get more slots, long enums get fewer
-        # Formula: base_max = max(2, 10 * e^(-0.025 * avg_length))
-        # 20: Maximum base enums (for very short values)
-        # 0.025: Decay rate (higher = faster drop-off)
-        # max(2, ...): Minimum floor (always show at least 2)
-        base_max_enums = max(2, int(10 * math.exp(-0.04 * avg_length)))
-
-        # Still consider number of columns but with less weight
-        max_enums = max(2, int(base_max_enums * math.exp(-0.05 * max(0, num_cols - 10))))
-    else:
-        max_enums = 2
-    truncate_limit = min(limit or 2, max_enums)
-
-    if not include_enum or len(spec["enum"]) == 0:
-        spec.pop("enum")
-    elif len(spec["enum"]) > max_enums:
-        # if there are only 10 enums, fine; let's keep them all
-        # else, that assumes this column is like glasbey 100+ categories vs category10
-        # so truncate to 5 and add "..."
-        spec["enum"] = spec["enum"][:truncate_limit] + ["..."]
-    elif limit and len(spec["enum"]) == 1 and spec["enum"][0] is None:
-        spec["enum"] = [f"(unknown; truncated to {limit} rows)"]
-    elif not include_empty_fields and len(spec["enum"]) == 1 and (
-        spec["enum"][0] is None or (isinstance(spec["enum"][0], str) and spec["enum"][0].strip() == "")
-    ):
-        is_empty = True
-
-    # truncate each enum to 100 characters if they exist
-    if "enum" in spec:
-        spec["enum"] = [
-            enum if enum is None or not isinstance(enum, str) or len(enum) < 100 else f"{enum[:100]} ..."
-            for enum in spec["enum"]
-        ]
-
-    return spec, is_empty
-
-
-async def get_schema(
-    source: Source | Pipeline,
-    table: str | None = None,
-    include_type: bool = True,
-    include_min_max: bool = True,
-    include_enum: bool = True,
-    include_count: bool = False,
-    include_empty_fields: bool = False,
-    include_nans: bool = False,
-    reduce_enums: bool = True,
-    shuffle: bool = True,
-    **get_kwargs
-):
-    if not shares_values():
-        include_min_max = include_enum = False
-        include_type = include_type and sharing.share != "none"
-    from ..pipeline import Pipeline
-
-    if isinstance(source, Pipeline):
-        schema = await asyncio.to_thread(source.get_schema)
-    else:
-        if "limit" not in get_kwargs:
-            get_kwargs["limit"] = 100
-        schema = await asyncio.to_thread(source.get_schema, table, shuffle=shuffle, **get_kwargs)
-    schema = dict(schema)
-
-    # first pop regardless to prevent
-    # argument of type 'numpy.int64' is not iterable
-    count = schema.pop("__len__", None)
-
-    if not include_type:
-        for spec in schema.values():
-            if "type" in spec:
-                spec.pop("type")
-
-    empty_fields = []
-    if include_min_max:
-        for field, spec in schema.items():
-            min_val = 0
-            max_val = 0
-            if "inclusiveMinimum" in spec:
-                min_val = spec.pop("inclusiveMinimum")
-                if isinstance(min_val, (int, float)):
-                    min_val = format_float(min_val)
-                if include_nans or not pd.isna(min_val):
-                    spec["min"] = min_val
-            if "inclusiveMaximum" in spec:
-                max_val = spec.pop("inclusiveMaximum")
-                if isinstance(max_val, (int, float)):
-                    max_val = format_float(max_val)
-                if include_nans or not pd.isna(max_val):
-                    spec["max"] = max_val
-            if not include_empty_fields and pd.isna(min_val) and pd.isna(max_val):
-                empty_fields.append(field)
-                continue
-    else:
-        for field, spec in schema.items():
-            min_val = 0
-            max_val = 0
-            if "inclusiveMinimum" in spec:
-                min_val = spec.pop("inclusiveMinimum")
-            if "inclusiveMaximum" in spec:
-                max_val = spec.pop("inclusiveMaximum")
-            if "min" in spec:
-                min_val = spec.pop("min")
-            if "max" in spec:
-                max_val = spec.pop("max")
-            if not include_empty_fields and pd.isna(min_val) and pd.isna(max_val):
-                empty_fields.append(field)
-                continue
-
-    num_cols = len(schema)
-    for field, spec in schema.items():
-        if "type" in spec:
-            if not include_empty_fields and spec["type"] is None:
-                spec.pop("type")
-                continue
-            if spec["type"] == "string":
-                spec["type"] = "str"
-            elif spec["type"] == "integer":
-                spec["type"] = "int"
-            elif spec["type"] == "number":
-                spec["type"] = "num"
-            elif spec["type"] == "boolean":
-                spec["type"] = "bool"
-
-            # If it's obvious that this is a numeric range, remove type
-            # Yes `{'min': 2017, 'max': 2020}`  # implicitly infer
-            # Not `{'type': 'num', 'min': '2.0e+06', 'max': '6.2e+06'}`  # explicitly show type
-            if isinstance(spec.get("min"), (int, float)) and isinstance(spec.get("max"), (int, float)):
-                spec.pop("type")
-
-        # Process enums using the extracted function
-        if "enum" in spec:
-            spec, is_empty = process_enums(
-                spec, num_cols,
-                limit=get_kwargs.get("limit"),
-                include_enum=include_enum,
-                reduce_enums=reduce_enums,
-                include_empty_fields=include_empty_fields
-            )
-            if is_empty:
-                empty_fields.append(field)
-                continue
-
-    # Format any other numeric values in the schema
-    for spec in schema.values():
-        for key, value in spec.items():
-            if isinstance(value, (int, float)) and key not in ['type']:
-                spec[key] = format_float(value)
-
-    # remove any fields that are empty
-    for field in empty_fields:
-        schema[field] = "<null>"
-
-    for field, spec in schema.items():
-        if isinstance(spec, dict) and not shares_values(field, spec.get("enum") or ()):
-            # A personal-data column keeps its type but not its values
-            for key in ("enum", "min", "max"):
-                spec.pop(key, None)
-
-    if count is not None and include_count:
-        schema["__len__"] = count
-    return schema
-
-
 # The types numpy cannot hold, and what to read them as instead.
 _OBJECT_DTYPE_CASTS = {'decimal': 'float64', 'date': 'datetime64[us]'}
 
@@ -413,6 +205,14 @@ def normalize_object_dtypes(df: pd.DataFrame) -> pd.DataFrame:
     return df.astype(casts) if casts else df
 
 
+# Dialects where backticks quote identifiers. Elsewhere a double quote does and backticks are
+# rewritten to double quotes.
+_BACKTICK_DIALECTS = frozenset({
+    "bigquery", "mysql", "mariadb", "spark", "spark2", "databricks", "hive", "clickhouse", "clickhousedb",
+    "doris", "starrocks", "singlestore", "singlestoredb",
+})
+
+
 def clean_sql(sql_expr: str, dialect: str | None = None, prettify: bool = False) -> str:
     """
     Cleans up a SQL expression generated by an LLM by removing
@@ -420,7 +220,7 @@ def clean_sql(sql_expr: str, dialect: str | None = None, prettify: bool = False)
     """
     sql_expr = SQLRemoveSourceSeparator.apply_to(sql_expr)
     cleaned_sql = sql_expr.replace("```sql", "").replace("```", "")
-    if dialect != 'bigquery':
+    if dialect not in _BACKTICK_DIALECTS:
         cleaned_sql = cleaned_sql.replace('`', '"')
     clean_sql = cleaned_sql.strip().rstrip(";")
     if prettify:
