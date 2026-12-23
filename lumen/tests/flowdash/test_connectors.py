@@ -371,7 +371,7 @@ def test_connecting_shows_a_tile_per_connector_grouped(project):
     assert headings.index("Files and URLs") == 0
     assert _tile_names(dialog) == [[c.name for c in members] for members in expected.values()]
     assert {"snowflake", "bigquery"} <= set(_tile_names(dialog)[headings.index("Warehouses")])
-    assert not dialog._filter.visible and dialog._submit.disabled
+    assert dialog._filter.visible == (len(connectors()) > TILE_FILTER_THRESHOLD) and dialog._submit.disabled
 
 
 def _read_while_picking_back(project, monkeypatch, back):
