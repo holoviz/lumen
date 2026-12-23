@@ -1421,18 +1421,9 @@ class DuckDBVectorStore(VectorStore):
                 array_cosine_similarity(embedding, ?::REAL[{vector_dim}]) AS similarity
             FROM documents
             WHERE array_cosine_similarity(embedding, ?::REAL[{vector_dim}]) >= ?
-        """
-        params = [query_embedding, query_embedding, threshold]
-
-        if filters:
-            for key, value in filters.items():
-                if isinstance(value, (str, int, float, bool)):
-                    base_query += f" AND json_extract_string(metadata, '$.{key}') = ?"
-                    params.append(str(value))
-
-        base_query += """
             ORDER BY similarity DESC;
         """
+        params = [query_embedding, query_embedding, threshold]
 
         try:
             result = self.connection.execute(base_query, params).fetchall()
