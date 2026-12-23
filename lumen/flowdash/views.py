@@ -8,8 +8,10 @@ query and fetches only the columns its spec reads.
 Dashboards saved while Lumen drew these with view nodes of its own name them
 ``Lumen/view``, ``Lumen/table_view`` and ``Lumen/deckgl``, with the input
 ``pipeline``. ``current_views`` rewrites such a dashboard, and
-``migrate_former_views`` the dashboards, reports and chats of a store, to the
-built-in views and their ``data`` input; the configs are the same.
+``migrate_former_views`` the dashboards, reports and chats of a store and their
+edit history, to the built-in views and their ``data`` input; the configs are
+the same. These ids only ever existed in unreleased builds, so the rewrite and
+``FORMER_VIEW_IDS`` go before Lumen 2.0 final.
 """
 from __future__ import annotations
 
@@ -183,16 +185,46 @@ def _current_model(model: Any) -> Any:
     return updated
 
 
+def _current_record(record: Any) -> Any:
+    """The history ``record`` with the dashboard YAML it publishes rewritten by ``current_views``."""
+    from panel_flowdash.agent.yaml_format import dict_to_yaml, parse_yaml
+
+    value = record.get("value") if isinstance(record, dict) and record.get("type") == "ARTIFACT_PUBLISHED" else None
+    if not isinstance(value, str) or not any(former in value for former in FORMER_VIEW_IDS):
+        return record
+    # The ``# revision:`` line names the version in the history's lineage, so it is kept.
+    header, _, text = value.partition("\n") if value.startswith("# revision:") else ("", "", value)
+    try:
+        doc = parse_yaml(text)
+    except Exception:
+        return record
+    current = current_views(doc)
+    if current is doc:
+        return record
+    text = dict_to_yaml(current)
+    return {**record, "value": f"{header}\n{text}" if header else text}
+
+
+def _current_history(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``records`` with every version rewritten by ``current_views``, or ``records`` itself if none changed."""
+    current = [_current_record(record) for record in records]
+    if all(new is old for new, old in zip(current, records, strict=True)):
+        return records
+    return current
+
+
 def migrate_former_views(store: Any) -> int:
     """
     Save every dashboard, report and chat of ``store`` that names a former
     Lumen view with the built-in views instead, and return how many it
-    saved. The saved format stays the same. A read-only store is left as it
-    is, and so is an asset another writer saved since it was read.
+    saved. The saved format, timestamps and so the listing order stay the
+    same. The versions in each asset's edit history are rewritten too, so
+    undo and revert bring back views that resolve. A read-only store is left
+    as it is, and so is an asset another writer saved since it was read.
     """
     from panel_flowdash.asset_store import AssetConflictError
 
-    if store is None or getattr(store, "read_only", False):
+    if getattr(store, "read_only", False):
         return 0
     try:
         models = store.all_assets()
@@ -200,14 +232,23 @@ def migrate_former_views(store: Any) -> int:
         logger.exception("Could not list the assets to rewrite former Lumen views in")
         return 0
     count = 0
-    # Oldest first, so assets saved at once keep their order.
-    for model in reversed(models):
+    for model in models:
+        try:
+            # Reading first keeps the write lock off histories with nothing to rewrite.
+            history = store.load_history(model.asset_id)
+            if _current_history(history) is not history:
+                store.rewrite_history(model.asset_id, _current_history)
+        except Exception:
+            logger.exception("Could not rewrite the former Lumen views in the history of asset %r", model.asset_id)
         updated = _current_model(model)
         if updated is model:
             continue
         try:
             store.save_asset(updated)
-        except (AssetConflictError, PermissionError):
+            # Saving stamps the asset as updated now; only its views changed, so it keeps its timestamps.
+            store._restore_metadata(replace(updated, created_at=model.created_at, updated_at=model.updated_at))
+        except (AssetConflictError, PermissionError) as exc:
+            logger.warning("Kept former Lumen views in asset %r: %s", model.asset_id, exc)
             continue
         except Exception:
             logger.exception("Could not rewrite the former Lumen views of asset %r", model.asset_id)

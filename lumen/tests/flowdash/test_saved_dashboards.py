@@ -11,6 +11,7 @@ stored model (version 4) of the same dashboard of source, SQL, table, filter
 and Vega-Lite view nodes.
 """
 import json
+import sqlite3
 import uuid
 
 from pathlib import Path
@@ -26,6 +27,7 @@ from panel_flowdash.agent import (
     DashboardOps, dashboard_from_yaml, dashboard_to_yaml,
 )
 from panel_flowdash.asset_store import AssetModel, AssetStore
+from panel_flowdash.json_store import JSONFolderAssetStore
 from panel_flowdash.settings import DashboardSettings
 from panel_flowdash.views import Table, VegaLite
 
@@ -33,7 +35,7 @@ from lumen.flowdash import (
     COMPONENTS, TABLE_VIEW_ID, VIEW_ID, bind_source, current_views,
     migrate_former_views,
 )
-from lumen.flowdash.views import FORMER_VIEW_IDS
+from lumen.flowdash.views import FORMER_VIEW_IDS, _current_model
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -201,16 +203,31 @@ def _former(model):
     return {item["instance_id"] for item in model["items"] if item["component_id"] in FORMER_VIEW_IDS}
 
 
+def _dated(path):
+    """``path``'s SQLite store, with its assets last updated on different days."""
+    store = AssetStore(str(path))
+    asset_ids = [model.asset_id for model in store.all_assets()]
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            "UPDATE assets SET updated_at = ? WHERE asset_id = ?",
+            [(f"2026-11-{day:02d} 12:00:00", asset_id) for day, asset_id in enumerate(asset_ids, start=1)],
+        )
+    return AssetStore(str(path))
+
+
 def test_a_store_saves_its_former_views_as_flowdash_views(tmp_path):
-    store = AssetStore(str(tmp_path / "dashboards.db"))
-    before = _stored(store)
+    _stored(AssetStore(str(tmp_path / "dashboards.db")))
+    store = _dated(tmp_path / "dashboards.db")
+    before = {model.asset_id: model.to_dict() for model in store.all_assets()}
+    dates = {model.asset_id: (model.created_at, model.updated_at) for model in store.all_assets()}
     former = {asset_id: views for asset_id, model in before.items() if (views := _former(model))}
     assert len(former) > 1 and any(model.get("kind") == "chat" for model in before.values())
 
     assert migrate_former_views(store) == len(former)
 
     after = {model.asset_id: model.to_dict() for model in store.all_assets()}
-    assert after.keys() == before.keys()
+    assert list(after) == list(before)
+    assert {model.asset_id: (model.created_at, model.updated_at) for model in store.all_assets()} == dates
     for asset_id, model in before.items():
         views = former.get(asset_id, set())
         saved = {item["instance_id"]: item for item in after[asset_id]["items"]}
@@ -247,14 +264,51 @@ def test_a_stored_luad_dashboard_loads_its_former_views_as_flowdash_views(tmp_pa
         editor.dispose()
 
 
-def test_a_read_only_store_keeps_its_former_views():
-    class ReadOnly:
-        read_only = True
+def _former_dashboard(asset_id):
+    return AssetModel.from_dict({**dashboard_from_yaml(yaml.safe_dump({"flowdash": 1, "nodes": {
+        "totals": {"component": "Lumen/sql", "config": {"sql": "SELECT 1 AS x"}},
+        "chart": {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}},
+    }, "edges": [{"from": "totals.result", "to": "chart.pipeline"}]})), "asset_id": asset_id, "user_id": "luad"})
 
-        def all_assets(self):
-            raise AssertionError("a read-only store is not read")
 
-    assert migrate_former_views(ReadOnly()) == 0
+def test_a_read_only_store_keeps_its_former_views(tmp_path):
+    JSONFolderAssetStore(tmp_path).save_asset(_former_dashboard("sales"))
+    text = (tmp_path / "sales.json").read_text()
+
+    assert migrate_former_views(JSONFolderAssetStore(tmp_path, read_only=True)) == 0
+    assert (tmp_path / "sales.json").read_text() == text
+
+
+def _version(revision, nodes):
+    doc = {"flowdash": 1, "nodes": {
+        "totals": {"component": "Lumen/sql", "config": {"sql": "SELECT 1 AS x"}},
+        **{name: {"component": component, "config": {}} for name, component in nodes.items()},
+    }, "edges": [{"from": "totals.result", "to": f"{name}.pipeline"} for name in nodes]}
+    return {"type": "ARTIFACT_PUBLISHED", "artifact_id": "dashboard:sales", "value": f"# revision: {revision}\n{yaml.safe_dump(doc, sort_keys=False)}", "metadata": {"version_id": revision, "revision": revision}}
+
+
+@pytest.mark.parametrize("current", [False, True], ids=["former", "current"])
+def test_a_store_rewrites_the_former_views_in_its_edit_history(tmp_path, current):
+    store = AssetStore(str(tmp_path / "dashboards.db"))
+    model = _former_dashboard("sales")
+    store.save_asset(_current_model(model) if current else model)
+    other = {"type": "ARTIFACT_PUBLISHED", "artifact_id": "dashboard:sales", "value": "# revision: 0a\nnot: [yaml", "metadata": {}}
+    records = [{"flowdash_history": 1}, _version("1a", {"chart": "Lumen/view"}), other, _version("2b", {"chart": "Lumen/view", "rows": "Lumen/table_view"})]
+    for record in records:
+        store.append_history("sales", record)
+
+    migrate_former_views(store)
+
+    history = store.load_history("sales")
+    assert history[:1] == records[:1] and history[2] == other
+    for record, expected in zip(history[1::2], [{"chart": VIEW_ID}, {"chart": VIEW_ID, "rows": TABLE_VIEW_ID}], strict=True):
+        header, _, text = record["value"].partition("\n")
+        assert header == f"# revision: {record['metadata']['revision']}"
+        doc = dashboard_from_yaml(text)
+        assert {item["instance_id"]: item["component_id"] for item in doc["items"]} == {"totals": "Lumen/sql", **expected}
+        assert {(edge["target"], edge["target_port"]) for edge in doc["edges"]} == {(name, "data") for name in expected}
+    assert migrate_former_views(store) == 0
+    assert store.load_history("sales") == history
 
 
 def test_a_yaml_dashboard_names_flowdash_views_once_loaded():
