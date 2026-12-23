@@ -422,3 +422,64 @@ class Encoder:
         if 'water' in text:
             return [5, 5]
         return [0, 1]
+
+
+class SignallingLock:
+    """The encoder's lock, signalling when a caller starts waiting for it."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.waiting = threading.Event()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if blocking:
+            self.waiting.set()
+        return self.lock.acquire(blocking, timeout)
+
+    def release(self):
+        self.lock.release()
+
+
+@pytest.mark.parametrize(('held_for', 'timeout', 'stopped'), [
+    (None, 0.05, True),
+    (1.0, 2.0, True),
+    (1.99, 2.0, False),
+], ids=['free worker, short deadline', 'waited, then the query hung', 'waited out the deadline'])
+def test_only_a_query_that_times_out_in_the_worker_stops_it(monkeypatch, held_for, timeout, stopped):
+    # The worker is shared by every session: a hung query must stop it, but a
+    # caller that used up its deadline waiting for another session's query
+    # must give up without touching it.
+    now = [100.0]
+    monkeypatch.setattr(embeddings.time, 'monotonic', lambda: now[0])
+    encoder = LocalEncoder.__new__(LocalEncoder)
+    encoder._lock = lock = SignallingLock()
+    encoder.fingerprint = 'model'
+    encoder.profile = SimpleNamespace(dimensions=2)
+    encoder._channel = Mock()
+    # What the socket raises when the worker does not answer in time.
+    encoder._channel.recv.side_effect = TimeoutError
+    encoder._stop = Mock()
+    errors = []
+
+    def search():
+        try:
+            encoder.encode(['text'], 'model', timeout)
+        except BaseException as e:
+            errors.append(e)
+
+    if held_for is None:
+        search()
+    else:
+        lock.lock.acquire()
+        caller = threading.Thread(target=search)
+        caller.start()
+        assert lock.waiting.wait(5)
+        now[0] += held_for
+        lock.lock.release()
+        caller.join(5)
+        assert not caller.is_alive()
+
+    assert [type(e) for e in errors] == [TimeoutError]
+    assert encoder._channel.sendall.called is stopped
+    assert encoder._stop.called is stopped
+    assert not lock.lock.locked()

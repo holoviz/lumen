@@ -14,7 +14,7 @@ from lumen.notebook.testing import (
 )
 from lumen.sources.data import read
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai._scripted import CHART_TURN, TABLES, Scripted
+from lumen.tests.notebook._scripted import CHART_TURN, TABLES, Scripted
 
 
 @pytest.fixture

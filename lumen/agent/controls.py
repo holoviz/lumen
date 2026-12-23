@@ -13,7 +13,6 @@ from typing import Annotated, Any, Literal
 
 import pandas as pd
 import sqlglot
-import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError, offered_in
 from pydantic import Field
@@ -537,7 +536,7 @@ def add_filter_control(
                          "it filters.")
     if not targets:
         raise ModelRetry(f"No view reads {data!r}; place the views first, or name them in views.")
-    graph_edges = yaml.safe_load(ops.get_dashboard()).get("edges") or []
+    graph_edges = _graph.snapshot(ops).edges()
     paths = {}
     for view in targets:
         if view not in _graph.nodes(ops):
