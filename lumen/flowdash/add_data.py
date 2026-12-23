@@ -417,7 +417,7 @@ class AddDataDialog(Viewer):
         self._tile_groups = {}
         for group, members in _groups(registered.values()).items():
             self._tile_groups[group] = pn.ui.Column(
-                pn.ui.Typography(group, variant="overline", margin=0, sx={"color": "text.secondary", "lineHeight": 2}),
+                text_typography(group, variant="overline", margin=0, sx={"color": "text.secondary", "lineHeight": 2}),
                 pn.ui.Row(
                     *(self._tiles[c.name] for c in members), margin=0, sizing_mode="stretch_width",
                     sx={

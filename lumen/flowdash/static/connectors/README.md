@@ -9,7 +9,7 @@ more, and greys it out while the connector's driver is missing. The brands' own 
 | --- | --- | --- | --- |
 | `clickhouse.svg` | ClickHouse | `#FFCC01` | Simple Icons 16.41.0, `icons/clickhouse.svg` |
 | `databricks.svg` | Databricks | `#FF3621` | Simple Icons 16.41.0, `icons/databricks.svg` |
-| `dbt.svg` | dbt | `#FF694B` | Simple Icons 16.41.0, `icons/dbt.svg` |
+| `dbt.svg` | dbt | `#FF694B` | Simple Icons 16.41.0, `icons/dbt.svg`; colour from Simple Icons 15.0.0 |
 | `googlebigquery.svg` | Google BigQuery | `#669DF6` | Simple Icons 16.41.0, `icons/googlebigquery.svg` |
 | `googlecloudstorage.svg` | Google Cloud Storage | `#AECBFA` | Simple Icons 16.41.0, `icons/googlecloudstorage.svg` |
 | `mysql.svg` | MySQL | `#4479A1` | Simple Icons 16.41.0, `icons/mysql.svg` |
