@@ -176,3 +176,39 @@ def collect_unreachable_threads():
     if _process.num_threads() - _baseline[0] >= THREAD_GROWTH:
         collect()
         _baseline[0] = _process.num_threads()
+
+
+def hammer(
+    fn: Callable[[int, int], object], *, threads: int = 8, rounds: int = 200,
+    before_round: Callable[[], object] | None = None,
+) -> None:
+    """
+    Calls ``fn(thread, round)`` from ``threads`` threads for ``rounds`` rounds,
+    lining the threads up on a barrier before each round so they collide, and
+    raises the first error a call raised. ``before_round`` runs once before
+    each round, while every thread waits.
+    """
+    barrier = threading.Barrier(threads, action=before_round)
+    errors: list[BaseException] = []
+
+    def run(index: int) -> None:
+        for round_ in range(rounds):
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                return
+            try:
+                fn(index, round_)
+            except BaseException as e:
+                errors.append(e)
+                barrier.abort()
+                return
+
+    workers = [threading.Thread(target=run, args=(index,), daemon=True) for index in range(threads)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(60)
+    if errors:
+        raise errors[0]
+    assert not any(worker.is_alive() for worker in workers), "hammer threads did not finish"

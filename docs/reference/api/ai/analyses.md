@@ -1,8 +1,8 @@
 # Analyses
 
-Base class for deterministic analyses run by `AnalysisAgent`.
+Base class for deterministic analyses, which a FlowDash Analysis node runs.
 
-::: lumen.ai.analysis
+::: lumen.analysis
     options:
       show_root_heading: true
       show_source: false

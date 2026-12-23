@@ -12,7 +12,7 @@ import pytest
 
 from pydantic import ValidationError
 
-from lumen.ai.decisions import (
+from lumen.decision_models import (
     Choice, DecisionModel, DecisionResult, Jev, Noul, OpenRouterDecisionModel,
     Score,
 )
