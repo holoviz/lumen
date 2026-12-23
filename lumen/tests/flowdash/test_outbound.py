@@ -1,6 +1,8 @@
 import sqlite3
 import threading
 
+from contextlib import closing
+
 import pytest
 
 duckdb = pytest.importorskip("duckdb")
@@ -323,7 +325,7 @@ def test_the_operators_folders_and_hosts_can_be_connected_when_signed_in(project
 
 
 def _sqlite(path):
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE plants (name TEXT)")
     return path
 
@@ -429,7 +431,7 @@ def test_a_padded_relative_location_is_checked_in_the_project_folder(tmp_path, m
     allowed.mkdir()
     app_dir.mkdir()
     (app_dir / "orders.csv").write_text("token\nTOP_SECRET\n")
-    with sqlite3.connect(app_dir / "orders.db") as db:
+    with closing(sqlite3.connect(app_dir / "orders.db")) as db, db:
         db.execute("CREATE TABLE orders (token TEXT)")
     duckdb.connect(str(app_dir / "orders.duckdb")).execute("CREATE TABLE orders (token TEXT)").close()
     monkeypatch.chdir(allowed)

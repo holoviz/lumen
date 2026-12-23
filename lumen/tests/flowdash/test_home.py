@@ -1,6 +1,7 @@
 """Lumen's Ask home: the data chips it offers, a chat's scope and the questions it suggests."""
 import inspect
 
+from contextlib import closing
 from html import escape
 
 import panel as pn
@@ -242,7 +243,7 @@ async def test_suggestions_sample_a_source_that_is_not_duckdb(context, tmp_path)
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     path = tmp_path / "plants.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE plants (state TEXT, capacity_mw REAL)")
         conn.executemany("INSERT INTO plants VALUES (?, ?)", [("CA", 6.0), ("TX", 4.5), ("CA", 1.0)])
     context[SOURCES_KEY]["warehouse"] = SQLAlchemySource(url=f"sqlite:///{path}")

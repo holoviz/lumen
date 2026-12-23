@@ -1,5 +1,7 @@
 import sqlite3
 
+from contextlib import closing
+
 import pandas as pd
 import pytest
 
@@ -38,7 +40,7 @@ def sqlite_source(tmp_path):
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     path = tmp_path / "sales.db"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         SALES.to_sql("sales", connection, index=False)
     return SQLAlchemySource(url=f"sqlite:///{path}", tables=["sales"])
 

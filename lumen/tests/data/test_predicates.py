@@ -138,6 +138,7 @@ class TestPredicateStructsAndDialects:
             sql = apply_predicates_to_sql("SELECT id FROM t", [pred], dialect="sqlite")
             got = [r[0] for r in scon.execute(sql).fetchall()]
             assert got == expected, f"SQLite failed for {pred}: {sql}"
+        scon.close()
 
         if duckdb is None:
             return
@@ -403,6 +404,7 @@ class TestPreAggregationAndGrainPushdown:
             "SELECT DATE(online_date, 'weekday 0', '-6 days') AS online, SUM(mw) AS total FROM t GROUP BY 1",
             "sqlite", lambda q: sum(r[1] for r in scon.execute(q).fetchall()),
         )
+        scon.close()
 
         if duckdb is None:
             return
