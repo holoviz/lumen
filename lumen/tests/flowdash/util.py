@@ -23,6 +23,16 @@ async def settle(seconds=0.5):
         await asyncio.sleep(0.01)
 
 
+async def wait_for(predicate, timeout=15):
+    """Run the event loop until ``predicate()`` returns something truthy, and return it."""
+    deadline = time.monotonic() + timeout
+    while not (result := predicate()):
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{predicate} stayed falsy for {timeout} seconds")
+        await asyncio.sleep(0.01)
+    return result
+
+
 def read_output(ops, name, port):
     """
     The output ``port`` of the node ``name``, in the form ``port`` names: a

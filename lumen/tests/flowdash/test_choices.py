@@ -25,7 +25,7 @@ from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.sql import SQLGroupBy, SQLLimit
 
-from .util import settle
+from .util import settle, wait_for
 
 TABLES = {
     "sales": (
@@ -122,13 +122,13 @@ async def test_inspector_shows_the_tables_as_a_dropdown(source):
     editor = ops.editor
     node = ops.instance_id("table")
     select_on_canvas(editor._flow, node_id=node)
-    await settle()
-    selects = pn.ui.Column(*editor._inspector._body).select(pn.ui.Select)
-    table = next(widget for widget in selects if widget.label == "Table")
+    table = await wait_for(lambda: next((
+        widget for widget in pn.ui.Column(*editor._inspector._body).select(pn.ui.Select)
+        if widget.label == "Table"
+    ), None))
     assert list(table.options.values()) == ["", "regions", "sales"]
     table.value = "sales"
-    await settle()
-    assert editor.node_component(node).table == "sales"
+    await wait_for(lambda: editor.node_component(node).table == "sales")
 
 
 def test_presets_list_each_source_and_table(source):
@@ -382,12 +382,10 @@ async def test_inspector_offers_the_filter_values_as_a_dropdown(orders):
     editor = ops.editor
     node = ops.instance_id("filter")
     select_on_canvas(editor._flow, node_id=node)
-    await settle()
-    selects = [
+    await wait_for(lambda: [
         w for w in pn.ui.Column(*editor._inspector._body).select(pn.ui.Select)
         if list(w.options.values())[-2:] == ["A", "B"]
-    ]
-    assert selects
+    ])
 
 
 async def test_filter_value_choices_sort_text_naturally():
