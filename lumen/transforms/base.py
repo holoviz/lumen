@@ -471,6 +471,24 @@ def _is_range(value: Any) -> bool:
     return isinstance(value, Range) or (isinstance(value, tuple) and len(value) == 2)
 
 
+def _whole_days(value: Any) -> Any:
+    """
+    A condition on a datetime column with each date in it as the ``Range``
+    of that whole day, as ``Range`` already reads a date bound: a date, a
+    range tuple with a date bound, and the dates of a list of dates and
+    datetimes. Anything else is returned as it is.
+    """
+    if _is_day(value):
+        return Range(value, value)
+    if isinstance(value, tuple) and len(value) == 2 and any(_is_day(b) for b in value):
+        return Range(*value)
+    if (isinstance(value, list) and any(_is_day(v) for v in value)
+            and all(isinstance(v, dt.date) for v in value)):
+        # A Range per value: the dates for their whole day, the datetimes for their instant
+        return [Range(v, v) for v in value]
+    return value
+
+
 def _parse_condition_value(value: Any) -> Any:
     if Range.is_spec(value):
         return Range.from_spec(value)
@@ -525,9 +543,13 @@ class Filter(Transform):
 
       * scalar: A scalar value will be matched using equality operators
       * tuple:  A tuple value specifies a numeric or date range.
+      * slice:  A slice is read as the ``(start, stop)`` tuple.
       * Range:  A range that says which of its bounds are included, see ``Range``.
       * list:   A list value specifies a set of categories to match against.
       * list(tuple): A list of tuples or ``Range`` values specifies a list of ranges.
+
+    On a datetime column a date stands for its whole day, wherever it is:
+    alone, as a range bound or in a list.
     """
 
     conditions = param.List(doc="""
@@ -571,19 +593,8 @@ class Filter(Transform):
         return _range_mask(column, start, start_in, end, end_in)
 
     @staticmethod
-    def _widen_dates(start: Any, end: Any) -> tuple[Any, Any]:
-        """Grow a date range to cover the whole of its first and last day."""
-        if isinstance(start, dt.date) and not isinstance(start, dt.datetime):
-            start = dt.datetime(*start.timetuple()[:3], 0, 0, 0)
-        if isinstance(end, dt.date) and not isinstance(end, dt.datetime):
-            end = dt.datetime(*end.timetuple()[:3], 23, 59, 59)
-        return start, end
-
-    @classmethod
-    def _range_expr(cls, temporal: bool, name: str, start: Any, end: Any):
+    def _range_expr(name: str, start: Any, end: Any):
         """Narwhals counterpart of _range_filter, expressed against a column name."""
-        if temporal:
-            start, end = cls._widen_dates(start, end)
         if start is None and end is None:
             return None
         column = nw.col(name)
@@ -599,15 +610,16 @@ class Filter(Transform):
         for k, val in self.conditions:
             if k not in schema.names():
                 continue
-            temporal = isinstance(schema[k], (nw.Datetime, nw.Date))
+            if isinstance(val, slice):
+                val = (val.start, val.stop)
+            if isinstance(schema[k], (nw.Datetime, nw.Date)):
+                val = _whole_days(val)
             if np.isscalar(val) or isinstance(val, dt.date):
-                if temporal:
-                    val, _ = self._widen_dates(val, None)
                 expr = nw.col(k) == val
             elif isinstance(val, list) and all(_is_range(v) for v in val):
                 ranges = [
                     self._range_value_expr(k, v, schema[k]) if isinstance(v, Range)
-                    else self._range_expr(temporal, k, *v) for v in val
+                    else self._range_expr(k, *v) for v in val
                 ]
                 ranges = [r for r in ranges if r is not None]
                 if not ranges:
@@ -636,7 +648,7 @@ class Filter(Transform):
                 if len(members) != len(val) and not schema[k].is_numeric():
                     expr = expr | nw.col(k).is_null()
             elif isinstance(val, tuple):
-                expr = self._range_expr(temporal, k, *val)
+                expr = self._range_expr(k, *val)
             elif isinstance(val, Range):
                 expr = self._range_value_expr(k, val, schema[k])
             else:
@@ -651,10 +663,8 @@ class Filter(Transform):
             df = df.filter(reduce(and_, exprs))
         return df
 
-    @classmethod
-    def _range_filter(cls, column: Series, start: Any, end: Any) -> Series | None:
-        if column.dtype.kind == 'M':
-            start, end = cls._widen_dates(start, end)
+    @staticmethod
+    def _range_filter(column: Series, start: Any, end: Any) -> Series | None:
         if start is None and end is None:
             return None
         elif start is None:
@@ -674,10 +684,11 @@ class Filter(Transform):
             if k not in df.columns:
                 continue
             column = df[k]
+            if isinstance(val, slice):
+                val = (val.start, val.stop)
+            if column.dtype.kind == 'M':
+                val = _whole_days(val)
             if np.isscalar(val) or isinstance(val, dt.date):
-                if (column.dtype.kind == 'M' and isinstance(val, dt.date)
-                    and not isinstance(val, dt.datetime)):
-                    val, _ = self._widen_dates(val, None)
                 mask = column == val
             elif isinstance(val, list) and all(_is_range(v) for v in val):
                 masks = [
