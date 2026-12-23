@@ -1,12 +1,11 @@
-"""Execution policy for document tables, independent of publication and storage.
+"""Session-local bindings and execution policy for reviewed document tables.
 
 A host binds one immutable table per session and private DuckDB connection.
 The host's policy must return the current, non-repeating revision only while
 both the publication and its exact parent version are ready and readable by
-this session. Returning None, changing revision or removing the binding
-invalidates even previously compiled results. Bind a fresh source after a
-revision change or any None from the session policy, even if the table was
-only temporarily unavailable.
+this session. A None result, a revision change, a catalog denial in the
+binding's own session or removal of the binding invalidates even previously
+compiled results. Bind a fresh source even if the denial was temporary.
 
 Document projects only accept confined engines, including for unrelated
 queries. Human permission does not grant model access: these sources are
@@ -17,13 +16,14 @@ delivered to other nodes cannot be recalled.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from functools import wraps
+from functools import partial, wraps
 from typing import Any
 from weakref import WeakSet
 
@@ -34,9 +34,13 @@ import param
 from panel_flowdash import current_dashboard, dashboard_context
 from panel_flowdash.auth import Identity
 
+from ..documents.models import DocumentError, TableCandidate
+from ..documents.policy import unavailable
+from ..documents.publications import Publication, Publications, TableReview
 from ..pipeline import DataFrame, Pipeline, _SchemaParam
 from ..sources.base import Source
 from ..sources.duckdb import DuckDBSource
+from .audit import record_document
 from .project import DOCUMENT_SERVICE, DOCUMENT_SESSION
 
 logger = logging.getLogger(__name__)
@@ -118,8 +122,14 @@ def require_access(value: Any, context: Mapping[str, Any] | None = None) -> None
 
 
 def make_pipeline(*, source: Source, **params) -> Pipeline:
+    """
+    A pipeline a node owns. It watches neither its source nor its steps: the
+    dashboard's refresh and a changed node build a new one, and reading its
+    data recomputes it once its source reloads (see ``Pipeline._held_is_valid``),
+    so a replaced pipeline and its rows are freed as soon as nothing refers to it.
+    """
     cls = _DocumentPipeline if document_read(source) else Pipeline
-    return cls(source=source, **params)
+    return cls(source=source, _lean=True, **params)
 
 
 @contextmanager
@@ -162,13 +172,20 @@ class _Read:
     policy: Callable[[Mapping[str, Any], str, str], str | None]
     checks: tuple[Callable[[], bool], ...] = ()
     revoked: threading.Event = field(default_factory=threading.Event)
+    on_revoke: Callable[[_Read], None] | None = None
 
-    def allows(self, context: Mapping[str, Any], identity: Identity | None) -> bool:
+    def catalog_allows(self, root, context):
         # Import here because access uses the source type during authorization.
         from .access import (
-            can_access, session_identity, session_is_admin, source_permissions,
+            can_access, session_is_admin, source_permissions,
             table_permissions,
         )
+
+        rules = [*source_permissions(root, context), *table_permissions(root, self.table, context)]
+        return all(can_access(p, self.identity, admin=lambda: session_is_admin(context)) for p in rules)
+
+    def allows(self, context: Mapping[str, Any], identity: Identity | None) -> bool:
+        from .access import session_identity
         from .nodes import _raw_source
 
         if self.revoked.is_set() or identity is None or identity != self.identity:
@@ -185,18 +202,23 @@ class _Read:
             if self.revoked not in active:
                 current = self.policy(self.context, self.publication, self.parent_version)
                 if not self.revision or current != self.revision:
-                    self.revoked.set()
+                    self.revoke()
                     return False
             if context is not self.context and context is not active.get(self.revoked):
                 if self.policy(context, self.publication, self.parent_version) != self.revision:
                     return False
-            rules = [*source_permissions(root, self.context), *table_permissions(root, self.table, self.context)]
-            return all(can_access(p, identity, admin=lambda: session_is_admin(self.context)) for p in rules) and all(
-                check() for check in self.checks
-            )
+            if not self.catalog_allows(root, self.context):
+                self.revoke()
+                return False
+            return (context is self.context or self.catalog_allows(root, context)) and all(check() for check in self.checks)
         except Exception as exc:  # cleanup: ignore[blind-except] Fail closed for arbitrary host callbacks.
             logger.warning("Document table access check failed (%s).", type(exc).__name__)
             return False
+
+    def revoke(self):
+        self.revoked.set()
+        if self.on_revoke:
+            self.on_revoke(self)
 
     def require(self, context: Mapping[str, Any] | None = None) -> None:
         from .access import session_identity
@@ -305,3 +327,161 @@ class _DocumentPipeline(Pipeline):
     def _held_is_valid(self):
         require_access(self)
         return super()._held_is_valid()
+
+
+class DocumentTables:
+    """Publish immutable reviews and bind only this session's authorized engines."""
+
+    def __init__(self, session):
+        self._session = session
+        self._publications = Publications(session._store, session._rights.settings.launcher.profile)
+        self._bound: dict[str, _DocumentSource] = {}
+        self._editor = self._doc = None
+        self._lock = threading.RLock()
+
+    def candidates(self, document_id: str) -> tuple[TableReview, ...]:
+        return self._publications.candidates(document_id)
+
+    def publish(self, review: TableReview, name: str, columns) -> Publication:
+        """Approve a current review with one (label, type) pair per column, in page order."""
+        publication = self._publications.publish(review, name, columns)
+        self._changed('publish_table', publication.ref)
+        return publication
+
+    def unpublish(self, ref: str) -> None:
+        self._publications.unpublish(ref)
+        self._changed('unpublish_table', ref)
+
+    def _changed(self, action, ref):
+        service = self._session._service
+        service._notify()
+        record_document(service._project, action, ref)
+
+    def published(self) -> tuple[Publication, ...]:
+        """List approvals whose parent and catalog rules still allow this session to read them."""
+        with self._lock:
+            return tuple(
+                p for p in self._publications.available() if (source := self._bound.get(p.ref))
+                and source._read.allows(self._editor.context, self._session._rights.identity)
+            )
+
+    def lineage(self, ref: str) -> TableCandidate:
+        """Physical rows and cells in publication order, including their page coordinates."""
+        source = self._bound.get(ref)
+        if source is None:
+            raise unavailable()
+        with checked_read(source):
+            return self._publications.lineage(ref)
+
+    def _policy(self, context, ref, version):
+        if context.get(DOCUMENT_SESSION) is not self._session:
+            return None
+        try:
+            return self._publications.revision(ref, version)
+        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] None revokes the grant.
+            return None
+
+    def attach(self, editor, doc):
+        from .nodes import SOURCES_KEY
+
+        self._editor, self._doc = editor, doc
+        # A host may reuse the nested sources dictionary across editor contexts.
+        editor.context[SOURCES_KEY] = {
+            ref: source for ref, source in (editor.context.get(SOURCES_KEY) or {}).items() if not document_read(source)
+        }
+        self.refresh()
+
+    def _schedule(self, callback):
+        if self._editor is None:
+            return
+        if self._doc is None:
+            callback()
+        else:
+            self._doc.add_next_tick_callback(callback)
+
+    def changed(self):
+        # Store writes can finish on a worker or in another user's document.
+        self._schedule(self.refresh)
+
+    def _revoked(self, read):
+        self._schedule(partial(self._remove, read))
+
+    def _remove(self, read, *, closing=False):
+        from .nodes import SOURCES_KEY, unbind_source
+
+        with self._lock:
+            source = self._bound.get(read.ref)
+            if source is None or source._read.revoked is not read.revoked:
+                return
+            read.revoked.set()
+            del self._bound[read.ref]
+            source.close()
+            sources = self._editor.context.get(SOURCES_KEY, {})
+            if sources.get(read.ref) is not source:
+                return
+            if closing:
+                # A destroyed Bokeh document must not receive node refreshes.
+                del sources[read.ref]
+            else:
+                unbind_source(self._editor, read.ref)
+
+    def close(self):
+        with self._lock:
+            for source in list(self._bound.values()):
+                self._remove(source._read, closing=True)
+            self._editor = self._doc = None
+
+    def refresh(self):
+        """Reconcile by ref and grant, never sharing sources or replacing host bindings."""
+        from .access import session_identity
+        from .nodes import SOURCES_KEY
+
+        with self._lock:
+            if self._editor is None:
+                return
+            context = self._editor.context
+            identity = session_identity(context)
+            available = {}
+            if context.get(DOCUMENT_SESSION) is self._session and identity == self._session._rights.identity:
+                try:
+                    available = {p.ref: p for p in self._publications.available()}
+                except (DocumentError, sqlite3.Error):
+                    logger.warning('Document tables unavailable for this session.')
+            for ref, source in list(self._bound.items()):
+                if ref not in available or not source._read.allows(context, identity):
+                    self._remove(source._read)
+            for ref, publication in available.items():
+                if ref not in context[SOURCES_KEY]:
+                    self._bind(context, identity, publication)
+
+    def _bind(self, context, identity, publication):
+        from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY, bind_source
+
+        ref, table = publication.ref, publication.table
+        if ref in (context.get(SOURCE_ALIASES_KEY) or {}):
+            return
+        read = _Read(context, identity, ref, table, ref, publication.version, publication.revision,
+                     self._policy, on_revoke=self._revoked)
+        source = _DocumentSource(read)
+        try:
+            # Resolve aliases and table rules as for the final binding, before loading any rows.
+            prospective = {**context, SOURCES_KEY: {**context[SOURCES_KEY], ref: source}}
+            if not read.catalog_allows(source, prospective):
+                return
+            data = self._publications.read(publication)
+            source.connection.from_arrow(data).create(table)
+            source.tables = {table: source.sql_expr.format(table=table)}
+            if (self._policy(context, ref, publication.version) != read.revision or
+                    not read.catalog_allows(source, prospective)):
+                return
+            self._bound[ref] = source
+        except (DocumentError, sqlite3.Error, duckdb.Error):  # cleanup: ignore[silent-except] Skip only this binding.
+            logger.warning('Could not load a document table.')
+            return
+        finally:
+            if ref not in self._bound:
+                source.close()
+        try:
+            bind_source(self._editor, source, ref)
+        except PermissionError:
+            self._remove(read)

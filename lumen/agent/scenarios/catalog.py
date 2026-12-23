@@ -380,7 +380,8 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # The model answers the why question by placing a corrected query rather than in its reply.
     "why_question": {"1/no_new_nodes": "W6"},
     # The demo Y lapses the guard does not yet catch: a top airline picked from a handful of
-    # flights, and a metric whose inner join drops SJU.
+    # flights, a metric whose inner join drops SJU, and a mean delay taken over the airports'
+    # means rather than over their flights.
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs

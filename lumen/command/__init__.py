@@ -55,9 +55,8 @@ def main(args=None):
     argv = transform_cmds(argv)
     if retired := [name for name in _option_names(argv[1:]) if name in RETIRED_OPTIONS]:
         parser.error(
-            f"{', '.join(dict.fromkeys(retired))} configured the Lumen AI explorer, which lumen serve "
-            "no longer serves. Run the explorer with 'lumen-ai serve', or give the FlowDash app's "
-            "agent its models with --agent-model or the project file's ai: section."
+            f"{', '.join(dict.fromkeys(retired))} configured the retired Lumen AI explorer. Give the "
+            "FlowDash app's agent its models with --agent-model or the project file's ai: section."
         )
     # Argparse would print unrecognized arguments with their values, which may be secrets.
     args, unknown = parser.parse_known_args(argv[1:])

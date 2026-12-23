@@ -223,8 +223,8 @@ def read(
         raise ValueError(
             f"The data resolved to {len(sources)} sources but read returns one: "
             "Sources, geo, xarray and database files, and database URIs each stay "
-            "their own source. Call read once per source, or pass the list to "
-            "ExplorerUI, which takes several."
+            "their own source. Call read once per source, or serve them together "
+            "with lumen serve."
         )
     if isinstance(data, dict):
         items = list(data.items())

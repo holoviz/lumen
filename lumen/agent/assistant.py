@@ -41,8 +41,8 @@ from .step_text import register as register_step_text
 # source, so a provider that caches prompts by itself keeps them (for
 # Anthropic models see OTHER_MODEL_SETTINGS); what changes reaches the
 # model through tool results. The SQL guidance and dialect notes follow the
-# reference text of SQLAgent's prompt (prompts/SQLAgent/main.jinja2), except
-# that a question about the single highest or lowest row gets a LIMIT.
+# retired SQLAgent prompt, except that a question about the single highest or
+# lowest row gets a LIMIT.
 INSTRUCTIONS = """\
 You answer questions about data by placing nodes on a FlowDash dashboard: the app's sources
 hold the data, SQL nodes hold query results, and chart and table view nodes show them. A
@@ -508,23 +508,26 @@ def offered_instructions(text: str, offer: Offer, lays_out: bool = False) -> str
 
 
 def create_document_agent(model: Any, *, instructions: str = "", model_settings: dict | None = None):
-    """The read-only FlowDash agent. Never give document text to a tool that can edit the dashboard."""
+    """
+    The read-only document agent. It runs on ``documents.DocumentDeps``, the
+    turn alone, and has no dashboard or dashboard tool to give document text to.
+    """
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
-    text = documents.INSTRUCTIONS + (f"\n{instructions}" if instructions else "")
-    tools = FunctionToolset[FlowDashDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
-    agent = create_flowdash_agent(
-        model, instructions=text, tools=(), model_settings=settings,
-        default_instructions=False, catalogue="none", toolsets=[tools],
-        capabilities=[TurnGuard(), DashboardToolCalls(tools.tools), documents.DocumentRequests(),
-                      ReasoningRequired(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else [])],
+    text = documents.INSTRUCTIONS + "\nNever put links or images in your replies." + (f"\n{instructions}" if instructions else "")
+    tools = FunctionToolset[documents.DocumentDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
+    agent = Agent(
+        model, deps_type=documents.DocumentDeps, name="FlowDash", instructions=text, model_settings=settings,
+        toolsets=[tools],
+        capabilities=[TurnGuard(), documents.DocumentRequests(), ReasoningRequired(), OllamaContext(),
+                      *([ReasoningBudget()] if model_settings is None else [])],
     )
 
     # Do not inherit process-wide Agent.instrument_all() for private document traffic.
     agent.instrument = False
 
     @agent.output_validator
-    async def verify(ctx: RunContext[FlowDashDeps], output: str) -> str:
+    async def verify(ctx: RunContext[documents.DocumentDeps], output: str) -> str:
         if ctx.partial_output:
             return output
         return await documents.verify_answer(ctx, output)

@@ -29,6 +29,7 @@ else:
 
 _SANDBOX_ERROR = 125  # Podman's exit status for a runtime failure.
 _PROBE = b'lumen-podman-v1'
+_READY = _PROBE + b':text'  # Older images echo the probe without checking the text reader.
 _PROCESSES = 16
 _FILES = 64
 _SCRATCH = 64 * 1024**2
@@ -98,11 +99,17 @@ def _inside():
             except (ImportError, OSError):
                 sys.stdout.buffer.write(b'missing_extra')
                 return
-        sys.stdout.buffer.write(_PROBE)
+        try:
+            runpy.run_path('/opt/parser/text.py')
+        except (ImportError, OSError):
+            sys.stdout.buffer.write(b'missing_text')
+            return
+        sys.stdout.buffer.write(_READY)
         return
-    if operation not in ('validate', 'page', 'ocr', 'tables'):
+    if operation not in ('validate', 'page', 'ocr', 'tables', 'text'):
         sys.exit(_SANDBOX_ERROR)
-    helper = {'tables': '/opt/parser/pdf_tables.py', 'ocr': '/opt/parser/ocr.py'}.get(operation, '/opt/parser/pdf.py')
+    script = {'tables': 'pdf_tables', 'ocr': 'ocr', 'text': 'text'}.get(operation, 'pdf')
+    helper = f'/opt/parser/{script}.py'
     sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
 
@@ -220,7 +227,7 @@ class PodmanLauncher:
                         *command, 'start', '--attach', name, **options, stdout=PIPE,
                     ))
                     process = await asyncio.shield(spawn)
-                    bound = limits.output if operation in ('page', 'ocr', 'tables') else min(limits.output, 1024)
+                    bound = limits.output if operation in ('page', 'ocr', 'tables', 'text') else min(limits.output, 1024)
                     try:
                         return await _collect(process, bound)
                     except DocumentError as exc:
@@ -245,13 +252,19 @@ class PodmanLauncher:
             raise DocumentError('containment_required', message) from exc
         if tables and result == b'missing_extra':
             raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
-        if result != _PROBE:
+        if result in (_PROBE, b'missing_text'):
+            raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader, lxml and markdown-it-py.')
+        if result != _READY:
             raise DocumentError('containment_required', message)
 
     async def validate(self, data: bytes) -> int:
         limits = self.limits
         payload = await self._run(data, 'validate', limits.pages, limits.pixels, limits.rss)
         return _page_count(payload, limits)
+
+    async def read_text(self, data: bytes, reader: str) -> bytes:
+        async with PARSER_SLOTS.acquire(self.limits.seconds):
+            return await self._run(data, 'text', reader, self.limits.rss, math.ceil(self.limits.seconds))
 
     async def detect_tables(self, data: bytes, numbers: list[int]) -> bytes:
         args = _table_args(numbers, self.limits)
