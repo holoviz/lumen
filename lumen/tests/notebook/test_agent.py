@@ -1572,6 +1572,28 @@ async def test_a_refinement_on_a_new_session_is_the_question_later_turns_repeat(
     assert "Explain the current table" in after.requests[1] and "Refined." in after.requests[1]
 
 
+@pytest.mark.parametrize("switch_back", [False, True])
+async def test_ask_about_starts_from_the_refined_chat_answer(source, switch_back):
+    before = Scripted(*total_turn("Original reply.", "a"), [TextPart("East.")])
+    after = Scripted([TextPart("Refined reply.")], [TextPart("East.")])
+    answer_module._settings.update(llm=before.model)
+    conversation = chat(source)
+    first = await conversation.aask("Original question?")
+    answer_module._settings.update(llm=after.model)
+    refined = await first.arefine("Explain the current table")
+
+    model = before if switch_back else after
+    answer_module._settings.update(llm=model.model)
+    follow_up = await refined.aask_about("Which area?", rows={"region": "east"})
+
+    assert follow_up.value == "East." and conversation.answers[-1] is follow_up
+    request = model.requests[-1]
+    assert "Which area?" in request and "east" in request
+    assert "Original question?" not in request and "Original reply." not in request
+    assert ("Explain the current table" in request) == (not switch_back)
+    assert ("Refined reply." in request) == (not switch_back)
+
+
 @pytest.mark.parametrize("chained", [False, True])
 async def test_the_first_question_reads_what_a_materialized_pipeline_selects_now(chained):
     from lumen.filters.base import ConstantFilter
