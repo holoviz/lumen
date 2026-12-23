@@ -173,6 +173,10 @@ def _drain_stderr(stream, tail):
             tail.append(data)
 
 
+# The least time left after taking the encoder for a request to be worth sending.
+_MIN_REQUEST_SECONDS = 0.1
+
+
 class LocalEncoder:
     """One killable, serialized model worker per project. Never resolve a model ID online."""
 
@@ -249,13 +253,19 @@ class LocalEncoder:
         try:
             if fingerprint != self.fingerprint or not fingerprint:
                 raise RuntimeError('Encoder changed.')
-            self._channel.settimeout(max(0, deadline - time.monotonic()))
-            self._channel.sendall(json.dumps(texts).encode() + b'\n')
-            data = self._receive(len(texts) * self.profile.dimensions * 4, deadline)
+            # Waiting for another session's request can use up the deadline.
+            # Give up before sending: a timeout after sending stops the worker,
+            # which every session shares.
+            if (remaining := deadline - time.monotonic()) < _MIN_REQUEST_SECONDS:
+                raise TimeoutError
+            try:
+                self._channel.settimeout(remaining)
+                self._channel.sendall(json.dumps(texts).encode() + b'\n')
+                data = self._receive(len(texts) * self.profile.dimensions * 4, deadline)
+            except OSError:
+                self._stop()
+                raise
             return np.frombuffer(data, dtype='<f4').reshape(len(texts), -1)
-        except OSError:
-            self._stop()
-            raise
         finally:
             self._lock.release()
 

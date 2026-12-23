@@ -422,3 +422,24 @@ class Encoder:
         if 'water' in text:
             return [5, 5]
         return [0, 1]
+
+
+def test_a_request_that_waited_out_its_deadline_for_the_encoder_leaves_the_worker_running(monkeypatch):
+    # Another session's search held the shared encoder for almost all of
+    # this one's deadline: it gives up without sending, and the worker,
+    # which every session uses, keeps running.
+    encoder = LocalEncoder.__new__(LocalEncoder)
+    encoder._lock = threading.Lock()
+    encoder.fingerprint = 'model'
+    encoder._channel = Mock()
+    encoder._stop = Mock()
+    clock = iter([100.0, 101.99])
+    monkeypatch.setattr(embeddings.time, 'monotonic', lambda: next(clock))
+
+    with pytest.raises(TimeoutError):
+        encoder.encode(['text'], 'model', 2.0)
+
+    encoder._stop.assert_not_called()
+    encoder._channel.sendall.assert_not_called()
+    assert encoder.fingerprint == 'model'
+    assert not encoder._lock.locked()

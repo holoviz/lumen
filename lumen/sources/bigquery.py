@@ -78,6 +78,8 @@ class BigQuerySource(BaseSQLSource):
         self._credentials: Credentials | None = None
         self._cached_tables: list[str] | None = None
         self._metadata_lock = threading.Lock()
+        # Creates each client once; one per access leaked its HTTP pool.
+        self._client_lock = threading.Lock()
         super().__init__(**params)
 
     def _create_client(
@@ -101,17 +103,26 @@ class BigQuerySource(BaseSQLSource):
 
     @property
     def _sql_client(self):
-        if not self._credentials:
-            self._authorize()
-        self._sql__client = self._create_client(location=self.location)
-        return self._sql__client
+        with self._client_lock:
+            if self._sql__client is None:
+                if not self._credentials:
+                    self._authorize()
+                self._sql__client = self._create_client(location=self.location)
+            return self._sql__client
 
     @property
     def _metadata_client(self):
-        if not self._credentials:
-            self._authorize()
-        self._metadata__client = self._create_client(project_id=self.project_id, location=self.location)
-        return self._metadata__client
+        with self._client_lock:
+            if self._metadata__client is None:
+                if not self._credentials:
+                    self._authorize()
+                self._metadata__client = self._create_client(project_id=self.project_id, location=self.location)
+            return self._metadata__client
+
+    @param.depends('location', 'project_id', watch=True)
+    def _reset_clients(self):
+        with self._client_lock:
+            self._sql__client = self._metadata__client = None
 
     def _filter_dataset(self, dataset: str):
         return False

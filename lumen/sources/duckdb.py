@@ -58,6 +58,16 @@ MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exis
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
+def _object_strings(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    df with its pandas string columns cast to object, which DuckDB reads more
+    reliably. A copy: the frame belongs to the caller, e.g. a Pipeline other
+    sessions render or a source's cache, and must not change under them.
+    """
+    strings = df.select_dtypes(include=['string']).columns
+    return df.astype({col: object for col in strings}) if len(strings) else df
+
+
 def _fold_ident(name: str) -> str:
     """
     An identifier as DuckDB compares it: ASCII letters case-insensitively,
@@ -71,6 +81,7 @@ def _fold_ident(name: str) -> str:
 # process shares, a private in-memory database by its connection
 _database_writes: dict[str, int] = {}
 _connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_writes_lock = threading.Lock()
 
 # The cursors running a statement on each connection, which closing it
 # interrupts: DuckDB 2.0 refuses to close a connection while one runs
@@ -224,9 +235,7 @@ class _MirrorRegistration:
             return
         # from_df and select_dtypes are pandas only, and a mirrored
         # Pipeline hands over whichever library its source produced.
-        df = as_pandas(event.new)
-        for col in df.select_dtypes(include=['string']).columns:
-            df[col] = df[col].astype(object)
+        df = _object_strings(as_pandas(event.new))
         readers[0]._ingest_table(self.table, df)
         for reader in readers:
             reader._refresh_mirror(self._key[1], df)
@@ -556,10 +565,8 @@ class DuckDBSource(BaseSQLSource):
                 df = source.get(src_table)
             else:
                 df = mirror.data
-            df = as_pandas(df)
             try:
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
+                df = _object_strings(as_pandas(df))
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
@@ -580,7 +587,8 @@ class DuckDBSource(BaseSQLSource):
     def _record_write(self) -> None:
         if (counts := self._write_counts()) is not None:
             writes, key = counts
-            writes[key] = writes.get(key, 0) + 1
+            with _writes_lock:
+                writes[key] = writes.get(key, 0) + 1
 
     @contextmanager
     def _writing(self, sql: str | None = None, cursor=None):
@@ -1207,10 +1215,7 @@ class DuckDBSource(BaseSQLSource):
         table_defs = {}
         for name, df in tables.items():
             if isinstance(df, pd.DataFrame):
-                # DuckDB occasionally has issues with the new pandas string dtype
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
-                source._ingest_table(name, df)
+                source._ingest_table(name, _object_strings(df))
             else:
                 source._connection.from_arrow(df).to_view(name)
             table_defs[name] = source.sql_expr.format(table=name)

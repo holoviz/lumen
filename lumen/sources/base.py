@@ -7,9 +7,11 @@ import decimal
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
+import uuid
 import warnings
 import weakref
 
@@ -110,25 +112,20 @@ def cached(method, locks=None):
                 'SQLTransforms cannot be used on a Source with cache_per_query '
                 'being disabled. Ensure you set `cache_per_query=True`.'
             )
-        if self in locks:
-            main_lock = locks[self]['main']
-        else:
-            main_lock = threading.RLock()
-            locks[self] = {'main': main_lock}
-        with main_lock:
-            if table in locks[self]:
-                lock = locks[self][table]
-            else:
-                locks[self][table] = lock = threading.RLock()
+        # setdefault, so concurrent first calls share one lock per table.
+        lock = locks.setdefault(self, {}).setdefault(table, threading.RLock())
         cache_query = query if self.cache_per_query else {}
         with lock:
             df, no_query = self._get_cache(table, **cache_query)
+            generation = self._cache_generation
         if df is None:
             if not self.cache_per_query and (hasattr(self, 'dask') or hasattr(self, 'use_dask')):
                 cache_query['__dask'] = True
             df = method(self, table, **cache_query)
             with lock:
-                self._set_cache(df, table, **cache_query)
+                # A refresh while the query ran makes its result stale.
+                if self._cache_generation == generation:
+                    self._set_cache(df, table, **cache_query)
         filtered = df
         if (not self.cache_per_query or no_query) and query:
             filtered = FilterTransform.apply_to(
@@ -143,6 +140,25 @@ def cached(method, locks=None):
             return filtered
         return filtered.compute()
     return wrapped
+
+
+def _scratch_path(path: Path) -> Path:
+    """A unique path next to ``path`` to write to before moving it into place."""
+    return path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _replace_path(tmp: Path, path: Path) -> None:
+    """Move ``tmp`` to ``path`` in one step; a directory (dask's parquet) replaces what was there."""
+    if tmp.is_dir() or path.is_dir():
+        _remove_path(path)
+    os.replace(tmp, path)
 
 
 def _schema_locks(source):
@@ -549,8 +565,13 @@ class Source(MultiTypeComponent):
         try:
             path = self._schema_cache_path(kind)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open('w') as f:
-                json.dump(entries, f, default=_schema_json_value)
+            tmp = _scratch_path(path)
+            try:
+                with tmp.open('w') as f:
+                    json.dump(entries, f, default=_schema_json_value)
+                _replace_path(tmp, path)
+            finally:
+                _remove_path(tmp)
             self._failed_evictions.discard(kind)
         except (OSError, TypeError, ValueError) as e:
             self.param.warning(f"Could not cache {kind} to disk: {e}")
@@ -645,6 +666,9 @@ class Source(MultiTypeComponent):
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
+            # Write next to the target and move it into place, so other
+            # sessions sharing the cache directory never read a partial file.
+            tmp = _scratch_path(filepath)
             try:
                 narwhals_data = as_narwhals(data)
                 if is_narwhals(narwhals_data) and not isinstance(data, pd.DataFrame):
@@ -653,23 +677,19 @@ class Source(MultiTypeComponent):
                     # lets the read hand back this same kind of frame.
                     if is_lazyframe(narwhals_data):
                         narwhals_data = narwhals_data.collect()
-                    narwhals_data.write_parquet(str(filepath))
+                    narwhals_data.write_parquet(str(tmp))
+                    _replace_path(tmp, filepath)
                     filepath.with_suffix('.backend').write_text(
                         str(narwhals_data.implementation)
                     )
                 else:
-                    data.to_parquet(filepath)
+                    data.to_parquet(tmp)
+                    _replace_path(tmp, filepath)
                     # A sidecar from an earlier non-pandas write would make the
                     # next read hand back the wrong kind of frame.
                     filepath.with_suffix('.backend').unlink(missing_ok=True)
             except Exception as e:
-                # Remove the file this write was aiming at, not the whole cache
-                # directory it lives in.
-                if filepath.is_file():
-                    filepath.unlink()
-                elif filepath.is_dir():
-                    shutil.rmtree(filepath)
-                filepath.with_suffix('.backend').unlink(missing_ok=True)
+                _remove_path(tmp)
                 self.param.warning(
                     f"Could not cache '{table}' to parquet file. "
                     f"Error during saving process: {e}"

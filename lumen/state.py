@@ -68,17 +68,18 @@ class _session_state:
     def pipelines(self) -> dict[str, Pipeline]:
         if pn.state.curdoc is None:
             return self._pipeline
-        elif pn.state.curdoc not in self._pipelines:
-            self._pipelines[pn.state.curdoc] = dict(self._pipeline)
-        return self._pipelines[pn.state.curdoc]
+        if (pipelines := self._pipelines.get(pn.state.curdoc)) is None:
+            # setdefault, so threads of one session share the same dict.
+            pipelines = self._pipelines.setdefault(pn.state.curdoc, dict(self._pipeline))
+        return pipelines
 
     @property
     def sources(self) -> dict[str, Source]:
         if pn.state.curdoc is None:
             return self._source
-        elif pn.state.curdoc not in self._sources:
-            self._sources[pn.state.curdoc] = dict(self._source)
-        return self._sources[pn.state.curdoc]
+        if (sources := self._sources.get(pn.state.curdoc)) is None:
+            sources = self._sources.setdefault(pn.state.curdoc, dict(self._source))
+        return sources
 
     @property
     def spec(self) -> dict[str, Any]:
@@ -96,11 +97,10 @@ class _session_state:
     def load_source(self, name: str, source_spec: dict[str, Any]):
         # Deferred: .sources.base imports state at module scope.
         from .sources.base import Source
-        if name in self.sources:
-            return self.sources[name]
-        source = Source.from_spec(dict(source_spec, name=name))
-        self.sources[name] = source
-        return source
+        sources = self.sources
+        if name in sources:
+            return sources[name]
+        return sources.setdefault(name, Source.from_spec(dict(source_spec, name=name)))
 
     def _resolve_source_ref(self, refs: tuple[str] | tuple[str, str] | tuple[str, str, str]):
         if len(refs) == 3:

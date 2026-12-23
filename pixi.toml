@@ -192,6 +192,7 @@ test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup'
 # Only packages whose extension modules run without the GIL; tests needing the rest skip.
 # No DuckDB: its cp314t build re-enables the GIL (duckdb/duckdb-python#76 was closed unmerged).
 [feature.test-314t.dependencies]
+cryptography = "*"
 sqlalchemy = "*"
 
 [feature.test.tasks]
