@@ -11,6 +11,7 @@ import multiprocessing
 import sqlite3
 import time
 
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -60,7 +61,7 @@ def _execute_sql(path: Path, sql: str, timeout: float) -> set[tuple]:
     if not path.is_file():
         raise FileNotFoundError(path)
     uri = f"file:{quote(str(path.resolve()))}?mode=ro"
-    with sqlite3.connect(uri, uri=True, timeout=5) as connection:
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
         connection.execute("PRAGMA query_only=ON")
         def progress():
             return time.monotonic() >= deadline
@@ -118,7 +119,7 @@ def bird_source(path: Path) -> SQLAlchemySource:
     from ..sources.sqlalchemy import SQLAlchemySource
 
     uri = f"file:{quote(str(path.resolve()))}?mode=ro&uri=true"
-    with sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro", uri=True) as connection:
+    with closing(sqlite3.connect(f"file:{quote(str(path.resolve()))}?mode=ro", uri=True)) as connection:
         tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
     return SQLAlchemySource(url=f"sqlite:///{uri}", tables=tables, name=path.stem)
 

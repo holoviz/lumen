@@ -12,7 +12,7 @@ import param
 
 from pydantic import BaseModel
 
-from .utils import log_debug
+from ..data.utils import log_debug
 
 
 class Message(BaseModel):

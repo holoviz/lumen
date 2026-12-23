@@ -40,7 +40,7 @@ from lumen.notebook.models import _shapes
 from lumen.notebook.testing import record
 from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai._scripted import (
+from lumen.tests.notebook._scripted import (
     BY_REGION, CHART_TURN, DESCRIBE, SPEC, TABLES, Scripted,
 )
 from lumen.tests.threads import collect

@@ -120,6 +120,25 @@ async def test_the_review_is_off_without_review_turns(monkeypatch):
     assert turn.output == "Done." and len(requests) == 3
 
 
+@pytest.mark.parametrize("reviews", [True, False])
+async def test_a_run_keeps_the_dashboard_only_to_review_it_and_until_it_ends(monkeypatch, reviews):
+    monkeypatch.setattr(assistant, "REVIEW_TURNS", reviews)
+    reads, guards = [], []
+    read = honesty._doc
+    monkeypatch.setattr(honesty, "_doc", lambda ops: reads.append(ops) or read(ops))
+    init = honesty.TurnGuard.__init__
+    monkeypatch.setattr(honesty.TurnGuard, "__init__", lambda self, *a, **k: guards.append(self) or init(self, *a, **k))
+    model, requests = script(
+        [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})],
+        [TextPart("Done.")], [TextPart("Paid totals by region are on the dashboard.")],
+    )
+    [turn] = await ask(model, "Paid totals by region")
+    assert turn.error is None
+    # Read at the start of the run and again for its review
+    assert len(reads) == (2 if reviews else 0)
+    assert [guard.reviews for guard in guards] == [reviews] and not guards[0]._runs
+
+
 async def test_a_repeated_error_is_named_and_the_same_call_refused_after_two_failures():
     bad = {"source": "data", "name": "x", "sql": "SELECT nope FROM orders"}
     model, requests = script(
@@ -173,7 +192,8 @@ async def test_a_failed_call_runs_again_once_an_edit_has_succeeded():
 def test_a_partial_output_is_not_reviewed():
     guard = honesty.TurnGuard()
     guard._runs["run"] = honesty._Run({"nodes": {}})
-    ops = SimpleNamespace(get_dashboard=lambda: "nodes: {a: {component: Lumen/sql}}")
+    after = SimpleNamespace(document={"nodes": {"a": {"component": "Lumen/sql"}}})
+    ops = SimpleNamespace(has_open_dashboard=True, snapshot=lambda: after)
     ctx = SimpleNamespace(run_id="run", partial_output=True, usage=SimpleNamespace(requests=1), deps=SimpleNamespace(ops=ops))
     assert guard.review(ctx) is None
     assert not guard._runs["run"].reviewed

@@ -58,6 +58,16 @@ MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exis
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
+def _object_strings(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    df with its pandas string columns cast to object, which DuckDB reads more
+    reliably. A copy: the frame belongs to the caller, e.g. a Pipeline other
+    sessions render or a source's cache, and must not change under them.
+    """
+    strings = df.select_dtypes(include=['string']).columns
+    return df.astype({col: object for col in strings}) if len(strings) else df
+
+
 def _fold_ident(name: str) -> str:
     """
     An identifier as DuckDB compares it: ASCII letters case-insensitively,
@@ -71,6 +81,7 @@ def _fold_ident(name: str) -> str:
 # process shares, a private in-memory database by its connection
 _database_writes: dict[str, int] = {}
 _connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_writes_lock = threading.Lock()
 
 # The cursors running a statement on each connection, which closing it
 # interrupts: DuckDB 2.0 refuses to close a connection while one runs
@@ -224,9 +235,7 @@ class _MirrorRegistration:
             return
         # from_df and select_dtypes are pandas only, and a mirrored
         # Pipeline hands over whichever library its source produced.
-        df = as_pandas(event.new)
-        for col in df.select_dtypes(include=['string']).columns:
-            df[col] = df[col].astype(object)
+        df = _object_strings(as_pandas(event.new))
         readers[0]._ingest_table(self.table, df)
         for reader in readers:
             reader._refresh_mirror(self._key[1], df)
@@ -277,10 +286,10 @@ def _mentions(sql: str, name: str) -> bool:
 class _Watch:
     """The deadline of one statement and the cursor running it."""
 
-    __slots__ = ('cursor', 'deadline', 'fired')
+    __slots__ = ('cursor', 'deadline', 'fired', 'started')
 
     def __init__(self, deadline: float | None):
-        self.deadline, self.cursor, self.fired = deadline, None, False
+        self.deadline, self.cursor, self.fired, self.started = deadline, None, False, False
 
 
 class _Watchdog:
@@ -327,6 +336,17 @@ class _Watchdog:
             with self._cond:
                 self._watches.discard(watch)
                 watch.cursor = None
+
+    def start(self, watch: _Watch) -> None:
+        """
+        Mark ``watch``'s statement as started, or raise QueryTimeoutError
+        when its deadline has passed, so it opens no cursor.
+        """
+        with self._cond:
+            if watch.deadline is not None and time.monotonic() >= watch.deadline:
+                watch.fired = True
+                raise QueryTimeoutError("The query did not start before its deadline.")
+            watch.started = True
 
     def expire(self, watch: _Watch) -> None:
         """Interrupt ``watch``'s statement now, or stop it from starting."""
@@ -556,10 +576,8 @@ class DuckDBSource(BaseSQLSource):
                 df = source.get(src_table)
             else:
                 df = mirror.data
-            df = as_pandas(df)
             try:
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
+                df = _object_strings(as_pandas(df))
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
@@ -580,7 +598,8 @@ class DuckDBSource(BaseSQLSource):
     def _record_write(self) -> None:
         if (counts := self._write_counts()) is not None:
             writes, key = counts
-            writes[key] = writes.get(key, 0) + 1
+            with _writes_lock:
+                writes[key] = writes.get(key, 0) + 1
 
     @contextmanager
     def _writing(self, sql: str | None = None, cursor=None):
@@ -917,6 +936,7 @@ class DuckDBSource(BaseSQLSource):
         return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
     def _run_until(self, sql_query: str, watch: _Watch, fetch: bool = False):
+        _WATCHDOG.start(watch)
         with self._statement(sql_query) as (cursor, sql), _WATCHDOG.track(cursor, watch):
             if fetch:
                 return self._fetch_df(cursor, sql, date_as_object=True, backend=self.dataframe_backend)
@@ -941,10 +961,12 @@ class DuckDBSource(BaseSQLSource):
     async def _stop(work: asyncio.Future, watch: _Watch) -> None:
         """
         Interrupt the statement ``work`` runs, or keep it from starting, and
-        wait up to a second for a running one to return and close its cursor.
+        wait up to a second for a started one to return and close its cursor,
+        also while it is still opening the cursor. Work that starts after the
+        expiry opens none.
         """
         _WATCHDOG.expire(watch)
-        if watch.cursor is not None:
+        if watch.started:
             await asyncio.wait([work], timeout=1)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
@@ -1207,10 +1229,7 @@ class DuckDBSource(BaseSQLSource):
         table_defs = {}
         for name, df in tables.items():
             if isinstance(df, pd.DataFrame):
-                # DuckDB occasionally has issues with the new pandas string dtype
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
-                source._ingest_table(name, df)
+                source._ingest_table(name, _object_strings(df))
             else:
                 source._connection.from_arrow(df).to_view(name)
             table_defs[name] = source.sql_expr.format(table=name)

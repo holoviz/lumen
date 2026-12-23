@@ -219,7 +219,6 @@ class ProjectCatalog:
             return self._catalog
         with self._lock:
             if data is not self._data:
-                self._data = data
                 try:
                     value = self.project.get(SECTION)
                 except ProjectError as exc:
@@ -228,6 +227,9 @@ class ProjectCatalog:
                     logger.warning("Not using the project file's catalog: %s", error_text(exc))
                 else:
                     self._catalog = value if isinstance(value, Catalog) else Catalog()
+                # Only now: readers that see the new data skip the lock and
+                # must get the catalog, and its access rules, loaded from it.
+                self._data = data
             return self._catalog
 
     @property
