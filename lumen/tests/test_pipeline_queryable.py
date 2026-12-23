@@ -23,7 +23,7 @@ from panel_flowdash.queryable import (
 )
 
 from lumen.data.predicates import (
-    And, Compare, Contains, Eq, In, Not, Or, PredicateError, Within,
+    And, Between, Compare, Contains, Eq, In, Not, Or, PredicateError, Within,
     compile_predicate,
 )
 from lumen.pipeline import Pipeline
@@ -540,6 +540,49 @@ class TestAggregationAndMetricPushdown:
         p_empty, unapplied = p.apply_filters([Predicate("total_mw", "ge", 100.0)])
         assert unapplied == []
         assert p_empty.column_span("online") is None
+
+    @pytest.mark.parametrize("predicates, expected", [
+        ((Eq("state", "TX"), Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 3, 1))), [20, 40]),
+        ((Compare("month", ">=", dt.datetime(2025, 1, 10)), Compare("month", "<", dt.datetime(2025, 2, 1))), [25]),
+        ((Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 3, 1)), Compare("total", ">", 30)), [40]),
+        ((Between("month", dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 31), bucket=True), Eq("state", "TX")), [30]),
+    ], ids=["other-column", "partial-month", "measure", "bucket"])
+    def test_and_on_a_metric_filters_like_its_members(self, predicates, expected):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "ts": pd.to_datetime(["2025-01-05", "2025-01-20", "2025-01-25", "2025-02-10"]),
+            "state": ["TX", "TX", "CA", "TX"],
+            "v": [10, 20, 5, 40],
+        })
+        monthly = MetricAggregate(
+            dimensions=[("month", "DATE_TRUNC('month', ts)")],
+            measures=[("total", "SUM(v)")],
+            columns=["ts", "state", "v"],
+            temporal=["month"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p = Pipeline(source=DuckDBSource.from_df({"t": df}), table="t", sql_transforms=[monthly])
+        first, *rest = predicates
+        for filters in (predicates, [And(predicates)], [And((first, And(tuple(rest))))]):
+            filtered, unapplied = p.apply_filters(filters)
+            assert unapplied == []
+            assert sorted(filtered.to_frame()["total"].to_list()) == expected
+
+    def test_and_on_grouped_rows_filters_like_its_members(self):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({"state": ["TX", "TX", "CA"], "kind": ["a", "b", "a"], "v": [10, 20, 40]})
+        grouped = SQLGroupBy(by=["state"], aggregates={"SUM": "v"}, write="duckdb")
+        p = Pipeline(source=DuckDBSource.from_df({"t": df}), table="t", sql_transforms=[grouped])
+        members = (Eq("state", "TX"), Eq("kind", "a"))
+        for filters in (members, [And(members)]):
+            filtered, unapplied = p.apply_filters(filters)
+            assert unapplied == []
+            assert filtered.to_frame()["v"].to_list() == [10]
 
     @pytest.mark.parametrize("sql, filtered_on", [
         ("SELECT * FROM t", "rows"),
