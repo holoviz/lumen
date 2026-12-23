@@ -2110,11 +2110,34 @@ async def test_execute_with_timeout_interrupts_the_query(timeout):
     slow = "SELECT COUNT(*) AS n FROM range(100000000) a, range(100000000) b"
     with pytest.raises(QueryTimeoutError, match=f"{timeout} seconds"):
         await source.execute_with_timeout(slow, timeout)
-    # The worker has returned and closed its cursor, even when the timeout
-    # came before the statement started.
+    # The worker has returned and closed every cursor it opened. A worker
+    # starting after its deadline opens none, which a zero timeout always is.
+    for cursor in cursors:
+        with pytest.raises(duckdb.ConnectionException):
+            cursor.execute("SELECT 1")
+    if timeout == 0:
+        assert cursors == []
+    assert (await source.execute_with_timeout("SELECT 1 AS n", 1, fetch=True))["n"].tolist() == [1]
+
+
+async def test_cancelling_a_query_waits_for_the_worker_still_opening_its_cursor():
+    source = DuckDBSource(uri=":memory:")
+    bind, binding, cursors = source._bind_definitions, threading.Event(), []
+
+    def slow_bind(cursor, sql, reused=False):
+        cursors.append(cursor)
+        binding.set()
+        time.sleep(0.1)
+        return bind(cursor, sql, reused)
+
+    source._bind_definitions = slow_bind
+    query = asyncio.ensure_future(source.execute_with_timeout("SELECT 1 AS n", None))
+    assert await asyncio.to_thread(binding.wait, 10)
+    query.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await query
     with pytest.raises(duckdb.ConnectionException):
         cursors[0].execute("SELECT 1")
-    assert (await source.execute_with_timeout("SELECT 1 AS n", 1, fetch=True))["n"].tolist() == [1]
 
 
 def _crs_source(crs="EPSG:4326"):

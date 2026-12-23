@@ -8,6 +8,7 @@ import sys
 import time
 import traceback
 
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -206,7 +207,7 @@ def _nested_bird_score(path, sender):
 
 def test_bird_scorer_spawns_inside_case_worker(tmp_path):
     path = tmp_path / "bird.sqlite"
-    with sqlite3.connect(path):
+    with closing(sqlite3.connect(path)):
         pass
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
@@ -400,7 +401,7 @@ def test_bird_execution_accuracy_and_read_only_source(tmp_path):
     db_dir = tmp_path / "dev_databases" / "student_club"
     db_dir.mkdir(parents=True)
     path = db_dir / "student_club.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE budget (category TEXT, spent INTEGER)")
         connection.executemany("INSERT INTO budget VALUES (?, ?)", [("Food", 10), ("Food", 20), ("Other", 5)])
     questions = tmp_path / "questions.json"
@@ -431,7 +432,7 @@ def test_bird_gold_failure_is_unscorable(tmp_path):
     db_dir = tmp_path / "dev_databases" / "student_club"
     db_dir.mkdir(parents=True)
     path = db_dir / "student_club.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE budget (spent INTEGER)")
     questions = tmp_path / "questions.json"
     questions.write_text(json.dumps([{
@@ -472,7 +473,7 @@ def test_dashboard_keeps_partial_run_out_of_complete_group():
 
 def test_bird_scorer_times_out_inside_the_child(tmp_path):
     path = tmp_path / "slow.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE t (x INTEGER)")
     slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n"
     started = time.monotonic()
@@ -542,7 +543,7 @@ def _student_club(tmp_path):
     db_dir = tmp_path / "dev_databases" / "student_club"
     db_dir.mkdir(parents=True)
     path = db_dir / "student_club.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE budget (category TEXT, spent INTEGER)")
         connection.executemany("INSERT INTO budget VALUES (?, ?)", [("Food", 10), ("Food", 20), ("Other", 5)])
     questions = tmp_path / "questions.json"

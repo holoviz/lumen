@@ -6,6 +6,8 @@ import re
 import sqlite3
 import weakref
 
+from contextlib import closing
+
 import pytest
 import sqlglot
 
@@ -91,7 +93,7 @@ def duck(source):
 @pytest.fixture
 def lite(tmp_path):
     path = tmp_path / "turbines.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE turbines (p_name TEXT, t_state TEXT, p_year INTEGER, online TEXT, t_cap INTEGER)")
         conn.executemany("INSERT INTO turbines VALUES (?, ?, ?, ?, ?)", ROWS)
     return SQLAlchemySource(url=f"sqlite:///{path}")
@@ -424,9 +426,9 @@ def west(tmp_path):
     from sqlalchemy import create_engine, event
 
     main, attached = tmp_path / "main.db", tmp_path / "west.db"
-    with sqlite3.connect(attached) as conn:
+    with closing(sqlite3.connect(attached)) as conn, conn:
         conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
-    with sqlite3.connect(main) as conn:
+    with closing(sqlite3.connect(main)) as conn, conn:
         conn.execute("CREATE TABLE orders AS SELECT 22 AS id, 'a' AS kind")
     engine = create_engine(f"sqlite:///{main}")
     event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
@@ -543,9 +545,9 @@ def sales(tmp_path):
     from sqlalchemy import create_engine, event
 
     main, attached = tmp_path / "main.db", tmp_path / "west.db"
-    with sqlite3.connect(attached) as conn:
+    with closing(sqlite3.connect(attached)) as conn, conn:
         conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
-    with sqlite3.connect(main) as conn:
+    with closing(sqlite3.connect(main)) as conn, conn:
         conn.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind UNION ALL SELECT 23, 'b'")
     engine = create_engine(f"sqlite:///{main}")
     event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
