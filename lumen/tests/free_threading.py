@@ -74,7 +74,7 @@ def _package(name: str) -> str:
 
 
 def modules_enabling_the_gil(names, max_probes: int = 25) -> dict[str, str]:
-    """The modules among ``names`` that turn the GIL on in a fresh interpreter, each with the import that loaded it.
+    """Maps each import among ``names`` that turns the GIL on in a fresh interpreter to the module that did.
 
     The modules of the packages in ``NEEDS_THE_GIL`` are not imported
     directly, but still show up when another module imports them.
@@ -94,7 +94,7 @@ def modules_enabling_the_gil(names, max_probes: int = 25) -> dict[str, str]:
         if not output:
             break
         hit = json.loads(output[-1])
-        found.setdefault(hit["module"], hit["import"])
+        found[hit["import"]] = hit["module"]
         pending = pending[hit["index"] + 1:]
     return found
 
@@ -125,14 +125,24 @@ class FreeThreadingCheck:
             return
         culprits = modules_enabling_the_gil(self.modules)
         known = sorted({_package(name) for name in self.modules if _package(name) in NEEDS_THE_GIL})
-        unknown = {module: imported for module, imported in culprits.items() if _package(module) not in NEEDS_THE_GIL}
+        unknown = {imported: module for imported, module in culprits.items() if _package(module) not in NEEDS_THE_GIL}
+        # The GIL was already on when such a module's own extension loaded,
+        # so the probe can't tell whether it needs the GIL too.
+        unchecked = {
+            imported: module for imported, module in culprits.items()
+            if _package(module) in NEEDS_THE_GIL and _package(imported) != _package(module)
+        }
         failed = bool(unknown) or self.gil_enabled
         lines = []
         if self.gil_enabled:
             lines.append("The session ran with the GIL enabled; run it with PYTHON_GIL=0.")
         lines += [
             f"Importing {imported!r} turns the GIL on: {module!r} doesn't declare free-threading support."
-            for module, imported in unknown.items()
+            for imported, module in unknown.items()
+        ]
+        lines += [
+            f"Not checked {imported!r}: importing it loads {_package(module)!r}, which turns the GIL on first."
+            for imported, module in unchecked.items()
         ]
         lines += [f"Loaded {package!r}, which needs the GIL: {NEEDS_THE_GIL[package]}." for package in known]
         reporter = self.config.pluginmanager.get_plugin("terminalreporter")

@@ -1,5 +1,6 @@
 """Per-session and process-wide state Lumen creates lazily, hammered from several threads."""
 from collections import defaultdict
+from unittest.mock import MagicMock
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
@@ -47,3 +48,23 @@ def test_concurrent_first_callers_share_the_default_stats_store():
         assert _shared_per_round(get_stats_store, per_session=False) == []
     finally:
         set_stats_store(None)
+
+
+def test_a_source_created_after_another_session_loaded_it_is_closed(monkeypatch):
+    from lumen.sources.base import Source
+
+    winner, loser = MagicMock(), MagicMock()
+    with set_curdoc(Document()):
+        sources = state.sources
+
+        def from_spec(spec):
+            # Another session finished loading it while this one built its own.
+            sources['shared'] = winner
+            return loser
+
+        monkeypatch.setattr(Source, 'from_spec', from_spec)
+
+        assert state.load_source('shared', {'type': 'file'}) is winner
+
+    loser.close.assert_called_once()
+    winner.close.assert_not_called()

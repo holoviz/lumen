@@ -1,6 +1,9 @@
 import json
 import subprocess
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
 import pytest
 
 from lumen.tests import free_threading
@@ -32,5 +35,24 @@ def test_the_probe_resumes_after_each_module_that_turns_the_gil_on(monkeypatch):
 
     found = free_threading.modules_enabling_the_gil({"d", "c", "b", "a", "lxml.etree"})
 
-    assert found == {"_b": "b"}
+    assert found == {"b": "_b", "c": "_b"}
     assert probed == [("a", "b", "c", "d"), ("c", "d"), ("d",)]
+
+
+def test_an_import_that_loads_a_known_gil_package_is_reported_as_not_checked(monkeypatch):
+    # lxml turns the GIL on before x's own extension loads, so the probe
+    # can't tell whether x needs it: say so rather than pass x silently.
+    monkeypatch.setattr(free_threading, "NEEDS_THE_GIL", {"lxml": "reason"})
+    monkeypatch.setattr(free_threading, "modules_enabling_the_gil", lambda names: {"x._ext": "lxml.etree"})
+    config = MagicMock(spec=["pluginmanager"])
+    reporter = config.pluginmanager.get_plugin.return_value
+    session = SimpleNamespace(exitstatus=pytest.ExitCode.OK)
+    check = free_threading.FreeThreadingCheck(config)
+    monkeypatch.setattr(free_threading, "loaded_extension_modules", lambda: {"x._ext"})
+    monkeypatch.setattr(free_threading.sys, "_is_gil_enabled", lambda: False, raising=False)
+
+    check.pytest_sessionfinish(session)
+
+    lines = [call.args[0] for call in reporter.line.call_args_list]
+    assert any(line.startswith("Not checked 'x._ext'") for line in lines)
+    assert session.exitstatus == pytest.ExitCode.OK

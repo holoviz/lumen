@@ -12,7 +12,7 @@ from lumen.flowdash.catalog import Catalog, ProjectCatalog
 from lumen.tests.threads import hammer
 
 
-def test_a_reader_never_gets_the_old_catalog_once_the_project_changed(monkeypatch):
+def test_a_reader_never_gets_the_old_catalog_once_the_project_changed():
     # While one session loads a changed project's catalog, the access rules
     # it had before must not be served to another as the new project's.
     old, new = Catalog(), Catalog()
@@ -39,6 +39,8 @@ def test_a_reader_never_gets_the_old_catalog_once_the_project_changed(monkeypatc
     got = []
     reader = threading.Thread(target=lambda: got.append(catalog.catalog()))
     reader.start()
+    # Gives the reader time to reach the catalog while the load is held. A slow
+    # reader that gets there only after the release can miss the bug, never fail.
     reader.join(0.2)
     release.set()
     reader.join(10)

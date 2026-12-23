@@ -1,10 +1,7 @@
 import asyncio
-import importlib
 import os
-import sys
 import threading
 import time
-import types
 
 from unittest.mock import (
     AsyncMock, MagicMock, PropertyMock, patch,
@@ -17,33 +14,6 @@ pytest.importorskip("sqlalchemy")
 
 from lumen.sources.base import QueryTimeoutError
 from lumen.sources.sqlalchemy import _STATEMENT_TIMEOUT, SQLAlchemySource
-
-
-@pytest.fixture
-def bigquery_source_type(monkeypatch):
-    """BigQuerySource with the Google client libraries stubbed out, which the test environments lack."""
-    modules = {
-        'google': {},
-        'google.auth': {'default': MagicMock()},
-        'google.auth.credentials': {'Credentials': object},
-        'google.auth.exceptions': {'DefaultCredentialsError': Exception},
-        'google.cloud': {},
-        'google.cloud.bigquery': {'Client': MagicMock()},
-        'google.cloud.bigquery.client': {'Client': object},
-        'google.cloud.exceptions': {'ClientError': Exception},
-    }
-    for name, attrs in modules.items():
-        module = types.ModuleType(name)
-        module.__dict__.update(attrs)
-        monkeypatch.setitem(sys.modules, name, module)
-    sys.modules['google'].auth = sys.modules['google.auth']
-    sys.modules['google'].cloud = sys.modules['google.cloud']
-    sys.modules['google.cloud'].bigquery = sys.modules['google.cloud.bigquery']
-    sys.modules['google.cloud'].exceptions = sys.modules['google.cloud.exceptions']
-    monkeypatch.delitem(sys.modules, 'lumen.sources.bigquery', raising=False)
-    module = importlib.import_module('lumen.sources.bigquery')
-    yield module.BigQuerySource
-    sys.modules.pop('lumen.sources.bigquery', None)
 
 
 def block(delay: float | threading.Event) -> None:

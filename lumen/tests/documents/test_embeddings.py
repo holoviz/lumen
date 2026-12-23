@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import os
 import signal
 import sys
@@ -431,9 +432,12 @@ def test_a_request_that_waited_out_its_deadline_for_the_encoder_leaves_the_worke
     encoder = LocalEncoder.__new__(LocalEncoder)
     encoder._lock = threading.Lock()
     encoder.fingerprint = 'model'
+    encoder.profile = SimpleNamespace(dimensions=2)
     encoder._channel = Mock()
+    # What a socket timeout raises, had the request been sent.
+    encoder._channel.recv.side_effect = TimeoutError
     encoder._stop = Mock()
-    clock = iter([100.0, 101.99])
+    clock = itertools.chain([100.0], itertools.repeat(101.99))
     monkeypatch.setattr(embeddings.time, 'monotonic', lambda: next(clock))
 
     with pytest.raises(TimeoutError):

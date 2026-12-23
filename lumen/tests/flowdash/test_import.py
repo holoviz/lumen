@@ -59,6 +59,19 @@ def test_the_pixi_flowdash_feature_installs_the_mcp_clients():
     assert "fastmcp" in feature["dependencies"]
 
 
+def test_the_pixi_flowdash_features_pin_the_same_panel_flowdash():
+    pixi = Path(__file__).parents[3] / "pixi.toml"
+    if not pixi.exists():
+        pytest.skip("Lumen is not run from a checkout.")
+    features = tomllib.loads(pixi.read_text())["feature"]
+    pins = [
+        {key: features[name]["pypi-dependencies"]["panel-flowdash"][key] for key in ("git", "rev")}
+        for name in ("flowdash", "flowdash-314t")
+    ]
+
+    assert pins[0] == pins[1]
+
+
 @pytest.mark.skipif("PIXI_ENVIRONMENT_NAME" not in os.environ, reason="Only pixi environments promise the MCP clients.")
 @pytest.mark.skipif(
     bool(sysconfig.get_config_var("Py_GIL_DISABLED")),

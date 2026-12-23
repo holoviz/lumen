@@ -100,7 +100,12 @@ class _session_state:
         sources = self.sources
         if name in sources:
             return sources[name]
-        return sources.setdefault(name, Source.from_spec(dict(source_spec, name=name)))
+        source = Source.from_spec(dict(source_spec, name=name))
+        kept = sources.setdefault(name, source)
+        # Another session created it first: don't leave this one's connection to GC.
+        if kept is not source and callable(close := getattr(source, 'close', None)):
+            close()
+        return kept
 
     def _resolve_source_ref(self, refs: tuple[str] | tuple[str, str] | tuple[str, str, str]):
         if len(refs) == 3:

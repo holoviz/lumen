@@ -78,7 +78,7 @@ esbuild = "==0.28.1"
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
 
 # fastmcp's dependencies (caio) have no free-threaded build, so the 3.14t env installs
-# panel-flowdash without the mcp extra. Keep the rev in step with the flowdash feature.
+# panel-flowdash without the mcp extra. test_import.py checks the rev matches the flowdash feature.
 [feature.flowdash-314t.dependencies]
 esbuild = "==0.28.1"
 

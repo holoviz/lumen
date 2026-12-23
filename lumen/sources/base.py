@@ -16,6 +16,7 @@ import warnings
 import weakref
 
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from concurrent import futures
 from contextvars import ContextVar
 from functools import wraps
@@ -159,6 +160,19 @@ def _replace_path(tmp: Path, path: Path) -> None:
     if tmp.is_dir() or path.is_dir():
         _remove_path(path)
     os.replace(tmp, path)
+
+
+def _write_atomically(path: Path, write: Callable[[Path], Any]) -> None:
+    """
+    Call ``write`` with a scratch path next to ``path`` and move the result into
+    place, so other sessions sharing the directory never read a partial file.
+    """
+    tmp = _scratch_path(path)
+    try:
+        write(tmp)
+        _replace_path(tmp, path)
+    finally:
+        _remove_path(tmp)
 
 
 def _schema_locks(source):
@@ -565,13 +579,12 @@ class Source(MultiTypeComponent):
         try:
             path = self._schema_cache_path(kind)
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = _scratch_path(path)
-            try:
+
+            def write(tmp):
                 with tmp.open('w') as f:
                     json.dump(entries, f, default=_schema_json_value)
-                _replace_path(tmp, path)
-            finally:
-                _remove_path(tmp)
+
+            _write_atomically(path, write)
             self._failed_evictions.discard(kind)
         except (OSError, TypeError, ValueError) as e:
             self.param.warning(f"Could not cache {kind} to disk: {e}")
@@ -666,30 +679,26 @@ class Source(MultiTypeComponent):
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
-            # Write next to the target and move it into place, so other
-            # sessions sharing the cache directory never read a partial file.
-            tmp = _scratch_path(filepath)
+            sidecar = filepath.with_suffix('.backend')
+            # The sidecar goes into place before the parquet file, so a session
+            # that finds the file also finds the library that wrote it.
             try:
                 narwhals_data = as_narwhals(data)
                 if is_narwhals(narwhals_data) and not isinstance(data, pd.DataFrame):
                     # polars and pyarrow spell this write_parquet, and only an
-                    # eager frame has it. The sidecar written below is what
-                    # lets the read hand back this same kind of frame.
+                    # eager frame has it. The sidecar is what lets the read
+                    # hand back this same kind of frame.
                     if is_lazyframe(narwhals_data):
                         narwhals_data = narwhals_data.collect()
-                    narwhals_data.write_parquet(str(tmp))
-                    _replace_path(tmp, filepath)
-                    filepath.with_suffix('.backend').write_text(
-                        str(narwhals_data.implementation)
-                    )
+                    implementation = str(narwhals_data.implementation)
+                    _write_atomically(sidecar, lambda tmp: tmp.write_text(implementation))
+                    _write_atomically(filepath, lambda tmp: narwhals_data.write_parquet(str(tmp)))
                 else:
-                    data.to_parquet(tmp)
-                    _replace_path(tmp, filepath)
                     # A sidecar from an earlier non-pandas write would make the
                     # next read hand back the wrong kind of frame.
-                    filepath.with_suffix('.backend').unlink(missing_ok=True)
+                    sidecar.unlink(missing_ok=True)
+                    _write_atomically(filepath, data.to_parquet)
             except Exception as e:
-                _remove_path(tmp)
                 self.param.warning(
                     f"Could not cache '{table}' to parquet file. "
                     f"Error during saving process: {e}"
@@ -740,6 +749,10 @@ class Source(MultiTypeComponent):
                     shutil.rmtree(path)
                 else:
                     path.unlink(missing_ok=True)
+            # Scratch files left behind by a write that was killed midway.
+            for path in directory.glob(f'.{namespace}_*.tmp'):
+                if re.fullmatch(r'\.[0-9a-f]{64}_[0-9a-f]{64}\.(parq|backend)\.[0-9a-f]{32}\.tmp', path.name):
+                    _remove_path(path)
 
     @property
     def panel(self) -> Viewable | None:

@@ -79,7 +79,9 @@ class BigQuerySource(BaseSQLSource):
         self._cached_tables: list[str] | None = None
         self._metadata_lock = threading.Lock()
         # Creates each client once; one per access leaked its HTTP pool.
-        self._client_lock = threading.Lock()
+        # Reentrant because authorizing can fill in project_id, whose watcher
+        # resets the clients from inside the lazy getters.
+        self._client_lock = threading.RLock()
         super().__init__(**params)
 
     def _create_client(
@@ -121,8 +123,18 @@ class BigQuerySource(BaseSQLSource):
 
     @param.depends('location', 'project_id', watch=True)
     def _reset_clients(self):
+        self._take_clients()
+
+    def _take_clients(self, *, credentials: bool = False) -> None:
+        """Swap the clients out under the lock and close them once it is released."""
         with self._client_lock:
+            clients = (self._sql__client, self._metadata__client)
             self._sql__client = self._metadata__client = None
+            if credentials:
+                self._credentials = None
+        for client in clients:
+            if client is not None:
+                client.close()
 
     def _filter_dataset(self, dataset: str):
         return False
@@ -634,16 +646,5 @@ class BigQuerySource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up resources.
         """
-        # Close SQL client
-        if self._sql__client is not None:
-            self._sql__client.close()
-            self._sql__client = None
-
-        # Close metadata client
-        if self._metadata__client is not None:
-            self._metadata__client.close()
-            self._metadata__client = None
-
-        # Clear credentials
-        self._credentials = None
+        self._take_clients(credentials=True)
         self._cached_tables = None
