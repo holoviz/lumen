@@ -26,7 +26,8 @@ from sqlglot.optimizer import optimize
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import detect_file_encoding
 from .base import (
-    Range, Transform, _is_range, parse_conditions, spec_conditions,
+    Range, Transform, _is_missing, _is_range, parse_conditions,
+    spec_conditions,
 )
 
 Dialect.classes['postgresql'] = Dialect.get('postgres')
@@ -967,7 +968,8 @@ class SQLFilterBase(SQLTransform):
 
             if isinstance(val, bool):
                 filters.append(column_expr.eq(self._boolean(val)))
-            elif val is None:
+            elif _is_missing(val):
+                # NaN is a missing value here, as in Filter; written out it is not valid SQL
                 filters.append(column_expr.is_(Null()))
             elif isinstance(val, (int, float)):
                 filters.append(column_expr.eq(SQLLiteral.number(val)))
@@ -1012,9 +1014,9 @@ class SQLFilterBase(SQLTransform):
                     if range_filters:
                         filters.append(or_(*range_filters))
                 else:
-                    # Handle None values separately in lists
-                    non_none_values = [v for v in val if v is not None]
-                    has_none = any(v is None for v in val)
+                    # Handle missing values (None or NaN) separately in lists
+                    non_none_values = [v for v in val if not _is_missing(v)]
+                    has_none = len(non_none_values) != len(val)
 
                     if has_none and not non_none_values:
                         # All values are None
