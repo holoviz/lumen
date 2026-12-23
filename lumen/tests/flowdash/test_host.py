@@ -279,6 +279,52 @@ async def test_probes_run_one_at_a_time_per_source(source, monkeypatch):
     assert results == [None] * 4 and most == 1
 
 
+async def test_a_probe_waiting_past_its_timeout_keeps_the_next_one_waiting_too(source, monkeypatch):
+    from lumen.flowdash import probe_query
+
+    running, most, started = 0, 0, []
+
+    async def slow(sql, timeout, fetch=False):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        started.append(sql)
+        await asyncio.sleep(0.3)
+        running -= 1
+
+    monkeypatch.setattr(source, "execute_with_timeout", slow)
+    first = asyncio.ensure_future(probe_query("SELECT 1 AS a FROM sales", source))
+    await asyncio.sleep(0.05)
+    with pytest.raises(QueryTimeoutError, match="did not get to the query"):
+        await probe_query("SELECT 2 AS a FROM sales", source, timeout=0.05)
+    # Started on another thread's event loop, it still waits for the first probe.
+    third = await asyncio.to_thread(asyncio.run, probe_query("SELECT 3 AS a FROM sales", source))
+    assert await first is None and third is None
+    assert most == 1 and len(started) == 2
+
+
+def test_the_relations_of_a_source_are_read_once_per_table_definitions(source, monkeypatch):
+    from lumen.flowdash import checks as checks_module
+
+    reads = []
+    get_tables = type(source).get_tables
+
+    def counting(self):
+        reads.append(1)
+        return get_tables(self)
+
+    monkeypatch.setattr(type(source), "get_tables", counting)
+    checks_module.forget_probes(source)
+    first = checks_module._relations(source)
+    assert checks_module._relations(source) == first and len(reads) == 1
+    source.tables = {**source.tables, "more": "SELECT * FROM read_csv('more.csv')"}
+    names, functions = checks_module._relations(source)
+    assert "more" in names and any("more.csv" in function for function in functions) and len(reads) == 2
+    checks_module.forget_probes(source)
+    checks_module._relations(source)
+    assert len(reads) == 3
+
+
 async def test_probe_timeout_is_read_when_the_check_runs(source, monkeypatch):
     seen = []
 

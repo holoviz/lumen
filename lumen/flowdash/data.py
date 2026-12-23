@@ -101,6 +101,11 @@ def sql_tables(sql: str, dialect: str | None = None) -> list[str]:
         parsed = sqlglot.parse_one(sql, read=dialect)
     except (sqlglot.errors.SqlglotError, ValueError):
         return []
+    return parsed_tables(parsed)
+
+
+def parsed_tables(parsed: exp.Expression | None) -> list[str]:
+    """``sql_tables`` of a statement already parsed."""
     if parsed is None:
         return []
     ctes = {cte.alias_or_name.lower() for cte in parsed.find_all(exp.CTE)}
@@ -286,8 +291,10 @@ class SourceSummary:
 
 # How people name the databases of connection strings, by scheme.
 _SCHEMES = {
-    "bigquery": "BigQuery", "duckdb": "DuckDB", "mssql": "SQL Server", "mysql": "MySQL", "oracle": "Oracle", "postgresql": "PostgreSQL",
-    "snowflake": "Snowflake", "sqlite": "SQLite",
+    "abfss": "Azure Storage", "az": "Azure Storage", "azure": "Azure Storage", "bigquery": "BigQuery",
+    "databricks": "Databricks", "duckdb": "DuckDB", "gcs": "Google Cloud Storage", "gs": "Google Cloud Storage",
+    "mssql": "SQL Server", "mysql": "MySQL", "oracle": "Oracle", "postgresql": "PostgreSQL", "snowflake": "Snowflake",
+    "sqlite": "SQLite",
 }
 
 

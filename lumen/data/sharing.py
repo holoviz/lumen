@@ -12,7 +12,7 @@ what the model reads to write SQL and explanations changes.
 (emails, phone numbers, names, addresses, ID numbers) even at ``"sample"``.
 
 Both start from the ``LUMEN_AI_SHARE`` and ``LUMEN_AI_MASK_PII`` environment
-variables and can be set with ``lumen.ai.configure``.
+variables and can be set with ``lumen.notebook.configure``.
 """
 from __future__ import annotations
 

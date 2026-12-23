@@ -23,6 +23,7 @@ from panel_flowdash.editor import _current
 from panel_flowdash.util import is_failure
 
 from lumen.analysis import Analysis
+from lumen.data.stats import TableStatsStore
 from lumen.flowdash import (
     ANALYSES_KEY, CATALOG_KEY, COMPONENTS, METRICS_KEY, SOURCE_ALIASES_KEY,
     SOURCES_KEY, Catalog, authorized_metrics, authorized_sources,
@@ -412,6 +413,44 @@ async def test_no_shared_stats_descriptions_or_enrichment(session, tmp_path, mon
         await enrich_table(s.source, "private_orders", check_admin=False, context=s.context)
 
 
+def test_document_detail_ignores_supplied_stats(session):
+    s = session()
+    other = DuckDBSource(uri=":memory:", tables={"private_orders": "SELECT 12345 AS amount"})
+    try:
+        profile = TableStatsStore(cache_dir=None).compute(other, "private_orders")
+    finally:
+        other.close()
+    detail = table_detail(s.source, "private_orders", stats=profile)
+    assert detail.stats is None and detail.rows == 2
+    assert "12345" not in repr(detail.columns)
+
+
 class Double(Analysis):
     def __call__(self, pipeline, context):
         return pipeline.data * 2
+
+
+@pytest.mark.parametrize("derived", [
+    {"summary": "SELECT SUM(amount) AS total FROM private_orders"},
+    {"private_orders": "SELECT 900 AS amount"},
+    {"private_orders": "WITH r AS (SELECT 900 AS amount) SELECT * FROM r"},
+    {"private_orders": "FROM (SELECT 900 AS amount)"},
+])
+def test_a_document_result_reads_its_definition_and_leaves_its_parent_alone(session, derived):
+    s = session()
+    parent = s.source
+
+    def catalog():
+        with parent.connection.cursor() as cursor:
+            return sorted(name for (name,) in cursor.execute("SHOW TABLES").fetchall())
+
+    before = catalog()
+    child = parent.create_sql_expr_source(derived)
+    assert catalog() == before
+    if "summary" in derived:
+        assert child.execute("SELECT total FROM summary").total.tolist() == [25]
+    else:
+        assert child.execute(SQL).total.tolist() == [900]
+        assert child.get("private_orders").amount.sum() == 900
+    assert parent.execute(SQL).total.tolist() == [25]
+    assert catalog() == before

@@ -1,9 +1,15 @@
 """The admin view's Metrics section and the setup wizard's Key numbers step, without a browser."""
+from pathlib import Path
+
+import panel as pn
 import pytest
+
+from bokeh.document import Document
+from panel.io.document import set_curdoc
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash import AssetItem, MemoryAssetStore, users as flowdash_users
 from panel_flowdash.admin import using_app
 from panel_flowdash.project import Problem
 from panel_flowdash.ui import WIDTH
@@ -11,11 +17,12 @@ from panel_flowdash.ui import WIDTH
 from lumen.flowdash import METRICS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.contracts import METRIC_ID
+from lumen.flowdash.data import DashboardRef
 from lumen.flowdash.metrics import ProjectMetrics, read_metrics
 from lumen.flowdash.metrics_admin import (
-    NAME_KEY, KeyNumbersStep, MetricsSettings, check_metric, delete_metric,
-    join_spec, metric_usage, preview_metric, raw_section, save_metric,
-    split_spec,
+    NAME_KEY, KeyNumbersStep, MetricDrawer, MetricsSettings, check_metric,
+    delete_metric, join_spec, metric_usage, preview_metric, raw_section,
+    save_metric, split_spec,
 )
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.sources.duckdb import DuckDBSource
@@ -118,6 +125,92 @@ def test_an_admin_saves_a_metric_and_keeps_the_others(project):
     assert section["capacity"] == CAPACITY
     assert load_project(project.path).get("general") == {"admins": ["ana"]}
     assert list(read_metrics(project)) == ["fleet", "capacity"]
+
+
+@pytest.fixture
+def probes(monkeypatch):
+    """The metrics probed on their source, by name, and whether the project file's write lock was held."""
+    from panel_flowdash.project import FILE_LOCK
+
+    from lumen.flowdash import metrics
+
+    checked = metrics.check_metric
+    calls = []
+
+    def probe(metric, source):
+        calls.append((metric.name, FILE_LOCK._is_owned()))
+        return checked(metric, source)
+
+    monkeypatch.setattr(metrics, "check_metric", probe)
+    return calls
+
+
+def test_saving_a_metric_probes_only_it_and_never_under_the_write_lock(project, probes):
+    for i in range(5):
+        assert save_metric(project, f"extra_{i}", {**FLEET, "measures": {"n": f"COUNT(*) + {i}"}}, app=Admin()) == []
+    probes.clear()
+    assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
+    assert probes == [("capacity", False)]
+    assert list(read_metrics(project)) == ["fleet", *(f"extra_{i}" for i in range(5)), "capacity"]
+
+
+def test_checking_a_metric_probes_only_it(project, probes):
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert probes == [("capacity", False)]
+
+
+def test_a_metric_that_passed_is_probed_again_once_its_source_changes(project, source, probes):
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 1
+    source.tables = {**source.tables, "other": "SELECT 1 AS x"}
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 2
+
+
+def test_a_metric_that_failed_its_check_is_probed_again(project, probes):
+    spec = {**FLEET, "measures": {"x": "SUM(nope)"}}
+    assert check_metric(project, "broken", spec)
+    assert check_metric(project, "broken", spec)
+    assert probes == [("broken", False), ("broken", False)]
+
+
+def test_a_failing_metric_is_not_probed_again_under_the_write_lock(tmp_path, source, probes):
+    path = tmp_path / PROJECT_FILE
+    path.write_text(YAML + "  bad:\n    source: turbines\n    table: turbines\n    measures:\n      x: SUM(t_cap)\n")
+    project = load_project(path, {SOURCES_KEY: {"turbines": source}})
+    # Valid as read, failing on the engine, so the file keeps it and every load probes it.
+    path.write_text(path.read_text().replace("SUM(t_cap)", "SUM(nope)"))
+    probes.clear()
+    assert save_metric(project, "capacity", CAPACITY, app=Admin()) == []
+    assert ("capacity", False) in probes and ("bad", False) in probes
+    assert all(not locked for _, locked in probes)
+
+
+def test_a_metric_is_probed_again_after_its_sources_cache_is_cleared(project, source, probes, monkeypatch):
+    from lumen.flowdash import nodes
+
+    # A cleared cache is freed, and a later one may get its address: here every object has the same id.
+    monkeypatch.setattr(nodes, "id", lambda obj: 0, raising=False)
+    assert check_metric(project, "capacity", CAPACITY) == []
+    source.clear_cache()
+    assert check_metric(project, "capacity", CAPACITY) == []
+    assert len(probes) == 2
+
+
+def test_saving_to_a_project_file_that_does_not_read_gives_problems(project):
+    Path(project.path).write_text("metrics: [unclosed\n")
+    problems = save_metric(project, "capacity", CAPACITY, app=Admin())
+    assert problems and all(isinstance(p, Problem) for p in problems)
+
+
+def test_the_preview_does_not_read_the_schema_of_a_denied_table(project, monkeypatch):
+    from lumen.flowdash import access
+
+    monkeypatch.setattr(access, "can_access_table", lambda *args, **kwargs: False)
+    problems, results = preview_metric(project, "x", {**FLEET, "measures": {"x": "SUM(t_ca)"}}, app=Admin())
+    assert [p.message for p in problems] == ["You may not read the table 'turbines'."]
+    assert results == []
 
 
 def test_renaming_keeps_the_metric_in_its_place(project):
@@ -364,6 +457,8 @@ def source_down(monkeypatch):
         raise RuntimeError(f"could not connect to {SECRET_URL}")
 
     monkeypatch.setattr(metrics, "check_metric", fail)
+    # The project's fixture checked the metrics on the source before it went down.
+    metrics.forget_checks()
     return calls
 
 
@@ -597,6 +692,16 @@ def test_renaming_a_metric_dashboards_use_asks_first(project):
     assert view.confirm()
     assert not view._dialog.open and not view._drawer.open
     assert list(raw_section(project)) == ["fleet_v2"]
+
+
+@pytest.mark.skipif(not hasattr(flowdash_users, "set_session_mount"), reason="Needs FlowDash's mounts")
+def test_the_dashboards_a_metric_feeds_link_under_the_server_prefix_and_the_mount(monkeypatch):
+    doc = Document()
+    monkeypatch.setitem(pn.state._base_urls, doc, "/x/")
+    flowdash_users.set_session_mount(doc, "/a")
+    with set_curdoc(doc):
+        html = MetricDrawer._used_html("fleet", [DashboardRef("d1", "Fleet overview")], "")
+    assert '<a href="/x/a/asset/d1">Fleet overview</a>' in html
 
 
 def test_renaming_a_metric_no_dashboard_uses_saves_at_once(project):

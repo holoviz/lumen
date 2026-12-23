@@ -10,7 +10,7 @@ pytest.importorskip("duckdb")
 
 from bokeh.document import Document
 from panel.io.state import set_curdoc
-from panel_flowdash import AssetItem, MemoryAssetStore
+from panel_flowdash import AssetItem, MemoryAssetStore, routing
 from panel_flowdash.admin import admin_sections
 from panel_flowdash.ui import column_label, page_column
 
@@ -495,6 +495,16 @@ def test_an_admin_edits_a_metric_from_its_page(project):
     assert view.opened == ["/data/metrics"] and "paid" not in load_project(project.path).raw("metrics")
 
 
+def test_an_admins_metric_page_builds_only_the_editor_not_the_metrics_table(project, monkeypatch):
+    from lumen.flowdash import metrics_admin
+
+    built = []
+    monkeypatch.setattr(metrics_admin.MetricsSettings, "refresh", lambda self: built.append(self))
+    controller = page(project, "metrics/paid", admin=True).metric.controller
+    assert isinstance(controller, metrics_admin.MetricDrawer) and built == []
+    assert not hasattr(controller, "_table")
+
+
 def test_the_metrics_count_only_the_dashboards_the_session_may_open(project):
     store = MemoryAssetStore()
     for owner in ("ana", "bo"):
@@ -830,3 +840,42 @@ def test_a_failing_metric_page_shows_the_table_and_dashboard_names_as_text(proje
     view = page(project, "metrics/hourly", admin=True, store=store)
     assert view.metric.status.check == "table"
     assert_shown_as_text(markdown_html(view.__panel__()))
+
+
+def test_a_source_filter_keeps_the_tables_and_what_they_read(project):
+    view = page(project, admin=True)
+    catalog = view.catalog
+    info = catalog._infos[("shop", "orders")]
+    view.show("", "?source=shop")
+    assert view.catalog is catalog and catalog.filter == "source:shop"
+    assert catalog._infos[("shop", "orders")] is info
+    view.show("", "?table=shop.orders")
+    assert view.catalog is catalog and catalog.filter == "all" and catalog.selected == ("shop", "orders")
+    refreshes, selected = [], []
+    catalog._on_select = selected.append
+    original = catalog.refresh
+    catalog.refresh = lambda: refreshes.append(1) or original()
+    view.show("", "?table=shop.orders")
+    assert catalog.selected == ("shop", "orders") and selected == [] and len(refreshes) == 1
+    # Leaving the table for a source closes the drawer without changing the URL that asked for the source.
+    view.show("", "?source=shop")
+    assert catalog.selected is None and not catalog._drawer.open and selected == []
+    view.show("", "")
+    assert view.catalog is catalog and catalog.filter == "all"
+    # Drawn again after the data changed, the tables are read again.
+    view.reload()
+    assert view.catalog is not catalog
+
+
+@pytest.mark.parametrize("root", ["", "/a", "/x/a"])
+def test_a_change_to_the_page_shown_draws_it_again_under_a_mount(project, monkeypatch, root):
+    view = page(project, admin=True)
+    reloads = []
+    monkeypatch.setattr(view, "reload", lambda **_: reloads.append(1))
+    location = SimpleNamespace(pathname=f"{root}/data", path="/data", root=root, search="")
+    monkeypatch.setattr(routing, "_served", lambda _location: True)
+    monkeypatch.setattr(pn.state, "_location", location)
+    view._changed("/data")
+    assert (reloads, view.opened) == ([1], [])
+    view._changed("/data?source=shop")
+    assert view.opened == ["/data?source=shop"]

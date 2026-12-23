@@ -188,3 +188,43 @@ def test_any_narwhals_compatible_result_becomes_a_pipeline_and_a_domain_object_p
 def test_a_union_with_a_pipeline_arm_gets_the_pipeline_whatever_the_order():
     assert input_kind(taking(pd.DataFrame | Pipeline))[0] == "pipeline"
     assert input_kind(taking(Pipeline | pd.DataFrame))[0] == "pipeline"
+
+
+def test_an_analysis_missing_a_column_is_refused_before_its_input_is_fetched(duck, executed):
+    class NeedsWeight(Analysis):
+        columns = ["weight"]
+
+        def __call__(self, pipeline, context):
+            return None
+
+    pipeline = table_pipeline(duck, "sales")
+    executed.clear()
+    with pytest.raises(ValueError, match="requires column"):
+        run_analysis(NeedsWeight, pipeline)
+    assert executed == []
+
+
+def test_a_pipeline_an_analysis_returns_is_counted_not_fetched(duck, executed):
+    class Passes(Analysis):
+        def __call__(self, pipeline, context):
+            return table_pipeline(duck, "sales")
+
+    result = run_analysis(Passes, table_pipeline(duck, "sales"), limit=2)
+    assert result.output_capped_at == 2 and result.capped_at == 2
+    assert any("COUNT(*)" in sql and "LIMIT 3" in sql for sql in executed)
+    assert run_analysis(Passes, table_pipeline(duck, "sales"), limit=3).output_capped_at is None
+
+
+def test_an_xarray_analysis_fetches_no_table_rows(monkeypatch):
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("xarray_sql")
+    from lumen.flowdash import analysis as flowdash_analysis
+    from lumen.sources.xarray_sql import XArraySQLSource
+
+    ds = xr.Dataset({"air": (("lat",), np.arange(3, dtype=float))}, coords={"lat": [10.0, 20.0, 30.0]})
+    pipeline = Pipeline(source=XArraySQLSource(_dataset=ds, sql_engine="duckdb"), table="air")
+    fetched = []
+    monkeypatch.setattr(flowdash_analysis, "bounded_count", lambda *args: fetched.append(args) or 0)
+    monkeypatch.setattr(flowdash_analysis, "fetch", lambda *args: fetched.append(args))
+    result = run_analysis(taking(xr.Dataset), pipeline, limit=1)
+    assert fetched == [] and result.capped_at is None and not result.input_has_more

@@ -6,17 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 
-try:
-    from lumen.ai.config import MissingContextError
-    from lumen.ai.llm import (
-        DEFAULT_MAX_TOOL_ROUNDS, DUPLICATE_TOOL_CALL_NOTE, Groq, OpenAI,
-        SubmitTool, inline_schema_refs,
-    )
-    from lumen.ai.tools import FunctionTool
-except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
-
 from pydantic import BaseModel
+
+from lumen.ai.config import MissingContextError
+from lumen.ai.llm import (
+    DEFAULT_MAX_TOOL_ROUNDS, DUPLICATE_TOOL_CALL_NOTE, Groq, OpenAI,
+    SubmitTool, inline_schema_refs,
+)
+from lumen.tests.ai._tools import function_tool
 
 
 class Answer(BaseModel):
@@ -79,7 +76,7 @@ def lookup(calls):
         """Look up a key."""
         calls.append((key, limit))
         return f"value of {key}"
-    return FunctionTool(lookup, read_only=True)
+    return function_tool(lookup, read_only=True)
 
 
 def _final(messages, kwargs):
@@ -98,6 +95,27 @@ async def test_unknown_tool_is_answered_with_closest_match(llm, lookup, monkeypa
     assert "Unknown tool 'lokup'" in unknown["content"]
     assert "Closest matches: lookup" in unknown["content"]
     assert known["content"].startswith("value of b")
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_tools_with_an_execute_method_run_it(llm, is_async):
+    tool = function_tool(lambda value: value)
+    tool.name = "double"
+
+    def execute(value: int):
+        return value * 2
+
+    async def aexecute(value: int):
+        return value * 2
+
+    tool.execute = aexecute if is_async else execute
+    assert await llm._execute_tool(tool, {"value": 2}) == 4
+
+
+@pytest.mark.parametrize("tool", [lambda key: key, "lookup"], ids=["function", "name"])
+def test_tools_that_are_neither_specs_nor_tool_objects_are_refused(tool):
+    with pytest.raises(TypeError, match="Tools must be spec dicts or objects with an argument model"):
+        OpenAI._normalize_tools([tool])
 
 
 async def test_invalid_json_arguments_are_reported_without_running_the_tool(llm, lookup, calls, monkeypatch):
@@ -136,7 +154,7 @@ async def test_tool_exception_is_returned_to_the_model(llm, monkeypatch):
     script = Script(_response(("boom", {"x": 1})), _response(), _final)
     monkeypatch.setattr(llm, "run_client", script)
 
-    result = await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[FunctionTool(boom)])
+    result = await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[function_tool(boom)])
 
     assert result == Answer(value=1)
     (message,) = script.tool_messages(1)
@@ -151,7 +169,7 @@ async def test_tool_error_is_truncated_and_redacted(llm, monkeypatch):
     script = Script(_response(("fetch", {"x": 1})), _response(), _final)
     monkeypatch.setattr(llm, "run_client", script)
 
-    await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[FunctionTool(fetch)])
+    await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[function_tool(fetch)])
 
     (message,) = script.tool_messages(1)
     assert "SECRET" not in message["content"] and "pw@" not in message["content"]
@@ -167,7 +185,7 @@ async def test_unrecoverable_tool_error_propagates(llm, monkeypatch):
     monkeypatch.setattr(llm, "run_client", Script(_response(("needs_context", {"x": 1}))))
 
     with pytest.raises(MissingContextError):
-        await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[FunctionTool(needs_context)])
+        await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[function_tool(needs_context)])
 
 
 async def test_identical_calls_are_executed_once(llm, lookup, calls, monkeypatch):
@@ -203,7 +221,7 @@ async def test_failed_calls_are_not_cached(llm, monkeypatch):
     monkeypatch.setattr(llm, "run_client", script)
 
     await llm.invoke(
-        [{"role": "user", "content": "hi"}], response_model=Answer, tools=[FunctionTool(flaky, read_only=True)],
+        [{"role": "user", "content": "hi"}], response_model=Answer, tools=[function_tool(flaky, read_only=True)],
     )
 
     assert attempts == ["a", "a"]
@@ -223,7 +241,7 @@ async def test_identical_calls_to_tools_with_side_effects_run_again(llm, monkeyp
     )
     monkeypatch.setattr(llm, "run_client", script)
 
-    await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[FunctionTool(apply_filter)])
+    await llm.invoke([{"role": "user", "content": "hi"}], response_model=Answer, tools=[function_tool(apply_filter)])
 
     assert applied == [2020, 2021, 2020]
 
@@ -319,7 +337,7 @@ async def test_accepted_submission_still_runs_the_other_calls(llm, monkeypatch):
     monkeypatch.setattr(llm, "run_client", script)
 
     result = await llm.invoke(
-        [{"role": "user", "content": "hi"}], response_model=Answer, tools=[FunctionTool(apply_filter)],
+        [{"role": "user", "content": "hi"}], response_model=Answer, tools=[function_tool(apply_filter)],
         submit_tool=SubmitTool("submit_answer", "Submit."),
     )
 

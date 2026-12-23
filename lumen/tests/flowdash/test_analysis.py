@@ -890,3 +890,65 @@ def test_the_config_check_refuses_an_input_the_analysis_does_not_take(duck, monk
         assert check_analysis_config({"analysis": "TotalFrame"}, {"pipeline": pd.DataFrame({"amount": [1]})}) is None
     finally:
         editor.dispose()
+
+
+def test_blocking_analysis_coroutine_leaves_other_coroutines_running():
+    import threading
+    import time
+
+    from lumen.flowdash.analysis import _run_coroutine_sync
+    from lumen.util import run_sync
+
+    release = threading.Event()
+
+    async def blocking():
+        # User code blocking the loop it runs on rather than awaiting
+        release.wait(5)
+
+    async def quick():
+        return 1
+
+    try:
+        with pytest.raises(TimeoutError):
+            _run_coroutine_sync(blocking(), 0.2)
+        begin = time.monotonic()
+        assert _run_coroutine_sync(quick(), 1) == 1
+        assert run_sync(quick(), 1) == 1
+        assert time.monotonic() - begin < 0.5
+    finally:
+        release.set()
+
+
+async def test_a_served_analysis_runs_off_the_event_loop_and_the_assistant_waits_for_it(duck, monkeypatch):
+    import threading
+
+    from lumen.agent import _graph
+    from lumen.flowdash import (
+        analysis as flowdash_analysis, nodes as flowdash_nodes,
+    )
+
+    threads = []
+    run_analysis_ = flowdash_analysis.run_analysis
+
+    def recording(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return run_analysis_(*args, **kwargs)
+
+    monkeypatch.setattr(flowdash_analysis, "run_analysis", recording)
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    editor, ops = _setup(duck, [ScaleAmount])
+    try:
+        ops.add_node(ANALYSIS_ID, {"analysis": "ScaleAmount", "params": {"factor": 3.0}}, name="scaled")
+        ops.connect("sales.pipeline", "scaled.pipeline")
+        node = _component(ops, "scaled")
+        assert node._resolving is not None
+        await _graph.settled(ops, "scaled")
+        assert sorted(_output(ops, "scaled", "data")["scaled"].tolist()) == [15.0, 30.0, 60.0]
+        assert threads and threading.get_ident() not in threads
+
+        ops.set_config("scaled", {"params": {"factor": 1.0}})
+        ops.set_config("scaled", {"params": {"factor": 2.0}})
+        await _graph.settled(ops, "scaled")
+        assert sorted(_output(ops, "scaled", "data")["scaled"].tolist()) == [10.0, 20.0, 40.0]
+    finally:
+        editor.dispose()
