@@ -1762,3 +1762,31 @@ def test_sql_filter_never_renders_a_range_as_a_value():
     result = transform.apply("SELECT * FROM TABLE")
     assert "Range" not in result
     assert result == "SELECT * FROM TABLE"
+
+
+@pytest.mark.parametrize("value, where", [
+    (np.nan, '"A" IS NULL'),
+    (float("nan"), '"A" IS NULL'),
+    ([np.nan], '"A" IS NULL'),
+    (["a", np.nan], '"A" IS NULL OR "A" IN (\'a\')'),
+    (["a", None, np.nan], '"A" IS NULL OR "A" IN (\'a\')'),
+])
+def test_sql_filter_nan_is_missing_like_none(value, where):
+    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", value)])
+    assert result == f"SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE {where}"
+
+
+@pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")
+@pytest.mark.parametrize("value, expected", [
+    (np.nan, [2]), ([np.nan], [2]), (["a", np.nan], [0, 2]), (["a", None], [0, 2]),
+])
+def test_sql_filter_nan_matches_nulls_like_pandas_and_polars_filter(value, expected):
+    # Row 3 holds the text "nan", which a missing value must not match
+    df = pd.DataFrame({"g": pd.Series(["a", "b", None, "nan"], dtype=object), "n": [0, 1, 2, 3]})
+    source = DuckDBSource.from_df({"df": df.copy()})
+    result = source.execute(SQLFilter.apply_to("SELECT * FROM df", conditions=[("g", value)]))
+    assert sorted(result["n"]) == expected
+    assert sorted(lm.transforms.Filter.apply_to(df, conditions=[("g", value)])["n"]) == expected
+    pl = pytest.importorskip("polars")
+    polars = lm.transforms.Filter.apply_to(pl.from_pandas(df), conditions=[("g", value)])
+    assert sorted(polars["n"].to_list()) == expected
