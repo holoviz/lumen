@@ -1177,6 +1177,18 @@ class TestResolveData:
         with pytest.raises(TypeError, match="Cannot load data of type object"):
             resolve_data(object())
 
+    @pytest.mark.parametrize("suffix", [".CSV", ".CsV"])
+    def test_read_csv_with_mixed_case_extension(self, tmp_path, suffix):
+        path = tmp_path / f"PrReviews{suffix}"
+        path.write_text("repository,review_hours\nlumen,6\npanel,12\n", encoding="utf-8")
+
+        source = lumen.read(path)
+        table, = source.get_tables()
+        assert source.get(table).to_dict("records") == [
+            {"repository": "lumen", "review_hours": 6},
+            {"repository": "panel", "review_hours": 12},
+        ]
+
     def test_resolve_data_csv_file_string(self):
         """Test resolving a CSV file path string."""
         result = resolve_data('data.csv')
