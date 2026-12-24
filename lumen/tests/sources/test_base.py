@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from lumen.sources.base import (
-    FileSource, InMemorySource, Source, cached,
+    FileSource, InMemorySource, JoinedSource, Source, cached,
 )
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.transforms.sql import SQLLimit
@@ -512,3 +512,28 @@ def test_set_schema_cache_respects_cache_schema_flag(make_filesource):
     assert src2._schema_cache == schema, (
         "_set_schema_cache should cache when cache_schema=True"
     )
+
+
+def test_joined_source_matches_each_table_on_its_own_key():
+    customers = pd.DataFrame({'id': [1, 2, 3], 'name': ['Ada', 'Ben', 'Cam']})
+    orders = pd.DataFrame({'customer_id': [2, 1, 2], 'item': ['pen', 'book', 'ink']})
+    regions = pd.DataFrame({'customer': [3, 2, 1], 'region': ['east', 'west', 'north']})
+    source = JoinedSource(
+        sources={
+            'shop': InMemorySource(tables={'customers': customers, 'orders': orders}),
+            'directory': InMemorySource(tables={'regions': regions}),
+        },
+        tables={'purchases': [
+            {'source': 'shop', 'table': 'customers', 'index': 'id'},
+            {'source': 'shop', 'table': 'orders', 'index': 'customer_id'},
+            {'source': 'directory', 'table': 'regions', 'index': 'customer'},
+        ]},
+    )
+
+    rows = source.get('purchases').sort_values(['name', 'item'])
+    expected = pd.DataFrame({
+        'name': ['Ada', 'Ben', 'Ben', 'Cam'],
+        'item': ['book', 'ink', 'pen', None],
+        'region': ['north', 'west', 'west', 'east'],
+    })
+    pd.testing.assert_frame_equal(rows[expected.columns].reset_index(drop=True), expected)
