@@ -53,7 +53,7 @@ def doc(nodes, tiles=(), title="Untitled", edges=()):
 
 def test_graph_changes_names_what_was_added_changed_moved_and_removed():
     sql = {"component": "Lumen/sql", "config": {"sql": "SELECT 1"}}
-    chart = {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}}
+    chart = {"component": "Views/VegaLite", "config": {"spec": {"mark": "bar"}}}
     before = doc({"a": sql, "b": chart, "gone": sql}, [{"node": "b", "width": 100}])
     after = doc(
         {"a": {**sql, "config": {"sql": "SELECT 2"}}, "b": chart, "c": chart, "d": sql},
@@ -70,20 +70,20 @@ def test_graph_changes_names_what_was_added_changed_moved_and_removed():
 
 
 def test_graph_changes_counts_a_rewired_node_as_changed():
-    nodes = {"a": {"component": "Lumen/sql"}, "b": {"component": "Lumen/sql"}, "chart": {"component": "Lumen/view"}}
-    before = doc(nodes, edges=[{"from": "a.pipeline", "to": "chart.pipeline"}])
-    after = doc(nodes, edges=[{"from": "b.pipeline", "to": "chart.pipeline"}])
+    nodes = {"a": {"component": "Lumen/sql"}, "b": {"component": "Lumen/sql"}, "chart": {"component": "Views/VegaLite"}}
+    before = doc(nodes, edges=[{"from": "a.pipeline", "to": "chart.data"}])
+    after = doc(nodes, edges=[{"from": "b.pipeline", "to": "chart.data"}])
     [changed] = graph_changes(before, after)
     assert changed.startswith("changed a (") and "b (" in changed and "chart (" in changed
 
 
 def test_graph_changes_leaves_a_node_read_by_a_new_node_unchanged():
     sql = {"component": "Lumen/sql", "config": {"sql": "SELECT 1"}}
-    chart = {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}}
-    before = doc({"source": sql, "old_chart": chart}, edges=[{"from": "source.pipeline", "to": "old_chart.pipeline"}])
+    chart = {"component": "Views/VegaLite", "config": {"spec": {"mark": "bar"}}}
+    before = doc({"source": sql, "old_chart": chart}, edges=[{"from": "source.pipeline", "to": "old_chart.data"}])
     after = doc({"source": sql, "old_chart": chart, "new_chart": chart},
-                edges=[{"from": "source.pipeline", "to": "old_chart.pipeline"},
-                       {"from": "source.pipeline", "to": "new_chart.pipeline"}])
+                edges=[{"from": "source.pipeline", "to": "old_chart.data"},
+                       {"from": "source.pipeline", "to": "new_chart.data"}])
     [added] = graph_changes(before, after)
     assert added.startswith("added new_chart (")
 

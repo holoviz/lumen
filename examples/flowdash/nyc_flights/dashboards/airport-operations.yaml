@@ -65,7 +65,7 @@ nodes:
       order_by: [date]
     position: [600, 420]
   monthly_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     config:
       spec:
         title: On-time rate by month
@@ -88,7 +88,7 @@ nodes:
       order_by: [origin]
     position: [300, 640]
   origin_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: airports
     config:
       spec:
@@ -122,7 +122,7 @@ nodes:
     config: {field: origin}
     position: [900, 760]
   hourly_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: airports
     config:
       spec:
@@ -153,7 +153,7 @@ nodes:
       metric: busiest_routes
     position: [600, 1000]
   route_map:
-    component: Lumen/deckgl
+    component: Views/DeckGL
     group: network
     config:
       spec:
@@ -196,15 +196,15 @@ edges:
   - from: totals.result
     to: kpi_cancelled.value
     transform: [{op: column, column: cancel_rate}, {op: aggregate, how: last}]
-  - {from: monthly.result, to: monthly_chart.pipeline}
+  - {from: monthly.result, to: monthly_chart.data}
   - {from: source.source, to: hourly.source}
-  - {from: by_origin.result, to: origin_chart.pipeline}
+  - {from: by_origin.result, to: origin_chart.data}
   - {from: hourly.result, to: pick_origin.pipeline}
   - {from: origin_chart.selection, to: pick_origin.selection}
-  - {from: pick_origin.filtered, to: hourly_chart.pipeline}
+  - {from: pick_origin.filtered, to: hourly_chart.data}
   - {from: origins.selected, to: origins_param.value}
   - {from: origins_param.parameters, to: routes.parameters}
-  - {from: routes.result, to: route_map.pipeline}
+  - {from: routes.result, to: route_map.data}
   - {from: routes.result, to: routes_table.pipeline}
 filters:
   - {column: origin, label: Airport, widget: select}

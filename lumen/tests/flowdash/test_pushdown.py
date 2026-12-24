@@ -228,7 +228,7 @@ def test_table_node_on_a_source_without_sql_cuts_rows_after_fetching():
 def test_view_node_charts_the_filtered_rows(source, executed):
     ops = filtered_dashboard(source)
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
-    ops.connect("by_category.filtered", "chart.pipeline")
+    ops.connect("by_category.filtered", "chart.data")
     instance(ops, "pick")._widget.value = "B"
 
     assert instance(ops, "chart")._last_frame["category"].to_list() == ["B"]
@@ -405,7 +405,7 @@ def test_fetch_stops_a_slow_query_after_the_timeout():
 def test_data_node_and_chart_share_one_query(source, executed):
     ops = filtered_dashboard(source)
     ops.add_node(VIEW_ID, {"spec": SPEC}, name="chart")
-    ops.connect("by_category.filtered", "chart.pipeline")
+    ops.connect("by_category.filtered", "chart.data")
     instance(ops, "pick")._widget.value = "B"
     executed.clear()
     source.clear_cache()
@@ -506,7 +506,7 @@ def test_refresh_runs_each_data_query_once(executed):
     ops.add_node(DATA_ID, {}, name="rows")
     ops.connect("by_s.filtered", "rows.pipeline")
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {"x": {"field": "s", "type": "nominal"}}}}, name="chart")
-    ops.connect("by_s.filtered", "chart.pipeline")
+    ops.connect("by_s.filtered", "chart.data")
     executed.clear()
 
     editor.param.trigger("refresh")

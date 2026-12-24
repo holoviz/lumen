@@ -27,7 +27,7 @@ nodes:
         GROUP BY origin, DATE(observed_at)
     position: [300, 0]
   precip_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: weather
     config:
       spec:
@@ -54,7 +54,7 @@ nodes:
         GROUP BY origin, flight_date
     position: [300, 300]
   delay_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: weather
     config:
       spec:
@@ -71,7 +71,7 @@ nodes:
     config: {metric: fleet_age}
     position: [300, 600]
   fleet_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: fleet
     config:
       spec:
@@ -96,7 +96,7 @@ nodes:
       params: {on_time_minutes: 15}
     position: [600, 900]
   profile_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: profile
     config:
       spec:
@@ -108,13 +108,13 @@ nodes:
     position: [900, 900]
 edges:
   - {from: weather_source.source, to: daily_weather.source}
-  - {from: daily_weather.result, to: precip_chart.pipeline}
+  - {from: daily_weather.result, to: precip_chart.data}
   - {from: flights_source.source, to: daily_delays.source}
-  - {from: daily_delays.result, to: delay_chart.pipeline}
-  - {from: fleet.result, to: fleet_chart.pipeline}
+  - {from: daily_delays.result, to: delay_chart.data}
+  - {from: fleet.result, to: fleet_chart.data}
   - {from: flights_source.source, to: delays.source}
   - {from: delays.result, to: profile.pipeline}
-  - {from: profile.result, to: profile_chart.pipeline}
+  - {from: profile.result, to: profile_chart.data}
 filters:
   - {column: origin, label: Airport, widget: select}
 layout:

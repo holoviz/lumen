@@ -157,7 +157,7 @@ def test_analysis_node_registered_and_wraps_pipeline_output(duck):
             },
         }
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-        ops.connect("scaled.result", "chart.pipeline")
+        ops.connect("scaled.result", "chart.data")
         assert not _component(ops, "chart")._error
     finally:
         editor.dispose()
@@ -432,7 +432,7 @@ def test_a_chart_fed_from_a_capped_analysis_is_labelled_with_the_cap(duck):
         spec = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"},
                                             "y": {"field": "scaled", "type": "quantitative"}}}
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-        ops.connect("scaled.result", "chart.pipeline")
+        ops.connect("scaled.result", "chart.data")
         assert _component(ops, "scaled").__flowdash_provenance__() is None
         assert editor.node_provenance(ops.instance_id("chart")) is None
 
@@ -478,7 +478,7 @@ def test_a_capped_analysis_keeps_the_label_of_its_input(duck):
         spec = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"},
                                             "y": {"field": "scaled", "type": "quantitative"}}}
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-        ops.connect("scaled.result", "chart.pipeline")
+        ops.connect("scaled.result", "chart.data")
         upstream, _ = editor.node_provenance(ops.instance_id("totals"))
         assert upstream.label == "Custom query"
 
@@ -519,7 +519,7 @@ def test_an_analysis_returning_more_rows_than_the_ceiling_says_its_output_is_cut
         spec = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"},
                                             "y": {"field": "amount", "type": "quantitative"}}}
         ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-        ops.connect("repeated.result", "chart.pipeline")
+        ops.connect("repeated.result", "chart.data")
         assert len(_output(ops, "repeated", "data")) == 5
         provenance, by = editor.node_provenance(ops.instance_id("chart"))
         assert by == ops.instance_id("repeated")

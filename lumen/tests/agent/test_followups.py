@@ -66,7 +66,7 @@ async def test_add_sql_says_nothing_of_an_upstream_with_exactly_its_limit(ctx, s
 
 async def test_add_sql_refuses_a_node_that_is_neither_a_source_nor_a_query(ctx, session):
     session.add_sql("paid", PAID)
-    session.ops.add_node("Lumen/view", {"spec": {"mark": "bar"}}, name="chart")
+    session.ops.add_node("Views/VegaLite", {"spec": {"mark": "bar"}}, name="chart")
 
     with pytest.raises(ModelRetry, match="'chart' is a Views/VegaLite node; pass a source or an earlier SQL or metric node"):
         await add_sql(ctx, "chart", "other", "SELECT 1 FROM orders")

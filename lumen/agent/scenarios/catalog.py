@@ -103,7 +103,7 @@ def dashboard(queries: dict[str, str], views: dict[str, tuple[str, str, dict]],
     """
     A seed dashboard: SQL nodes on the source ``data``; views, each as
     ``(component, sql node, config)`` (a KPI reads the node's value, others
-    its pipeline); the tiles shown, as ``(node, width[, more])``. Sources
+    its data); the tiles shown, as ``(node, width[, more])``. Sources
     and SQL nodes are hidden.
     """
     nodes: dict[str, Any] = {"data": {"component": "Lumen/source", "config": {"ref": "data"}}}
@@ -113,7 +113,7 @@ def dashboard(queries: dict[str, str], views: dict[str, tuple[str, str, dict]],
         edges.append({"from": "data.source", "to": f"{name}.source"})
     for name, (component, upstream, config) in views.items():
         nodes[name] = {"component": component, "config": config}
-        port = "value" if component == KPI_ID else "pipeline"
+        port = "value" if component == KPI_ID else "data"
         edges.append({"from": f"{upstream}.result", "to": f"{name}.{port}"})
     layout = [{"node": tile[0], "width": tile[1], **(tile[2] if len(tile) > 2 else {})} for tile in tiles]
     layout += [{"node": name, "visible": False} for name in ["data", *queries]]
