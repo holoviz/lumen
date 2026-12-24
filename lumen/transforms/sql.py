@@ -991,7 +991,7 @@ class SQLFilterBase(SQLTransform):
                 filters.append(column_expr.isin(*[self._boolean(bool(v)) for v in val]))
             elif isinstance(val, list):
                 # Booleans mixed with other values have no single SQL type, so skip them
-                if any(isinstance(v, bool) for v in val):
+                if any(isinstance(v, (bool, np.bool_)) for v in val):
                     self.param.warning(f"Boolean values in list condition on {col!r} column not supported. Filter query will not be applied.")
                     continue
 
