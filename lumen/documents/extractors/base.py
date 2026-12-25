@@ -1,8 +1,17 @@
-"""Supported document formats and validation of structural parser results."""
+"""Supported document formats, structural parser validation, and approved extractor registry."""
 
 import json
 import re
+import sys
 
+from collections.abc import (
+    Callable, Iterable, Mapping, Sequence,
+)
+from dataclasses import dataclass
+from importlib.metadata import (
+    PackageNotFoundError, metadata as package_metadata,
+)
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from ..chunking import Section
@@ -269,3 +278,212 @@ def sections(payload, version):
         yield from _sections(result['sections'], version, reader)
     except (ValueError, TypeError, RecursionError) as exc:
         raise DocumentError('corrupt', 'Invalid document structure.') from exc
+
+
+PERMISSIVE_LICENSES = frozenset((
+    '0bsd', 'apache-2.0', 'bsd-2-clause', 'bsd-3-clause', 'bsd-3-clause-clear',
+    'cc0-1.0', 'cdla-permissive-1.0', 'cdla-permissive-2.0', 'ftl', 'isc',
+    'mit', 'mit-0', 'mit-cmu', 'psf-2.0', 'unlicense', 'zlib',
+))
+COPYLEFT_MODULES = frozenset(('camelot', 'fitz', 'marker', 'nougat', 'pymupdf', 'pymupdf4llm', 'surya'))
+_PLUGIN_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
+_SPDX_TOKEN = re.compile(r'\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9.+_-]+', re.I)
+_LICENSE_ALIASES = {
+    'apache': 'apache-2.0', 'apache 2.0': 'apache-2.0', 'apache 2.0 license': 'apache-2.0',
+    'apache license 2.0': 'apache-2.0', 'apache software license': 'apache-2.0',
+    'bsd': 'bsd-3-clause', 'bsd license': 'bsd-3-clause', 'isc license (iscl)': 'isc',
+    'mit license': 'mit', 'psfl': 'psf-2.0', 'python software foundation license': 'psf-2.0',
+}
+
+
+def _normalize_package(name: str) -> str:
+    return re.sub(r'[-_.]+', '_', name.strip().lower())
+
+
+def is_permissive_license(expression: str) -> bool:
+    """Allowlist SPDX expressions composed only of audited permissive licenses."""
+    if not isinstance(expression, str) or not (text := expression.strip()):
+        return False
+    if (alias := _LICENSE_ALIASES.get(text.lower())) is not None:
+        return alias in PERMISSIVE_LICENSES
+    tokens = _SPDX_TOKEN.findall(text)
+    if not tokens or ''.join(tokens) != re.sub(r'\s+', '', text):
+        return False
+    pos = 0
+
+    def parse_or() -> bool:
+        nonlocal pos
+        res = parse_and()
+        while pos < len(tokens) and tokens[pos].upper() == 'OR':
+            pos += 1
+            right = parse_and()
+            res = res or right
+        return res
+
+    def parse_and() -> bool:
+        nonlocal pos
+        res = parse_atom()
+        while pos < len(tokens) and tokens[pos].upper() == 'AND':
+            pos += 1
+            right = parse_atom()
+            res = res and right
+        return res
+
+    def parse_atom() -> bool:
+        nonlocal pos
+        if pos >= len(tokens):
+            raise ValueError('Unexpected end of expression.')
+        tok = tokens[pos]
+        if tok == '(':
+            pos += 1
+            val = parse_or()
+            if pos >= len(tokens) or tokens[pos] != ')':
+                raise ValueError('Unclosed parenthesis.')
+            pos += 1
+            return val
+        if tok == ')' or tok.upper() in ('AND', 'OR', 'WITH'):
+            raise ValueError('Unexpected operator.')
+        pos += 1
+        base = tok.lower()
+        if pos < len(tokens) and tokens[pos].upper() == 'WITH':
+            pos += 1
+            if pos >= len(tokens) or tokens[pos] in ('(', ')') or tokens[pos].upper() in ('AND', 'OR', 'WITH'):
+                raise ValueError('Missing exception.')
+            pos += 1
+        return base in PERMISSIVE_LICENSES
+
+    try:
+        return parse_or() and pos == len(tokens)
+    except ValueError:
+        return False
+
+
+def _metadata_license(meta: Mapping[str, Any]) -> str:
+    if isinstance(expr := meta.get('License-Expression'), str) and expr.strip():
+        return expr.strip()
+    raw = meta.get('License')
+    if isinstance(raw, str) and raw.strip() and raw.strip().upper() != 'UNKNOWN':
+        if is_permissive_license(first := raw.strip().splitlines()[0].strip()):
+            return first
+    classifiers = meta.get_all('Classifier') if hasattr(meta, 'get_all') else meta.get('Classifiers') or ()
+    found = [c.rsplit(' :: ', 1)[1].strip() for c in (classifiers or ()) if isinstance(c, str) and c.startswith('License :: OSI Approved :: ')]
+    return ' AND '.join(found) if found else (raw.strip() if isinstance(raw, str) else '')
+
+
+def audit_packages(
+    packages: Sequence[str], *, metadata_lookup: Callable[[str], Mapping[str, Any]] | None = None, require_installed: bool = False,
+) -> tuple[str, ...]:
+    """Audit declared packages against forbidden copyleft modules and non-permissive licenses."""
+    issues, lookup = [], metadata_lookup or package_metadata
+    for pkg in packages:
+        if not isinstance(pkg, str) or not pkg.strip():
+            issues.append('Empty package name.')
+        elif _normalize_package(pkg) in COPYLEFT_MODULES:
+            issues.append(f'{pkg}: copyleft package is forbidden.')
+        else:
+            try:
+                lic = _metadata_license(lookup(pkg))
+            except PackageNotFoundError:
+                if require_installed:
+                    issues.append(f'{pkg}: package not installed.')
+                continue
+            if not is_permissive_license(lic):
+                issues.append(f'{pkg}: license {lic!r} is not in the permissive allowlist.')
+    return tuple(issues)
+
+
+def assert_no_copyleft_imports(modules: Iterable[str] | None = None) -> None:
+    """Refuse execution if a forbidden copyleft PDF/layout module is loaded."""
+    for name in (sys.modules if modules is None else modules):
+        root = _normalize_package(str(name).partition('.')[0])
+        if root in COPYLEFT_MODULES:
+            raise DocumentError('ml_copyleft_blocked', f'Forbidden copyleft module {root!r} is loaded.')
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TableExtractorPlugin:
+    """Administrator-approved optional table extractor plugin descriptor."""
+
+    name: str
+    extractor: Any
+    code_license: str
+    weights_license: str
+    packages: tuple[str, ...] = ()
+    local_only: bool = True
+    no_downloads: bool = True
+    profile_tag: Callable[[], str] | str = ''
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not _PLUGIN_NAME.fullmatch(self.name):
+            raise ValueError('Plugin name must match [a-z0-9][a-z0-9_-]{0,31}.')
+        if isinstance(self.extractor, (str, bytes)) or not (callable(self.extractor) or callable(getattr(self.extractor, 'detect_page', None))):
+            raise ValueError('Provide a Python extractor object or callable, never a string module path.')
+        if self.local_only is not True or self.no_downloads is not True:
+            raise ValueError('Optional table extractors must run locally without runtime downloads or external vision.')
+        if not is_permissive_license(self.code_license) or not is_permissive_license(self.weights_license):
+            raise ValueError('Plugin code and weights must carry audited permissive licenses.')
+        if not isinstance(self.packages, tuple) or any(not isinstance(p, str) or not p.strip() for p in self.packages):
+            raise ValueError('Plugin packages must be a tuple of non-empty package names.')
+        if any(_normalize_package(p) in COPYLEFT_MODULES for p in self.packages):
+            raise ValueError('Copyleft packages are not permitted.')
+        if not (isinstance(self.profile_tag, str) or callable(self.profile_tag)):
+            raise ValueError('profile_tag must be a string or zero-argument callable.')
+
+    def resolved_tag(self) -> str:
+        raw = self.profile_tag() if callable(self.profile_tag) else self.profile_tag
+        if not isinstance(raw, str) or not raw or ':' in raw or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,63}', raw):
+            raise ValueError(f'Invalid extractor profile tag {raw!r}.')
+        return raw
+
+
+class ExtractorRegistry:
+    """Explicitly populated, administrator-approved registry for optional table extractors."""
+
+    def __init__(self, *, metadata_lookup: Callable[[str], Mapping[str, Any]] | None = None):
+        self._approved: dict[str, TableExtractorPlugin] = {}
+        self._enabled: set[str] = set()
+        self._metadata_lookup = metadata_lookup
+
+    def register(self, plugin: TableExtractorPlugin, *, enabled: bool = False) -> None:
+        if not isinstance(plugin, TableExtractorPlugin):
+            raise TypeError('Register a TableExtractorPlugin instance.')
+        if type(enabled) is not bool:
+            raise ValueError('Specify enabled as a boolean.')
+        if plugin.name in self._approved:
+            raise ValueError(f'Extractor {plugin.name!r} is already registered.')
+        if issues := audit_packages(plugin.packages, metadata_lookup=self._metadata_lookup):
+            raise DocumentError('ml_copyleft_blocked', '; '.join(issues))
+        self._approved[plugin.name] = plugin
+        if enabled:
+            self._enabled.add(plugin.name)
+
+    def enable(self, name: str) -> None:
+        if name not in self._approved:
+            raise DocumentError('extractor_unapproved', f'Extractor {name!r} is not approved.')
+        if issues := audit_packages(self._approved[name].packages, metadata_lookup=self._metadata_lookup):
+            raise DocumentError('ml_copyleft_blocked', '; '.join(issues))
+        self._enabled.add(name)
+
+    def disable(self, name: str) -> None:
+        if name not in self._approved:
+            raise DocumentError('extractor_unapproved', f'Extractor {name!r} is not approved.')
+        self._enabled.discard(name)
+
+    def is_approved(self, name: str) -> bool:
+        return name in self._approved
+
+    def is_enabled(self, name: str) -> bool:
+        return name in self._approved and name in self._enabled
+
+    def approved_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._approved))
+
+    def enabled_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._enabled))
+
+    def resolve(self, name: str) -> TableExtractorPlugin:
+        if not isinstance(name, str) or not _PLUGIN_NAME.fullmatch(name) or name not in self._approved:
+            raise DocumentError('extractor_unapproved', f'Extractor {name!r} is not approved by an administrator.')
+        if name not in self._enabled:
+            raise DocumentError('extractor_disabled', f'Extractor {name!r} is approved but not enabled.')
+        return self._approved[name]

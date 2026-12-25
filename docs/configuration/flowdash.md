@@ -188,6 +188,32 @@ PDFium reads the text and a separate pdfplumber process finds the grids. Locally
 
 The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `PassageIndex.publish`.
 
+#### Optional local ML table second pass
+
+Where ruled and horizontal detection miss a borderless or merged table, an administrator can opt in to a local second pass through the Python API using `ExtractorRegistry` and `DoclingTableAdapter`. Base `lumen`, `lumen[docs]` and `lumen[docs-tables]` stay light. Install the separate `lumen[docs-ml]` extra (which uses the minimal permissive `docling-slim[convert-core,format-pdf-pypdfium2,models-local]` subset with `PyPdfiumDocumentBackend`) and preprovision local Docling model weights (`docling-project/docling-models`, licensed under `CDLA-Permissive-2.0` and `Apache-2.0`) in an absolute read-only directory.
+
+```python
+from pathlib import Path
+from lumen.documents.extractors.ml_tables import (
+    create_default_registry,
+    explain_ml_error,
+)
+from lumen.documents.jobs import PDFTables
+
+registry = create_default_registry(Path("/opt/models/docling"), enable_docling=True)
+extract = PDFTables(
+    ml_registry=registry,
+    ml_extractor="docling",
+    ml_pages={3, 8},
+)
+```
+
+Optional ML extractors are disabled by default, selected only through the Python/operator API (never from document content or entry points), and confined to explicitly requested low-confidence pages (at most 25 pages per document) under the existing process, time, memory and pixel budgets (`12,000,000` pixels at 144 dpi). The helper sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, disables remote services and OCR/enrichment downloads, audits code and weight licenses against a permissive SPDX allowlist, and blocks copyleft PDF/layout imports.
+
+Returned boxes map into the common `TableCandidate` record with `method="ml:<name>"` and an `ml_second_pass` warning. When model text disagrees with PDFium glyphs or an overlapping pass-1 candidate, Lumen keeps the authoritative PDF text, suppresses automatic numeric coercion, and flags `conflicting_numbers`, `text_disagreement` or `uncertain_cell`. When cell-level coordinates are missing, the cell cites the table region quad with `region_citation` and empty glyph ranges. Missing weights or inference failures preserve pass-1 candidates, record an `ml_*` code on `page.table_error` (`explain_ml_error(page.table_error)`), and never auto-publish tables.
+
+Before enabling `docs-ml` for users, measure cell F1, runtime, peak memory and diagram false positives on held-out borderless fixtures with `compare_table_fixtures` and `meets_enablement_gate` (or run `LUMEN_TEST_DOCLING_WEIGHTS=/abs/path/to/weights pixi run -e docs-ml pytest lumen/tests/documents/test_ml_tables.py -k live_docling`).
+
 ### Publish a reviewed table to FlowDash
 
 For a document indexed with the project's `PDFTables(launcher=...)` profile, get the session from `editor.context[DOCUMENT_SESSION]`. Review the original cells and warnings before approving a schema. This example assumes one candidate with two columns:
