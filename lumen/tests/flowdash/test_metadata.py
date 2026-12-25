@@ -7,6 +7,7 @@ restarts (Data view item 1).
 from __future__ import annotations
 
 import json
+import time
 
 from pathlib import Path
 
@@ -22,7 +23,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from lumen.agent.data import _METASET, metaset
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
-from lumen.data.stats import TableStatsStore, get_stats_store, set_stats_store
+from lumen.data.stats import (
+    TableStats, TableStatsStore, get_stats_store, set_stats_store,
+)
 from lumen.flowdash import DESCRIPTIONS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import ColumnInfo, table_detail
@@ -493,6 +496,24 @@ def test_drawer_reawaits_slow_recompute_after_table_replacement(tmp_path, monkey
         assert drawer.profiles == ["orders", "orders"]
     finally:
         source.close()
+
+
+def test_drawer_does_not_reprofile_a_failed_awaited_profile(project, source, monkeypatch):
+    drawer = _Drawer(project, monkeypatch)
+
+    def failing(src, table, *args, **kwargs):
+        drawer.profiles.append(table)
+        assert drawer.release.wait(10)
+        return TableStats(table=table, computed_at=time.time())
+
+    monkeypatch.setattr(drawer.store.profiler, "profile", failing)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    assert drawer.view._detail.stats_pending is not None
+    drawer.finish()
+    assert drawer.view._detail.stats_pending is None
+    assert drawer.queued == []
+    assert drawer.profiles == ["orders"]
 
 
 def test_drawer_refresh_supersedes_an_unfinished_opening(project, source, monkeypatch):
