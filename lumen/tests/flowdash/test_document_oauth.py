@@ -98,6 +98,18 @@ def _configs(*, google_mode=MODE_RECURSIVE, ms_mode=MODE_RECURSIVE, allow_sharep
     }
 
 
+def _destroy_served_sessions(case: AsyncHTTPTestCase, app: BokehTornado) -> None:
+    # Requests that fall through to a served app (an unknown provider under the prefix) open
+    # sessions that outlive the test and later receive Panel's busy events outside any document lock.
+    def destroy():
+        for context in app._applications.values():
+            for session in list(context.sessions):
+                if not session.destroyed:
+                    session.destroy()
+
+    case.addCleanup(destroy)
+
+
 def _setup_panel_auth(case: AsyncHTTPTestCase) -> tuple[Path, str]:
     if not secret_store.encryption_available():
         pytest.skip("Requires cryptography")
@@ -295,6 +307,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         app = BokehTornado(command.customize_applications(args, {}), prefix=_PREFIX, cookie_secret=self.secret,
                            auth_provider=OAuthProvider(), extra_patterns=patterns)
         _match_subpath_routes_last(app)
+        _destroy_served_sessions(self, app)
         return app
 
     def bind_user(self, user: str, *, key: str | None = None, age: int = 0):
@@ -842,6 +855,7 @@ class TestMountedDocumentOAuth(AsyncHTTPTestCase):
         app = BokehTornado(command.customize_applications(parse(str(root / "a" / "flowdash.yaml"), "--prefix", "/team"), {}),
                            prefix="/team", cookie_secret=self.secret, auth_provider=OAuthProvider(), extra_patterns=patterns)
         _match_subpath_routes_last(app)
+        _destroy_served_sessions(self, app)
         return app
 
     def test_state_bound_to_project_and_mount(self):
