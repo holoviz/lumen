@@ -37,7 +37,6 @@ httpx = "*"
 hvplot = "*"
 jinja2 = ">3.0"
 jsonschema = "*"
-lxml = "*"
 markdown-it-py = "*"
 narwhals = ">=2"
 numpy = "*"
@@ -61,6 +60,8 @@ tqdm = "*"
 # so pixi ignores its mcp extra. The mcp extra of panel-flowdash brings panel-agents[pydantic-ai].
 [feature.flowdash.dependencies]
 fastmcp = ">=3.3.0,<4.2.6"
+# Normal envs take lxml from conda-forge; py314t installs lxml >=7.0.0b1 from PyPI for free-threading support.
+lxml = "*"
 # Building panel-flowdash from git below compiles its component bundles with esbuild.
 # On Windows, uv's build step does not add conda's Library/bin to PATH, so CI installs
 # esbuild globally via npm before pixi-install (ESBUILD_VERSION in .github/workflows/test.yaml,
@@ -77,6 +78,8 @@ esbuild = "==0.28.1"
 # scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
+# PyPI ruamel.yaml >=0.19 is pure Python (clib is an optional extra); conda-forge still pulls ruamel.yaml.clib.
+ruamel-yaml = ">=0.19"
 
 # fastmcp's dependencies (caio) have no free-threaded build, so the 3.14t env installs
 # panel-flowdash without the mcp extra. test_import.py checks the rev matches the flowdash feature.
@@ -85,6 +88,7 @@ esbuild = "==0.28.1"
 
 [feature.flowdash-314t.pypi-dependencies]
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent"] }
+ruamel-yaml = ">=0.19"
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -112,6 +116,10 @@ COVERAGE_CORE = "sysmon"
 # session when it loaded an extension module that would turn the GIL back on.
 [feature.py314t.dependencies]
 python-freethreading = "3.14.*"
+
+[feature.py314t.pypi-dependencies]
+# lxml 7 declares free-threading support (Py_MOD_GIL_NOT_USED); conda-forge only has 6.x.
+lxml = ">=7.0.0b1"
 
 [feature.py314t.activation.env]
 COVERAGE_CORE = "sysmon"
@@ -207,6 +215,9 @@ test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup --durati
 [feature.test-314t.dependencies]
 cryptography = "*"
 sqlalchemy = "*"
+
+[feature.test-314t.pypi-dependencies]
+openpyxl = "*"
 
 [feature.test.tasks]
 eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'

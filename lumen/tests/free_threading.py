@@ -13,6 +13,7 @@ checks them once.
 """
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -23,15 +24,33 @@ from importlib.machinery import ExtensionFileLoader
 
 import pytest
 
+from packaging.version import Version
+
 FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
 _WORKER_KEY = "lumen_extension_modules"
 
+
+def _lxml_needs_the_gil() -> str | None:
+    try:
+        installed = importlib.metadata.version("lxml")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    if Version(installed).major < 7:
+        return f"lxml {installed} does not declare free-threading support (upgrade to lxml >= 7.0.0b1)"
+    return None
+
+
+def _needs_the_gil() -> dict[str, str]:
+    known: dict[str, str] = {}
+    if reason := _lxml_needs_the_gil():
+        known["lxml"] = reason
+    return known
+
+
 # Packages known to need the GIL, with why; the check reports them without
 # failing. Remove an entry once a release declares free-threading support.
-NEEDS_THE_GIL = {
-    "lxml": "a required dependency; no lxml release declares free-threading support yet (6.2.1)",
-}
+NEEDS_THE_GIL: dict[str, str] = _needs_the_gil()
 
 # Imports the modules named in argv one by one and prints, as JSON, the
 # module the first GIL warning named and the index of the import that

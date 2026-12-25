@@ -40,6 +40,13 @@ Lumen requires Python 3.12 or newer on Linux, macOS or Windows.
     pixi run -e test-314 install
     ```
 
+!!! note "Free-threaded Python"
+    Free-threaded Python deployments (such as Python 3.14t) require `lxml >= 7.0.0b1` (currently a beta, which declares free-threading support; earlier 6.x releases re-enable the GIL) and `ruamel.yaml >= 0.19` without `ruamel.yaml.clib`. PyPI `ruamel.yaml` 0.19+ omits `ruamel.yaml.clib` by default, while conda-forge's `ruamel.yaml` package still pulls it:
+
+    ```bash
+    pip install --pre 'lxml>=7.0.0b1' 'ruamel.yaml>=0.19'
+    ```
+
 Add optional extras for extra databases, document chat, spatial formats or model SDKs:
 
 | Extra | Adds |
