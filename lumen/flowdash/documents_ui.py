@@ -21,6 +21,9 @@ from ..documents.policy import unavailable
 from ..documents.text import TextEvidence
 from .access_editor import document_access_editor
 from .add_documents import AddDocuments, AddRemote
+from .doc_tables_ui import (
+    ExtractedTablesPanel, TableProvenance, provenance_highlights,
+)
 from .doc_viewer_pane import (
     DocumentDetail, ocr_language, ocr_layer_words, plain_text,
 )
@@ -238,6 +241,11 @@ class DocumentsView(pn.viewable.Viewer):
         self._collection_access = _Management(self)
         self._document_access = _Management(self)
         self._ocr_task = None
+        self._table_highlights = ()
+        self._table_active_highlight = None
+        self._table_locator = None
+        self._section_locator = None
+        self._provenance_pending = False
         self.message = pn.ui.Typography("", variant="body2", color="warning", margin=0)
         self.summary = pn.ui.Typography("", variant="body2", margin=0)
         self.jobs = pn.ui.Column(margin=0, sizing_mode="stretch_width", sx={"gap": 1})
@@ -267,8 +275,9 @@ class DocumentsView(pn.viewable.Viewer):
             self._collection_access.layout, self.rows, _flex(self.previous, self.range, self.next),
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
+        self.tables = ExtractedTablesPanel(session, navigate, self._on_table_highlight, self._refresh)
         self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr,
-                                     self._pdf_failed, self._go_to_page, self._ocr_requested)
+                                     self._pdf_failed, self._go_to_page, self._ocr_requested, beside=self.tables)
         self._file = pn.ui.Column(self._document_access.layout, self.detail, sizing_mode="stretch_width", sx={"gap": 2})
         self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
 
@@ -451,10 +460,33 @@ class DocumentsView(pn.viewable.Viewer):
 
     def _go_to_page(self, number):
         if self._number != number:
-            if self._target and isinstance(self._target[0], TextEvidence):
+            self._table_locator = None
+            if self._target and isinstance(self._target[0], (TextEvidence, TableProvenance)):
                 self._target = None
             self._number = number
+            if self.tables.visible:
+                self._table_highlights, self._table_active_highlight = self.tables.highlights_for_page(number)
             self._refresh()
+
+    def _on_table_highlight(self, page_number, locator, specs, active, *, user_action=False):
+        had_target = False
+        if user_action and self._target is not None:
+            self._target = None
+            self._provenance_pending = False
+            had_target = True
+        self._table_highlights = specs
+        self._table_active_highlight = active
+        if locator is not None:
+            self._table_locator = locator
+            if had_target or locator != self._section_locator:
+                self._refresh()
+            return
+        self._table_locator = None
+        if page_number is not None and (page_number != self._number or had_target):
+            self._number = page_number
+            self._refresh()
+        elif page_number is not None:
+            self.detail.set_highlights(page_number, specs, active)
 
     async def _ocr_requested(self, _number, reader, page_num, generation):
         item = self.detail.item
@@ -522,6 +554,12 @@ class DocumentsView(pn.viewable.Viewer):
 
     def _clear_detail(self):
         self.detail.update(None, None)
+        self.tables.clear()
+        self._table_highlights = ()
+        self._table_active_highlight = None
+        self._table_locator = None
+        self._section_locator = None
+        self._provenance_pending = False
         self._document_access.clear()
         self._target = None
 
@@ -543,6 +581,7 @@ class DocumentsView(pn.viewable.Viewer):
         if version:
             if target := self.session.take_source_target(selected, version):
                 self._target = target
+                self._provenance_pending = isinstance(target[0], TableProvenance)
         if self._target and isinstance(self._target[0], TextEvidence):
             self._number = self._target[0].position
         else:
@@ -600,25 +639,45 @@ class DocumentsView(pn.viewable.Viewer):
         query = dict(name=self.search.value or "", collection=self.collection.value, kind=self.kind.value,
                      status=self.status.value, offset=self._offset, selected=self._selected, number=self._number,
                      boost=self._boost, upload_ids=self.upload.jobs)
-        if self._target and isinstance(self._target[0], TextEvidence):
+        if self._target and isinstance(self._target[0], (TextEvidence, TableProvenance)) and self._target[0].locator:
             query['section'] = self._target[0].locator
+        elif self._table_locator:
+            query['section'] = self._table_locator
         self._task = self._loop.create_task(self._read(self._generation, query))
 
+    def _read_tables(self, item):
+        if not item or not item.version:
+            return (), ()
+        try:
+            reviews = self.session.tables.candidates(item.key)
+        except _ERRORS:
+            return (), ()
+        if not reviews:
+            return (), ()
+        try:
+            published = self.session.tables.available(item.key)
+        except _ERRORS:
+            published = ()
+        return reviews, published
+
     async def _read(self, generation, query):
+        reviews = published = ()
         try:
             if self._trash:
                 snapshot = await asyncio.to_thread(self.session.trash)
             else:
                 snapshot = await asyncio.to_thread(self.session.library, **query)
+                if snapshot is not None and snapshot.selected is not None:
+                    reviews, published = await asyncio.to_thread(self._read_tables, snapshot.selected)
         except _ERRORS:
             snapshot = None
         finally:
             if self._task is asyncio.current_task():
                 self._task = None
         if self._active:
-            self._tick = self._doc.add_next_tick_callback(partial(self._apply, generation, snapshot))
+            self._tick = self._doc.add_next_tick_callback(partial(self._apply, generation, snapshot, reviews, published))
 
-    def _apply(self, generation, snapshot):
+    def _apply(self, generation, snapshot, reviews=(), published=()):
         self._tick = None
         if not self._active:
             return
@@ -641,31 +700,70 @@ class DocumentsView(pn.viewable.Viewer):
                     self._unavailable()
                     return
                 target = None
+                provenance = None
+                select_candidate = None
                 try:
                     pdf = None
                     if item and item.version and not isinstance(snapshot.page, Section):
                         pdf = self.session.viewer_source(item.key, item.version)
                     if self._target:
                         citation, number, revision = self._target
-                        if isinstance(citation, TextEvidence) and (
-                            not isinstance(snapshot.page, Section) or snapshot.page.locator != citation.locator or
-                            snapshot.page.text[citation.start:citation.end] != citation.quote
-                        ):
-                            self._unavailable()
-                            return
-                        if revision != item.revision:
-                            self._unavailable()
-                            return
-                        self.session._store.resolve(item.key, version=item.version, extraction_id=citation.extraction_id)
-                        target = citation, number
+                        if isinstance(citation, TableProvenance):
+                            if citation.locator and (
+                                not isinstance(snapshot.page, Section) or snapshot.page.locator != citation.locator
+                            ):
+                                self._unavailable()
+                                return
+                            if revision != item.revision:
+                                self._unavailable()
+                                return
+                            self.session._store.resolve(
+                                item.key, version=item.version, extraction_id=citation.extraction_id,
+                            )
+                            provenance = citation
+                            if self._provenance_pending:
+                                select_candidate = number
+                                self._provenance_pending = False
+                        else:
+                            if isinstance(citation, TextEvidence) and (
+                                not isinstance(snapshot.page, Section) or snapshot.page.locator != citation.locator or
+                                snapshot.page.text[citation.start:citation.end] != citation.quote
+                            ):
+                                self._unavailable()
+                                return
+                            if revision != item.revision:
+                                self._unavailable()
+                                return
+                            self.session._store.resolve(
+                                item.key, version=item.version, extraction_id=citation.extraction_id,
+                            )
+                            target = citation, number
                 except _ERRORS:
                     return self._unavailable()
                 self._document_access.update(snapshot)
                 if isinstance(snapshot.page, Section):
                     self._number = snapshot.page.position
+                    self._section_locator = snapshot.page.locator
                 else:
                     self._number = snapshot.page.page if isinstance(snapshot.page, Page) else 1
-                self.detail.update(item, snapshot.page, pdf, target)
+                    self._section_locator = None
+                self.tables.update(
+                    item.key if item and item.version else None,
+                    item.title if item else "",
+                    reviews, published, snapshot.sharing, snapshot.rules,
+                    select_candidate_id=select_candidate,
+                    emit_highlight=target is None,
+                )
+                highlights, active_highlight = None, None
+                if target is None:
+                    if self.tables.visible and self._table_highlights:
+                        highlights, active_highlight = self._table_highlights, self._table_active_highlight
+                    elif provenance is not None:
+                        highlights, active_highlight = provenance_highlights(provenance)
+                self.detail.update(
+                    item, snapshot.page, pdf, target,
+                    highlights=highlights, active_highlight=active_highlight, provenance=provenance,
+                )
                 content = self._file
             else:
                 self._update(snapshot)

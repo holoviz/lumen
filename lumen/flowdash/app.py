@@ -589,6 +589,7 @@ def build_project_routes(
         from .contracts import TABLE_ID
         from .documents import ProjectDocuments, document_app
         from .nodes import SourceNode, SQLNode, TableNode
+        from .views import VIEW_KINDS
 
         if (
             data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
@@ -616,6 +617,7 @@ def build_project_routes(
         _with_data_section(routing)
         registry = component_registry({
             SOURCE_ID: SourceNode, TABLE_ID: TableNode, SQL_ID: SQLNode, ANALYSIS_ID: AnalysisNode,
+            VIEW_ID: VIEW_KINDS[VIEW_ID].cls, TABLE_VIEW_ID: VIEW_KINDS[TABLE_VIEW_ID].cls,
         }, builtins=False)
         routes = app_class.build_routes(
             project_dir=str(directory), project=candidate, registry=registry,

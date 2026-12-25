@@ -208,6 +208,29 @@ def ocr_language():
     })
 
 
+def _build_highlights(Highlight, citation, number, highlights, active_highlight):
+    if citation:
+        region = citation_highlight(Highlight, citation, number)
+        if region is None:
+            return None
+        return [region], region.id
+    if not highlights:
+        return [], None
+    built = []
+    for spec in highlights:
+        if not spec.quads:
+            continue
+        try:
+            built.append(Highlight(
+                spec.id, spec.page, quads=list(spec.quads),
+                color=spec.color, opacity=spec.opacity, label=spec.label,
+            ))
+        except ValueError:  # cleanup: ignore[silent-except] Skip degenerate quads rather than dropping the viewer.
+            continue
+    active = active_highlight if any(h.id == active_highlight for h in built) else (built[0].id if built else None)
+    return built, active
+
+
 def _table_preview(section: Section) -> list:
     cards = []
     for table in section.tables:
@@ -323,27 +346,48 @@ class SourcePreview:
         self._drop_reader()
         self.layout[:] = [self.text, plain_text("Couldn't display the PDF.")]
 
-    def show(self, text, pdf, page, citation=None, number=None, viewport=None, *, extraction_id=None):
+    def update_highlights(self, pdf, page, highlights, active_highlight):
+        if self._reader is None or not pdf or not self._key or self._key[0] != pdf[0]:
+            return
+        built = _build_highlights(pdf[2], None, None, highlights, active_highlight)
+        if built is not None:
+            regions, active = built
+            self._reader.param.update(page=page, highlights=regions, active_highlight=active)
+
+    def show(self, text, pdf, page, citation=None, number=None, viewport=None,
+             highlights=None, active_highlight=None, *, extraction_id=None):
         key = (pdf[0], number, extraction_id) if pdf else None
         if key == self._key:
             self.text.object = text
             if self._reader is not None:
-                self._reader.page = page
+                if not citation and pdf:
+                    built = _build_highlights(pdf[2], None, None, highlights, active_highlight)
+                    if built is not None:
+                        regions, active = built
+                        self._reader.param.update(page=page, highlights=regions, active_highlight=active)
+                    else:
+                        self._reader.page = page
+                else:
+                    self._reader.page = page
             return
         self.clear()
         self._key = key
         self.text.object = text
         if not pdf:
+            self.text.styles = {}
             return
+        self.text.styles = {"max-height": "96px", "overflow-y": "auto"}
         url, PDFViewer, Highlight = pdf
         params = dict(viewport or {})
+        built = _build_highlights(Highlight, citation, number, highlights, active_highlight)
+        if built is None:
+            return
+        regions, active = built
+        if regions:
+            params.update(highlights=regions, active_highlight=active)
         if citation:
-            region = citation_highlight(Highlight, citation, number)
-            if region is None:
-                return
             # Outlining every glyph separately obscures small type at fit width.
-            params.update(highlights=[region], active_highlight=region.id,
-                          stylesheets=[".pdf-highlight-layer g.active { stroke: none; }"])
+            params["stylesheets"] = [".pdf-highlight-layer g.active { stroke: none; }"]
         reader = self._reader = PDFViewer(object=url, page=page, height=480, **params)
         ocr_supported = bool(self._ocr_requested and supports_ocr_layers(reader))
 
@@ -415,7 +459,7 @@ class SourcePreview:
 
 class DocumentDetail(pn.viewable.Viewer):
 
-    def __init__(self, back, turn, recognize, cancel, failed, page_changed, ocr_requested=None):
+    def __init__(self, back, turn, recognize, cancel, failed, page_changed, ocr_requested=None, beside=None):
         super().__init__()
         close = pn.ui.Button(label="Back to documents", icon="arrow_back", variant="text", margin=0)
         close.on_click(lambda _: back())
@@ -429,6 +473,7 @@ class DocumentDetail(pn.viewable.Viewer):
         self.preview = SourcePreview(failed, page_changed, ocr_requested=ocr_requested)
         self.text = self.preview.text
         self.item = None
+        self._pdf = None
         self._extraction_id = None
         self.language = ocr_language()
         self.run = pn.ui.Button(label="Run OCR", icon="document_scanner", size="small")
@@ -440,16 +485,33 @@ class DocumentDetail(pn.viewable.Viewer):
                                  sizing_mode="stretch_width", sx={"alignItems": "center", "gap": 1})
         self.tables = pn.ui.Column(margin=0, sizing_mode="stretch_width", visible=False, sx={"gap": 1})
         self.pager = pn.ui.FlexBox(self.previous, self.next, margin=0, sizing_mode="stretch_width")
+        source_paper = pn.ui.Paper(
+            self.preview.layout, variant="outlined", margin=0, sizing_mode="stretch_width", sx={"p": 2},
+        )
+        if beside is None:
+            body_items = [source_paper, self.tables, self.pager]
+        else:
+            source_col = pn.ui.Column(
+                source_paper, self.tables, self.pager, margin=0, sizing_mode="stretch_width", min_width=0,
+                styles={"flex": "1 1 460px", "min-width": "0"}, sx={"gap": 2},
+            )
+            body_items = [pn.ui.FlexBox(
+                source_col, beside, margin=0, sizing_mode="stretch_width", min_width=0,
+                sx={"gap": 2, "alignItems": "flex-start"},
+            )]
         self._layout = pn.ui.Column(
-            close, self.title, self.version, self.note, self.ocr,
-            pn.ui.Paper(self.preview.layout, variant="outlined", margin=0, sizing_mode="stretch_width", sx={"p": 2}),
-            self.tables, self.pager, margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2},
+            close, self.title, self.version, self.note, self.ocr, *body_items,
+            margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2},
         )
 
-    def update(self, item, page, pdf=None, target=None):
+    def set_highlights(self, page, highlights, active_highlight):
+        self.preview.update_highlights(self._pdf, page, highlights, active_highlight)
+
+    def update(self, item, page, pdf=None, target=None, highlights=None, active_highlight=None, provenance=None):
         if self.item and item and self.item.revision != item.revision:
             self.preview.clear()
         self.item = item
+        self._pdf = pdf
         self._extraction_id = page.extraction_id if isinstance(page, Page) else None
         self.ocr.visible = bool(item and item.ocr_pages)
         if self.ocr.visible and not self.cancel.visible:
@@ -471,6 +533,8 @@ class DocumentDetail(pn.viewable.Viewer):
         self.pager.visible = isinstance(page, Page) and page.page_count > 1
         if isinstance(page, Page):
             self.version.object += f"\nPage {page.page} of {page.page_count} · Characters 0:{len(page.text)}"
+            if provenance and provenance.caption:
+                self.version.object += f"\nSource table: {provenance.caption}"
             if page.status == "needs_ocr":
                 why = "Unreadable text encoding" if page.ocr_reason == "encoding" else "Scanned image"
                 self.note.object += f" {why} · Needs OCR"
@@ -493,6 +557,8 @@ class DocumentDetail(pn.viewable.Viewer):
             if target and target[0].cell:
                 cell = target[0].cell
                 self.version.object += f" · Row {cell.row + 1}, column {cell.column + 1}"
+            if provenance and provenance.caption:
+                self.version.object += f"\nSource table: {provenance.caption}"
             if page.headings:
                 self.version.object += "\n" + " / ".join(page.headings)
             if page.tables:
@@ -506,7 +572,12 @@ class DocumentDetail(pn.viewable.Viewer):
         location = page.page if page else 1
         if citation and citation.page == location:
             text = citation.quote
-        self.preview.show(text, pdf, location, citation, number, extraction_id=self._extraction_id)
+        self.preview.show(
+            text, pdf, location, citation, number,
+            highlights=highlights if not citation else None,
+            active_highlight=active_highlight if not citation else None,
+            extraction_id=self._extraction_id,
+        )
 
     def __panel__(self):
         return self._layout
