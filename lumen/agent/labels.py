@@ -15,6 +15,7 @@ def _node(args: dict) -> str:
 
 TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "list_tables": lambda a: f"Look at {a['node']}" if a.get("node") else "Look at the tables",
+    "find_tables": lambda a: f"Search tables for {a['query']}" if a.get("query") else "Search tables",
     "describe_table": lambda a: f"Describe {_quoted(a.get('table'), 'a table')}",
     "distinct_values": lambda a: (
         f"Look up the values of {_quoted(a.get('column'), 'a column')}"

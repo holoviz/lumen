@@ -528,6 +528,11 @@ def forget_catalog(source: Source, table: str | None = None) -> None:
             _INFOS.pop(source, None)
         elif (infos := _INFOS.get(source)) is not None:
             infos.pop(table, None)
+    try:
+        from .table_cards import mark_table_cards_dirty
+    except Exception:
+        return
+    mark_table_cards_dirty(source)
 
 
 def catalog_tables(
