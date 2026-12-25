@@ -201,6 +201,51 @@ class SourcePreview:
             self.layout.append(guard)
 
 
+_SECTION_KINDS = {
+    'notes': 'Speaker notes',
+    'table': 'Table candidate',
+    'heading': 'Heading',
+    'caption': 'Caption',
+    'code': 'Code',
+    'paragraph': 'Paragraph',
+}
+
+
+def _table_preview(section: Section) -> list:
+    cards = []
+    for table in section.tables:
+        header_line = ' | '.join(h or '(blank)' for h in table.headers)
+        lines = [header_line, '-' * min(max(len(header_line), 3), 80)]
+        for row in table.data_rows[:25]:
+            cells = []
+            for cell in row:
+                if cell.raw:
+                    cells.append(cell.raw.replace('\n', ' '))
+                elif 'uncached_formula' in cell.warnings:
+                    cells.append('(uncached formula)')
+                else:
+                    cells.append('')
+            lines.append(' | '.join(cells))
+        if len(table.data_rows) > 25:
+            lines.append(f'… ({len(table.data_rows) - 25} more rows)')
+        summary = (
+            f'Table candidate · {section.locator} · '
+            f'{len(table.data_rows)} data row{"s" if len(table.data_rows) != 1 else ""} x '
+            f'{len(table.headers)} column{"s" if len(table.headers) != 1 else ""}'
+        )
+        items = [plain_text(summary)]
+        if table.warnings:
+            items.append(pn.ui.Typography(
+                escape_markdown('Review warnings: ' + ', '.join(table.warnings)),
+                variant='body2', color='warning', margin=0,
+            ))
+        items.append(plain_text('\n'.join(lines)))
+        cards.append(pn.ui.Paper(
+            *items, variant='outlined', margin=0, sizing_mode='stretch_width', sx={'p': 1.5, 'gap': 1},
+        ))
+    return cards
+
+
 class DocumentDetail(pn.viewable.Viewer):
 
     def __init__(self, back, turn, recognize, cancel, failed, page_changed):
@@ -225,11 +270,12 @@ class DocumentDetail(pn.viewable.Viewer):
         self.progress = pn.ui.Typography("", variant="body2", margin=0, align="center")
         self.ocr = pn.ui.FlexBox(self.language, self.run, self.cancel, self.progress, visible=False,
                                  sizing_mode="stretch_width", sx={"alignItems": "center", "gap": 1})
+        self.tables = pn.ui.Column(margin=0, sizing_mode="stretch_width", visible=False, sx={"gap": 1})
         self.pager = pn.ui.FlexBox(self.previous, self.next, margin=0, sizing_mode="stretch_width")
         self._layout = pn.ui.Column(
             close, self.title, self.version, self.note, self.ocr,
             pn.ui.Paper(self.preview.layout, variant="outlined", margin=0, sizing_mode="stretch_width", sx={"p": 2}),
-            self.pager, margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2},
+            self.tables, self.pager, margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2},
         )
 
     def update(self, item, page, pdf=None, target=None):
@@ -251,6 +297,8 @@ class DocumentDetail(pn.viewable.Viewer):
         unit = 'section' if isinstance(page, Section) else 'page'
         self.previous.label = f'Previous {unit}'
         self.next.label = f'Next {unit}'
+        self.tables.visible = False
+        self.tables.objects = []
         self.pager.visible = isinstance(page, Page) and page.page_count > 1
         if isinstance(page, Page):
             self.version.object += f"\nPage {page.page} of {page.page_count} · Characters 0:{len(page.text)}"
@@ -271,11 +319,16 @@ class DocumentDetail(pn.viewable.Viewer):
             self.version.object += f"\nSection {page.locator} · Characters {start}:{end}"
             if page.lines:
                 self.version.object += f" · Lines {page.lines[0]}:{page.lines[1]} · {page.kind}"
+            else:
+                self.version.object += f" · {_SECTION_KINDS.get(page.kind, page.kind)}"
             if target and target[0].cell:
                 cell = target[0].cell
                 self.version.object += f" · Row {cell.row + 1}, column {cell.column + 1}"
             if page.headings:
                 self.version.object += "\n" + " / ".join(page.headings)
+            if page.tables:
+                self.tables.objects = _table_preview(page)
+                self.tables.visible = True
             self.preview.show(page.text[start:end], None, None)
             return
         else:

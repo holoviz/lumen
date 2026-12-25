@@ -13,10 +13,10 @@ install = 'python -m pip install --no-deps --disable-pip-version-check -e .'
 PYTHONIOENCODING = "utf-8"
 
 [environments]
-test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals", "docs-embed"]
-test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
+test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "evals"]
+test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "evals"]
+test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "evals", "docs-embed"]
+test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "docs-office", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 test-314t = ["py314t", "flowdash-314t", "test-core", "test-314t"]
@@ -155,8 +155,10 @@ onnxruntime = ">=1.20"
 [feature.evals.dependencies]
 pydantic-evals = ">=2.60"
 
-[feature.docx.dependencies]
-python-docx = "*"
+[feature.docs-office.dependencies]
+python-docx = ">=1.1"
+python-pptx = ">=1.0"
+openpyxl = ">=3.1"
 
 [feature.xarray.dependencies]
 xarray = "*"

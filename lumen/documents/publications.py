@@ -17,8 +17,9 @@ import sqlglot
 
 from sqlglot import exp
 
+from .extractors.base import office_reader
 from .index import _installed, _table, geometry_path
-from .jobs import PDFTables
+from .jobs import HOSTED_PROFILE, PDFTables
 from .models import DocumentError, TableCandidate
 from .policy import unavailable
 from .store import SQLiteStore
@@ -123,8 +124,18 @@ class Publications:
                     (SELECT current_version FROM documents WHERE collection_id=OLD.collection_id);
             END''')
 
+    def _matches_profile(self, parser_profile: str) -> bool:
+        if PDFTables.matches(parser_profile, self.profile):
+            return True
+        reader = office_reader(parser_profile)
+        if not reader:
+            return False
+        if self.profile.startswith(HOSTED_PROFILE):
+            return parser_profile == f'{self.profile}:office-v1:{reader}'
+        return parser_profile == self.profile or parser_profile.startswith(f'{self.profile}:office-v1:')
+
     def _build(self, db, parent):
-        if not PDFTables.matches(parent['parser_profile'], self.profile) or not _installed(db):
+        if not self._matches_profile(parent['parser_profile']) or not _installed(db):
             return None
         build = db.execute('SELECT build FROM passage_builds WHERE extraction_id=?',
                            (parent['extraction_id'],)).fetchone()
@@ -135,7 +146,12 @@ class Publications:
         # Read only table annotations, not the glyphs and text of every page.
         pages = db.execute("""SELECT json_extract(geometry, ?) FROM passage_sources
                               WHERE build=? AND geometry IS NOT NULL ORDER BY locator""", (geometry_path('tables'), build))
-        return stitch(_table(t) for (tables,) in pages if tables for t in json.loads(tables))
+        pdf_tables = [_table(t) for (tables,) in pages if tables for t in json.loads(tables)]
+        if pdf_tables:
+            return stitch(pdf_tables)
+        blocks = db.execute("""SELECT json_extract(glyphs, '$.tables') FROM passage_sources
+                               WHERE build=? AND geometry IS NULL ORDER BY rowid""", (build,))
+        return iter([_table(t) for (tables,) in blocks if tables for t in json.loads(tables)])
 
     def candidates(self, document_id: str) -> tuple[TableReview, ...]:
         with self.store.transaction() as db:

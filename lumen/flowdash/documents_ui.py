@@ -37,7 +37,8 @@ _REMEDY = {
     "encrypted": "Remove password protection and sync again.",
     "empty": "Replace empty files and sync again.",
     "encoding": "Save the file as UTF-8 and sync again.",
-    "format": "Choose PDF, Markdown, HTML or text files.",
+    "format": "Choose PDF, Markdown, HTML, text or Office (.docx, .pptx, .xlsx) files.",
+    "missing_extra": "Install lumen[docs-office] or add Office readers to the parser image, then retry.",
     "corrupt": "Repair damaged files and sync again.",
     "limit": "Reduce the file size and sync again.",
     "changed": "Files changed during indexing. Sync again.",
@@ -245,7 +246,8 @@ class DocumentsView(pn.viewable.Viewer):
         self.collection = pn.ui.Select(label="Collection", options={"All": ""}, size="small", width=165)
         self.kind = pn.ui.Select(label="Type", options={
             "All": "", "PDF": "pdf", "Markdown": "md", "HTML": "html", "Text": "txt",
-        }, size="small", width=130)
+            "Word": "docx", "PowerPoint": "pptx", "Excel": "xlsx",
+        }, size="small", width=135)
         stages = ("Direct", "Queued", "Indexing", "Ready", "Needs OCR", "Failed")
         self.status = pn.ui.Select(label="Status", options={"All": "", **{k: k for k in stages}}, size="small", width=135)
         for widget in (self.search, self.collection, self.kind, self.status):

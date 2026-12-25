@@ -20,6 +20,7 @@ from uuid import uuid4
 if __name__ == '__main__':
     import resource
 else:
+    from .extractors.base import OFFICE_HINT
     from .jobs import HOSTED_PROFILE, TABLES_HINT
     from .models import DocumentError, Page
     from .worker import (
@@ -99,6 +100,19 @@ def _inside():
             except (ImportError, OSError):
                 sys.stdout.buffer.write(b'missing_extra')
                 return
+        if sys.argv[5:] == ['office']:
+            try:
+                import docx
+                import openpyxl
+                import pptx
+
+                if not (callable(docx.Document) and callable(pptx.Presentation) and callable(openpyxl.load_workbook)):
+                    sys.exit(_SANDBOX_ERROR)
+                runpy.run_path('/opt/parser/archives.py')
+                runpy.run_path('/opt/parser/office.py')
+            except (ImportError, OSError):
+                sys.stdout.buffer.write(b'missing_extra')
+                return
         try:
             runpy.run_path('/opt/parser/text.py')
         except (ImportError, OSError):
@@ -106,9 +120,9 @@ def _inside():
             return
         sys.stdout.buffer.write(_READY)
         return
-    if operation not in ('validate', 'page', 'ocr', 'tables', 'text'):
+    if operation not in ('validate', 'page', 'ocr', 'tables', 'text', 'office'):
         sys.exit(_SANDBOX_ERROR)
-    script = {'tables': 'pdf_tables', 'ocr': 'ocr', 'text': 'text'}.get(operation, 'pdf')
+    script = {'tables': 'pdf_tables', 'ocr': 'ocr', 'text': 'text', 'office': 'office'}.get(operation, 'pdf')
     helper = f'/opt/parser/{script}.py'
     sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
@@ -227,7 +241,7 @@ class PodmanLauncher:
                         *command, 'start', '--attach', name, **options, stdout=PIPE,
                     ))
                     process = await asyncio.shield(spawn)
-                    bound = limits.output if operation in ('page', 'ocr', 'tables', 'text') else min(limits.output, 1024)
+                    bound = limits.output if operation in ('page', 'ocr', 'tables', 'text', 'office') else min(limits.output, 1024)
                     try:
                         return await _collect(process, bound)
                     except DocumentError as exc:
@@ -243,15 +257,22 @@ class PodmanLauncher:
         except (OSError, subprocess.SubprocessError):
             raise DocumentError('containment_required', 'Cannot run or remove the rootless Podman parser.') from None
 
-    async def check(self, *, tables: bool = False) -> None:
+    async def check(self, *, tables: bool = False, office: bool = False) -> None:
         """Exercise the complete profile without exposing any document bytes."""
         message = 'Hosted ingestion disabled. Check rootless Podman, the parser image, mounts and cgroup v2 limits.'
         try:
-            result = await self._run(_PROBE, 'check', 'tables') if tables else await self._run(_PROBE, 'check')
+            if tables:
+                result = await self._run(_PROBE, 'check', 'tables')
+            elif office:
+                result = await self._run(_PROBE, 'check', 'office')
+            else:
+                result = await self._run(_PROBE, 'check')
         except DocumentError as exc:
             raise DocumentError('containment_required', message) from exc
         if tables and result == b'missing_extra':
             raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
+        if office and result == b'missing_extra':
+            raise DocumentError('missing_extra', f'{OFFICE_HINT} Include archives.py and office.py in the parser image.')
         if result in (_PROBE, b'missing_text'):
             raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader, lxml and markdown-it-py.')
         if result != _READY:
@@ -265,6 +286,10 @@ class PodmanLauncher:
     async def read_text(self, data: bytes, reader: str) -> bytes:
         async with PARSER_SLOTS.acquire(self.limits.seconds):
             return await self._run(data, 'text', reader, self.limits.rss, math.ceil(self.limits.seconds))
+
+    async def read_office(self, data: bytes, reader: str) -> bytes:
+        async with PARSER_SLOTS.acquire(self.limits.seconds):
+            return await self._run(data, 'office', reader, self.limits.rss, math.ceil(self.limits.seconds))
 
     async def detect_tables(self, data: bytes, numbers: list[int]) -> bytes:
         args = _table_args(numbers, self.limits)

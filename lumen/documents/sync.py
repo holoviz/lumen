@@ -15,7 +15,7 @@ import time
 from contextlib import aclosing, contextmanager
 from dataclasses import asdict, replace
 from functools import partial
-from importlib.metadata import version as package_version
+from importlib.metadata import PackageNotFoundError, version as package_version
 from io import BytesIO
 from threading import Lock
 from uuid import uuid4
@@ -27,7 +27,8 @@ from .connectors.base import (
 from .connectors.local import LocalConnector
 from .extractors import ocr
 from .extractors.base import (
-    mime_type, profile_for, sections, text_reader,
+    OFFICE_MIMES, READERS, mime_type, office_reader, profile_for, sections,
+    text_reader,
 )
 from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
@@ -167,6 +168,11 @@ class _Parser:
     def text(self, launcher, data, candidate):
         read = launcher.read_text if launcher is not None else worker.read_text
         payload = asyncio.run(self.call(read, data, text_reader(candidate.parser_profile)))
+        return sections(payload, candidate)
+
+    def office(self, launcher, data, candidate):
+        read = launcher.read_office if launcher is not None else worker.read_office
+        payload = asyncio.run(self.call(read, data, office_reader(candidate.parser_profile)))
         return sections(payload, candidate)
 
     async def publish(self, func, *args):
@@ -412,9 +418,23 @@ class SyncJob:
                 AND m.publication=documents.current_version)
         ''', (self.collection, item.external_id)).rowcount
 
+    def _office_base(self, reader):
+        if self.launcher is not None:
+            return self.launcher.profile
+        package = {'docx': 'python-docx', 'pptx': 'python-pptx', 'xlsx': 'openpyxl'}[reader]
+        try:
+            return f'local:{package}-{package_version(package)}'
+        except PackageNotFoundError:
+            # The extractor reports missing_extra per file rather than failing the whole folder.
+            return 'local:no-office'
+
     def _profile(self, item):
         mime = mime_type(item.label, item.mime)
-        return profile_for(self.profile if mime == 'application/pdf' else self._text_base, mime)
+        if mime == 'application/pdf':
+            return profile_for(self.profile, mime)
+        if mime in OFFICE_MIMES:
+            return profile_for(self._office_base(READERS[mime]), mime)
+        return profile_for(self._text_base, mime)
 
     def _prepare(self, token, item, exclusion, content_digest):
         with self._write(token) as db:
@@ -482,6 +502,8 @@ class SyncJob:
                 rebuilt = True
                 if text_reader(profile):
                     return parser.text(self.launcher, data, candidate)
+                if office_reader(profile):
+                    return parser.office(self.launcher, data, candidate)
                 if self.launcher is not None:
                     count = asyncio.run(parser.call(self.launcher.validate, data))
                     reader = self.launcher.read_page

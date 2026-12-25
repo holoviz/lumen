@@ -28,8 +28,9 @@ from .document_connections import PROVIDERS, SCHEDULE, RemoteSetup
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
 _ERRORS = {
-    'format': 'Choose a PDF, Markdown, HTML or text file.',
+    'format': 'Choose a PDF, Markdown, HTML, text or Office (.docx, .pptx, .xlsx) file.',
     'encoding': 'Save the file as UTF-8 and retry.',
+    'missing_extra': 'Install lumen[docs-office] to read Office documents.',
     'output_limit': 'Split the document into smaller sections.',
     'empty': 'Choose a file with readable text.',
     'limit': 'File or batch too large. Try a smaller upload.',
@@ -349,7 +350,7 @@ class AddDocuments:
                                    height=92, sizing_mode='stretch_width')
         with pn.io.hold():
             self.notice.object = escape_markdown(f'{access} {assistant} Sending text to a model requires separate consent.')
-            self.hint.object = escape_markdown('PDF, Markdown, HTML or plain text. ' + hint)
+            self.hint.object = escape_markdown('PDF, Markdown, HTML, plain text or Office (.docx, .pptx, .xlsx). ' + hint)
             self.body.objects = [self._input]
 
     async def _submit(self, source, files):

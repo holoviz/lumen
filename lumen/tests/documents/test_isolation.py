@@ -98,6 +98,7 @@ def test_probe_checks_helpers_and_dependencies(monkeypatch, missing, expected):
     ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
     ('pdf_tables.py', ['tables', '1', '536870912', '60']),
     ('text.py', ['text', 'markdown', '536870912', '60']),
+    ('office.py', ['office', 'docx', '536870912', '60']),
 ])
 def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
     monkeypatch.setattr(isolation, '_check_profile', Mock())
@@ -331,6 +332,15 @@ async def test_table_probe_reports_missing_extra_before_parsing(sandbox, monkeyp
         await sandbox.check(tables=True)
     assert error.value.code == 'missing_extra'
     check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables')
+
+
+async def test_office_probe_reports_missing_extra_before_parsing(sandbox, monkeypatch):
+    check = AsyncMock(return_value=b'missing_extra')
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match='docs-office') as error:
+        await sandbox.check(office=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'office')
 
 
 async def test_table_detector_runs_in_the_pinned_image(sandbox, tmp_path):
