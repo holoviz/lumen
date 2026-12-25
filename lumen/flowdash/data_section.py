@@ -23,6 +23,7 @@ from functools import partial
 from urllib.parse import parse_qs, quote
 
 import panel as pn
+import param
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
@@ -185,8 +186,6 @@ class DataPage(Viewer):
         self._watch_editor_context()
 
     def _watch_editor_context(self) -> None:
-        import param
-
         editor = getattr(self.app, "editor", None)
         if not isinstance(editor, param.Parameterized) or "context" not in editor.param:
             return
@@ -211,9 +210,10 @@ class DataPage(Viewer):
             else:
                 page._nav(page._query.get("source"))
 
-        self._context_watcher = editor.param.watch(on_context, "context")
+        watcher = editor.param.watch(on_context, "context")
+        self._context_watcher = watcher
         if (doc := pn.state.curdoc) is not None:
-            doc.on_session_destroyed(lambda _ctx: editor.param.unwatch(self._context_watcher))
+            doc.on_session_destroyed(lambda _ctx: editor.param.unwatch(watcher))
 
     def _build(self, path: str, search: str, *, keep_catalog: bool = False) -> pn.ui.Row:
         """
@@ -799,10 +799,13 @@ class DataPage(Viewer):
 
     def _on_table(self, selected: tuple[str, str] | None):
         # The URL follows the drawer, so a reload or a shared link opens it again.
+        search = f"?table={quote(f'{selected[0]}.{selected[1]}', safe='')}" if selected else ""
+        self._search = search
+        if not selected and self._documents_only and not self._path and self.page == "tables":
+            self._path = "tables"
         location = pn.state.location
         if location is None:
             return
-        search = f"?table={quote(f'{selected[0]}.{selected[1]}', safe='')}" if selected else ""
         if (location.search or "") != search:
             location.search = search
 

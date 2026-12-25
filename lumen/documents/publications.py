@@ -17,7 +17,7 @@ import sqlglot
 
 from sqlglot import exp
 
-from .extractors.base import text_reader
+from .extractors.base import READERS, profile_for
 from .index import _installed, _table, geometry_path
 from .jobs import PDFTables
 from .models import DocumentError, TableCandidate
@@ -126,7 +126,10 @@ class Publications:
 
     def _build(self, db, parent):
         profile = parent['parser_profile']
-        structural = bool(text_reader(profile)) and profile.startswith(self.profile + ':')
+        structural = any(
+            profile == profile_for(self.profile, mime)
+            for mime, reader in READERS.items() if reader != 'pdf'
+        )
         if (not PDFTables.matches(profile, self.profile) and not structural) or not _installed(db):
             return None
         build = db.execute('SELECT build FROM passage_builds WHERE extraction_id=?',
@@ -140,7 +143,9 @@ class Publications:
             SELECT CASE WHEN geometry IS NOT NULL THEN json_extract(geometry, ?)
                         ELSE json_extract(glyphs, '$.tables') END
             FROM passage_sources
-            WHERE build=? ORDER BY rowid
+            WHERE build=?
+            ORDER BY CASE WHEN geometry IS NOT NULL THEN locator
+                          ELSE coalesce(json_extract(glyphs, '$.position'), rowid) END
         """, (geometry_path('tables'), build))
         return stitch(_table(t) for (tables,) in rows if tables for t in json.loads(tables))
 
@@ -205,10 +210,17 @@ class Publications:
                 raise unavailable()
             return _fence(parent)
 
-    def available(self) -> tuple[Publication, ...]:
+    def available(self, document_id: str | None = None) -> tuple[Publication, ...]:
         with self.store.transaction() as db:
+            if document_id is None:
+                refs = db.execute('SELECT ref FROM document_tables')
+            else:
+                refs = db.execute(
+                    'SELECT ref FROM document_tables JOIN versions USING (version) WHERE document_id=?',
+                    (document_id,),
+                )
             items = []
-            for (ref,) in db.execute('SELECT ref FROM document_tables'):
+            for (ref,) in refs:
                 try:
                     parent, row = self._current(db, ref)
                 except DocumentError:
@@ -225,11 +237,17 @@ class Publications:
             data, = db.execute('SELECT parquet FROM document_tables WHERE ref=?', (publication.ref,)).fetchone()
         return pq.ParquetFile(BytesIO(data)).read()
 
-    def lineage(self, ref: str) -> TableCandidate:
+    def provenance(self, ref: str) -> tuple[TableCandidate, int]:
         with self.store.transaction() as db:
-            self._current(db, ref)
+            parent, _ = self._current(db, ref)
             data, = db.execute('SELECT lineage FROM document_tables WHERE ref=?', (ref,)).fetchone()
-            return _table(json.loads(data))
+            candidate = _table(json.loads(data))
+            if parent['extraction_id'] != candidate.extraction_id:
+                raise unavailable()
+            return candidate, parent['policy_revision']
+
+    def lineage(self, ref: str) -> TableCandidate:
+        return self.provenance(ref)[0]
 
     def unpublish(self, ref: str):
         with self.store.transaction(write=True) as db:

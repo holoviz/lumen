@@ -88,6 +88,29 @@ def ocr_language():
     })
 
 
+def _build_highlights(Highlight, citation, number, highlights, active_highlight):
+    if citation:
+        region = citation_highlight(Highlight, citation, number)
+        if region is None:
+            return None
+        return [region], region.id
+    if not highlights:
+        return [], None
+    built = []
+    for spec in highlights:
+        if not spec.quads:
+            continue
+        try:
+            built.append(Highlight(
+                spec.id, spec.page, quads=list(spec.quads),
+                color=spec.color, opacity=spec.opacity, label=spec.label,
+            ))
+        except ValueError:  # cleanup: ignore[silent-except] Skip degenerate quads rather than dropping the viewer.
+            continue
+    active = active_highlight if any(h.id == active_highlight for h in built) else (built[0].id if built else None)
+    return built, active
+
+
 class PDFGuard(JSComponent):
     """Fallback for viewers without a load-error callback (panel-extensions/panel-pdf#7)."""
 
@@ -120,29 +143,6 @@ class PDFGuard(JSComponent):
       check()
     }
     """
-
-
-def _build_highlights(Highlight, citation, number, highlights, active_highlight):
-    if citation:
-        region = citation_highlight(Highlight, citation, number)
-        if region is None:
-            return None
-        return [region], region.id
-    if not highlights:
-        return [], None
-    built = []
-    for spec in highlights:
-        if not spec.quads:
-            continue
-        try:
-            built.append(Highlight(
-                spec.id, spec.page, quads=list(spec.quads),
-                color=spec.color, opacity=spec.opacity, label=spec.label,
-            ))
-        except ValueError:  # cleanup: ignore[silent-except] Skip degenerate quads rather than dropping the viewer.
-            continue
-    active = active_highlight if any(h.id == active_highlight for h in built) else (built[0].id if built else None)
-    return built, active
 
 
 class SourcePreview:

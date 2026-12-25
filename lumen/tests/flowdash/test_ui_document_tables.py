@@ -23,12 +23,10 @@ from panel.tests.util import serve_component
 from panel_flowdash import AssetEdge, AssetItem, AssetStore
 from playwright.sync_api import expect
 
-from lumen.documents.chunking import Section
-from lumen.documents.extractors.base import profile_for
+from lumen.documents.extractors.base import profile_for, sections
 from lumen.documents.extractors.pdf import _extract
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
-from lumen.documents.models import TableCandidate, TableCell
 from lumen.documents.policy import Policy
 from lumen.documents.tables import annotate
 from lumen.documents.worker import _decode
@@ -274,6 +272,11 @@ def test_review_publish_chart_provenance_stale_and_revoke(page, browser, tables_
     panel.get_by_text("Extracted Tables").scroll_into_view_if_needed()
     _shot(page, "DX34-candidate-review")
 
+    # Turning back to page 1 after selecting a page-2 cell stays on page 1 without page-2 cell highlight.
+    page.get_by_role("button", name="Previous page").filter(has_text="Previous page").click()
+    expect(page.get_by_text("Page 1 of 2 · Characters", exact=False)).to_be_visible(timeout=10000)
+    expect(cell_hl).to_have_count(0)
+
     # Edit table name, edit Column 4 header, and fix Column 3 invalid type (Date -> Text).
     name_input = panel.get_by_role("textbox", name="Table name")
     name_input.fill("Orders 2025")
@@ -287,10 +290,12 @@ def test_review_publish_chart_provenance_stale_and_revoke(page, browser, tables_
     expect(panel).to_contain_text("SQL target: orders_2025 (t_order (text), status (text), date (text), net_amount (decimal))")
     expect(publish_btn).to_be_enabled()
 
-    # Publish explicitly to Data.
+    # Publish explicitly to Data -> schema inputs lock while published.
     publish_btn.click()
     expect(panel).to_contain_text("Published to Data as orders_2025", timeout=15000)
-    pub, = owner.tables.available() if hasattr(owner.tables, "available") else owner.tables._publications.available()
+    expect(name_input).to_be_disabled()
+    expect(col4_input).to_be_disabled()
+    pub, = owner.tables.available()
     assert pub.table == "orders_2025"
 
     # Open the published table in Data -> verify drawer and capture screenshot.
@@ -312,6 +317,22 @@ def test_review_publish_chart_provenance_stale_and_revoke(page, browser, tables_
     region_hl.scroll_into_view_if_needed()
     expect(region_hl).to_be_in_viewport(timeout=10000)
     expect(page.get_by_text("Page 1 of 2 · Characters", exact=False)).to_be_visible()
+
+    # Unpublish removes the table from Data and unlocks schema editing; re-publish for downstream checks.
+    page.goto(f"{base}/data/documents/{version.document_id}")
+    expect(panel).to_be_visible(timeout=20000)
+    unpublish_btn = panel.get_by_role("button", name="Unpublish")
+    expect(unpublish_btn).to_be_visible(timeout=10000)
+    unpublish_btn.click()
+    expect(panel).to_contain_text("Unpublished orders_2025 from Data", timeout=15000)
+    expect(unpublish_btn).to_be_hidden()
+    expect(panel.get_by_role("textbox", name="Table name")).to_be_enabled()
+    assert not owner.tables.available()
+
+    # Re-publish with the same reviewed schema for Bob's session checks.
+    publish_btn.click()
+    expect(panel).to_contain_text("Published to Data as orders_2025", timeout=15000)
+    pub, = owner.tables.available()
 
     # Second authorized session (Bob): SQL total, Analysis and saved FlowDash chart render and reopen.
     asset_id = _save_chart_dashboard(db_path, "bob", pub.ref, pub.table)
@@ -386,7 +407,7 @@ def test_review_publish_chart_provenance_stale_and_revoke(page, browser, tables_
     expect(panel).to_contain_text("changed since you opened this review", timeout=10000)
     publish_btn.click()
     expect(panel).to_contain_text("Cannot publish:", timeout=10000)
-    assert not owner.tables._publications.available()
+    assert not owner.tables.available()
 
 
 def test_structural_locator_provenance_and_grid_pagination(page, reports):
@@ -394,35 +415,46 @@ def test_structural_locator_provenance_and_grid_pagination(page, reports):
     owner = service.session(app("alice", admin=True))
     collection = owner.create_collection()
 
-    headers = ("Metric", "Value")
-    rows = [tuple(TableCell(0, j, h, ((0, len(h)),), locator="html:2") for j, h in enumerate(headers))]
+    html_rows = [[["Metric", 1, 1], ["Value", 1, 1]]]
     for i in range(1, 16):
-        rows.append((
-            TableCell(i, 0, f"Item {i} <i>raw</i>", ((0, 6),), locator="html:2"),
-            TableCell(i, 1, str(i * 10), ((0, 2),), locator="html:2", suggested_type="integer", suggested_value=str(i * 10)),
-        ))
-
-    def extract_structural(stream, version):
-        candidate = TableCandidate(
-            "struct-table-1", version.document_id, version.version, version.extraction_id,
-            "html", "Table 2: Metrics", headers, tuple(rows), 0.9, (), 1, (), (), "html:2",
-        )
-        yield Section("html:1", "Intro section")
-        yield Section("html:2", "Metrics table literal <i>raw</i>", tables=(candidate,))
-
-    profile = profile_for(owner._rights.settings.launcher.profile, "text/html")
-    version = PassageIndex(owner._store).publish(
+        html_rows.append([[f"Item {i} <i>raw</i>", 1, 1], [str(i * 10), 1, 1]])
+    html_payload = json.dumps({
+        "sections": [
+            ["caption", 0, 1, 1, "body/table[1]/caption", "Table 2: Metrics", [], []],
+            ["table", 1, 2, 18, "body/table[1]", "", html_rows, []],
+        ],
+    })
+    html_profile = profile_for(owner._rights.settings.launcher.profile, "text/html")
+    html_version = PassageIndex(owner._store).publish(
         owner._store.prepare(collection, "metrics.html"),
-        BytesIO(b"<html>metrics</html>"),
+        BytesIO(html_payload.encode()),
         title="Metrics.html",
-        parser_profile=profile,
-        extract=extract_structural,
+        parser_profile=html_profile,
+        extract=lambda stream, version: sections(stream.read().decode(), version),
+    )
+
+    md_rows = [[["Region", 1, 1], ["Count", 1, 1]], [["North", 1, 1], ["7", 1, 1]]]
+    md_payload = json.dumps({
+        "sections": [
+            ["paragraph", 0, 1, 1, "doc/p[1]", "Intro paragraph", [], []],
+            ["table", 1, 3, 6, "doc/table[1]", "", md_rows, []],
+        ],
+    })
+    md_profile = profile_for(owner._rights.settings.launcher.profile, "text/markdown")
+    md_version = PassageIndex(owner._store).publish(
+        owner._store.prepare(collection, "summary.md"),
+        BytesIO(md_payload.encode()),
+        title="Summary.md",
+        parser_profile=md_profile,
+        extract=lambda stream, version: sections(stream.read().decode(), version),
     )
 
     page.set_viewport_size({"width": 1440, "height": 900})
-    serve_component(page, routes, suffix=f"/data/documents/{version.document_id}", subpaths=True)
+    serve_component(page, routes, suffix=f"/data/documents/{html_version.document_id}", subpaths=True)
+    base = page.url.split("/data/")[0]
     panel = page.locator(".lumen-doc-tables-panel")
     expect(panel).to_be_visible(timeout=20000)
+    expect(panel).to_contain_text("html:2")
     expect(panel).to_contain_text("Rows 1-10 of 15")
     expect(panel).to_contain_text("Item 1 <i>raw</i>")
     expect(panel.locator("i")).to_have_count(0)
@@ -430,14 +462,29 @@ def test_structural_locator_provenance_and_grid_pagination(page, reports):
     expect(panel).to_contain_text("Rows 11-15 of 15")
     expect(panel).to_contain_text("Item 15 <i>raw</i>")
 
+    # Captioned HTML table resolves the table section (html:2), not the caption section (html:1).
     panel.get_by_role("button", name="Publish to Data").click()
     expect(panel).to_contain_text("Published to Data as table_2_metrics", timeout=15000)
     panel.get_by_role("button", name="Open in Data").click()
     drawer = page.locator(".flowdash-admin-catalog-drawer")
     expect(drawer).to_be_visible(timeout=15000)
-    expect(drawer).to_contain_text("Section html:2")
+    expect(drawer).to_contain_text("Section html:2", timeout=15000)
     drawer.get_by_role("button", name="View source document").click()
-    expect(page).to_have_url(re.compile(rf"/data/documents/{version.document_id}/{version.version}$"), timeout=15000)
+    expect(page).to_have_url(re.compile(rf"/data/documents/{html_version.document_id}/{html_version.version}$"), timeout=15000)
     expect(page.get_by_text("Section html:2", exact=False)).to_be_visible(timeout=15000)
-    expect(page.get_by_text("Metrics table literal <i>raw</i>", exact=True)).to_be_visible()
+    expect(page.get_by_text("Item 1 <i>raw</i>", exact=False).first).to_be_visible()
     expect(page.locator("i")).to_have_count(0)
+
+    # Captionless Markdown table resolves markdown:2 on initial open and via Data drawer provenance.
+    page.goto(f"{base}/data/documents/{md_version.document_id}")
+    expect(panel).to_be_visible(timeout=20000)
+    expect(panel).to_contain_text("markdown:2")
+    expect(page.get_by_text("Section markdown:2", exact=False)).to_be_visible(timeout=15000)
+    panel.get_by_role("button", name="Publish to Data").click()
+    expect(panel).to_contain_text("Published to Data as summary_1", timeout=15000)
+    panel.get_by_role("button", name="Open in Data").click()
+    expect(drawer).to_be_visible(timeout=15000)
+    expect(drawer).to_contain_text("Section markdown:2", timeout=15000)
+    drawer.get_by_role("button", name="View source document").click()
+    expect(page).to_have_url(re.compile(rf"/data/documents/{md_version.document_id}/{md_version.version}$"), timeout=15000)
+    expect(page.get_by_text("Section markdown:2", exact=False)).to_be_visible(timeout=15000)

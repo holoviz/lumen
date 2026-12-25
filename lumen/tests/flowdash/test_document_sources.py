@@ -456,17 +456,53 @@ def test_doc_tables_ui_validation_highlights_and_provenance(reports_db):
     assert [s.id for s in specs] == ['table-region', 'table-row-2', 'table-cell-2-2']
     assert all(s.page == 2 for s in specs)
 
+    # Explicit page argument overrides the selected cell's page when navigating back to page 1.
+    p1_specs, p1_active = candidate_highlights(candidate, selected=(1, 1), page=1)
+    assert p1_active == 'table-region'
+    assert [s.id for s in p1_specs] == ['table-region']
+    assert all(s.page == 1 for s in p1_specs)
+
     prov = table_provenance(candidate)
     assert prov.page == 1 and prov.locator is None and prov.quads
     prov_specs, prov_active = provenance_highlights(prov)
     assert prov_active == 'table-region' and len(prov_specs) == 1
 
-    # Structural locator provenance (no PDF pages or quads).
-    s_cell = TableCell(1, 0, 'val', ((0, 3),), locator='html:3')
-    s_cand = TableCandidate('s1', 'd', 'v', 'e', 'html', 'Metrics', ('Col',), ((TableCell(0, 0, 'Col', ((0, 3),), locator='html:3'),), (s_cell,)), 0.9, (), 1, (), (), 'html:3')
-    s_prov = table_provenance(s_cand)
-    assert s_prov.locator == 'html:3' and not s_prov.quads
-    assert provenance_highlights(s_prov) == ((), None)
+    # Structural locator provenance from real sections() extraction: captioned HTML and captionless Markdown.
+    import json
+
+    from lumen.documents.extractors.base import profile_for, sections
+
+    base_profile = reports_db.owner.session._rights.settings.launcher.profile
+    html_version = SimpleNamespace(
+        document_id='d-html', version='v-html', extraction_id='e-html',
+        parser_profile=profile_for(base_profile, 'text/html'),
+    )
+    html_payload = json.dumps({'sections': [
+        ['caption', 0, 1, 1, 'body/table[1]/caption', 'Table 2: Metrics', [], []],
+        ['table', 1, 2, 5, 'body/table[1]', '', [[['Col', 1, 1]], [['val', 1, 1]]], []],
+    ]})
+    html_sections = list(sections(html_payload, html_version))
+    html_cand, = html_sections[1].tables
+    assert html_cand.caption_locator == 'html:1'
+    assert html_cand.rows[0][0].locator == 'html:2'
+    html_prov = table_provenance(html_cand)
+    assert html_prov.locator == 'html:2' and not html_prov.quads
+    assert provenance_highlights(html_prov) == ((), None)
+
+    md_version = SimpleNamespace(
+        document_id='d-md', version='v-md', extraction_id='e-md',
+        parser_profile=profile_for(base_profile, 'text/markdown'),
+    )
+    md_payload = json.dumps({'sections': [
+        ['paragraph', 0, 1, 1, 'doc/p[1]', 'Intro', [], []],
+        ['table', 1, 3, 6, 'doc/table[1]', '', [[['Col', 1, 1]], [['42', 1, 1]]], []],
+    ]})
+    md_sections = list(sections(md_payload, md_version))
+    md_cand, = md_sections[1].tables
+    assert md_cand.caption_locator is None
+    assert md_cand.rows[0][0].locator == 'markdown:2'
+    md_prov = table_provenance(md_cand)
+    assert md_prov.locator == 'markdown:2' and not md_prov.quads
 
     # Effective readership summary reflects owner, invited readers and assistant off.
     sharing = reports_db.owner.session.access(reports_db.collection, reports_db.version.document_id)
@@ -474,7 +510,201 @@ def test_doc_tables_ui_validation_highlights_and_provenance(reports_db):
     assert 'Owner (alice) and bob' in text and 'Assistant access: Off' in text
 
 
-def test_catalog_drawer_provenance_resolves_and_blocks_after_revoke(reports_db):
+@pytest.mark.parametrize(('suffix', 'expected'), [
+    (':sections-v1:html', True),
+    (':sections-v1:markdown', True),
+    (':sections-v1:text', True),
+    (':bogus:sections-v1:html', False),
+    (':sections-v1:pdf', False),
+    (':sections-v1:untrusted', False),
+    (':sections-v1:', False),
+    ('other:sections-v1:html', False),
+])
+def test_structural_profile_allowlist_rejects_forged_profiles(reports_db, suffix, expected):
+    import json
+
+    from lumen.documents.extractors.base import profile_for, sections
+
+    owner = reports_db.owner
+    base = owner.session._rights.settings.launcher.profile
+    profile = suffix if suffix.startswith('other:') else base + suffix
+    real_html_profile = profile_for(base, 'text/html')
+    payload = json.dumps({'sections': [
+        ['paragraph', 0, 1, 1, 'doc/p[1]', 'Intro', [], []],
+        ['table', 1, 2, 4, 'doc/table[1]', '', [[['Metric', 1, 1]], [['10', 1, 1]]], []],
+    ]})
+    version = PassageIndex(owner.session._store).publish(
+        owner.session._store.prepare(reports_db.collection, f'profile-{suffix}'),
+        BytesIO(payload.encode()),
+        title='Profile test',
+        parser_profile=profile,
+        extract=lambda stream, v: sections(
+            stream.read().decode(),
+            SimpleNamespace(
+                document_id=v.document_id, version=v.version,
+                extraction_id=v.extraction_id, parser_profile=real_html_profile,
+            ),
+        ),
+    )
+    found = owner.tables.candidates(version.document_id)
+    assert bool(found) is expected
+
+
+def test_read_tables_and_published_without_editor_and_before_refresh(reports_db, monkeypatch):
+    from lumen.flowdash.documents_ui import DocumentsView
+
+    db = reports_db
+    owner = db.owner
+    view = DocumentsView(owner.session, lambda _url: None)
+    snapshot = owner.session.library(selected=db.version.document_id, number=1)
+
+    # Publish without running refresh() on a session whose editor hasn't bound yet.
+    detached = owner.session._service.session(app('alice', admin=True))
+    try:
+        assert detached.tables._editor is None
+        assert detached.tables.published() == ()
+        monkeypatch.setattr(owner.tables, 'changed', lambda: None)
+        pub = owner.tables.publish(db.review, 'Sales 2026', COLUMNS)
+        # Before refresh() binds the source, published() is empty, but _read_tables sees the authoritative publication.
+        assert owner.tables.published() == ()
+        reviews, pubs = view._read_tables(snapshot.selected)
+        assert len(reviews) == 1 and pubs == (pub,)
+        detached_view = DocumentsView(detached, lambda _url: None)
+        d_reviews, d_pubs = detached_view._read_tables(snapshot.selected)
+        assert len(d_reviews) == 1 and d_pubs == (pub,)
+    finally:
+        detached.close()
+
+
+def test_documents_view_citation_not_hijacked_and_page_navigation(reports_db):
+    from lumen.flowdash.documents_ui import DocumentsView
+
+    db = reports_db
+    owner = db.owner
+    view = DocumentsView(owner.session, lambda _url: None)
+    view._active = True
+    view._selected = db.version.document_id
+    view._version = db.version.version
+    refreshes = []
+    view._refresh = lambda: refreshes.append(True)
+
+    # Open a citation on page 2 while the candidate starts on page 1: citation keeps page 2 without refresh hijack.
+    snapshot = owner.session.library(selected=db.version.document_id, number=2)
+    page2 = snapshot.page
+    anchor = page2.resolve('A2')
+    view._number = 2
+    view._target = (anchor, 1, snapshot.selected.revision)
+    reviews, pubs = view._read_tables(snapshot.selected)
+    view._apply(view._generation, snapshot, reviews, pubs)
+    assert view._number == 2
+    assert view._target is not None
+    assert not refreshes
+
+    # Actively selecting a cell on page 2 then turning back to page 1 clears target and keeps page-1 highlights.
+    view.tables._select_cell(1, 1)
+    assert view._target is None
+    assert view._table_active_highlight == 'table-cell-2-2'
+    view._go_to_page(1)
+    assert view._number == 1
+    assert view._table_active_highlight == 'table-region'
+    assert all(s.page == 1 for s in view._table_highlights)
+
+    # Structural provenance jump followed by picking a second candidate clears _target so _begin uses the new locator.
+    import json
+
+    from lumen.documents.extractors.base import profile_for, sections
+    from lumen.flowdash.doc_tables_ui import table_provenance
+
+    base_profile = owner.session._rights.settings.launcher.profile
+    html_payload = json.dumps({'sections': [
+        ['caption', 0, 1, 1, 'body/table[1]/caption', 'First', [], []],
+        ['table', 1, 2, 4, 'body/table[1]', '', [[['A', 1, 1]], [['1', 1, 1]]], []],
+        ['caption', 0, 5, 5, 'body/table[2]/caption', 'Second', [], []],
+        ['table', 1, 6, 8, 'body/table[2]', '', [[['B', 1, 1]], [['2', 1, 1]]], []],
+    ]})
+    s_version = PassageIndex(owner.session._store).publish(
+        owner.session._store.prepare(db.collection, 'two-tables.html'),
+        BytesIO(html_payload.encode()),
+        title='Two Tables.html',
+        parser_profile=profile_for(base_profile, 'text/html'),
+        extract=lambda stream, v: sections(stream.read().decode(), v),
+    )
+    s_reviews = owner.tables.candidates(s_version.document_id)
+    assert len(s_reviews) == 2
+    s_prov = table_provenance(s_reviews[0].candidate)
+    s_snap = owner.session.library(selected=s_version.document_id, section='html:2')
+    s_view = DocumentsView(owner.session, lambda _u: None)
+    s_view._active = True
+    s_view._selected = s_version.document_id
+    s_view._version = s_version.version
+    s_view._target = (s_prov, s_reviews[0].candidate.candidate_id, s_snap.selected.revision)
+    s_view._provenance_pending = True
+    s_refreshes = []
+    s_view._refresh = lambda: s_refreshes.append(True)
+    s_view._apply(s_view._generation, s_snap, s_reviews, ())
+    assert s_view._section_locator == 'html:2'
+    assert not s_refreshes
+    assert s_view._target is not None
+    # Picking the second candidate clears _target and sets _table_locator to html:4.
+    s_view.tables._candidate_select.value = s_reviews[1].candidate.candidate_id
+    assert s_view._target is None
+    assert s_view._table_locator == 'html:4'
+    assert s_refreshes == [True]
+
+
+def test_extracted_tables_panel_warnings_locked_inputs_and_stale_policy_or_permission(reports_db):
+    import asyncio
+
+    from lumen.flowdash.doc_tables_ui import ExtractedTablesPanel
+
+    db = reports_db
+    owner = db.owner
+    panel = ExtractedTablesPanel(owner.session, lambda _u: None, lambda *a, **kw: None, lambda: None)
+    snapshot = owner.session.library(selected=db.version.document_id, number=1)
+    reviews = owner.tables.candidates(db.version.document_id)
+    panel.update(db.version.document_id, 'Sales', reviews, (), snapshot.sharing, snapshot.rules)
+
+    # Publishing disables schema inputs; unpublishing re-enables them.
+    asyncio.run(panel._on_publish(None))
+    assert panel._table_name.disabled is True
+    assert all(w.disabled for w in (*panel._header_inputs, *panel._type_selects))
+    assert panel._unpublish_btn.visible is True
+    assert len(owner.tables.available(db.version.document_id)) == 1
+
+    asyncio.run(panel._on_unpublish(None))
+    assert panel._table_name.disabled is False
+    assert all(not w.disabled for w in (*panel._header_inputs, *panel._type_selects))
+    assert panel._unpublish_btn.visible is False
+    assert owner.tables.available(db.version.document_id) == ()
+
+    # Policy change invalidates open draft on submit.
+    panel._table_name.value = 'Policy Stale'
+    owner.session.set_policy(db.collection, Policy())
+    asyncio.run(panel._on_publish(None))
+    assert 'Cannot publish' in panel._status_alert.object
+    assert panel._stale is True
+    assert owner.tables.available(db.version.document_id) == ()
+
+    # Permission loss (delegated/non-manager) invalidates open draft on submit.
+    bob = db.connect('bob')
+    owner.session.set_policy(db.collection, Policy(frozenset({'bob'})))
+    fresh = owner.tables.candidates(db.version.document_id)
+    bob_panel = ExtractedTablesPanel(bob.session, lambda _u: None, lambda *a, **kw: None, lambda: None)
+    bob_panel.update(db.version.document_id, 'Sales', fresh, (), snapshot.sharing, snapshot.rules)
+    asyncio.run(bob_panel._on_publish(None))
+    assert 'Cannot publish' in bob_panel._status_alert.object
+    assert owner.tables.available(db.version.document_id) == ()
+
+    # Warnings render real markdown bullet items, not escaped hyphens.
+    warn_cand = replace(fresh[0].candidate, warnings=('spaced_date',))
+    panel.update(
+        'warn-doc', 'Warn', (replace(fresh[0], candidate=warn_cand),), (), snapshot.sharing, snapshot.rules,
+    )
+    assert '\n- Spaced characters detected in date' in panel._warnings_alert.object
+    assert r'\-' not in panel._warnings_alert.object
+
+
+def test_catalog_drawer_provenance_resolves_and_blocks_after_revoke(reports_db, monkeypatch):
     from lumen.flowdash.catalog_admin import CatalogSettings
 
     db = reports_db
@@ -487,8 +717,22 @@ def test_catalog_drawer_provenance_resolves_and_blocks_after_revoke(reports_db):
     assert [(r['ref'], r['table']) for r in rows] == [(pub.ref, pub.table)]
     assert catalog.table_actions(rows[0]) == []
 
+    # _render_head does not query SQLite synchronously; open_table loads lineage in its worker.
     catalog.selected = (pub.ref, pub.table)
+    monkeypatch.setattr(db.owner.tables, 'lineage', lambda _ref: (_ for _ in ()).throw(AssertionError('sync lineage')))
+    catalog._render_head()
+    monkeypatch.undo()
+
+    done_events = []
+    catalog.open_table(pub.ref, pub.table, then=lambda: done_events.append(True))
+    assert done_events == [True]
+    assert catalog._doc_candidate == db.review.candidate
+    assert 'Pages 1-2' in catalog._details.object
+
+    # open_provenance resolves candidate + policy revision via public API and closes the drawer.
     assert catalog.open_provenance() is True
+    assert catalog.selected is None
+    assert catalog._drawer.open is False
     assert opened == [f'/data/documents/{db.version.document_id}/{db.version.version}']
     target = db.owner.session.take_source_target(db.version.document_id, db.version.version)
     assert target is not None and target[0].candidate_id == pub.candidate_id

@@ -20,8 +20,7 @@ from ..documents.text import TextEvidence
 from .access_editor import document_access_editor
 from .add_documents import AddDocuments, AddRemote
 from .doc_tables_ui import (
-    ExtractedTablesPanel, TableProvenance, candidate_highlights,
-    provenance_highlights,
+    ExtractedTablesPanel, TableProvenance, provenance_highlights,
 )
 from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
 from .document_connections import SCHEDULE
@@ -240,6 +239,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._table_highlights = ()
         self._table_active_highlight = None
         self._table_locator = None
+        self._section_locator = None
         self._provenance_pending = False
         self.message = pn.ui.Typography("", variant="body2", color="warning", margin=0)
         self.summary = pn.ui.Typography("", variant="body2", margin=0)
@@ -458,24 +458,25 @@ class DocumentsView(pn.viewable.Viewer):
             if self._target and isinstance(self._target[0], (TextEvidence, TableProvenance)):
                 self._target = None
             self._number = number
-            if self.tables.visible and self.tables._review is not None:
-                headers = tuple(h.value or "" for h in self.tables._header_inputs)
-                self._table_highlights, self._table_active_highlight = candidate_highlights(
-                    self.tables._review.candidate, self.tables._selected_cell, number, headers,
-                )
+            if self.tables.visible:
+                self._table_highlights, self._table_active_highlight = self.tables.highlights_for_page(number)
             self._refresh()
 
-    def _on_table_highlight(self, page_number, locator, specs, active):
+    def _on_table_highlight(self, page_number, locator, specs, active, *, user_action=False):
+        had_target = False
+        if user_action and self._target is not None:
+            self._target = None
+            self._provenance_pending = False
+            had_target = True
         self._table_highlights = specs
         self._table_active_highlight = active
         if locator is not None:
-            changed = locator != self._table_locator
             self._table_locator = locator
-            if changed:
+            if had_target or locator != self._section_locator:
                 self._refresh()
             return
         self._table_locator = None
-        if page_number is not None and page_number != self._number:
+        if page_number is not None and (page_number != self._number or had_target):
             self._number = page_number
             self._refresh()
         elif page_number is not None:
@@ -501,6 +502,7 @@ class DocumentsView(pn.viewable.Viewer):
         self._table_highlights = ()
         self._table_active_highlight = None
         self._table_locator = None
+        self._section_locator = None
         self._provenance_pending = False
         self._document_access.clear()
         self._target = None
@@ -597,7 +599,7 @@ class DocumentsView(pn.viewable.Viewer):
         if not reviews:
             return (), ()
         try:
-            published = self.session.tables.published()
+            published = self.session.tables.available(item.key)
         except _ERRORS:
             published = ()
         return reviews, published
@@ -685,13 +687,16 @@ class DocumentsView(pn.viewable.Viewer):
                 self._document_access.update(snapshot)
                 if isinstance(snapshot.page, Section):
                     self._number = snapshot.page.position
+                    self._section_locator = snapshot.page.locator
                 else:
                     self._number = snapshot.page.page if isinstance(snapshot.page, Page) else 1
+                    self._section_locator = None
                 self.tables.update(
                     item.key if item and item.version else None,
                     item.title if item else "",
                     reviews, published, snapshot.sharing, snapshot.rules,
                     select_candidate_id=select_candidate,
+                    emit_highlight=target is None,
                 )
                 highlights, active_highlight = None, None
                 if target is None:

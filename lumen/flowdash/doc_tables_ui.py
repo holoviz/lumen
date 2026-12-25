@@ -30,7 +30,6 @@ MAX_VISIBLE_COLS = 12
 MAX_CELL_CHARS = 40
 MAX_ERRORS_SHOWN = 8
 
-_TYPES = {"Text": "text", "Integer": "integer", "Decimal": "decimal", "Date": "date"}
 _WARNING_TEXT = {
     "inferred_columns": "Columns were inferred from horizontal rules and spacing.",
     "merged_header": "Merged header cells were flattened.",
@@ -45,10 +44,6 @@ _WARNING_TEXT = {
     "ambiguous_number": "Ambiguous number format or locale separators (kept as text by default).",
 }
 _ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
-_STALE_MSG = (
-    "This document or its access changed since you opened this review. "
-    "Submitting will be rejected until you reload the current candidate."
-)
 
 
 @dataclass(frozen=True)
@@ -91,6 +86,10 @@ def _alert(severity: str = "info", **kwargs) -> pn.ui.Alert:
     return pn.ui.Alert(object="", severity=severity, visible=False, sizing_mode="stretch_width", margin=0, **kwargs)
 
 
+def _structural_locator(candidate: TableCandidate) -> str | None:
+    return next((cell.locator for row in candidate.rows for cell in row if cell.locator), None) or candidate.caption_locator
+
+
 def table_provenance(candidate: TableCandidate) -> TableProvenance:
     """Resolve the original PDF region or structural locator of ``candidate``."""
     if candidate.pages:
@@ -103,12 +102,9 @@ def table_provenance(candidate: TableCandidate) -> TableProvenance:
             candidate.document_id, candidate.version, candidate.extraction_id,
             candidate.candidate_id, first_page, None, candidate.caption, quads,
         )
-    locator = candidate.caption_locator or next(
-        (cell.locator for row in candidate.rows for cell in row if cell.locator), None,
-    )
     return TableProvenance(
         candidate.document_id, candidate.version, candidate.extraction_id,
-        candidate.candidate_id, 1, locator, candidate.caption, (),
+        candidate.candidate_id, 1, _structural_locator(candidate), candidate.caption, (),
     )
 
 
@@ -136,8 +132,9 @@ def candidate_highlights(
         r_idx, c_idx = selected
         if 0 <= r_idx < len(data_rows) and 0 <= c_idx < len(data_rows[r_idx]):
             cell = data_rows[r_idx][c_idx]
-    target_page = (cell.page if cell and cell.page is not None else page) or (
-        candidate.pages[0] if candidate.pages else None
+    target_page = (
+        page if page is not None
+        else (cell.page if cell and cell.page is not None else (candidate.pages[0] if candidate.pages else None))
     )
     if target_page is None:
         return (), None
@@ -393,9 +390,17 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
         c = review.candidate
         return (c.document_id, c.version, c.extraction_id, c.candidate_id, review.revision)
 
+    def highlights_for_page(self, page: int) -> tuple[tuple[HighlightSpec, ...], str | None]:
+        """Return candidate highlights for an explicit PDF ``page``."""
+        if not self.visible or self._review is None:
+            return (), None
+        headers = tuple(h.value or "" for h in self._header_inputs)
+        return candidate_highlights(self._review.candidate, self._selected_cell, page, headers)
+
     def update(
         self, doc_id: str | None, doc_title: str, reviews: tuple[TableReview, ...],
-        published: tuple[Publication, ...], sharing: Any, rules: dict[str, Any], *, select_candidate_id: str | None = None,
+        published: tuple[Publication, ...], sharing: Any, rules: dict[str, Any],
+        *, select_candidate_id: str | None = None, emit_highlight: bool = True,
     ) -> None:
         """Apply live candidates and publications for the selected document."""
         if not doc_id or not reviews:
@@ -412,7 +417,13 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
             current_match = next((r for r in reviews if self._key_of(r) == self._review_key), None)
             if current_match is None and self._dirty:
                 self._stale = True
-                self._stale_alert.param.update(object=_STALE_MSG, visible=True)
+                self._stale_alert.param.update(
+                    object=(
+                        "This document or its access changed since you opened this review. "
+                        "Submitting will be rejected until you reload the current candidate."
+                    ),
+                    visible=True,
+                )
                 self._reload_btn.visible = self._layout.visible = True
                 return
             if current_match is not None:
@@ -422,10 +433,12 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                 return
 
         self._stale = self._stale_alert.visible = self._reload_btn.visible = False
-        self._refresh_selector(select_candidate_id)
+        self._refresh_selector(select_candidate_id, emit_highlight=emit_highlight)
         self._layout.visible = True
 
-    def _refresh_selector(self, select_candidate_id: str | None = None) -> None:
+    def _refresh_selector(
+        self, select_candidate_id: str | None = None, *, emit_highlight: bool = True, user_action: bool = False,
+    ) -> None:
         options: dict[str, str] = {}
         for idx, review in enumerate(self._reviews):
             c = review.candidate
@@ -437,20 +450,20 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
             self._candidate_select.param.update(options=options, value=target, visible=len(options) > 1)
         finally:
             self._suppress_watch = False
-        self._load_candidate(target)
+        self._load_candidate(target, emit_highlight=emit_highlight, user_action=user_action)
 
     def _on_pick_candidate(self, event) -> None:
         if not self._suppress_watch and event.new:
-            self._load_candidate(event.new)
+            self._load_candidate(event.new, emit_highlight=True, user_action=True)
 
     def _reload_current(self) -> None:
         self._stale = self._dirty = False
         self._stale_alert.visible = self._reload_btn.visible = self._status_alert.visible = False
         if self._reviews:
-            self._refresh_selector()
+            self._refresh_selector(emit_highlight=True, user_action=True)
         self._on_changed()
 
-    def _load_candidate(self, candidate_id: str) -> None:
+    def _load_candidate(self, candidate_id: str, *, emit_highlight: bool = True, user_action: bool = False) -> None:
         idx = next((i for i, r in enumerate(self._reviews) if r.candidate.candidate_id == candidate_id), 0)
         review = self._reviews[idx]
         candidate = review.candidate
@@ -477,8 +490,9 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                     sizing_mode="stretch_width", margin=0, css_classes=[f"lumen-doc-col-header-{j + 1}"],
                 )
                 type_sel = pn.ui.Select(
-                    label=f"Column {j + 1} type", options=_TYPES, value=col_type, size="small",
-                    width=135, margin=0, css_classes=[f"lumen-doc-col-type-{j + 1}"],
+                    label=f"Column {j + 1} type",
+                    options={"Text": "text", "Integer": "integer", "Decimal": "decimal", "Date": "date"},
+                    value=col_type, size="small", width=135, margin=0, css_classes=[f"lumen-doc-col-type-{j + 1}"],
                 )
                 header_in.param.watch(self._on_schema_edit, "value")
                 type_sel.param.watch(self._on_schema_edit, "value")
@@ -494,7 +508,8 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
 
         self._render_header_info()
         self._validate_and_render()
-        self._emit_highlight()
+        if emit_highlight:
+            self._emit_highlight(user_action=user_action)
 
     def _current_columns(self) -> list[tuple[str, str]]:
         return [(h.value or "", t.value or "text") for h, t in zip(self._header_inputs, self._type_selects, strict=True)]
@@ -507,17 +522,15 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
         pages = (
             f"Page {c.pages[0]}" if len(c.pages) == 1
             else f"Pages {c.pages[0]}-{c.pages[-1]}" if c.pages
-            else (c.caption_locator or "Structural section")
+            else (_structural_locator(c) or "Structural section")
         )
         method = "Ruled grid" if c.method == "ruled" else "Inferred columns" if c.method == "horizontal" else c.method
         self._meta_text.object = (
             f"{method} · {pages} · {len(c.data_rows):,d} rows x {len(c.headers):,d} columns · {_confidence_label(c.confidence)}"
         )
         if c.warnings:
-            lines = [f"- {_WARNING_TEXT.get(code, code)}" for code in c.warnings]
-            self._warnings_alert.param.update(
-                object="**Warnings**\n\n" + "\n".join(escape_markdown(line) for line in lines), visible=True,
-            )
+            lines = [f"- {escape_markdown(_WARNING_TEXT.get(code, code))}" for code in c.warnings]
+            self._warnings_alert.param.update(object="**Warnings**\n\n" + "\n".join(lines), visible=True)
         else:
             self._warnings_alert.visible = False
 
@@ -555,7 +568,11 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
             has_errors = bool(errors)
         pub = self._published.get(self._review.candidate.candidate_id)
         is_published = pub is not None and not self._stale
-        self._publish_btn.disabled = self._busy or has_errors or is_published
+        locked = self._busy or is_published
+        self._table_name.disabled = locked
+        for widget in (*self._header_inputs, *self._type_selects):
+            widget.disabled = locked
+        self._publish_btn.disabled = locked or has_errors
         self._unpublish_btn.param.update(visible=is_published, disabled=self._busy)
         self._open_data_btn.visible = is_published
         if is_published:
@@ -579,7 +596,7 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
     def _select_cell(self, row_idx: int, col_idx: int, _event=None) -> None:
         self._selected_cell = (row_idx, col_idx)
         self._render_grid()
-        self._emit_highlight()
+        self._emit_highlight(user_action=True)
 
     def _render_selected_info(self) -> None:
         if self._review is None:
@@ -637,7 +654,7 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                 header_cells.append(hdr)
             grid_items: list[Any] = [pn.ui.Row(
                 *header_cells, margin=0,
-                sx={"gap": 0.75, "alignItems": "center", "borderBottom": 1, "borderColor": "divider", "pb": 0.5},
+                sx={"gap": 0.5, "alignItems": "center", "borderBottom": 1, "borderColor": "divider", "pb": 0.5},
             )]
             for r_idx in range(row_start, row_end):
                 row = data_rows[r_idx]
@@ -657,7 +674,7 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                         "", partial(self._select_cell, r_idx, c_idx), variant="text", color="primary", width=col_w,
                         sx={
                             "textTransform": "none", "justifyContent": "flex-start", "flexShrink": 0, "minWidth": 0,
-                            "px": 0.75, "py": 0.25, "fontFamily": "monospace",
+                            "px": 0.5, "py": 0.25, "fontFamily": "monospace",
                             "overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap",
                         },
                         css_classes=["lumen-doc-table-cell", f"lumen-doc-cell-r{r_idx + 1}-c{c_idx + 1}"],
@@ -666,7 +683,7 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                     widgets.append(btn)
                 row_box = pn.ui.Row(
                     *widgets, margin=0,
-                    sx={"gap": 0.75, "alignItems": "center", "bgcolor": "transparent", "borderRadius": 1, "py": 0.25},
+                    sx={"gap": 0.5, "alignItems": "center", "bgcolor": "transparent", "borderRadius": 1, "py": 0.25},
                     css_classes=["lumen-doc-table-row", f"lumen-doc-row-{r_idx + 1}"],
                 )
                 self._row_boxes[r_idx] = row_box
@@ -684,7 +701,7 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                     "whiteSpace": "nowrap", "flexShrink": 0,
                 }
                 row_box.sx = {
-                    "gap": 0.75, "alignItems": "center",
+                    "gap": 0.5, "alignItems": "center",
                     "bgcolor": "action.selected" if row_selected else "transparent", "borderRadius": 1, "py": 0.25,
                 }
             for (r_idx, c_idx), btn in self._cell_buttons.items():
@@ -706,14 +723,14 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
             self._next_cols.param.update(visible=many_cols, disabled=col_end >= total_cols)
             self._render_selected_info()
 
-    def _emit_highlight(self) -> None:
+    def _emit_highlight(self, *, user_action: bool = False) -> None:
         if self._review is None:
             return
         candidate = self._review.candidate
         headers = tuple(h.value or "" for h in self._header_inputs)
         data_rows = candidate.data_rows
         page = candidate.pages[0] if candidate.pages else None
-        locator = candidate.caption_locator
+        locator = _structural_locator(candidate) if not candidate.pages else None
         if self._selected_cell is not None:
             r_idx, c_idx = self._selected_cell
             if 0 <= r_idx < len(data_rows) and 0 <= c_idx < len(data_rows[r_idx]):
@@ -721,7 +738,7 @@ class ExtractedTablesPanel(pn.viewable.Viewer):
                 page = cell.page if cell.page is not None else page
                 locator = cell.locator if cell.locator is not None else locator
         specs, active = candidate_highlights(candidate, self._selected_cell, page, headers)
-        self._on_highlight(page, locator, specs, active)
+        self._on_highlight(page, locator, specs, active, user_action=user_action)
 
     async def _on_publish(self, _event) -> None:
         if self._busy or self._review is None:

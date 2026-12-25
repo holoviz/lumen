@@ -147,6 +147,12 @@ FlowDash keeps SQL access separate from document search. In a document session, 
 
 Detection alone never creates a source. A document manager can review extracted tables beside the original page in **Data > Documents**, check warnings and cell coordinates, override headers, column types and the table name, and explicitly click **Publish to Data** (or **Unpublish**). Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions, and the table drawer's **View source document** action jumps back to the original PDF region or structural locator. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
 
+![Extracted Tables review beside the source PDF with warnings and highlighted cell](../assets/configuration/document-table-review.png)
+
+![Published document table drawer in Data with provenance action](../assets/configuration/document-table-drawer.png)
+
+![Saved FlowDash chart and analysis over a published document table](../assets/configuration/document-table-chart.png)
+
 Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
 Use the `store` from the local queue example and grant assistant access only if you intend to search these documents:

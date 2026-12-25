@@ -278,6 +278,7 @@ class CatalogSettings(Viewer):
         self._infos: dict[tuple[str, str], TableInfo] = {}
         self._listing_errors: dict[str, str] = {}
         self.selected: tuple[str, str] | None = None
+        self._doc_candidate: t.Any = None
         self._deleting: str | None = None
         # Counts the drawer's opens, so only the latest one's read shows its table and runs its follow-up action.
         self._opened = 0
@@ -1415,6 +1416,7 @@ class CatalogSettings(Viewer):
             self.cancel_enrich()
             self.close_access_editor()
             self.selected = None
+            self._doc_candidate = None
             if self._on_select is not None and not self._quiet_close:
                 self._on_select(None)
 
@@ -1443,6 +1445,7 @@ class CatalogSettings(Viewer):
         self.close_access_editor()
         self.selected = (ref, table)
         self._detail = None
+        self._doc_candidate = None
         self._model_known = None
         self._opened += 1
         opened = self._opened
@@ -1454,17 +1457,25 @@ class CatalogSettings(Viewer):
         if self._on_select is not None:
             self._on_select((ref, table))
         source = row["source"]
+        session = self._context().get(DOCUMENT_SESSION) if document_read(source) is not None else None
         visible = self._visible_tables(source, rows)
         result: list[TableDetail] = []
+        lineage_result: list[t.Any] = []
 
         def work():
             result.append(table_detail(source, table, visible=visible, ref=ref))
+            if session is not None:
+                try:
+                    lineage_result.append(session.tables.lineage(ref))
+                except (DocumentError, PermissionError, sqlite3.Error):
+                    lineage_result.append(None)
 
         def done():
             if self.selected != (ref, table) or self._opened != opened or not result:
                 return
             detail = result[0]
             self._detail = detail
+            self._doc_candidate = lineage_result[0] if lineage_result else None
             info = self._infos.get((ref, table))
             if info is None or info.loading or info.rows is None:
                 self._infos[(ref, table)] = TableInfo(
@@ -1545,12 +1556,7 @@ class CatalogSettings(Viewer):
             self._show_problems([Problem("This document table is no longer available.")])
             return False
         try:
-            candidate = session.tables.lineage(ref)
-            with session._store.transaction() as db:
-                parent = session._store._current(
-                    db, candidate.document_id, version=candidate.version, extraction_id=candidate.extraction_id,
-                )
-                revision = parent["policy_revision"]
+            candidate, revision = session.tables.provenance(ref)
         except (DocumentError, PermissionError, sqlite3.Error):
             self.close_table()
             self.refresh()
@@ -1558,6 +1564,7 @@ class CatalogSettings(Viewer):
             return False
         prov = table_provenance(candidate)
         session.set_source_target(prov, candidate.candidate_id, revision)
+        self.close_table(notify=False)
         self._on_open(f"/data/documents/{candidate.document_id}/{candidate.version}")
         return True
 
@@ -1626,13 +1633,7 @@ class CatalogSettings(Viewer):
             )))
         elif is_doc:
             details.append(("Source", f"{esc(ref)}, Document table"))
-            candidate = None
-            if session is not None:
-                try:
-                    candidate = session.tables.lineage(ref)
-                except (DocumentError, PermissionError, sqlite3.Error):
-                    candidate = None
-            if candidate is not None:
+            if (candidate := self._doc_candidate) is not None:
                 if candidate.caption:
                     details.append(("Caption", esc(candidate.caption)))
                 prov = table_provenance(candidate)
@@ -1712,6 +1713,7 @@ class CatalogSettings(Viewer):
         finally:
             self._quiet_close = False
         self.selected = None
+        self._doc_candidate = None
 
     def __panel__(self):
         return self._layout

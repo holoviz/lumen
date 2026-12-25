@@ -357,21 +357,32 @@ class DocumentTables:
         service._notify()
         record_document(service._project, action, ref)
 
+    def available(self, document_id: str | None = None) -> tuple[Publication, ...]:
+        """Authoritative publication records in the store, safe to call off the UI thread."""
+        return self._publications.available(document_id)
+
     def published(self) -> tuple[Publication, ...]:
         """List approvals whose parent and catalog rules still allow this session to read them."""
         with self._lock:
+            if self._editor is None:
+                return ()
             return tuple(
                 p for p in self._publications.available() if (source := self._bound.get(p.ref))
                 and source._read.allows(self._editor.context, self._session._rights.identity)
             )
 
-    def lineage(self, ref: str) -> TableCandidate:
-        """Physical rows and cells in publication order, including their page coordinates."""
-        source = self._bound.get(ref)
+    def provenance(self, ref: str) -> tuple[TableCandidate, int]:
+        """Physical candidate lineage and current parent policy revision for a bound table."""
+        with self._lock:
+            source = self._bound.get(ref)
         if source is None:
             raise unavailable()
         with checked_read(source):
-            return self._publications.lineage(ref)
+            return self._publications.provenance(ref)
+
+    def lineage(self, ref: str) -> TableCandidate:
+        """Physical rows and cells in publication order, including their page coordinates."""
+        return self.provenance(ref)[0]
 
     def _policy(self, context, ref, version):
         if context.get(DOCUMENT_SESSION) is not self._session:
