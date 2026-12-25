@@ -1,5 +1,9 @@
 """Show a published page or an exact passage with an optional, versioned PDF."""
 
+import asyncio
+import re
+
+from bisect import bisect_right
 from math import isfinite
 
 import panel as pn
@@ -24,6 +28,107 @@ _SECTION_KINDS = {
     'paragraph': 'Paragraph',
 }
 
+_OCR_MAX_WORDS = 4096
+_OCR_MAX_CHARS = 65536
+_OCR_MAX_WORD_CHARS = 256
+_OCR_FORBIDDEN = re.compile(r'[\x00-\x1f\x7f\ud800-\udfff]')
+_MAX_SELECTION_QUADS = 64
+
+
+def _convex_quad(quad):
+    """Validate four finite PDF-space corners in perimeter order around a convex quad."""
+    if (not isinstance(quad, (list, tuple)) or len(quad) != 8 or
+            not all(type(n) in (float, int) and abs(n) <= 1e7 and isfinite(n) for n in quad)):
+        return None
+    points = tuple(zip(quad[::2], quad[1::2], strict=True))
+    turns = []
+    for i, (x, y) in enumerate(points):
+        x1, y1 = points[i - 1]
+        x2, y2 = points[(i + 1) % 4]
+        turns.append((x - x1) * (y2 - y1) - (y - y1) * (x2 - x1))
+    if not all(map(isfinite, turns)) or not (min(turns) > 0 or max(turns) < 0):
+        return None
+    return points
+
+
+def _point_in_quad(x, y, points):
+    """Whether (x, y) lies inside or on the boundary of convex quad ``points``."""
+    sign = 0
+    for i in range(4):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % 4]
+        cross = (x2 - x1) * (y - y1) - (y2 - y1) * (x - x1)
+        if cross == 0:
+            continue
+        step = 1 if cross > 0 else -1
+        if sign and step != sign:
+            return False
+        sign = step
+    return True
+
+
+def _clockwise_ocr_quad(quad):
+    """Flatten a Lumen Quad for panel-pdf's clockwise top-left OCR contract."""
+    if not quad or len(quad) != 4:
+        return None
+    flat = tuple(float(c) for point in quad for c in point)
+    if _convex_quad(flat) is None:
+        return None
+    x, y, right, top, _, _, left, bottom = flat
+    if (right - x) * (bottom - y) >= (top - y) * (left - x):
+        return None
+    return flat
+
+
+def supports_ocr_layers(reader) -> bool:
+    """Feature-detect panel-pdf's on-demand OCR text layer API."""
+    return (
+        callable(getattr(reader, 'on_event', None))
+        and {'document_generation', 'ocr_text_layers'} <= set(getattr(reader, 'param', ()))
+    )
+
+
+def ocr_layer_words(page: Page) -> list[dict]:
+    """Build bounded panel-pdf OCR word records for one authorized page."""
+    if not isinstance(page, Page) or not page.ocr_words:
+        return []
+    words = []
+    chars = 0
+    for item in sorted(page.ocr_words, key=lambda word: word.start):
+        if len(words) >= _OCR_MAX_WORDS:
+            break
+        if not (0 <= item.start < item.end <= len(page.text)):
+            continue
+        text = page.text[item.start:item.end]
+        if (not 1 <= len(text) <= _OCR_MAX_WORD_CHARS or not text.strip() or
+                _OCR_FORBIDDEN.search(text)):
+            continue
+        if chars + len(text) > _OCR_MAX_CHARS:
+            break
+        confidence = item.confidence
+        if type(confidence) not in (int, float) or not isfinite(confidence) or not 0 <= confidence <= 100:
+            continue
+        quad = _clockwise_ocr_quad(page.quads[item.start])
+        if quad is None:
+            continue
+        words.append(dict(text=text, quad=quad, confidence=confidence / 100.0))
+        chars += len(text)
+    return words
+
+
+def _selection_candidates(page, text):
+    if page.ocr_words and ' ' in text:
+        pattern = re.compile(r'(?: |\r\n)'.join(map(re.escape, text.split(' '))))
+        pos = 0
+        while match := pattern.search(page.text, pos):
+            yield match.start(), match.end()
+            pos = match.start() + 1
+        return
+    start = page.text.find(text)
+    while start >= 0:
+        yield start, start + len(text)
+        start = page.text.find(text, start + 1)
+
 
 def selected_anchor(page, detail):
     """Match one short visible PDF line by text and PDF-space glyph positions."""
@@ -32,48 +137,54 @@ def selected_anchor(page, detail):
         return None
     text = detail['text'].strip()
     quads = detail.get('quads')
-    if not (1 <= len(text) <= 512 and text.isprintable() and isinstance(quads, list) and 1 <= len(quads) <= 16):
+    if not (1 <= len(text) <= 512 and text.isprintable() and isinstance(quads, list) and
+            1 <= len(quads) <= _MAX_SELECTION_QUADS):
         return None
-    boxes = []
+    regions = []
     for quad in quads:
-        if (not isinstance(quad, list) or len(quad) != 8 or
-                not all(type(n) in (float, int) and abs(n) <= 1e7 and isfinite(n) for n in quad)):
+        if not isinstance(quad, list) or (points := _convex_quad(quad)) is None:
             return None
-        xs, ys = quad[::2], quad[1::2]
-        if len(set(xs)) != 2 or len(set(ys)) != 2 or len(set(zip(xs, ys, strict=True))) != 4:
-            return None
-        boxes.append((min(xs), min(ys), max(xs), max(ys)))
+        xs, ys = zip(*points, strict=True)
+        regions.append((points, (sum(xs) / 4, sum(ys) / 4)))
 
-    def matches(start):
+    ocr_starts, ocr_ends = [], []
+    for w in sorted(page.ocr_words, key=lambda word: (word.start, word.end)):
+        if ocr_ends and w.start <= ocr_ends[-1]:
+            ocr_ends[-1] = max(ocr_ends[-1], w.end)
+        else:
+            ocr_starts.append(w.start)
+            ocr_ends.append(w.end)
+
+    def matches(start, end):
         used = set()
-        for i, char in enumerate(text, start):
-            if char.isspace():
+        for i in range(start, end):
+            if page.text[i].isspace():
                 continue
             glyph = page.quads[i]
             if not glyph:
                 return False
             xs, ys = zip(*glyph, strict=True)
-            x, y = sum(xs) / 4, sum(ys) / 4
-            for box in boxes:
-                left, bottom, right, top = box
-                if left <= x <= right and bottom <= y <= top:
-                    used.add(box)
+            gx, gy = sum(xs) / 4, sum(ys) / 4
+            pos = bisect_right(ocr_starts, i) - 1
+            ocr_char = pos >= 0 and i < ocr_ends[pos]
+            for idx, (points, (sx, sy)) in enumerate(regions):
+                if _point_in_quad(gx, gy, points) or (ocr_char and _point_in_quad(sx, sy, glyph)):
+                    used.add(idx)
                     break
             else:
                 return False
-        return len(used) == len(boxes)
+        return len(used) == len(regions)
 
-    offset = None
-    start = page.text.find(text)
-    while start >= 0:
-        if matches(start):
-            if offset is not None:
+    match = None
+    for start, end in _selection_candidates(page, text):
+        if matches(start, end):
+            if match is not None:
                 return None
-            offset = start
-        start = page.text.find(text, start + 1)
-    if offset is None:
+            match = start, end
+    if match is None:
         return None
-    anchor = page.resolve(page.text[offset:offset + len(text)], start=offset)
+    offset, offset_end = match
+    anchor = page.resolve(page.text[offset:offset_end], start=offset)
     return None if cuts_number(page, anchor) else anchor
 
 
@@ -169,20 +280,36 @@ class PDFGuard(JSComponent):
 class SourcePreview:
     """Keep the literal passage readable even without a range endpoint or viewer."""
 
-    def __init__(self, failed, page_changed=None, text_selected=None):
+    def __init__(self, failed, page_changed=None, text_selected=None, ocr_requested=None):
         self._text_selected = text_selected
+        self._ocr_requested = ocr_requested
         self._failed = failed
         self._page_changed = page_changed
         self._reader = None
         self._key = None
+        self._ocr_task = None
+        self._ocr_token = 0
         self.text = plain_text()
         self.layout = pn.ui.Column(
             self.text, sizing_mode="stretch_width", min_width=0, sx={"gap": 1},
         )
 
+    def _cancel_ocr(self):
+        self._ocr_token += 1
+        task, self._ocr_task = self._ocr_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    @staticmethod
+    def _clear_ocr(reader):
+        if reader is not None and supports_ocr_layers(reader) and reader.ocr_text_layers:
+            reader.ocr_text_layers = {}
+
     def _drop_reader(self):
+        self._cancel_ocr()
         reader, self._reader = self._reader, None
         if reader is not None:
+            self._clear_ocr(reader)
             reader.object = None
 
     def clear(self):
@@ -196,8 +323,8 @@ class SourcePreview:
         self._drop_reader()
         self.layout[:] = [self.text, plain_text("Couldn't display the PDF.")]
 
-    def show(self, text, pdf, page, citation=None, number=None, viewport=None):
-        key = (pdf[0], number) if pdf else None
+    def show(self, text, pdf, page, citation=None, number=None, viewport=None, *, extraction_id=None):
+        key = (pdf[0], number, extraction_id) if pdf else None
         if key == self._key:
             self.text.object = text
             if self._reader is not None:
@@ -218,24 +345,65 @@ class SourcePreview:
             params.update(highlights=[region], active_highlight=region.id,
                           stylesheets=[".pdf-highlight-layer g.active { stroke: none; }"])
         reader = self._reader = PDFViewer(object=url, page=page, height=480, **params)
+        ocr_supported = bool(self._ocr_requested and supports_ocr_layers(reader))
 
         def failed(status):
             if self._reader is reader:
                 self._failed(number, status in (401, 403, 404))
 
         def changed(event):
-            if self._reader is reader:
+            if self._reader is not reader:
+                return
+            self._cancel_ocr()
+            self._clear_ocr(reader)
+            if self._page_changed:
                 self._page_changed(event.new)
 
         def selected(event):
             if self._reader is reader:
                 self._text_selected(number, reader, event.data.get('detail'))
 
-        if self._page_changed:
+        async def requested(event):
+            if self._reader is not reader:
+                return
+            detail = event.data.get('detail') if isinstance(event.data, dict) else None
+            if (not isinstance(detail, dict) or
+                    type(detail.get('page')) is not int or
+                    type(detail.get('generation')) is not int):
+                return
+            page_num = detail['page']
+            generation = detail['generation']
+            if (not 1 <= page_num <= 2**31 - 1 or
+                    generation != reader.document_generation or
+                    page_num != reader.page):
+                return
+            self._cancel_ocr()
+            token = self._ocr_token
+            task = asyncio.current_task()
+            self._ocr_task = task
+            try:
+                words = await self._ocr_requested(number, reader, page_num, generation)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._ocr_task is task:
+                    self._ocr_task = None
+            if (self._ocr_token != token or
+                    self._reader is not reader or
+                    reader.document_generation != generation or
+                    reader.page != page_num or
+                    words is None):
+                return
+            # Deliver only the bounded current visible page.
+            reader.ocr_text_layers = {page_num: dict(generation=generation, words=words)}
+
+        if self._page_changed or ocr_supported:
             reader.param.watch(changed, "page")
         if (self._text_selected and callable(getattr(reader, 'on_event', None)) and
                 {'document_generation', 'rotation', 'zoom'} <= set(reader.param)):
             reader.on_event('text_select', selected)
+        if ocr_supported:
+            reader.on_event('ocr_request', requested)
         if callable(on_error := getattr(reader, "on_load_error", None)):
             on_error(failed)
             self.layout.append(reader)
@@ -247,7 +415,7 @@ class SourcePreview:
 
 class DocumentDetail(pn.viewable.Viewer):
 
-    def __init__(self, back, turn, recognize, cancel, failed, page_changed):
+    def __init__(self, back, turn, recognize, cancel, failed, page_changed, ocr_requested=None):
         super().__init__()
         close = pn.ui.Button(label="Back to documents", icon="arrow_back", variant="text", margin=0)
         close.on_click(lambda _: back())
@@ -258,9 +426,10 @@ class DocumentDetail(pn.viewable.Viewer):
         self.title = plain_text()
         self.version = plain_text()
         self.note = pn.ui.Typography("", variant="body2", color="warning", margin=0)
-        self.preview = SourcePreview(failed, page_changed)
+        self.preview = SourcePreview(failed, page_changed, ocr_requested=ocr_requested)
         self.text = self.preview.text
         self.item = None
+        self._extraction_id = None
         self.language = ocr_language()
         self.run = pn.ui.Button(label="Run OCR", icon="document_scanner", size="small")
         self.cancel = pn.ui.Button(label="Cancel OCR", variant="outlined", size="small", visible=False)
@@ -281,6 +450,7 @@ class DocumentDetail(pn.viewable.Viewer):
         if self.item and item and self.item.revision != item.revision:
             self.preview.clear()
         self.item = item
+        self._extraction_id = page.extraction_id if isinstance(page, Page) else None
         self.ocr.visible = bool(item and item.ocr_pages)
         if self.ocr.visible and not self.cancel.visible:
             self.run.disabled = self.language.disabled = item.ocr_limited
@@ -336,7 +506,7 @@ class DocumentDetail(pn.viewable.Viewer):
         location = page.page if page else 1
         if citation and citation.page == location:
             text = citation.quote
-        self.preview.show(text, pdf, location, citation, number)
+        self.preview.show(text, pdf, location, citation, number, extraction_id=self._extraction_id)
 
     def __panel__(self):
         return self._layout

@@ -9,6 +9,7 @@ Copy SQL only (``ExploreFeed.open_sql`` stays unset).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -32,7 +33,7 @@ from ..documents.index import PassageIndex
 from ..documents.models import Page
 from ..documents.text import TextEvidence
 from .doc_viewer_pane import (
-    SourcePreview, _chip_text, plain_text, selected_anchor,
+    SourcePreview, _chip_text, ocr_layer_words, plain_text, selected_anchor,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,14 +55,7 @@ _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 def _passage(citation, document):
     if isinstance(citation, TextEvidence):
         return f"{document.title}\n{document.collection_label} · {citation.location}"
-    method = "PDF text"
-    if citation.ocr_confidence is not None:
-        method = f"OCR · lowest word confidence {citation.ocr_confidence:.0f}/100. Check the original."
-    elif citation.cell:
-        method = "Table cell"
-    elif citation.figure:
-        method = "Figure"
-    return f"{document.title}\n{document.collection_label} · Page {citation.page} · {method}"
+    return f"{document.title}\n{document.collection_label} · Page {citation.page} · {citation.source_method}"
 
 
 def _label_from(entry: t.Any) -> str | None:
@@ -314,7 +308,9 @@ class CitationAnswer:
         self.composer = chat.feed.active_widget
         self.choice = pn.ui.Column(sizing_mode='stretch_width', visible=False)
         choose = self._selected if selection.run.surface == 'explore' and selection.chat.attachments else None
-        self.preview = SourcePreview(self._pdf_failed, self._page_changed, text_selected=choose)
+        self.preview = SourcePreview(
+            self._pdf_failed, self._page_changed, text_selected=choose, ocr_requested=self._ocr_requested,
+        )
         self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
@@ -397,38 +393,98 @@ class CitationAnswer:
         if self.choice.visible:
             self.choice[:] = [plain_text('Select a passage on this page.')]
 
+    async def _ocr_requested(self, number, reader, page_num, generation):
+        source = self._authorize(number)
+        if not source:
+            return None
+        citation, doc = source
+        if isinstance(citation, TextEvidence) or not doc.indexed:
+            return []
+        store = self.selection.chat.session._store
+
+        def read():
+            return PassageIndex(store).read(doc.document_id, page_num)
+
+        try:
+            page = await asyncio.to_thread(read)
+        except (DocumentError, sqlite3.Error) as exc:
+            if self.preview._reader is not reader or reader.document_generation != generation:
+                return None
+            if isinstance(exc, DocumentError) and exc.code == 'invalid_page':
+                return []
+            self._authorize(number)
+            return None
+        if (self.preview._reader is not reader or
+                reader.document_generation != generation or
+                reader.page != page_num):
+            return None
+        current = self._authorize(number)
+        if not current:
+            return None
+        cur_citation, cur_doc = current
+        if (not isinstance(page, Page) or
+                page.document_id != cur_doc.document_id or
+                page.version != cur_doc.version or
+                page.extraction_id != cur_citation.extraction_id or
+                page.page != page_num):
+            self.unavailable()
+            return None
+        return ocr_layer_words(page)
+
     def _selected(self, number, reader, detail):
         from ..agent.citations import Citation
 
         if not (source := self._authorize(number)):
             return
+        retry = 'Select a short, distinct line again on the current page.'
         self.choice.visible = True
-        self.choice[:] = [plain_text('Select a short, distinct line again on the current page.')]
-        if (not isinstance(detail, dict) or detail.get('page') != reader.page or
-                not 1 <= reader.page <= 2**31 - 1):
-            return
         citation, doc = source
-        try:
-            page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
-        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
-            return
-        if (not isinstance(page, Page) or page.version != doc.version or page.extraction_id != citation.extraction_id
-                or not (anchor := selected_anchor(page, detail))):
+        page = anchor = None
+        if (isinstance(detail, dict) and detail.get('page') == reader.page and
+                1 <= reader.page <= 2**31 - 1 and not isinstance(citation, TextEvidence)):
+            try:
+                page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
+            except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
+                page = None
+            if (isinstance(page, Page) and page.version == doc.version and
+                    page.extraction_id == citation.extraction_id):
+                anchor = selected_anchor(page, detail)
+        if anchor is None:
+            self.choice[:] = [plain_text(retry)]
             return
         selected = Citation.from_anchor(anchor, doc.title)
+        generation = getattr(reader, 'document_generation', None)
         ask = pn.ui.Button(label='Ask about selection', icon='format_quote', size='small', variant='outlined')
-        self.choice[:] = [plain_text(f'Page {page.page} · “{selected.quote}”'), ask]
+        summary = [plain_text(f'Page {page.page} · “{selected.quote}”')]
+        if selected.ocr_confidence is not None:
+            summary.append(plain_text(selected.source_method))
+        self.choice[:] = [*summary, ask]
 
         def confirm(event):
             if (ask not in self.choice.objects or self.preview._reader is not reader or
-                    reader.page != selected.page or not self._authorize(number)):
+                    reader.page != selected.page or
+                    getattr(reader, 'document_generation', None) != generation or
+                    not (current := self._authorize(number))):
                 return
-            short = _chip_text(selected.quote, 32)
-            chip = pn.ui.Chip(label=f'p. {selected.page} · {short}', description='Remove selected passage',
+            cur_citation, cur_doc = current
+            try:
+                live_page = PassageIndex(self.selection.chat.session._store).read(cur_doc.document_id, selected.page)
+            except (DocumentError, sqlite3.Error):
+                if self._authorize(number):
+                    self.choice[:] = [plain_text(retry)]
+                return
+            if (not isinstance(live_page, Page) or
+                    live_page.version != cur_doc.version or
+                    live_page.extraction_id != cur_citation.extraction_id or
+                    (resolved := selected.resolve_on(live_page)) is None):
+                self.choice[:] = [plain_text(retry)]
+                return
+            short = _chip_text(resolved.quote, 32)
+            chip = pn.ui.Chip(label=f'p. {resolved.page} · {short}', description='Remove selected passage',
                               icon='close', size='small', margin=0, color='primary')
             viewport = dict(zoom=reader.zoom, rotation=reader.rotation)
             run = self.selection.run
-            mention = PassageMention(run.chat_id, run.model_id, doc.revision, selected, viewport, chip)
+            mention = PassageMention(run.chat_id, run.model_id, cur_doc.revision, resolved, viewport, chip)
             if self.selection.chat.attachments.confirm(self.selection, mention):
                 self.choice[:] = [plain_text('Passage added. Type your question in the chat.')]
             else:
@@ -476,7 +532,10 @@ class CitationAnswer:
         self.choice.visible = False
         mention = self.selection.mention
         viewport = mention.viewport if mention and mention.citation == citation else None
-        self.preview.show(citation.quote, pdf, page, citation, number, viewport)
+        self.preview.show(
+            citation.quote, pdf, page, citation, number, viewport,
+            extraction_id=None if isinstance(citation, TextEvidence) else citation.extraction_id,
+        )
         choice = [self.choice] if pdf and self.preview._text_selected else []
         self.body[:] = [plain_text(_passage(citation, doc)), actions, *choice, self.preview.layout]
         title = f"Source {number} of {len(self.citations)}"
@@ -493,6 +552,8 @@ class CitationAnswer:
 
     def _dialog_changed(self, event):
         if not event.new:
+            self.choice.clear()
+            self.choice.visible = False
             self.preview.clear()
             self.body.clear()
 
@@ -506,6 +567,7 @@ class CitationAnswer:
 
     def close(self):
         self.choice.clear()
+        self.choice.visible = False
         self.preview.clear()
         self.body.clear()
         if self.dialog is not None:
@@ -517,9 +579,14 @@ class CitationAnswer:
         if self.closed:
             return
         self.closed = True
-        if clear_draft and self.selection.chat.session is not None:
-            with edit_readonly(self.composer):
-                self.composer.value_input = ""
+        if clear_draft:
+            attachments = self.selection.chat.attachments
+            if (attachments is not None and attachments.mention is not None and
+                    attachments.mention.chat_id == self.selection.run.chat_id):
+                attachments._discard(attachments.mention)
+            if self.selection.chat.session is not None:
+                with edit_readonly(self.composer):
+                    self.composer.value_input = ""
         self.close()
         self.view.clear()
 

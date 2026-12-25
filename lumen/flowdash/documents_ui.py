@@ -15,11 +15,15 @@ from panel_flowdash.ui.text import escape_markdown
 
 from ..documents import DocumentError
 from ..documents.chunking import Section
+from ..documents.index import _read
 from ..documents.models import Page
+from ..documents.policy import unavailable
 from ..documents.text import TextEvidence
 from .access_editor import document_access_editor
 from .add_documents import AddDocuments, AddRemote
-from .doc_viewer_pane import DocumentDetail, ocr_language, plain_text
+from .doc_viewer_pane import (
+    DocumentDetail, ocr_language, ocr_layer_words, plain_text,
+)
 from .document_connections import SCHEDULE
 from .documents import PAGE_SIZE, Folder
 
@@ -264,7 +268,7 @@ class DocumentsView(pn.viewable.Viewer):
             margin=0, sizing_mode="stretch_width", min_width=0, sx={"gap": 2}, visible=False,
         )
         self.detail = DocumentDetail(lambda: self._navigate(_BASE), self._turn, self._recognize, self._cancel_ocr,
-                                     self._pdf_failed, self._go_to_page)
+                                     self._pdf_failed, self._go_to_page, self._ocr_requested)
         self._file = pn.ui.Column(self._document_access.layout, self.detail, sizing_mode="stretch_width", sx={"gap": 2})
         self._layout = pn.ui.Column(self.message, margin=0, sizing_mode="stretch_width", min_width=0)
 
@@ -451,6 +455,56 @@ class DocumentsView(pn.viewable.Viewer):
                 self._target = None
             self._number = number
             self._refresh()
+
+    async def _ocr_requested(self, _number, reader, page_num, generation):
+        item = self.detail.item
+        if not self._active or not item or not item.version:
+            return None
+        extraction_id = self.detail._extraction_id
+        if not extraction_id:
+            return []
+        store = self.session._store
+
+        def read():
+            with store.transaction() as db:
+                row = store._current(db, item.key, version=item.version, extraction_id=extraction_id)
+                if row["policy_revision"] != item.revision:
+                    raise unavailable()
+                build = db.execute(
+                    "SELECT * FROM versions JOIN passage_builds USING (extraction_id) WHERE version = ?",
+                    (row["version"],),
+                ).fetchone()
+                if not build or build["extraction_id"] != extraction_id:
+                    raise unavailable()
+                return _read(db, build, page_num)
+
+        try:
+            page = await asyncio.to_thread(read)
+        except _ERRORS as exc:
+            if not self._active or self.detail.preview._reader is not reader or reader.document_generation != generation:
+                return None
+            if isinstance(exc, DocumentError) and exc.code == "invalid_page":
+                return []
+            self._unavailable()
+            return None
+        current_item = self.detail.item
+        if (not self._active or
+                self.detail.preview._reader is not reader or
+                reader.document_generation != generation or
+                reader.page != page_num or
+                current_item is None or
+                (current_item.key, current_item.version, current_item.revision) != (item.key, item.version, item.revision) or
+                self.detail._extraction_id != extraction_id):
+            return None
+        try:
+            with store.transaction() as db:
+                row = store._current(db, item.key, version=item.version, extraction_id=extraction_id)
+                if row["policy_revision"] != item.revision:
+                    raise unavailable()
+        except _ERRORS:
+            self._unavailable()
+            return None
+        return ocr_layer_words(page)
 
     def _pdf_failed(self, _number, denied):
         item = self.detail.item
