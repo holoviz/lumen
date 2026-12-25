@@ -370,7 +370,7 @@ def resolve_data(data: DataT | list[DataT] | dict[str, DataT] | None) -> list[So
 
             if src.startswith(_REMOTE):
                 remote = True
-            if src.endswith(('.parq', '.parquet', '.csv', '.json', '.tsv', '.jsonl', '.ndjson')):
+            if src.lower().endswith(('.parq', '.parquet', '.csv', '.json', '.tsv', '.jsonl', '.ndjson')):
                 table = src
             else:
                 raise ValueError(
