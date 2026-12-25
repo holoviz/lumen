@@ -2140,12 +2140,19 @@ class JoinedSource(Source):
 
     @cached
     def get(self, table: str, **query) -> DataFrame:
+        specs = self.tables[table]
+        if len(specs) == 1:
+            spec = specs[0]
+            return self.sources[spec['source']].get(spec['table'], **query)
+
+        # Filtering a child before the outer merge can bring excluded rows
+        # back with nulls. Only restrict the lookup keys until the join is done.
         df, left_key = None, None
-        for spec in self.tables[table]:
+        for spec in specs:
             source, subtable = spec['source'], spec['table']
-            source_query = dict(query)
+            source_query = {}
             right_key = spec.get('index')
-            if df is not None and left_key and right_key not in query:
+            if df is not None and left_key:
                 source_query[right_key] = list(df[left_key].unique())
             df_merge = self.sources[source].get(subtable, **source_query)
             if df is None:
@@ -2154,6 +2161,8 @@ class JoinedSource(Source):
             else:
                 df = pd.merge(df, df_merge, left_on=left_key,
                               right_on=right_key, how='outer')
+        if query:
+            return FilterTransform.apply_to(df, conditions=list(query.items()))
         return df  # type: ignore
 
     @property

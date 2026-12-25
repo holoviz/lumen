@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 from lumen.sources.base import (
-    FileSource, InMemorySource, Source, cached,
+    FileSource, InMemorySource, JoinedSource, Source, cached,
 )
 from lumen.tests.utils import makeMixedDataFrame
 from lumen.transforms.sql import SQLLimit
@@ -60,6 +60,24 @@ def expected_df(mixed_df, column_value_type):
 
 def test_source_resolve_module_type():
     assert Source._get_type('lumen.sources.base.Source') is Source
+
+
+@pytest.mark.parametrize('cache_per_query', [True, False])
+@pytest.mark.parametrize('region, expected', [('East', [101, 103]), ('North', [])])
+def test_joined_source_filters_joined_rows(cache_per_query, region, expected):
+    orders = pd.DataFrame({'order': [101, 102, 103], 'buyer': [1, 2, 1]})
+    customers = pd.DataFrame({'id': [1, 2], 'region': ['East', 'West']})
+    source = JoinedSource(
+        cache_per_query=cache_per_query,
+        sources={'shop': InMemorySource(tables={'orders': orders, 'customers': customers})},
+        tables={'sales': [
+            {'source': 'shop', 'table': 'orders', 'index': 'buyer'},
+            {'source': 'shop', 'table': 'customers', 'index': 'id'},
+        ]},
+    )
+
+    sales = source.get('sales', region=region)
+    assert sorted(sales['order']) == expected
 
 
 @pytest.mark.parametrize("filter_col_A", [314, (13, 314), ['A', 314, 'def']])
