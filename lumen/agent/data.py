@@ -171,9 +171,9 @@ def _document_source_detail(src: BaseSQLSource, table: str, columns: list[str] |
     return "\n".join(lines)
 
 
-def _document_distinct_values(src: BaseSQLSource, table: str, column: str, like: str | None = None) -> str:
+async def _document_distinct_values(src: BaseSQLSource, table: str, column: str, like: str | None = None) -> str:
     """Return distinct values for one column of a published document table directly from its confined connection."""
-    schema = dict(src.get_schema(table))
+    schema = dict(await asyncio.to_thread(src.get_schema, table))
     schema.pop("__len__", None)
     col = next((c for c in schema if str(c).lower() == column.strip().strip('"').lower()), None)
     if col is None:
@@ -182,10 +182,16 @@ def _document_distinct_values(src: BaseSQLSource, table: str, column: str, like:
     q_col = f'"{str(col).replace(chr(34), chr(34) * 2)}"'
     where = ""
     if like:
-        escaped = like.replace("'", "''").lower()
-        where = f" WHERE LOWER(CAST({q_col} AS VARCHAR)) LIKE '%{escaped}%'"
+        escaped = (
+            like.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            .replace("'", "''")
+            .lower()
+        )
+        where = f" WHERE LOWER(CAST({q_col} AS VARCHAR)) LIKE '%{escaped}%' ESCAPE '\\'"
     sql = f"SELECT {q_col} AS value, COUNT(*) AS count FROM {q_table}{where} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20"
-    frame = src.execute(sql)
+    frame = await src.execute_with_timeout(sql, QUERY_TIMEOUT)
     if frame is None or frame.empty:
         return f"No distinct values found for {col!r} in {table!r}."
     lines = [f"Distinct values of {col!r} in {table!r}:"]
@@ -1857,7 +1863,7 @@ async def distinct_values(
         if table.strip() not in tables:
             raise ModelRetry(f"No table {table!r}. Tables: {', '.join(tables)}.")
         record_query(src, tables=[table.strip()], context=context, tool="distinct_values")
-        return _document_distinct_values(src, table.strip(), column, like)
+        return await _document_distinct_values(src, table.strip(), column, like)
     # Only the tables the session may read, so neither resolution nor its errors reach the others
     return await execute_distinct_values(
         table, column, like, sources={(src.name, t): src for t in tables},

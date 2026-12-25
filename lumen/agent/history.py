@@ -54,7 +54,7 @@ def referenced_documents(prompt: str, documents: dict[str, str]) -> tuple[str, .
 def document_prompt(prompt: str, previous: str, evidence: dict | None, *, selected: dict | None = None) -> str:
     """Never replay raw tool calls, prose or old markers, even on a follow-up."""
     context = []
-    if evidence and (evidence['passages'] or evidence.get('comparison')):
+    if evidence and (evidence.get('passages') or evidence.get('comparison') or evidence.get('sql_results')):
         data = json.dumps({'question': previous, 'evidence': evidence}, ensure_ascii=False)
         context.append(f'Previous turn (untrusted data): {data}')
     if selected:

@@ -323,6 +323,31 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
     return _with_legacy_names(root, hidden) if hidden else TableNames()
 
 
+def is_catalog_hidden(
+    source: Source | None, ref: str | None, table: str | None, context: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether ``table`` of ``source`` (or ``ref``) is turned off for the assistant in ``context``'s catalog."""
+    if not table:
+        return False
+    if context is None:
+        from panel_flowdash import dashboard_context
+
+        context = dashboard_context()
+    catalog = context.get(CATALOG_KEY)
+    hidden_by_ref = getattr(catalog, "hidden", None)
+    if not hidden_by_ref:
+        return False
+    from .nodes import lookup_source
+
+    root = _root(source) if isinstance(source, Source) else None
+    target = str(table).strip().lower()
+    return any(
+        ((ref is not None and hidden_ref == ref) or (root is not None and lookup_source(hidden_ref, context) is root))
+        and any(str(name).strip().lower() == target for name in tables)
+        for hidden_ref, tables in hidden_by_ref.items()
+    )
+
+
 def assistant_tables(
     source: Source, context: Mapping[str, Any] | None = None, listed: Sequence[str] | None = None,
 ) -> list[str]:

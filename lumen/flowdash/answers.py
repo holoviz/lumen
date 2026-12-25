@@ -27,7 +27,7 @@ import param
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
-from panel_flowdash.ui.text import text_typography
+from panel_flowdash.ui.text import code_block, text_typography
 
 from ..documents import DocumentError
 from ..documents.index import PassageIndex
@@ -97,7 +97,7 @@ def review_needed_view(
             controls.append(btn)
         items.append(pn.ui.Paper(
             *controls, variant="outlined", sizing_mode="stretch_width", margin=0,
-            sx={"p": 1.5, "gap": 0.75, "borderColor": "info.main"},
+            sx={"p": 1.5, "gap": 0.5, "borderColor": "info.main"},
             css_classes=["lumen-review-needed-notice"],
         ))
     return pn.ui.Column(*items, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
@@ -167,7 +167,7 @@ def sql_result_view(
             if frame is not None and len(frame) > 0:
                 body.append(pn.ui.DataFrame(frame.head(20), sizing_mode="stretch_width", max_height=180, margin=(4, 0, 0, 0)))
         if prov.sql:
-            sql_block = pn.ui.Typography(f"```sql\n{prov.sql}\n```", variant="body2", margin=0, sizing_mode="stretch_width")
+            sql_block = pn.ui.Typography(code_block(prov.sql), variant="body2", margin=0, sizing_mode="stretch_width")
             body.append(pn.ui.Accordion(
                 ("SQL query", sql_block), active=[], title_variant="caption", elevation=0,
                 sizing_mode="stretch_width", margin=0,
@@ -187,7 +187,7 @@ def sql_result_view(
                 continue
             if rendered is not None:
                 cards.append(pn.ui.Paper(
-                    pn.ui.Column(rendered, sizing_mode="stretch_width", min_height=200, height=200, margin=0),
+                    pn.ui.Column(rendered, sizing_mode="stretch_width", min_height=280, height=280, margin=0),
                     variant="outlined", sizing_mode="stretch_width", margin=0,
                     sx={"p": 1}, css_classes=["lumen-sql-result-view"],
                 ))

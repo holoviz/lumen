@@ -26,7 +26,7 @@ from pydantic_ai.messages import (
 )
 
 from . import _graph, documents
-from .authoring import CheckedConfig, authoring_toolset
+from .authoring import CheckedConfig, _refused, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
 from .data import TableSearchCapability, WithheldDashboard, data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
@@ -34,7 +34,7 @@ from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
 from .local import OllamaContext, resolve_model
-from .notices import register as register_notices
+from .notices import refusal_of, register as register_notices
 from .report import REPORT_INSTRUCTIONS
 from .step_text import register as register_step_text
 
@@ -528,15 +528,16 @@ clearly separate from computed SQL results.
 - Never put links, images or code blocks in your replies.
 """
 
-# Tools that mutate a dashboard or persist text.
-_EDIT_TOOLS = frozenset({
-    "add_sql", "add_chart", "add_table", "add_map", "add_kpi", "add_text",
-    "update_chart", "set_config", "remove_node", "add_node", "replace_dashboard",
-    "edit_report", "set_report",
-})
 _FREE_TEXT_TOOLS = frozenset({"add_text", "edit_report", "set_report"})
+_FORBIDDEN_DOC_TOOLS = _FREE_TEXT_TOOLS | frozenset({
+    "remove_node", "add_node", "replace_dashboard", "preview_dashboard", "view_dashboard",
+})
 _MARKER_RE = re.compile(r"\[\[[a-f0-9]{24}\]\]")
 _VIEW_TOOLS = frozenset({"add_chart", "add_table", "add_map", "add_kpi"})
+_DEFAULT_READ_ONLY_TOOLS = frozenset({
+    *(t.__name__ for t in documents.DOCUMENT_TOOLS),
+    "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "check_data",
+})
 
 
 class DocumentSqlDeps(FlowDashDeps):
@@ -560,11 +561,12 @@ def _has_forbidden_copy(args: Any) -> bool:
 class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
     """Enforce live document access, SQL grant, provenance tracking and persistent-edit confirmation."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, read_only: Collection[str] | None = None) -> None:
+        self._read_only = frozenset(read_only) if read_only is not None else _DEFAULT_READ_ONLY_TOOLS
         self._placed_this_turn: set[str] = set()
 
     async def for_run(self, ctx: RunContext[DocumentSqlDeps]) -> DocumentSqlGuard:
-        return DocumentSqlGuard()
+        return DocumentSqlGuard(read_only=self._read_only)
 
     async def prepare_model_request(self, ctx, request_context):
         turn = documents._turn(ctx, request_context.model)
@@ -579,8 +581,7 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
         return response
 
     async def prepare_tools(self, ctx, tool_defs):
-        forbidden = _FREE_TEXT_TOOLS | {"remove_node", "add_node", "replace_dashboard", "preview_dashboard", "view_dashboard"}
-        return [td for td in tool_defs if td.name not in forbidden]
+        return [td for td in tool_defs if td.name not in _FORBIDDEN_DOC_TOOLS]
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):
         from ..flowdash.documents_tables import (
@@ -591,9 +592,9 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
         name = tool_def.name
         if name in _FREE_TEXT_TOOLS:
             return "Refused: free-text edits derived from document evidence are not allowed."
-        if name in ("remove_node", "add_node", "replace_dashboard"):
+        if name in _FORBIDDEN_DOC_TOOLS:
             return f"Refused: {name} is not allowed in a document-backed chat."
-        if name in _EDIT_TOOLS:
+        if name not in self._read_only:
             if _has_forbidden_copy(args):
                 return "Refused: persistent edits cannot copy secrets, URLs or raw document evidence markers."
             ops = ctx.deps.ops
@@ -619,9 +620,14 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
                 result = {"status": "error", "reason": exc.code}
         if isinstance(result, dict) and "status" in result:
             turn.outcomes[ctx.tool_call_id] = result["status"]
-        elif isinstance(result, str) and name in ("add_sql", "set_config") and isinstance(args, dict):
+        elif (
+            isinstance(result, str)
+            and not _refused(result)
+            and refusal_of(result, ctx.tool_call_id, turn.run_id) is None
+            and isinstance(args, dict)
+        ):
             node_name = args.get("name")
-            if isinstance(node_name, str) and node_name in _graph.nodes(ctx.deps.ops):
+            if name in ("add_sql", "set_config") and isinstance(node_name, str) and node_name in _graph.nodes(ctx.deps.ops):
                 if name == "add_sql":
                     self._placed_this_turn.add(node_name)
                 try:
@@ -632,15 +638,13 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
                         turn.sql_results[node_name] = documents.SqlProvenance(
                             node=node_name,
                             sql=sql,
-                            sources=source_provenance(pipeline.source, ctx.deps.ops.editor.context),
+                            sources=source_provenance(pipeline.source, ctx.deps.ops.editor.context, sql=sql),
                             row_count=len(frame) if frame is not None else 0,
                             columns=tuple(map(str, frame.columns)) if frame is not None else (),
                         )
                 except Exception:
                     pass
-        elif isinstance(result, str) and name in _VIEW_TOOLS and isinstance(args, dict):
-            node_name = args.get("name")
-            if isinstance(node_name, str) and node_name in _graph.nodes(ctx.deps.ops):
+            elif name in _VIEW_TOOLS and isinstance(node_name, str) and node_name in _graph.nodes(ctx.deps.ops):
                 self._placed_this_turn.add(node_name)
                 if node_name not in turn.placed_views:
                     turn.placed_views.append(node_name)
@@ -668,9 +672,10 @@ def create_document_sql_agent(
     kpi = kpi_toolset()
     text = DOCUMENT_SQL_INSTRUCTIONS + (f"\n{instructions}" if instructions else "")
     editing = [*safe_authoring.tools, *kpi.tools]
-    calls = DashboardToolCalls([*data.tools, *(t.__name__ for t in documents.DOCUMENT_TOOLS)], editing=editing)
+    read_only = [*data.tools, *(t.__name__ for t in documents.DOCUMENT_TOOLS)]
+    calls = DashboardToolCalls(read_only, editing=editing)
     guard = TurnGuard()
-    doc_guard = DocumentSqlGuard()
+    doc_guard = DocumentSqlGuard(read_only=read_only)
     capabilities = [
         guard, doc_guard, calls,
         KeepTileSlots(name for name in safe_authoring.tools if name != "update_chart"),

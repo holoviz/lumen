@@ -80,8 +80,16 @@ def document_sql_grant(grant: DocumentSqlGrant | None) -> Iterator[None]:
         _SQL_GRANT.reset(token)
 
 
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def assistant_allows_document_source(source: Any, context: Mapping[str, Any] | None = None) -> bool:
     """Whether an explicitly authorized assistant turn may read ``source``, a published document source."""
+    from ..data.sharing import sharing
+
+    if sharing.share != "sample" or sharing.mask_pii:
+        return False
     read = document_read(source)
     if read is None:
         return False
@@ -89,7 +97,7 @@ def assistant_allows_document_source(source: Any, context: Mapping[str, Any] | N
     if grant is None:
         return False
     from .access import session_identity
-    from .catalog import CATALOG_KEY
+    from .catalog import is_catalog_hidden
     from .nodes import lookup_source
 
     if context is None:
@@ -100,12 +108,16 @@ def assistant_allows_document_source(source: Any, context: Mapping[str, Any] | N
             return False
     except Exception:  # cleanup: ignore[blind-except] Fail closed on host checks.
         return False
+    identity = session_identity(context)
     if read.contributors:
         for contributor in read.contributors:
             if isinstance(contributor, _Read):
                 if contributor.ref not in grant.allowed_refs:
                     return False
-                if not contributor.assistant_allows(context, session_identity(context)):
+                if not contributor.assistant_allows(context, identity):
+                    return False
+                bound = lookup_source(contributor.ref, context)
+                if is_catalog_hidden(bound, contributor.ref, contributor.table, context):
                     return False
             elif isinstance(contributor, tuple):
                 src, tables, statement = contributor
@@ -116,29 +128,21 @@ def assistant_allows_document_source(source: Any, context: Mapping[str, Any] | N
 
                 if not confined(src) or not can_access_source(src, context):
                     return False
-                if any(not can_access_table(src, t, context) for t in tables):
+                if any(
+                    not can_access_table(src, t, context) or is_catalog_hidden(src, None, t, context)
+                    for t in tables
+                ):
                     return False
                 if statement and sql_access_denial(statement, src, context):
                     return False
                 if statement and hidden_reads(statement, src, hidden_tables(src, context)):
                     return False
-    elif read.ref not in grant.allowed_refs:
-        return False
-    if not read.assistant_allows(context, session_identity(context)):
-        return False
-    catalog = context.get(CATALOG_KEY)
-    hidden_by_ref = getattr(catalog, "hidden", None)
-    if hidden_by_ref:
-        from .results import root_of
-
-        root = root_of(source) if isinstance(source, BaseSQLSource) else source
-        target = read.table.lower()
-        for ref, tables in hidden_by_ref.items():
-            if (ref == read.ref or lookup_source(ref, context) is root) and any(
-                str(t).strip().lower() == target for t in tables
-            ):
-                return False
-    return True
+    else:
+        if read.ref not in grant.allowed_refs:
+            return False
+        if is_catalog_hidden(source, read.ref, read.table, context):
+            return False
+    return read.assistant_allows(context, identity)
 
 
 def document_project(context: Mapping[str, Any]) -> bool:
@@ -414,7 +418,7 @@ class _DocumentSource(DuckDBSource):
     def from_frame(cls, read: _Read, table: str, frame: pd.DataFrame) -> _DocumentSource:
         source = cls(read)
         source._ingest_table(table, frame.copy())
-        source.tables = {table: source.sql_expr.format(table=table)}
+        source.tables = {table: f"SELECT * FROM {_quote_ident(table)}"}
         return source
 
     def create_sql_expr_source(self, tables, materialize=False, *, read=None):
@@ -533,26 +537,19 @@ class DocumentTables:
 
     def assistant_published(self, document_id: str | None = None) -> tuple[Publication, ...]:
         """Approvals currently permitted for the assistant (parent assistant=True, ACL, not hidden)."""
-        from .catalog import CATALOG_KEY
-        from .nodes import lookup_source
+        from .catalog import is_catalog_hidden
 
         with self._lock:
             if self._editor is None or not self._session._rights.assistant:
                 return ()
             context = self._editor.context
             identity = self._session._rights.identity
-            catalog = context.get(CATALOG_KEY)
-            hidden_by_ref = getattr(catalog, "hidden", None) or {}
             items = []
             for p in self._publications.available(document_id):
                 source = self._bound.get(p.ref)
                 if source is None or not source._read.assistant_allows(context, identity):
                     continue
-                if any(
-                    (ref == p.ref or lookup_source(ref, context) is source)
-                    and any(str(t).strip().lower() == p.table.lower() for t in tables)
-                    for ref, tables in hidden_by_ref.items()
-                ):
+                if is_catalog_hidden(source, p.ref, p.table, context):
                     continue
                 items.append(p)
             return tuple(items)
@@ -676,7 +673,7 @@ class DocumentTables:
                 return
             data = self._publications.read(publication)
             source.connection.from_arrow(data).create(table)
-            source.tables = {table: source.sql_expr.format(table=table)}
+            source.tables = {table: f"SELECT * FROM {_quote_ident(table)}"}
             if (self._policy(context, ref, publication.version) != read.revision or
                     not read.catalog_allows(source, prospective)):
                 return
@@ -714,7 +711,7 @@ def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str
     contributors: list[Any] = []
     seen_reads: set[int] = set()
     first_read: _Read | None = None
-    tables_data: dict[str, tuple[str, pd.DataFrame]] = {}
+    tables_data: dict[str, tuple[tuple[int, str], pd.DataFrame]] = {}
     stored_schema: dict[str, Any] = {}
 
     for src in sources:
@@ -740,12 +737,13 @@ def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str
         ordinary_tables: list[str] = []
         ordinary_stmts: list[str] = []
         for table, sql in results.items():
+            exp_root, statement = expand(sql, src)
+            key = (id(exp_root), statement)
             clash = next((name for name in tables_data if name.lower() == table.lower()), None)
-            if clash is not None and tables_data[clash][0] != sql:
+            if clash is not None and tables_data[clash][0] != key:
                 raise ValueError(
                     f"Two inputs hold different results named {table!r}; give one of their SQL nodes another table name."
                 )
-            exp_root, statement = expand(sql, src)
             if not document_read(src):
                 from .access import sql_access_denial
 
@@ -764,7 +762,7 @@ def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str
                     ordinary_tables.extend(exp_root.get_tables())
             with checked_read(src, context):
                 frame = exp_root.execute(statement)
-            tables_data[table] = (sql, frame)
+            tables_data[table] = (key, frame)
         if not document_read(src):
             if not can_access_source(root, context, identity=identity):
                 raise PermissionError(DENIED)
@@ -788,18 +786,21 @@ def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str
     table_exprs: dict[str, str] = {}
     for table, (_, frame) in tables_data.items():
         joined._ingest_table(table, frame.copy())
-        table_exprs[table] = joined.sql_expr.format(table=table)
+        table_exprs[table] = f"SELECT * FROM {_quote_ident(table)}"
     joined.tables = table_exprs
     if stored_schema:
         joined._schema_cache = stored_schema
     return joined
 
 
-def source_provenance(source: Any, context: Mapping[str, Any] | None = None) -> tuple[Any, ...]:
+def source_provenance(
+    source: Any, context: Mapping[str, Any] | None = None, *, sql: str | None = None,
+) -> tuple[Any, ...]:
     """Return ``SqlSourceRef`` entries for every contributing source/version of ``source``."""
     from ..agent.citations import SqlSourceRef
-    from .access import authorized_sources
-    from .results import root_of
+    from .access import authorized_sources, authorized_tables, can_access_table
+    from .catalog import hidden_tables, is_catalog_hidden
+    from .results import expand, root_of
 
     if context is None:
         editor = current_dashboard()
@@ -839,11 +840,39 @@ def source_provenance(source: Any, context: Mapping[str, Any] | None = None) -> 
                 src, tables = item[0], item[1]
                 ref = next((r for r, v in authorized_sources(context).items() if v is src), src.name)
                 for table in tables:
-                    _add(SqlSourceRef(ref=ref, table=table))
+                    if can_access_table(src, table, context) and not is_catalog_hidden(src, ref, table, context):
+                        _add(SqlSourceRef(ref=ref, table=table))
     else:
-        root = root_of(source) if isinstance(source, BaseSQLSource) else source
+        from .audit import query_source_of
+
+        base = query_source_of(source) if isinstance(source, BaseSQLSource) else source
+        root = root_of(base) if isinstance(base, BaseSQLSource) else base
         ref = next((r for r, v in authorized_sources(context).items() if v is root), getattr(root, "name", "source"))
-        tables = list(root.get_tables()) if isinstance(root, Source) else []
+        if isinstance(root, Source):
+            hidden = hidden_tables(root, context)
+            permitted = [
+                t for t in authorized_tables(root, context)
+                if t not in hidden and can_access_table(root, t, context)
+            ]
+        else:
+            permitted = []
+        tables: list[str] = []
+        if sql and isinstance(base, BaseSQLSource) and permitted:
+            try:
+                import sqlglot
+
+                from ..data.relations import listed_reads
+
+                exp_root, statement = expand(sql, base)
+                parsed = sqlglot.parse_one(statement, read=getattr(exp_root, "dialect", None))
+                tables = [
+                    t for t in listed_reads(parsed, set(permitted))
+                    if can_access_table(root, t, context) and not is_catalog_hidden(root, ref, t, context)
+                ]
+            except Exception:
+                tables = []
+        if not tables:
+            tables = permitted
         for table in tables[:8]:
             _add(SqlSourceRef(ref=ref, table=table))
     return tuple(refs)

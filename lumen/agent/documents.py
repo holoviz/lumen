@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 
@@ -260,7 +261,7 @@ async def list_document_tables(ctx: RunContext[DocumentDeps], document_id: str |
     result = {'status': 'ok', 'truncated': False, 'tables': []}
     budget = min(12_000, turn.limit - turn.spent)
     used = _size(result) + 16
-    for doc_id, candidate, pub, can_review in found[:MAX_TABLES_LISTED]:
+    for doc_id, candidate, pub, table_status, can_review in found[:MAX_TABLES_LISTED]:
         turn.table_versions[doc_id] = candidate.version
         entry: dict[str, Any] = {
             'document_id': doc_id,
@@ -272,13 +273,23 @@ async def list_document_tables(ctx: RunContext[DocumentDeps], document_id: str |
             'pages': list(candidate.pages),
             'warnings': list(candidate.warnings[:8]),
         }
-        if pub is not None:
+        if table_status == 'published' and pub is not None:
             entry.update(
                 status='published',
                 source_ref=pub.ref,
                 table=pub.table,
                 columns=[[c, t] for c, t in pub.columns],
                 version=pub.version,
+            )
+        elif table_status == 'assistant_disabled':
+            entry.update(
+                status='assistant_disabled',
+                note='Published in Data, but turned off for the assistant in the catalog or document policy.',
+            )
+        elif table_status == 'published_out_of_scope':
+            entry.update(
+                status='published_out_of_scope',
+                note='Published in Data, but not selected in this chat scope.',
             )
         else:
             entry.update(status='needs_review', review_required=True, can_review=bool(can_review))
@@ -315,7 +326,7 @@ async def preview_document_table(
     match = next((item for item in found if item[1].candidate_id == candidate_id), None)
     if match is None:
         return {'status': 'error', 'reason': 'No matching table candidate in this document.'}
-    _, candidate, pub, can_review = match
+    _, candidate, pub, table_status, can_review = match
     turn.table_versions[document_id] = candidate.version
     data_rows = candidate.data_rows
     headers = list(candidate.headers[:MAX_PREVIEW_COLS])
@@ -331,8 +342,18 @@ async def preview_document_table(
         'truncated': False,
         'rows': [],
     }
-    if pub is not None:
+    if table_status == 'published' and pub is not None:
         result.update(table_status='published', source_ref=pub.ref, table=pub.table, version=pub.version)
+    elif table_status == 'assistant_disabled':
+        result.update(
+            table_status='assistant_disabled',
+            note='Published in Data, but turned off for the assistant; quote exact cells only.',
+        )
+    elif table_status == 'published_out_of_scope':
+        result.update(
+            table_status='published_out_of_scope',
+            note='Published in Data, but not selected in this chat scope; quote exact cells only.',
+        )
     else:
         result.update(
             table_status='needs_review', review_required=True, can_review=bool(can_review),
@@ -393,7 +414,7 @@ async def quote_document_cell(
     match = next((item for item in found if item[1].candidate_id == candidate_id), None)
     if match is None:
         return {'status': 'error', 'reason': 'No matching table candidate in this document.'}
-    _, candidate, _, _ = match
+    _, candidate, _, _, _ = match
     turn.table_versions[document_id] = candidate.version
     data_rows = candidate.data_rows
     if row > len(data_rows):
@@ -569,7 +590,7 @@ class DocumentTurn:
         return True
 
     async def document_tables(self, document_id: str | None = None):
-        """Return ``(doc_id, TableCandidate, Publication | None, can_review)`` for scoped documents."""
+        """Return ``(doc_id, TableCandidate, Publication | None, status, can_review)`` for scoped documents."""
         doc_ids = [document_id] if document_id is not None else list(self.titles or ())
         selection = self.access.selection
         session = selection.chat.session if selection is not None else None
@@ -579,15 +600,24 @@ class DocumentTurn:
                 continue
             candidates: tuple[TableCandidate, ...] = ()
             published_by_cand: dict[str, Any] = {}
+            assistant_by_cand: dict[str, Any] = {}
+            available_cands: set[str] = set()
             can_rev = False
             if session is not None:
+                def _load(did=doc_id):
+                    cands = session.tables.readable_candidates(did, assistant=True)
+                    rev = session.tables.can_review(did)
+                    avail = session.tables.available(did)
+                    asst = session.tables.assistant_published(did)
+                    return cands, rev, avail, asst
+
                 try:
-                    candidates = session.tables.readable_candidates(doc_id, assistant=True)
-                    can_rev = session.tables.can_review(doc_id)
-                    if self.sql_grant is not None:
-                        for pub in session.tables.assistant_published(doc_id):
-                            if pub.ref in self.sql_grant.allowed_refs:
-                                published_by_cand[pub.candidate_id] = pub
+                    candidates, can_rev, available, assistant_pubs = await asyncio.to_thread(_load)
+                    available_cands = {pub.candidate_id for pub in available}
+                    for pub in assistant_pubs:
+                        assistant_by_cand[pub.candidate_id] = pub
+                        if self.sql_grant is not None and pub.ref in self.sql_grant.allowed_refs:
+                            published_by_cand[pub.candidate_id] = pub
                 except DocumentError:
                     candidates = ()
             elif isinstance(self.library, IndexedLibrary):
@@ -600,7 +630,16 @@ class DocumentTurn:
                 except DocumentError:
                     candidates = ()
             for cand in candidates:
-                found.append((doc_id, cand, published_by_cand.get(cand.candidate_id), can_rev))
+                pub = published_by_cand.get(cand.candidate_id)
+                if pub is not None:
+                    status = 'published'
+                elif cand.candidate_id in assistant_by_cand:
+                    status = 'published_out_of_scope'
+                elif cand.candidate_id in available_cands:
+                    status = 'assistant_disabled'
+                else:
+                    status = 'needs_review'
+                found.append((doc_id, cand, pub, status, can_rev))
         return found
 
     async def resolve_cell(
@@ -612,7 +651,6 @@ class DocumentTurn:
             return None
         title = self.titles[document_id]
         cid = cell_id(candidate.candidate_id, cell)
-        start, end = cell.ranges[0][0], cell.ranges[-1][1]
         if cell.page is not None:
             try:
                 page = await self.library.read(document_id, cell.page)
@@ -622,6 +660,21 @@ class DocumentTurn:
                 candidate.document_id, candidate.version, candidate.extraction_id
             ):
                 return None
+            if len(cell.ranges) == 1:
+                start, end = cell.ranges[0]
+            elif all(
+                a[1] <= b[0] and not page.text[a[1]:b[0]].strip()
+                for a, b in zip(cell.ranges, cell.ranges[1:], strict=False)
+            ):
+                start, end = cell.ranges[0][0], cell.ranges[-1][1]
+            else:
+                single = next(
+                    ((a, b) for a, b in cell.ranges if page.text[a:b].strip() == cell.raw.strip()),
+                    None,
+                )
+                if single is None:
+                    return None
+                start, end = single
             quote = page.text[start:end]
             if not quote.strip():
                 return None
@@ -642,11 +695,21 @@ class DocumentTurn:
                 loc.update(ocr_min_confidence=anchor.ocr_confidence, warning='OCR may misread text and numbers.')
         elif cell.locator is not None and isinstance(self.library, IndexedLibrary):
             try:
-                section = self.library.index.read(document_id, cell.locator)
+                section = await asyncio.to_thread(self.library.index.read, document_id, cell.locator)
             except (AttributeError, DocumentError):
                 section = None
             if not isinstance(section, Section):
                 return None
+            if len(cell.ranges) == 1:
+                start, end = cell.ranges[0]
+            else:
+                single = next(
+                    ((a, b) for a, b in cell.ranges if section.text[a:b].strip() == cell.raw.strip()),
+                    None,
+                )
+                if single is None:
+                    return None
+                start, end = single
             try:
                 s_anchor = section.anchor(candidate.document_id, candidate.version, candidate.extraction_id, start, end)
             except ValueError:
@@ -800,28 +863,19 @@ class DocumentTurn:
             return 'I did not find enough evidence in the passages I read.'
         if allow_sql and self.sql_results:
             mixed = cited_mixed_answer(output, self.evidence, self.sql_results)
-            if mixed is not None:
-                text, sources, _ = mixed
-                for source in sources:
-                    if not await source.verify(self.library):
-                        break
-                else:
-                    self.citations = sources
-                    if limitation and self.access.selection is not None:
-                        return f'{limitation} Based only on the passages I could check:\n\n{text}'
-                    return f'{text}\n\n{limitation}' if limitation else text
+            checked = None if mixed is None else (mixed[0], mixed[1])
         else:
-            result = cited_answer(output, self.evidence)
-            if result is not None:
-                text, sources = result
-                for source in sources:
-                    if not await source.verify(self.library):
-                        break
-                else:
-                    self.citations = sources
-                    if limitation and self.access.selection is not None:
-                        return f'{limitation} Based only on the passages I could check:\n\n{text}'
-                    return f'{text}\n\n{limitation}' if limitation else text
+            checked = cited_answer(output, self.evidence)
+        if checked is not None:
+            text, sources = checked
+            for source in sources:
+                if not await source.verify(self.library):
+                    break
+            else:
+                self.citations = sources
+                if limitation and self.access.selection is not None:
+                    return f'{limitation} Based only on the passages I could check:\n\n{text}'
+                return f'{text}\n\n{limitation}' if limitation else text
         if self.retried:
             return UNVERIFIED
         self.retried = True

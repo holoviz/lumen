@@ -1617,6 +1617,12 @@ class _Selection:
                 chat.app.identity != run.identity or
                 (not self.restored and run.scope is not chat.turns.scopes.get(run.chat_id))):
             return False
+        if self.reference or self.parent:
+            try:
+                if not chat.saved(self.reference or self.parent):
+                    return False
+            except (DocumentError, sqlite3.Error):
+                return False
         return bool(self.sql_deps) and chat.check_sql_dependencies(self.sql_deps)
 
     def refresh(self, selected, files):
@@ -1690,6 +1696,7 @@ class _DocumentChat:
 
     def sql_dependencies(self, scope: Scope) -> frozenset[tuple]:
         """Snapshot every published document table and ordinary table in ``scope`` for dependency tracking."""
+        from .catalog import assistant_tables
         from .documents_tables import document_read
         from .nodes import lookup_source
 
@@ -1704,7 +1711,7 @@ class _DocumentChat:
             if source is None:
                 continue
             tables = scope.tables(source)
-            names = sorted(tables) if tables is not None else sorted(source.get_tables())
+            names = sorted(tables) if tables is not None else sorted(assistant_tables(source, context))
             for table in names:
                 deps.add((ref, table, None, None, None))
         return frozenset(deps)
@@ -1713,7 +1720,7 @@ class _DocumentChat:
         """Verify live access, assistant flag, revision and catalog rules for every SQL dependency."""
         from ..data.sharing import sharing
         from .access import can_access_source, can_access_table
-        from .catalog import CATALOG_KEY
+        from .catalog import is_catalog_hidden
         from .documents_tables import confined, document_read
         from .nodes import lookup_source
 
@@ -1721,17 +1728,9 @@ class _DocumentChat:
             return False
         context = self.app.editor.context
         identity = self.app.identity
-        catalog = context.get(CATALOG_KEY)
-        hidden_by_ref = getattr(catalog, 'hidden', None) or {}
         for ref, table, doc_id, version, revision in deps:
             source = lookup_source(ref, context)
-            if source is None:
-                return False
-            if any(
-                (r == ref or lookup_source(r, context) is source)
-                and any(str(t).strip().lower() == str(table).strip().lower() for t in tables)
-                for r, tables in hidden_by_ref.items()
-            ):
+            if source is None or is_catalog_hidden(source, ref, table, context):
                 return False
             if read := document_read(source):
                 if (
@@ -1800,14 +1799,10 @@ class _DocumentChat:
         if saved.sql_dependencies and not self.check_sql_dependencies(saved.sql_dependencies):
             return None
         doc_scope = frozenset(k for k in saved.scope if k.startswith(CHIP_SEPARATOR))
-        files = self.select(doc_scope) if doc_scope else self._files_for_sql_deps(saved.sql_dependencies)
+        files = self.select(doc_scope) if doc_scope else ()
         if saved_turns.inputs(files) != saved.dependencies:
             return None
         return saved, files
-
-    def _files_for_sql_deps(self, sql_deps):
-        doc_ids = {DOCUMENT_PREFIX + dep[2] for dep in sql_deps if dep[2]}
-        return self.select(doc_ids) if doc_ids else ()
 
     async def resolve(self, ref, followup):
         # FlowDash's generic history would replay old prose and markers. Only reissue
@@ -2051,7 +2046,7 @@ class _DocumentChat:
             if selection.sql_deps and not self.check_sql_dependencies(selection.sql_deps):
                 return False
             req = _scope_ids(selection.run.scope)
-            selected = _selected(files, req) if req else self._files_for_sql_deps(selection.sql_deps)
+            selected = _selected(files, req) if req else ()
             return saved_turns.inputs(selected) == saved_turns.inputs(selection.documents)
 
         if live and live.reference and not current(live):
@@ -2137,13 +2132,9 @@ class _DocumentChat:
         if run.model_id not in self.models or run.model_id not in self.session._rights.settings.models:
             return ()
         scope = Scope.of(run.scope, self.app.editor.context)
-        if scope is None:
+        if scope is None or not scope.documents:
             return ()
-        if scope.documents:
-            return scope.documents
-        if scope.document_refs:
-            return self._files_for_sql_deps(self.sql_dependencies(scope))
-        return ()
+        return scope.documents
 
     def _sync_picker(self, *_, chips=None):
         if chips is None:
@@ -2172,7 +2163,7 @@ class _DocumentChat:
         self.app.editor.explore_feed._sync_scope()
         self._sync_picker()
         if previous:
-            access, _ = previous
+            access, _, _ = previous
             prior = access.selection
             # Only an explicit attachment can carry context into a larger scope.
             # Keep the original question, model and generation for the consent checks.
@@ -2205,7 +2196,7 @@ class _DocumentChat:
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)
         sql_deps = self.sql_dependencies(scope)
-        if not files and not scope.document_refs:
+        if not files and not scope.document_refs and not scope.ordinary_refs:
             self.app._notify("info", "Pick an available document, collection or table to ask about.")
             return None
         selection = _Selection(
@@ -2242,8 +2233,10 @@ class _DocumentChat:
         if output != turn.verified or not await turn.current() or not turn.access.permits(request.model):
             return None
         comparison = turn.comparison if turn.comparison and turn.comparison.rows else None
-        if turn.citations or comparison:
-            self.previous = turn.access, turn.history()
+        if turn.citations or comparison or turn.sql_results:
+            self.previous = (
+                turn.access, turn.history(), tuple(saved_turns._serialize_provenance(turn.sql_results)),
+            )
         view = pn.ui.Column(request.selection.caption, sizing_mode="stretch_width", min_width=0)
         for chip in self.chips(run.identity) if turn.outside else ():
             if chip["kind"] != "document" or chip["id"].removeprefix(DOCUMENT_PREFIX) not in turn.outside:
@@ -2325,6 +2318,34 @@ class _PrivateRequest:
         self.model = selection.chat.models[selection.run.model_id]
         self.turn = None
 
+    @staticmethod
+    def _sql_prior_summary(items):
+        from panel_flowdash.value_text import redact_secrets
+
+        summary = []
+        for item in items or ():
+            node = str(item.get('node', ''))
+            sql = str(item.get('sql', ''))
+            if not node or not sql or '://' in sql or redact_secrets(sql) != sql or redact_secrets(node) != node:
+                continue
+            sources = [
+                {
+                    'ref': s.get('ref', ''),
+                    'table': s.get('table', ''),
+                    **({'title': s['title']} if s.get('title') else {}),
+                    **({'version': s['version']} if s.get('version') else {}),
+                }
+                for s in item.get('sources', ())
+            ]
+            summary.append({
+                'node': node,
+                'sql': sql,
+                'row_count': item.get('row_count', 0),
+                'columns': list(item.get('columns', ())),
+                'sources': sources,
+            })
+        return summary
+
     async def _prior(self, library):
         selection = self.selection
         run = selection.run
@@ -2335,19 +2356,23 @@ class _PrivateRequest:
             if not result:
                 return None
             saved, _ = result
-            if saved.model != run.model_id or saved.dependencies != saved_turns.inputs(selection.documents):
+            if (saved.model != run.model_id or saved.dependencies != saved_turns.inputs(selection.documents) or
+                    saved.sql_dependencies != selection.sql_deps):
                 return None
-            return saved.question, await selection.citations(saved, library), self.followup
+            citations = await selection.citations(saved, library) if saved.spans else []
+            return saved.question, citations, self.followup, saved.sql_provenance
         if not self.previous:
             return None
-        previous_access, citations = self.previous
+        previous_access, citations, prior_sql = self.previous
         prior = previous_access.selection
         if (prior.run.surface != run.surface or prior.run.model_id != run.model_id or
                 prior.run.chat_id != run.chat_id or prior.run.scope is not run.scope or
                 saved_turns.inputs(prior.documents) != saved_turns.inputs(selection.documents) or
+                prior.sql_deps != selection.sql_deps or
+                (prior.sql_deps and not selection.chat.check_sql_dependencies(prior.sql_deps)) or
                 not previous_access.permits(self.model)):
             return None
-        return prior.run.question, citations, prior.reference
+        return prior.run.question, citations, prior.reference, prior_sql
 
     async def consent(self, reuse):
         run = self.selection.run
@@ -2416,8 +2441,19 @@ class _PrivateRequest:
                 raise unavailable()
         question = ''
         if prior := await self._prior(library):
-            question, citations, reference = prior
-            evidence = await turn.reissue(citations, question)
+            question, citations, reference, prior_sql = prior
+            if citations:
+                evidence = await turn.reissue(citations, question)
+            if prior_sql and selection.sql_deps and chat.check_sql_dependencies(selection.sql_deps):
+                summary = self._sql_prior_summary(prior_sql)
+                if summary:
+                    extra = {'sql_results': summary}
+                    cost = len(json.dumps(extra, ensure_ascii=False)) + (
+                        0 if evidence else len(json.dumps(question, ensure_ascii=False))
+                    )
+                    if turn.spent + cost <= turn.limit:
+                        turn.spent += cost
+                        evidence = {**(evidence or {'passages': []}), **extra}
             if evidence:
                 selection.parent = reference
             else:

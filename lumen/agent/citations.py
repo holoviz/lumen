@@ -17,8 +17,15 @@ from ..documents.text import TextEvidence
 
 _CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
 _ANY_MARKER = re.compile(r'\[\[[^\]]*\]\]')
-_MARKDOWN_LINK = re.compile(r'!?\[[^\]]*\]\([^)]*\)')
+_FORBIDDEN_MD_TOKENS = frozenset({'fence', 'code_block', 'link_open', 'image', 'html_inline', 'html_block'})
 QUOTED = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
+
+
+def _has_forbidden_markdown(tokens) -> bool:
+    for token in tokens or ():
+        if token.type in _FORBIDDEN_MD_TOKENS or _has_forbidden_markdown(token.children):
+            return True
+    return False
 
 
 def cell_id(candidate_id: str | None, cell: TableCell) -> str:
@@ -235,7 +242,7 @@ def cited_mixed_answer(
     if not sql_results:
         result = cited_answer(output, dict(evidence))
         return None if result is None else (*result, [])
-    if any(token.type in ('fence', 'code_block') for token in MarkdownIt().parse(output)):
+    if _has_forbidden_markdown(MarkdownIt().parse(output)):
         return None
     lines, citations = [], []
     for raw in output.splitlines():
@@ -254,8 +261,6 @@ def cited_mixed_answer(
             source = found[0]
             lines.append(re.sub(r'\[1\](?=[.!?]?$)', f'[{citations.index(source) + 1}]', text))
         else:
-            if _MARKDOWN_LINK.search(line):
-                return None
             lines.append(line)
     if not lines:
         return None

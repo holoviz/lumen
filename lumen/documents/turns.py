@@ -52,9 +52,32 @@ def initialize(db):
             DELETE FROM document_turns WHERE key IN
                 (SELECT key FROM turn_inputs WHERE collection_id = OLD.collection_id);
         END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_document_sql_turns
+        AFTER UPDATE OF collection_id, current_version, deleted_at, title, restriction, generation ON documents BEGIN
+            DELETE FROM document_turns WHERE key IN
+                (SELECT key FROM turn_sql_deps WHERE document_id = OLD.document_id);
+        END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS purge_document_sql_turns
+        BEFORE DELETE ON documents BEGIN
+            DELETE FROM document_turns WHERE key IN
+                (SELECT key FROM turn_sql_deps WHERE document_id = OLD.document_id);
+        END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_collection_sql_turns
+        AFTER UPDATE OF policy_revision ON collections BEGIN
+            DELETE FROM document_turns WHERE key IN (
+                SELECT s.key FROM turn_sql_deps s
+                JOIN documents d ON d.document_id = s.document_id
+                WHERE d.collection_id = OLD.collection_id
+            );
+        END''')
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_tables'").fetchone():
         db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_published_table_turns
             AFTER DELETE ON document_tables BEGIN
+                DELETE FROM document_turns WHERE key IN
+                    (SELECT key FROM turn_sql_deps WHERE ref = OLD.ref);
+            END''')
+        db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_published_table_update_turns
+            AFTER UPDATE ON document_tables BEGIN
                 DELETE FROM document_turns WHERE key IN
                     (SELECT key FROM turn_sql_deps WHERE ref = OLD.ref);
             END''')

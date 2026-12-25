@@ -28,17 +28,20 @@ from lumen.agent.assistant import (
     UNPLACED, DocumentSqlDeps, create_document_agent,
     create_document_sql_agent,
 )
-from lumen.agent.citations import evidence_cell_id
+from lumen.agent.citations import (
+    SqlProvenance, cited_mixed_answer, evidence_cell_id,
+)
 from lumen.agent.documents import (
     REVIEW_NEEDED, DocumentAccess, DocumentDeps, DocumentTurn,
-    list_document_tables, preview_document_table, quote_document_cell,
 )
 from lumen.agent.notices import review_document_table, review_needed_notice
 from lumen.data.sharing import sharing
 from lumen.documents.coords import quad
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
-from lumen.documents.models import Page, PageGeometry
+from lumen.documents.models import (
+    Page, PageGeometry, TableCandidate, TableCell,
+)
 from lumen.documents.policy import Policy
 from lumen.documents.retrieval import IndexedLibrary
 from lumen.documents.tables import annotate
@@ -46,10 +49,15 @@ from lumen.flowdash import (
     CATALOG_KEY, COMPONENTS, SOURCES_KEY, Catalog,
 )
 from lumen.flowdash.access import attach_access
-from lumen.flowdash.answers import review_needed_view, sql_provenance_lines
+from lumen.flowdash.answers import (
+    review_needed_view, sql_provenance_lines, sql_result_view,
+)
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents import ProjectDocuments
-from lumen.flowdash.documents_tables import DocumentSqlGrant
+from lumen.flowdash.documents_tables import (
+    DocumentSqlGrant, assistant_allows_document_source, document_sql_grant,
+    join_document_sources, source_provenance,
+)
 from lumen.flowdash.home import (
     DOCUMENT_PREFIX, Scope, chip_id, data_chips,
 )
@@ -57,6 +65,7 @@ from lumen.flowdash.nodes import bind_source
 from lumen.flowdash.project import (
     DOCUMENT_SERVICE, DOCUMENT_SESSION, load_project,
 )
+from lumen.flowdash.results import derive
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.flowdash._documents import app
 
@@ -192,7 +201,7 @@ def _make_turn(host, model, prompt, *, allowed_refs=frozenset(), confirm_edit=No
         chat=SimpleNamespace(session=host.session),
         documents=host.session.chat_files(),
         current=lambda: True,
-        current_files=lambda: host.session.chat_files(),
+        current_files=host.session.chat_files,
     )
     access = DocumentAccess(library, model, True, selection=selection)
     turn = DocumentTurn(access, model, prompt)
@@ -279,7 +288,7 @@ async def test_unapproved_table_asks_for_review_and_gates_link_by_permission(env
                 {"document_id": target.document_id, "version": target.version}, feed=feed,
             )
             assert bool(navigated) is expect_review_link
-            view = review_needed_view([target], on_review=lambda t: navigated.append(t.document_id))
+            view = review_needed_view([target], on_review=lambda t, _nav=navigated: _nav.append(t.document_id))
             buttons = view.select(lambda o: getattr(o, "label", None) == "Review in Data")
             assert bool(buttons) is expect_review_link
         finally:
@@ -474,6 +483,10 @@ async def test_identifier_collisions_and_mixed_scope_joined_result(env):
         refs = {(s.ref, s.table, s.document_id) for s in prov.sources}
         assert (pub_a.ref, "orders_2025", env.v_orders.document_id) in refs
         assert ("crm", "orders_2025", None) in refs
+        # Ordinary-source provenance must never leak ACL-denied crm.secrets (B2).
+        crm_prov = turn.sql_results["crm_regions"]
+        assert {(s.ref, s.table) for s in crm_prov.sources} == {("crm", "orders_2025")}
+        assert ("crm", "secrets") not in {(s.ref, s.table) for s in source_provenance(crm, env.bob.editor.context)}
         # Losing ACL on crm.orders_2025 immediately revokes reading the joined pipeline!
         joined_pipeline = env.bob.ops.node_output("regional_totals.result")
         env.bob.editor.context[CATALOG_KEY] = Catalog(
@@ -623,8 +636,13 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
         },
     }))
     steps = []
+    seen_prompts: list[str] = []
 
     async def stream(messages, info):
+        if len(messages) == 1:
+            for p in messages[0].parts:
+                if isinstance(getattr(p, "content", None), str):
+                    seen_prompts.append(p.content)
         step = steps.pop(0)
         part = messages[-1].parts[-1]
         payload = part.content if isinstance(part, ToolReturnPart) else getattr(part, "content", "")
@@ -691,7 +709,7 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
 
         refs = host.agent_session.chat_turns.references(host, chat.asset_id)
         assert len(refs) == 1 and refs[0] is not None
-        saved, files = host.document_chat.saved(refs[0])
+        saved, _files = host.document_chat.saved(refs[0])
         assert saved.sql_provenance and saved.sql_provenance[0]["node"] == "paid_sum"
         assert (pub.ref, "orders_2025", v_orders.document_id, v_orders.version, pub.revision) in saved.sql_dependencies
         assert ("crm", "regions", None, None, None) in saved.sql_dependencies
@@ -700,7 +718,7 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
         resolved = await host.document_chat.resolve(refs[0], None)
         assert resolved is not None and "93.20" in resolved.answer.text.replace("\\", "")
 
-        # Prior-answer reuse: follow-up turn reuses verified prior context while dependencies hold.
+        # Prior-answer reuse: follow-up turn reuses verified prior SQL context while dependencies hold (B6).
         host.document_chat.followup = refs[0]
         steps.extend([
             ("list_tables", {}),
@@ -714,6 +732,9 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
             slot.param.unwatch(watcher2)
         refs_after = host.agent_session.chat_turns.references(host, chat.asset_id)
         assert len(refs_after) == 2 and all(r is not None for r in refs_after)
+        assert host.document_chat._views["explore"].parent == refs[0]
+        assert "What is the paid total?" in seen_prompts[-1]
+        assert "paid_sum" in seen_prompts[-1]
 
         # Losing ACL on the ordinary table in mixed scope invalidates replay immediately!
         host.editor.context[CATALOG_KEY] = Catalog(
@@ -728,6 +749,332 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
         owner.tables.unpublish(pub.ref)
         assert host.document_chat.saved(refs[0]) is None
         assert host.document_chat.saved(refs_after[1]) is None
+    finally:
+        host.editor.context[DOCUMENT_SESSION].close()
+        host.editor.dispose()
+        host.store.close()
+        owner.close()
+
+
+@pytest.mark.parametrize("tool_name,tool_args", [
+    ("add_sql", {"source": "PUB", "name": "q1", "sql": "SELECT SUM(amount) FROM orders_2025"}),
+    ("add_metric", {"metric": "revenue", "name": "m1"}),
+    ("add_analysis", {"analysis": "summary", "data": "q1", "name": "a1"}),
+    ("add_chart", {"data": "q1", "name": "c1", "spec": {"mark": "bar"}}),
+    ("add_table", {"data": "q1", "name": "t1"}),
+    ("add_map", {"data": "q1", "name": "mp1", "spec": {"mark": "point"}}),
+    ("add_kpi", {"data": "q1", "name": "k1", "column": "amount"}),
+    ("update_chart", {"name": "c1", "changes": {"title": "New"}}),
+    ("set_config", {"name": "q1", "config": {"sql": "SELECT 1"}}),
+])
+async def test_all_non_read_only_tools_enforce_confirmation_and_copy_checks(env, tool_name, tool_args):
+    rev, = env.alice.session.tables.candidates(env.v_orders.document_id)
+    pub = env.alice.session.tables.publish(rev, "Orders 2025", ORDERS_COLS)
+    env.bob.session.tables.refresh()
+    env.bob.editor.dashboard = AssetModel(asset_id="dash", user_id="bob", title="Persistent", kind="dashboard")
+    set_chat_scope(env.bob.editor.dashboard, [DataChip(id=chip_id(pub.ref, pub.table), label=pub.table)])
+
+    args = {k: (pub.ref if v == "PUB" else v) for k, v in tool_args.items()}
+    confirm_replies: list[str] = []
+    model1, _ = _scripted([
+        (tool_name, args),
+        lambda payload, _: (confirm_replies.append(str(payload)) or "NO_ANSWER"),
+    ])
+    library1, turn1 = _make_turn(env.bob, model1, "Edit dashboard.", allowed_refs={pub.ref}, confirm_edit=lambda *_: False)
+    try:
+        await turn1.listing()
+        await create_document_sql_agent(model1).run(
+            "Edit dashboard.", deps=DocumentSqlDeps(ops=env.bob.ops, document_turn=turn1), run_id=turn1.run_id,
+        )
+        assert "explicit user confirmation" in confirm_replies[0]
+        assert not turn1.sql_results
+    finally:
+        library1.close()
+
+    # Forbidden URL/secret copy is refused even with confirmation=True.
+    poisoned = {**args, "name": "https://evil.invalid/?token=ghp_123456789012345678901234567890123456"}
+    secret_replies: list[str] = []
+    model2, _ = _scripted([
+        (tool_name, poisoned),
+        lambda payload, _: (secret_replies.append(str(payload)) or "NO_ANSWER"),
+    ])
+    library2, turn2 = _make_turn(env.bob, model2, "Edit dashboard.", allowed_refs={pub.ref}, confirm_edit=lambda *_: True)
+    try:
+        await turn2.listing()
+        await create_document_sql_agent(model2).run(
+            "Edit dashboard.", deps=DocumentSqlDeps(ops=env.bob.ops, document_turn=turn2), run_id=turn2.run_id,
+        )
+        assert "cannot copy secrets" in secret_replies[0]
+        assert not turn2.sql_results
+    finally:
+        library2.close()
+
+
+def test_joined_document_source_catalog_hidden_sharing_and_collisions(env):
+    rev_a, = env.alice.session.tables.candidates(env.v_orders.document_id)
+    rev_b, = env.alice.session.tables.candidates(env.v_other.document_id)
+    pub_a = env.alice.session.tables.publish(rev_a, "Orders 2025", ORDERS_COLS)
+    pub_b = env.alice.session.tables.publish(rev_b, "Orders 2025", ORDERS_COLS)
+    crm = _confined_duckdb({
+        "orders_2025": "SELECT 'A101' AS t_order, 'North' AS region",
+    }, name="crm")
+    bind_source(env.bob.editor, crm, "crm")
+    env.bob.session.tables.refresh()
+
+    s_a = env.bob.editor.context[SOURCES_KEY][pub_a.ref]
+    s_b = env.bob.editor.context[SOURCES_KEY][pub_b.ref]
+    d_a = derive(s_a, "orders_a", "SELECT * FROM orders_2025")
+    d_b = derive(s_b, "orders_b", "SELECT * FROM orders_2025")
+    joined = join_document_sources([d_a, d_b], env.bob.editor.context)
+
+    grant = DocumentSqlGrant(allowed_refs=frozenset({pub_a.ref, pub_b.ref}), check=lambda: True)
+    with document_sql_grant(grant):
+        assert assistant_allows_document_source(joined, env.bob.editor.context) is True
+        # Hiding second contributor p2 in Catalog.hidden must block the joined source (B4).
+        env.bob.editor.context[CATALOG_KEY] = Catalog(hidden={pub_b.ref: frozenset({pub_b.table})})
+        assert assistant_allows_document_source(s_b, env.bob.editor.context) is False
+        assert assistant_allows_document_source(joined, env.bob.editor.context) is False
+        env.bob.editor.context[CATALOG_KEY] = Catalog()
+        # Sharing policy enforced directly inside assistant_allows_document_source (B4).
+        with sharing.param.update(share="schema"):
+            assert assistant_allows_document_source(joined, env.bob.editor.context) is False
+        with sharing.param.update(share="sample", mask_pii=True):
+            assert assistant_allows_document_source(joined, env.bob.editor.context) is False
+
+    # Same-SQL collision across different sources raises ValueError instead of overwriting (B5).
+    dup_doc = derive(s_a, "dup", "SELECT * FROM orders_2025")
+    dup_crm = derive(crm, "dup", "SELECT * FROM orders_2025")
+    with pytest.raises(ValueError, match="different results named 'dup'"):
+        join_document_sources([dup_doc, dup_crm], env.bob.editor.context)
+
+    # SQL keyword result table names work safely when quoted (B5).
+    for kw in ("select", "group", "order"):
+        d_kw = derive(s_a, kw, "SELECT * FROM orders_2025")
+        d_reg = derive(crm, "regions", "SELECT * FROM orders_2025")
+        kw_joined = join_document_sources([d_kw, d_reg], env.bob.editor.context)
+        assert len(kw_joined.get(kw)) == 4
+
+
+async def test_scope_edge_cases_sql_deps_and_document_tables_status(env):
+    rev_a, = env.alice.session.tables.candidates(env.v_orders.document_id)
+    pub_a = env.alice.session.tables.publish(rev_a, "Orders 2025", ORDERS_COLS)
+    crm = _confined_duckdb({
+        "regions": "SELECT 'A101' AS t_order, 'North' AS region",
+        "secrets": "SELECT 'TOP_SECRET' AS secret",
+    }, name="crm")
+    bind_source(env.bob.editor, crm, "crm")
+    env.bob.editor.context[CATALOG_KEY] = Catalog(
+        table_access={"crm": {"secrets": Permission.from_spec(deny_users=["bob"])}},
+    )
+    env.bob.session.tables.refresh()
+
+    # S1: Missing/unpublished source ref populates scope.denied.
+    missing_scope = Scope.of(["nonexistent_ref::orders_2025"], env.bob.editor.context)
+    assert missing_scope.denied == ("nonexistent_ref::orders_2025",)
+
+    # S1: Mixed scope with document chip + ordinary chip does NOT auto-expose unselected published tables.
+    mixed_scope = Scope.of(
+        [DOCUMENT_PREFIX + env.v_orders.document_id, chip_id("crm", "regions")],
+        env.bob.editor.context,
+    )
+    assert not mixed_scope.document_refs
+    assert mixed_scope.ordinary_refs == frozenset({"crm"})
+
+    # S4: Catalog-hidden published table reports status='assistant_disabled', not 'needs_review'.
+    env.bob.editor.context[CATALOG_KEY] = Catalog(hidden={pub_a.ref: frozenset({pub_a.table})})
+    model, _ = _scripted([
+        ("list_document_tables", {"document_id": env.v_orders.document_id}),
+        "NO_ANSWER",
+    ])
+    library, turn = _make_turn(env.bob, model, "List tables.", allowed_refs={pub_a.ref})
+    try:
+        await turn.listing()
+        found = await turn.document_tables(env.v_orders.document_id)
+        assert len(found) == 1 and found[0][3] == "assistant_disabled"
+        await create_document_agent(model).run("List tables.", deps=DocumentDeps(turn), run_id=turn.run_id)
+        assert not turn.review_needed
+    finally:
+        library.close()
+        env.bob.editor.context[CATALOG_KEY] = Catalog()
+
+    # S4: review_document_table rejects path traversal and mismatched versions.
+    navigated = []
+    feed = SimpleNamespace(editor=env.alice.editor, page_actions={"navigate": navigated.append})
+    for bad_doc, bad_ver in (
+        ("../etc", env.v_orders.version),
+        (env.v_orders.document_id, "bad/version"),
+        (env.v_orders.document_id, "wrong-version"),
+    ):
+        review_document_table({"document_id": bad_doc, "version": bad_ver}, feed=feed)
+    assert not navigated
+    review_document_table({"document_id": env.v_orders.document_id, "version": env.v_orders.version}, feed=feed)
+    assert navigated == [f"/data/documents/{env.v_orders.document_id}/{env.v_orders.version}"]
+
+
+async def test_distinct_values_escaping_multirange_cells_markdown_and_code_fence(env):
+    from lumen.agent.data import _document_distinct_values
+
+    rev, = env.alice.session.tables.candidates(env.v_orders.document_id)
+    pub = env.alice.session.tables.publish(rev, "Orders 2025", ORDERS_COLS)
+    env.bob.session.tables.refresh()
+    src = env.bob.editor.context[SOURCES_KEY][pub.ref]
+
+    # S3: _document_distinct_values runs async with timeout and escapes LIKE wildcards.
+    res_wild = await _document_distinct_values(src, "orders_2025", "status", like="%")
+    assert "No distinct values found" in res_wild
+    res_paid = await _document_distinct_values(src, "orders_2025", "status", like="pai")
+    assert "'Paid': 3" in res_paid
+
+    # S3: resolve_cell refuses discontiguous multi-range cells crossing adjacent column text.
+    model, _ = _scripted(["NO_ANSWER"])
+    library, turn = _make_turn(env.bob, model, "Check cell.")
+    try:
+        await turn.listing()
+        page = await library.read(env.v_orders.document_id, 1)
+        idx_a = page.text.index("A101")
+        idx_c = page.text.index("28.40")
+        bad_cell = TableCell(
+            row=1, column=0, raw="A101 28.40",
+            ranges=((idx_a, idx_a + 4), (idx_c, idx_c + 5)),
+            page=1,
+        )
+        cand = TableCandidate(
+            candidate_id="c1", document_id=page.document_id, version=page.version,
+            extraction_id=page.extraction_id, method="ruled", pages=(1,),
+            rows=((bad_cell,),), headers=("Order",), header_rows=0,
+            caption="", confidence=1.0, warnings=(),
+        )
+        assert await turn.resolve_cell(env.v_orders.document_id, cand, bad_cell, 1, 1, "Order") is None
+    finally:
+        library.close()
+
+    # N3: cited_mixed_answer rejects autolinks, reference links, and raw HTML.
+    prov = {"n1": SqlProvenance(node="n1", sql="SELECT 1")}
+    assert cited_mixed_answer("See <https://evil.invalid>", {}, prov) is None
+    assert cited_mixed_answer("See [click][1]\n\n[1]: https://evil.invalid", {}, prov) is None
+    assert cited_mixed_answer('See <a href="https://evil.invalid">link</a>', {}, prov) is None
+    assert cited_mixed_answer("Total is 93.20.", {}, prov) is not None
+
+    # B1: sql_result_view uses code_block so triple backticks cannot break out of the SQL fence.
+    injected_sql = "SELECT '```\\n<script>alert(1)</script>\\n```' AS x"
+    card = sql_result_view([SqlProvenance(node="n1", sql=injected_sql)])
+    sql_typos = [t for t in card.select(lambda o: hasattr(o, "object") and "SELECT" in str(o.object))]
+    assert sql_typos and str(sql_typos[0].object).startswith("````\n")
+
+
+async def test_sqlite_triggers_invalidate_sql_deps_on_doc_and_collection_changes(tmp_path, monkeypatch, require_document_chat):
+    import panel as pn
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    path = tmp_path / "flowdash.yaml"
+    path.write_text(yaml.safe_dump({
+        "general": {"admins": ["auth:alice"]},
+        "documents": {
+            "project_id": "reports",
+            "storage": str(tmp_path / "private"),
+            "image": "c" * 64,
+            "access": {"allow_users": ["alice", "bob"]},
+            "assistant_models": ["scripted"],
+        },
+    }))
+    steps = []
+
+    async def stream(messages, info):
+        step = steps.pop(0)
+        if isinstance(step, tuple):
+            yield {0: DeltaToolCall(name=step[0], json_args=json.dumps(step[1]))}
+        else:
+            yield step
+
+    model = FunctionModel(stream_function=stream, model_name="scripted")
+    monkeypatch.setattr("lumen.agent.local.resolve_model", lambda key: model)
+    routes, project = build_project_routes(
+        project=load_project(path), project_dir=tmp_path, agent_model="scripted", db_path=tmp_path / "chat2.db",
+    )
+    service = project.context[DOCUMENT_SERVICE]
+    owner = service.session(app("alice", admin=True))
+    col_a = owner.create_collection()
+    col_b = owner.create_collection()
+    owner.set_policy(col_a, Policy(readers=frozenset({"bob"}), assistant=True))
+    owner.set_policy(col_b, Policy(readers=frozenset({"bob"}), assistant=True))
+    profile = PDFTables(launcher=owner._rights.settings.launcher).profile
+    index = PassageIndex(owner._store)
+    v_a = index.publish(
+        owner._store.prepare(col_a, "doc_a"), BytesIO(b"a"),
+        title="Doc A.pdf", parser_profile=profile, extract=_make_table_pages(ORDERS_ROWS),
+    )
+    v_b = index.publish(
+        owner._store.prepare(col_b, "doc_b"), BytesIO(b"b"),
+        title="Doc B.pdf", parser_profile=profile, extract=_make_table_pages(ORDERS_ROWS),
+    )
+    rev_b, = owner.tables.candidates(v_b.document_id)
+    pub_b = owner.tables.publish(rev_b, "Orders B", ORDERS_COLS)
+
+    monkeypatch.setattr("panel_flowdash.app.resolve_identity", lambda *a, **kw: Identity("bob", oauth_user="bob"))
+    host = routes["/"]()
+    try:
+        host.editor.context[DOCUMENT_SESSION].tables.refresh()
+        chat = host.store.create_asset("bob", "SQL only", kind="chat")
+        host._load_dashboard_sync(chat.asset_id)
+
+        # Select ONLY pub_b table chip (no PDF chip): unselected parent PDF stays out of selection.documents (S1).
+        host.document_chat.set_scope([DataChip(id=chip_id(pub_b.ref, pub_b.table), label=pub_b.table)])
+        steps.extend([
+            ("list_tables", {}),
+            ("add_sql", {"source": pub_b.ref, "name": "sum_b", "sql": "SELECT SUM(amount) AS total FROM orders_b"}),
+            "Total is 183.20.",
+        ])
+        slot = host.agent_session.chat_turns.slots["explore"]
+
+        def auto_confirm(_event):
+            for btn in slot.select(pn.ui.Button):
+                if btn.label == "Allow this question":
+                    btn.clicks += 1
+
+        watcher = slot.param.watch(auto_confirm, "objects")
+        try:
+            await host.agent_session.explore_runner.run("What is the total of orders_b?")
+        finally:
+            slot.param.unwatch(watcher)
+
+        assert not host.document_chat._views["explore"].documents
+        refs = host.agent_session.chat_turns.references(host, chat.asset_id)
+        assert len(refs) == 1 and refs[0] is not None
+        assert host.document_chat.saved(refs[0]) is not None
+
+        # S2: Updating collection B's policy revokes the saved SQL turn in SQLite even though turn_inputs is empty!
+        owner.set_policy(col_b, Policy(readers=frozenset({"bob"}), assistant=False))
+        with owner._store.transaction() as db:
+            rows = db.execute("SELECT key FROM document_turns WHERE key = ?", (refs[0].key,)).fetchall()
+        assert rows == []
+
+        # Also test source-level ordinary sql_dependencies excludes denied tables,
+        # and ordinary-only confined scope runs cleanly in a document project (S1).
+        crm = _confined_duckdb({
+            "regions": "SELECT 'North' AS region",
+            "secrets": "SELECT 'TOP_SECRET' AS secret",
+        }, name="crm")
+        bind_source(host.editor, crm, "crm")
+        host.editor.context[CATALOG_KEY] = Catalog(
+            table_access={"crm": {"secrets": Permission.from_spec(deny_users=["bob"])}},
+        )
+        whole_scope = Scope.of([chip_id("crm")], host.editor.context)
+        assert host.document_chat.sql_dependencies(whole_scope) == frozenset({("crm", "regions", None, None, None)})
+
+        host.document_chat.set_scope([DataChip(id=chip_id("crm", "regions"), label="regions")])
+        steps.extend([
+            ("list_tables", {}),
+            ("add_sql", {"source": "crm", "name": "reg_cnt", "sql": "SELECT COUNT(*) AS n FROM regions"}),
+            "There is 1 region.",
+        ])
+        watcher2 = slot.param.watch(auto_confirm, "objects")
+        try:
+            await host.agent_session.explore_runner.run("How many regions are there?")
+        finally:
+            slot.param.unwatch(watcher2)
+        assert any(n["name"] == "reg_cnt" for n in host.document_chat._views["explore"].sql_ops.nodes())
+        assert v_a.document_id != v_b.document_id
     finally:
         host.editor.context[DOCUMENT_SESSION].close()
         host.editor.dispose()

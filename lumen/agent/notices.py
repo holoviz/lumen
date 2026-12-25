@@ -11,6 +11,8 @@ nor data that quotes a refusal raises one.
 """
 from __future__ import annotations
 
+import re
+import sqlite3
 import threading
 
 from collections import OrderedDict
@@ -25,7 +27,8 @@ from panel_flowdash.agent import (
 
 from ..flowdash.home import chip_id
 
-Kind = Literal["scope", "turned_off", "access", "review_needed"]
+Kind = Literal["scope", "turned_off", "access"]
+_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # Joins a source and its table, as in "windfarm > manufacturers" with a single right-pointing angle quote.
 IN = "\u203a"
@@ -153,11 +156,6 @@ def notice(refusal: Refusal) -> ChatNotice:
             "Dashboards that already show it are not affected.",
             actions=actions,
         )
-    if refusal.kind == "review_needed":
-        return ChatNotice(
-            "info", f"Review required for {where}",
-            f"This table in {where} has not been reviewed and published to Data yet, so I cannot compute from it.",
-        )
     return ChatNotice(
         "warning", f"You don't have access to {where}",
         "Your access rules don't include it, so I can't read it. An admin can give you access.",
@@ -240,16 +238,28 @@ def review_document_table(
     arguments: Mapping[str, Any], picked: Any = None, run_id: str | None = None, feed: Any = None,
 ) -> None:
     """Open the document's Data review page only if the live session may open the review UI."""
+    from ..documents.models import DocumentError
     from ..flowdash.project import DOCUMENT_SESSION
 
     document_id = arguments.get("document_id")
     version = arguments.get("version")
-    if not document_id or not version:
+    if (
+        not isinstance(document_id, str)
+        or not isinstance(version, str)
+        or document_id in (".", "..")
+        or version in (".", "..")
+        or not _PATH_SEGMENT.fullmatch(document_id)
+        or not _PATH_SEGMENT.fullmatch(version)
+    ):
         return
     editor = getattr(feed, "editor", None)
     context = getattr(editor, "context", None) if editor is not None else None
     session = context.get(DOCUMENT_SESSION) if isinstance(context, Mapping) else None
     if session is None or not session.tables.can_review(document_id):
+        return
+    try:
+        session._store.resolve(document_id, version=version)
+    except (DocumentError, sqlite3.Error):
         return
     _navigate(feed, f"/data/documents/{document_id}/{version}")
 

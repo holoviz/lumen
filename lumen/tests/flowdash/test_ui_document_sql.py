@@ -135,7 +135,7 @@ def doc_sql_server(tmp_path, monkeypatch, require_document_chat):
                     "name": "status_chart",
                     "spec": {
                         "width": 460,
-                        "height": 240,
+                        "height": 180,
                         "title": "Orders total by status",
                         "mark": "bar",
                         "encoding": {
@@ -148,11 +148,10 @@ def doc_sql_server(tmp_path, monkeypatch, require_document_chat):
                 yield "Paid orders total 93.20 and cancelled orders total 90.00."
             else:
                 yield "NO_ANSWER"
+        elif ("chart" in question.lower() or "status" in question.lower()) and state["pub"] is not None:
+            yield {0: DeltaToolCall(name="list_tables", json_args="{}")}
         else:
-            if ("chart" in question.lower() or "status" in question.lower()) and state["pub"] is not None:
-                yield {0: DeltaToolCall(name="list_tables", json_args="{}")}
-            else:
-                yield {0: DeltaToolCall(name="list_document_tables", json_args="{}")}
+            yield {0: DeltaToolCall(name="list_document_tables", json_args="{}")}
 
     model = FunctionModel(stream_function=stream, model_name="scripted")
     monkeypatch.setattr("lumen.agent.local.resolve_model", lambda key: model)
@@ -223,7 +222,7 @@ def _ask_explore(page, question: str) -> None:
 
 
 def test_quoted_cell_and_review_needed_notice_permission_gating(page, browser, doc_sql_server):
-    routes, service, owner, version, secret, calls, _state, _hosts = doc_sql_server
+    routes, service, _owner, _version, secret, _calls, _state, _hosts = doc_sql_server
     page.set_viewport_size({"width": 1440, "height": 900})
     page.context.add_cookies(_cookies("alice", secret))
     serve_component(
@@ -316,6 +315,7 @@ def test_sql_backed_chart_values_provenance_and_denied_mixed_scope(page, doc_sql
     expect(result_view.locator("canvas, svg").first).to_be_visible(timeout=15000)
     expect(page.locator(".fd-private-answer:visible")).to_contain_text("Paid orders total 93.20")
     expect(page.locator(".fd-private-answer:visible")).to_contain_text("cancelled orders total 90.00")
+    result_view.scroll_into_view_if_needed()
     _shot(page, "DX35-sql-provenance-card")
 
     # Verify the actual underlying SQL node data in the live session matches exact values.

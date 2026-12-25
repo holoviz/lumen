@@ -254,7 +254,10 @@ async def test_hosted_tools_and_notices_use_the_same_selection(hosted, user):
 
     host = hosted.open(user)
     _scope(host, DOCUMENT_PREFIX + hosted.first, 'table::orders')
-    assert [d.document_id for d in scope_of(host.agent_session.ops).documents] == [hosted.first]
+    mixed = scope_of(host.agent_session.ops)
+    assert [d.document_id for d in mixed.documents] == [hosted.first]
+    assert mixed.denied == ('table::orders',)
+    _scope(host, DOCUMENT_PREFIX + hosted.first)
     hosted.steps.extend([
         ('read_passage', {'document_id': hosted.second, 'page': 1}),
         ('read_passage', {'document_id': hosted.first, 'page': 1}),

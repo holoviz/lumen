@@ -254,15 +254,13 @@ class Scope:
         if not chips:
             return None
         from .access import can_access_source
-        from .catalog import CATALOG_KEY
+        from .catalog import is_catalog_hidden
         from .documents_tables import confined, document_project, document_read
         from .nodes import lookup_source
         from .project import DOCUMENT_SESSION
 
         identity = session_identity(context)
         is_doc_project = document_project(context)
-        catalog = context.get(CATALOG_KEY)
-        hidden_by_ref = getattr(catalog, "hidden", None) or {}
         tables: dict[int, tuple[str, set[str] | None]] = {}
         labels = []
         requested = set()
@@ -270,16 +268,6 @@ class Scope:
         explicit_doc_ids: set[str] = set()
         ordinary_refs: set[str] = set()
         denied: list[str] = []
-
-        def _catalog_hidden(src, src_ref, tbl):
-            if tbl is None or not hidden_by_ref:
-                return False
-            key = tbl.strip().lower()
-            return any(
-                (r == src_ref or lookup_source(r, context) is src)
-                and any(str(name).strip().lower() == key for name in names)
-                for r, names in hidden_by_ref.items()
-            )
 
         for chip in chips:
             value = chip if isinstance(chip, str) else _chip_value(chip, "id")
@@ -292,13 +280,14 @@ class Scope:
             labels.append(f"{ref}.{table}" if table else ref)
             source = lookup_source(ref, context)
             if source is None:
+                denied.append(value)
                 continue
             if read := document_read(source):
                 target_table = table or read.table
                 if (
                     target_table.strip().lower() != read.table.lower()
                     or not read.assistant_allows(context, identity)
-                    or _catalog_hidden(source, read.ref, read.table)
+                    or is_catalog_hidden(source, read.ref, read.table, context)
                 ):
                     denied.append(value)
                     continue
@@ -310,7 +299,7 @@ class Scope:
                     (is_doc_project and not confined(source))
                     or not can_access_source(source, context, identity=identity)
                     or (table is not None and not can_access_table(source, table, context, identity=identity))
-                    or _catalog_hidden(source, ref, table)
+                    or is_catalog_hidden(source, ref, table, context)
                 )
                 if ordinary_denied:
                     denied.append(value)
@@ -335,13 +324,13 @@ class Scope:
                 denied.extend(sorted(requested))
             labels.append(count_text(len(documents), "document"))
             session = context.get(DOCUMENT_SESSION)
-            if documents and session is not None:
+            if documents and session is not None and not ordinary_refs:
                 selected_ids = {d.document_id for d in documents}
                 for pub in session.tables.assistant_published():
                     if pub.document_id not in selected_ids or pub.document_id in explicit_doc_ids:
                         continue
                     source = lookup_source(pub.ref, context)
-                    if source is None or _catalog_hidden(source, pub.ref, pub.table):
+                    if source is None or is_catalog_hidden(source, pub.ref, pub.table, context):
                         continue
                     doc_refs.add(pub.ref)
                     _, found = tables.setdefault(id(source), (pub.ref, set()))
