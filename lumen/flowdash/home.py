@@ -140,6 +140,45 @@ def chip_description(source: Source, table: str) -> str:
     return text.strip() if isinstance(text, str) else ""
 
 
+def _document_table_chips(context: Mapping[str, t.Any], identity: t.Any) -> list[dict[str, str]]:
+    """Published document table chips permitted for the assistant under current sharing and catalog rules."""
+    from ..data.sharing import sharing
+    from .project import DOCUMENT_SESSION
+
+    session = context.get(DOCUMENT_SESSION)
+    if (
+        session is None or not session._rights.assistant
+        or sharing.share != "sample" or sharing.mask_pii
+        or not session._rights.settings.models
+    ):
+        return []
+    if identity is not None and identity != session._rights.identity:
+        return []
+    try:
+        publications = session.tables.assistant_published()
+    except Exception:
+        return []
+    if not publications:
+        return []
+    titles = {}
+    try:
+        titles = {d.document_id: d.title for d in session._store.list(assistant=True)}
+    except Exception:
+        pass
+    chips = []
+    for pub in publications:
+        title = " ".join(titles.get(pub.document_id, "").split())
+        detail = f"{title} · published table" if title else "Published document table"
+        chips.append({
+            "id": chip_id(pub.ref, pub.table),
+            "label": pub.table,
+            "group": "Document tables",
+            "kind": "document_table",
+            "detail": detail,
+        })
+    return chips
+
+
 def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -> list[dict[str, str]]:
     """
     The Ask home's chips for the session whose editor context is
@@ -148,9 +187,13 @@ def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -
     the chip's detail where the catalog knows them and its description on
     hover.
     """
+    from .documents_tables import document_read
+
     identity = identity if identity is not None else session_identity(context)
     chips = []
     for ref, source in authorized_sources(context, identity=identity).items():
+        if document_read(source):
+            continue
         try:
             tables = chip_tables(source, context, identity)
         except Exception as exc:
@@ -163,6 +206,7 @@ def data_chips(context: Mapping[str, t.Any], identity: Identity | None = None) -
             if description := chip_description(source, table):
                 chip["description"] = description
             chips.append(chip)
+    chips.extend(_document_table_chips(context, identity))
     if chat := _document_chat(context):
         chips.extend(chat.chips(identity))
     return chips
@@ -187,21 +231,44 @@ class Scope:
     An empty document selection is distinct from a table-only scope.
     """
 
-    def __init__(self, entries: Mapping[int, tuple[str, frozenset[str] | None]], labels: Sequence[str], documents=None):
+    def __init__(
+        self, entries: Mapping[int, tuple[str, frozenset[str] | None]], labels: Sequence[str],
+        documents=None, *, document_refs: frozenset[str] = frozenset(),
+        ordinary_refs: frozenset[str] = frozenset(), denied: tuple[str, ...] = (),
+    ):
         self._entries = dict(entries)
         self.labels = list(labels)
         self.documents = documents
+        self.document_refs = document_refs
+        self.ordinary_refs = ordinary_refs
+        self.denied = denied
+
+    @property
+    def mixed(self) -> bool:
+        """Whether this scope combines document evidence or published document refs with ordinary sources."""
+        return bool((self.documents or self.document_refs) and self.ordinary_refs)
 
     @classmethod
     def of(cls, chips: Sequence[t.Any] | None, context: Mapping[str, t.Any]) -> Scope | None:
         """The scope of ``chips``, a chat's ``DataChip``s or their ids, or None when there are none."""
         if not chips:
             return None
+        from .access import can_access_source
+        from .catalog import is_catalog_hidden
+        from .documents_tables import confined, document_project, document_read
         from .nodes import lookup_source
+        from .project import DOCUMENT_SESSION
 
+        identity = session_identity(context)
+        is_doc_project = document_project(context)
         tables: dict[int, tuple[str, set[str] | None]] = {}
         labels = []
         requested = set()
+        explicit_doc_refs: set[str] = set()
+        explicit_doc_ids: set[str] = set()
+        ordinary_refs: set[str] = set()
+        denied: list[str] = []
+
         for chip in chips:
             value = chip if isinstance(chip, str) else _chip_value(chip, "id")
             if not isinstance(value, str) or not value:
@@ -213,7 +280,33 @@ class Scope:
             labels.append(f"{ref}.{table}" if table else ref)
             source = lookup_source(ref, context)
             if source is None:
+                denied.append(value)
                 continue
+            if read := document_read(source):
+                target_table = table or read.table
+                if (
+                    target_table.strip().lower() != read.table.lower()
+                    or not read.assistant_allows(context, identity)
+                    or is_catalog_hidden(source, read.ref, read.table, context)
+                ):
+                    denied.append(value)
+                    continue
+                explicit_doc_refs.add(read.ref)
+                if read.document_id:
+                    explicit_doc_ids.add(read.document_id)
+            else:
+                ordinary_denied = (
+                    (is_doc_project and not confined(source))
+                    or not can_access_source(source, context, identity=identity)
+                    or (table is not None and not can_access_table(source, table, context, identity=identity))
+                    or is_catalog_hidden(source, ref, table, context)
+                )
+                if ordinary_denied:
+                    denied.append(value)
+                    if is_doc_project:
+                        continue
+                else:
+                    ordinary_refs.add(ref)
             _, found = tables.setdefault(id(source), (ref, set()))
             if found is None:
                 continue
@@ -221,13 +314,36 @@ class Scope:
                 tables[id(source)] = (ref, None)
             else:
                 found.add(table)
-        entries = {key: (ref, None if found is None else frozenset(found)) for key, (ref, found) in tables.items()}
+
         documents = None
+        doc_refs = set(explicit_doc_refs)
         if requested:
             chat = _document_chat(context)
             documents = chat.select(requested) if chat else ()
+            if not documents:
+                denied.extend(sorted(requested))
             labels.append(count_text(len(documents), "document"))
-        return cls(entries, labels, documents)
+            session = context.get(DOCUMENT_SESSION)
+            if documents and session is not None and not ordinary_refs:
+                selected_ids = {d.document_id for d in documents}
+                for pub in session.tables.assistant_published():
+                    if pub.document_id not in selected_ids or pub.document_id in explicit_doc_ids:
+                        continue
+                    source = lookup_source(pub.ref, context)
+                    if source is None or is_catalog_hidden(source, pub.ref, pub.table, context):
+                        continue
+                    doc_refs.add(pub.ref)
+                    _, found = tables.setdefault(id(source), (pub.ref, set()))
+                    if found is not None:
+                        found.add(pub.table)
+
+        entries = {key: (ref, None if found is None else frozenset(found)) for key, (ref, found) in tables.items()}
+        return cls(
+            entries, labels, documents,
+            document_refs=frozenset(doc_refs),
+            ordinary_refs=frozenset(ordinary_refs),
+            denied=tuple(denied),
+        )
 
     @staticmethod
     def _root(source: Source) -> Source:
@@ -235,15 +351,33 @@ class Scope:
 
         return root_of(source) if is_derived(source) else source
 
+    def _joined_allowed(self, source: Source) -> bool:
+        from .documents_tables import _Read, document_read
+
+        read = document_read(source)
+        if not read or not read.contributors:
+            return False
+        for contributor in read.contributors:
+            if isinstance(contributor, _Read):
+                if contributor.ref not in self.document_refs:
+                    return False
+            elif isinstance(contributor, tuple):
+                src, tables = contributor[0], contributor[1]
+                if not self.allows_source(src) or any(not self.allows_table(src, t) for t in tables):
+                    return False
+        return True
+
     def allows_source(self, source: Source) -> bool:
         """Whether a chip picks ``source``, or a table of it."""
-        return id(self._root(source)) in self._entries
+        root = self._root(source)
+        return id(root) in self._entries or self._joined_allowed(root)
 
     def tables(self, source: Source) -> frozenset[str] | None:
         """The tables of ``source`` in scope: None for all of them, empty for none."""
-        entry = self._entries.get(id(self._root(source)))
+        root = self._root(source)
+        entry = self._entries.get(id(root))
         if entry is None:
-            return frozenset()
+            return None if self._joined_allowed(root) else frozenset()
         return entry[1]
 
     def allows_table(self, source: Source, table: str) -> bool:

@@ -52,7 +52,9 @@ from .access import (
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
-from .documents_tables import document_read, require_access
+from .documents_tables import (
+    assistant_allows_document_source, document_read, require_access,
+)
 from .project import (
     Problem, Project, ProjectError, Section, register_section,
 )
@@ -307,7 +309,7 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
-    if document_read(source):
+    if document_read(source) and not assistant_allows_document_source(source, context):
         return TableNames(source.tables)
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
@@ -321,6 +323,31 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
     return _with_legacy_names(root, hidden) if hidden else TableNames()
 
 
+def is_catalog_hidden(
+    source: Source | None, ref: str | None, table: str | None, context: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether ``table`` of ``source`` (or ``ref``) is turned off for the assistant in ``context``'s catalog."""
+    if not table:
+        return False
+    if context is None:
+        from panel_flowdash import dashboard_context
+
+        context = dashboard_context()
+    catalog = context.get(CATALOG_KEY)
+    hidden_by_ref = getattr(catalog, "hidden", None)
+    if not hidden_by_ref:
+        return False
+    from .nodes import lookup_source
+
+    root = _root(source) if isinstance(source, Source) else None
+    target = str(table).strip().lower()
+    return any(
+        ((ref is not None and hidden_ref == ref) or (root is not None and lookup_source(hidden_ref, context) is root))
+        and any(str(name).strip().lower() == target for name in tables)
+        for hidden_ref, tables in hidden_by_ref.items()
+    )
+
+
 def assistant_tables(
     source: Source, context: Mapping[str, Any] | None = None, listed: Sequence[str] | None = None,
 ) -> list[str]:
@@ -329,7 +356,7 @@ def assistant_tables(
     without those turned off, of ``listed`` when given instead of listing
     them again.
     """
-    if document_read(source):
+    if document_read(source) and not assistant_allows_document_source(source, context):
         return []
     hidden = hidden_tables(source, context)
     return [table for table in authorized_tables(source, context, listed=listed) if table not in hidden]

@@ -19,7 +19,9 @@ import logging
 import sqlite3
 import threading
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import (
+    Callable, Iterator, Mapping, Sequence,
+)
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -38,7 +40,7 @@ from ..documents.models import DocumentError, TableCandidate
 from ..documents.policy import unavailable
 from ..documents.publications import Publication, Publications, TableReview
 from ..pipeline import DataFrame, Pipeline, _SchemaParam
-from ..sources.base import Source
+from ..sources.base import BaseSQLSource, Source
 from ..sources.duckdb import DuckDBSource
 from .audit import record_document
 from .project import DOCUMENT_SERVICE, DOCUMENT_SESSION
@@ -49,6 +51,98 @@ DENIED = "You do not have permission to read this document table."
 DOCUMENT_ENGINES = "lumen.document_engines"
 _CONFINED: WeakSet[duckdb.DuckDBPyConnection] = WeakSet()
 _ACTIVE: ContextVar[dict[threading.Event, Mapping[str, Any] | None] | None] = ContextVar("document_reads", default=None)
+
+
+@dataclass(frozen=True, repr=False)
+class DocumentSqlGrant:
+    """Per-run assistant permission to query selected published document refs."""
+
+    allowed_refs: frozenset[str]
+    check: Callable[[], bool]
+    confirm_edit: Callable[[str, Mapping[str, Any]], bool] | None = None
+
+
+_SQL_GRANT: ContextVar[DocumentSqlGrant | None] = ContextVar("document_sql_grant", default=None)
+
+
+def active_document_sql() -> DocumentSqlGrant | None:
+    """The active per-run document-SQL assistant grant, or None outside an authorized turn."""
+    return _SQL_GRANT.get()
+
+
+@contextmanager
+def document_sql_grant(grant: DocumentSqlGrant | None) -> Iterator[None]:
+    """Scope an assistant document-SQL grant to one run."""
+    token = _SQL_GRANT.set(grant)
+    try:
+        yield
+    finally:
+        _SQL_GRANT.reset(token)
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def assistant_allows_document_source(source: Any, context: Mapping[str, Any] | None = None) -> bool:
+    """Whether an explicitly authorized assistant turn may read ``source``, a published document source."""
+    from ..data.sharing import sharing
+
+    if sharing.share != "sample" or sharing.mask_pii:
+        return False
+    read = document_read(source)
+    if read is None:
+        return False
+    grant = _SQL_GRANT.get()
+    if grant is None:
+        return False
+    from .access import session_identity
+    from .catalog import is_catalog_hidden
+    from .nodes import lookup_source
+
+    if context is None:
+        editor = current_dashboard()
+        context = editor.context if editor is not None else read.context
+    try:
+        if not grant.check():
+            return False
+    except Exception:  # cleanup: ignore[blind-except] Fail closed on host checks.
+        return False
+    identity = session_identity(context)
+    if read.contributors:
+        for contributor in read.contributors:
+            if isinstance(contributor, _Read):
+                if contributor.ref not in grant.allowed_refs:
+                    return False
+                if not contributor.assistant_allows(context, identity):
+                    return False
+                bound = lookup_source(contributor.ref, context)
+                if is_catalog_hidden(bound, contributor.ref, contributor.table, context):
+                    return False
+            elif isinstance(contributor, tuple):
+                src, tables, statement = contributor
+                from .access import (
+                    can_access_source, can_access_table, sql_access_denial,
+                )
+                from .catalog import hidden_reads, hidden_tables
+
+                if not confined(src) or not can_access_source(src, context):
+                    return False
+                if any(
+                    not can_access_table(src, t, context) or is_catalog_hidden(src, None, t, context)
+                    for t in tables
+                ):
+                    return False
+                if statement and sql_access_denial(statement, src, context):
+                    return False
+                if statement and hidden_reads(statement, src, hidden_tables(src, context)):
+                    return False
+    else:
+        if read.ref not in grant.allowed_refs:
+            return False
+        if is_catalog_hidden(source, read.ref, read.table, context):
+            return False
+    return read.assistant_allows(context, identity)
 
 
 def document_project(context: Mapping[str, Any]) -> bool:
@@ -173,6 +267,10 @@ class _Read:
     checks: tuple[Callable[[], bool], ...] = ()
     revoked: threading.Event = field(default_factory=threading.Event)
     on_revoke: Callable[[_Read], None] | None = None
+    document_id: str = ""
+    candidate_id: str = ""
+    assistant_policy: Callable[[Mapping[str, Any], str, str], str | None] | None = None
+    contributors: tuple[Any, ...] = ()
 
     def catalog_allows(self, root, context):
         # Import here because access uses the source type during authorization.
@@ -185,13 +283,38 @@ class _Read:
         return all(can_access(p, self.identity, admin=lambda: session_is_admin(context)) for p in rules)
 
     def allows(self, context: Mapping[str, Any], identity: Identity | None) -> bool:
-        from .access import session_identity
+        from .access import (
+            can_access_source, can_access_table, session_identity,
+        )
         from .nodes import _raw_source
 
         if self.revoked.is_set() or identity is None or identity != self.identity:
             return False
         if session_identity(self.context) != self.identity:
             return False
+        if self.contributors:
+            try:
+                for contributor in self.contributors:
+                    if isinstance(contributor, _Read):
+                        if not contributor.allows(self.context, identity):
+                            self.revoke()
+                            return False
+                        if context is not self.context and not contributor.allows(context, identity):
+                            return False
+                    elif isinstance(contributor, tuple):
+                        src, tables, statement = contributor
+                        from .access import sql_access_denial
+
+                        if not confined(src) or not can_access_source(src, context, identity=identity):
+                            return False
+                        if any(not can_access_table(src, t, context, identity=identity) for t in tables):
+                            return False
+                        if statement and sql_access_denial(statement, src, context, identity=identity):
+                            return False
+                return all(check() for check in self.checks)
+            except Exception as exc:  # cleanup: ignore[blind-except] Fail closed for arbitrary host callbacks.
+                logger.warning("Joined document table access check failed (%s).", type(exc).__name__)
+                return False
         root = _raw_source(self.ref, self.context)
         if not isinstance(root, _DocumentSource) or root._read.revoked is not self.revoked:
             return False
@@ -213,6 +336,31 @@ class _Read:
             return (context is self.context or self.catalog_allows(root, context)) and all(check() for check in self.checks)
         except Exception as exc:  # cleanup: ignore[blind-except] Fail closed for arbitrary host callbacks.
             logger.warning("Document table access check failed (%s).", type(exc).__name__)
+            return False
+
+    def assistant_allows(self, context: Mapping[str, Any], identity: Identity | None = None) -> bool:
+        """Whether the assistant may read this table: live access AND parent assistant=True."""
+        from .access import session_identity
+
+        if identity is None:
+            identity = session_identity(context)
+        if not self.allows(context, identity):
+            return False
+        if self.contributors:
+            for contributor in self.contributors:
+                if isinstance(contributor, _Read) and not contributor.assistant_allows(context, identity):
+                    return False
+            return True
+        if self.assistant_policy is None:
+            return False
+        try:
+            if not self.revision or self.assistant_policy(self.context, self.publication, self.parent_version) != self.revision:
+                return False
+            if context is not self.context:
+                if self.assistant_policy(context, self.publication, self.parent_version) != self.revision:
+                    return False
+            return True
+        except Exception:  # cleanup: ignore[blind-except] Fail closed on policy check errors.
             return False
 
     def revoke(self):
@@ -270,7 +418,7 @@ class _DocumentSource(DuckDBSource):
     def from_frame(cls, read: _Read, table: str, frame: pd.DataFrame) -> _DocumentSource:
         source = cls(read)
         source._ingest_table(table, frame.copy())
-        source.tables = {table: source.sql_expr.format(table=table)}
+        source.tables = {table: f"SELECT * FROM {_quote_ident(table)}"}
         return source
 
     def create_sql_expr_source(self, tables, materialize=False, *, read=None):
@@ -339,6 +487,16 @@ class DocumentTables:
         self._editor = self._doc = None
         self._lock = threading.RLock()
 
+    def can_review(self, document_id: str) -> bool:
+        """Whether this session may open the Extracted Tables review UI for ``document_id``."""
+        return self._publications.can_review(document_id)
+
+    def readable_candidates(self, document_id: str, *, assistant: bool = False) -> tuple[TableCandidate, ...]:
+        """Extracted table candidates readable by this session."""
+        if assistant and not self._session._rights.assistant:
+            return ()
+        return self._publications.readable_candidates(document_id, assistant=assistant)
+
     def candidates(self, document_id: str) -> tuple[TableReview, ...]:
         return self._publications.candidates(document_id)
 
@@ -377,6 +535,25 @@ class DocumentTables:
                 and source._read.allows(self._editor.context, self._session._rights.identity)
             )
 
+    def assistant_published(self, document_id: str | None = None) -> tuple[Publication, ...]:
+        """Approvals currently permitted for the assistant (parent assistant=True, ACL, not hidden)."""
+        from .catalog import is_catalog_hidden
+
+        with self._lock:
+            if self._editor is None or not self._session._rights.assistant:
+                return ()
+            context = self._editor.context
+            identity = self._session._rights.identity
+            items = []
+            for p in self._publications.available(document_id):
+                source = self._bound.get(p.ref)
+                if source is None or not source._read.assistant_allows(context, identity):
+                    continue
+                if is_catalog_hidden(source, p.ref, p.table, context):
+                    continue
+                items.append(p)
+            return tuple(items)
+
     def provenance(self, ref: str) -> tuple[TableCandidate, int]:
         """Physical candidate lineage and current parent policy revision for a bound table."""
         with self._lock:
@@ -396,6 +573,14 @@ class DocumentTables:
         try:
             return self._publications.revision(ref, version)
         except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] None revokes the grant.
+            return None
+
+    def _assistant_policy(self, context, ref, version):
+        if context.get(DOCUMENT_SESSION) is not self._session or not self._session._rights.assistant:
+            return None
+        try:
+            return self._publications.assistant_revision(ref, version)
+        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] None denies assistant reads.
             return None
 
     def attach(self, editor, doc):
@@ -478,7 +663,8 @@ class DocumentTables:
         if ref in (context.get(SOURCE_ALIASES_KEY) or {}):
             return
         read = _Read(context, identity, ref, table, ref, publication.version, publication.revision,
-                     self._policy, on_revoke=self._revoked)
+                     self._policy, on_revoke=self._revoked, document_id=publication.document_id,
+                     candidate_id=publication.candidate_id, assistant_policy=self._assistant_policy)
         source = _DocumentSource(read)
         try:
             # Resolve aliases and table rules as for the final binding, before loading any rows.
@@ -487,7 +673,7 @@ class DocumentTables:
                 return
             data = self._publications.read(publication)
             source.connection.from_arrow(data).create(table)
-            source.tables = {table: source.sql_expr.format(table=table)}
+            source.tables = {table: f"SELECT * FROM {_quote_ident(table)}"}
             if (self._policy(context, ref, publication.version) != read.revision or
                     not read.catalog_allows(source, prospective)):
                 return
@@ -502,3 +688,191 @@ class DocumentTables:
             bind_source(self._editor, source, ref)
         except PermissionError:
             self._remove(read)
+
+
+def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str, Any] | None = None) -> _DocumentSource:
+    """Safely join confined result sources where at least one derives from a published document table.
+
+    Copies each input's materialized result tables into a fresh confined in-memory
+    DuckDB connection whose ``_Read`` re-checks every contributing document policy
+    and ordinary source ACL on every read.
+    """
+    from .access import can_access_source, can_access_table, session_identity
+    from .results import expand, results_of, root_of
+
+    if context is None:
+        editor = current_dashboard()
+        if editor is not None:
+            context = editor.context
+        else:
+            doc_reads = [document_read(s) for s in sources if document_read(s) is not None]
+            context = doc_reads[0].context if doc_reads else {}
+    identity = session_identity(context)
+    contributors: list[Any] = []
+    seen_reads: set[int] = set()
+    first_read: _Read | None = None
+    tables_data: dict[str, tuple[tuple[int, str], pd.DataFrame]] = {}
+    stored_schema: dict[str, Any] = {}
+
+    for src in sources:
+        root = root_of(src)
+        if not confined(root):
+            raise PermissionError("Document projects require a confined query engine.")
+        require_access(src, context)
+        results = results_of(src)
+        if read := document_read(src):
+            read.require(context)
+            if first_read is None:
+                first_read = read
+            items = read.contributors or (read,)
+            for item in items:
+                if isinstance(item, _Read):
+                    if id(item.revoked) not in seen_reads:
+                        seen_reads.add(id(item.revoked))
+                        contributors.append(item)
+                else:
+                    contributors.append(item)
+        if not results:
+            raise ValueError("Joining across sources requires SQL node results.")
+        ordinary_tables: list[str] = []
+        ordinary_stmts: list[str] = []
+        for table, sql in results.items():
+            exp_root, statement = expand(sql, src)
+            key = (id(exp_root), statement)
+            clash = next((name for name in tables_data if name.lower() == table.lower()), None)
+            if clash is not None and tables_data[clash][0] != key:
+                raise ValueError(
+                    f"Two inputs hold different results named {table!r}; give one of their SQL nodes another table name."
+                )
+            if not document_read(src):
+                from .access import sql_access_denial
+
+                if sql_access_denial(statement, exp_root, context, identity=identity):
+                    raise PermissionError(DENIED)
+                ordinary_stmts.append(statement)
+                try:
+                    import sqlglot
+
+                    from ..data.relations import listed_reads
+
+                    listed = set(exp_root.get_tables())
+                    parsed = sqlglot.parse_one(statement, read=getattr(exp_root, "dialect", None))
+                    ordinary_tables.extend(listed_reads(parsed, listed))
+                except Exception:
+                    ordinary_tables.extend(exp_root.get_tables())
+            with checked_read(src, context):
+                frame = exp_root.execute(statement)
+            tables_data[table] = (key, frame)
+        if not document_read(src):
+            if not can_access_source(root, context, identity=identity):
+                raise PermissionError(DENIED)
+            used_tables = tuple(dict.fromkeys(ordinary_tables)) or tuple(root.get_tables())
+            if any(not can_access_table(root, t, context, identity=identity) for t in used_tables):
+                raise PermissionError(DENIED)
+            for stmt in ordinary_stmts or [""]:
+                contributors.append((root, used_tables, stmt))
+        stored_schema.update(src._get_schema_cache() or {})
+
+    if first_read is None:
+        raise PermissionError(DENIED)
+    joined_read = _Read(
+        first_read.context, first_read.identity, first_read.ref, first_read.table,
+        first_read.publication, first_read.parent_version, first_read.revision,
+        first_read.policy, checks=first_read.checks,
+        document_id=first_read.document_id, candidate_id=first_read.candidate_id,
+        assistant_policy=first_read.assistant_policy, contributors=tuple(contributors),
+    )
+    joined = _DocumentSource(joined_read)
+    table_exprs: dict[str, str] = {}
+    for table, (_, frame) in tables_data.items():
+        joined._ingest_table(table, frame.copy())
+        table_exprs[table] = f"SELECT * FROM {_quote_ident(table)}"
+    joined.tables = table_exprs
+    if stored_schema:
+        joined._schema_cache = stored_schema
+    return joined
+
+
+def source_provenance(
+    source: Any, context: Mapping[str, Any] | None = None, *, sql: str | None = None,
+) -> tuple[Any, ...]:
+    """Return ``SqlSourceRef`` entries for every contributing source/version of ``source``."""
+    from ..agent.citations import SqlSourceRef
+    from .access import authorized_sources, authorized_tables, can_access_table
+    from .catalog import hidden_tables, is_catalog_hidden
+    from .results import expand, root_of
+
+    if context is None:
+        editor = current_dashboard()
+        if editor is not None:
+            context = editor.context
+        else:
+            read_src = document_read(source)
+            context = read_src.context if read_src is not None else {}
+    session = context.get(DOCUMENT_SESSION)
+    titles: dict[str, str] = {}
+    if session is not None:
+        try:
+            for doc in session._store.list():
+                titles[doc.document_id] = doc.title
+        except (DocumentError, sqlite3.Error):
+            pass
+
+    refs: list[SqlSourceRef] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(item: SqlSourceRef) -> None:
+        key = (item.ref, item.table)
+        if key not in seen:
+            seen.add(key)
+            refs.append(item)
+
+    if read := document_read(source):
+        items = read.contributors or (read,)
+        for item in items:
+            if isinstance(item, _Read):
+                _add(SqlSourceRef(
+                    ref=item.ref, table=item.table, document_id=item.document_id or None,
+                    title=titles.get(item.document_id), version=item.parent_version or None,
+                    candidate_id=item.candidate_id or None,
+                ))
+            elif isinstance(item, tuple):
+                src, tables = item[0], item[1]
+                ref = next((r for r, v in authorized_sources(context).items() if v is src), src.name)
+                for table in tables:
+                    if can_access_table(src, table, context) and not is_catalog_hidden(src, ref, table, context):
+                        _add(SqlSourceRef(ref=ref, table=table))
+    else:
+        from .audit import query_source_of
+
+        base = query_source_of(source) if isinstance(source, BaseSQLSource) else source
+        root = root_of(base) if isinstance(base, BaseSQLSource) else base
+        ref = next((r for r, v in authorized_sources(context).items() if v is root), getattr(root, "name", "source"))
+        if isinstance(root, Source):
+            hidden = hidden_tables(root, context)
+            permitted = [
+                t for t in authorized_tables(root, context)
+                if t not in hidden and can_access_table(root, t, context)
+            ]
+        else:
+            permitted = []
+        tables: list[str] = []
+        if sql and isinstance(base, BaseSQLSource) and permitted:
+            try:
+                import sqlglot
+
+                from ..data.relations import listed_reads
+
+                exp_root, statement = expand(sql, base)
+                parsed = sqlglot.parse_one(statement, read=getattr(exp_root, "dialect", None))
+                tables = [
+                    t for t in listed_reads(parsed, set(permitted))
+                    if can_access_table(root, t, context) and not is_catalog_hidden(root, ref, t, context)
+                ]
+            except Exception:
+                tables = []
+        if not tables:
+            tables = permitted
+        for table in tables[:8]:
+            _add(SqlSourceRef(ref=ref, table=table))
+    return tuple(refs)

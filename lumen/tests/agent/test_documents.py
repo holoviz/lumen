@@ -158,7 +158,10 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
-    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents'} for _, tools in hosted.calls)
+    assert all(tools == {
+        'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+        'list_document_tables', 'preview_document_table', 'quote_document_cell',
+    } for _, tools in hosted.calls)
     assert 'OTHER' not in repr(hosted.calls) and 'FORGED' not in repr(hosted.calls)
     session = host.agent_session
     for runner in session.runners:
@@ -251,7 +254,10 @@ async def test_hosted_tools_and_notices_use_the_same_selection(hosted, user):
 
     host = hosted.open(user)
     _scope(host, DOCUMENT_PREFIX + hosted.first, 'table::orders')
-    assert [d.document_id for d in scope_of(host.agent_session.ops).documents] == [hosted.first]
+    mixed = scope_of(host.agent_session.ops)
+    assert [d.document_id for d in mixed.documents] == [hosted.first]
+    assert mixed.denied == ('table::orders',)
+    _scope(host, DOCUMENT_PREFIX + hosted.first)
     hosted.steps.extend([
         ('read_passage', {'document_id': hosted.second, 'page': 1}),
         ('read_passage', {'document_id': hosted.first, 'page': 1}),
@@ -615,6 +621,7 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
     for messages, info in requests:
         assert {t.name for t in info.function_tools} == {
             'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+            'list_document_tables', 'preview_document_table', 'quote_document_cell',
         }
         assert str(tmp_path) not in repr(messages)
         for forbidden in ('quads', 'geometry', '%PDF', page.version):

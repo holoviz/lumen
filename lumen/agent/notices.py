@@ -11,6 +11,8 @@ nor data that quotes a refusal raises one.
 """
 from __future__ import annotations
 
+import re
+import sqlite3
 import threading
 
 from collections import OrderedDict
@@ -26,6 +28,7 @@ from panel_flowdash.agent import (
 from ..flowdash.home import chip_id
 
 Kind = Literal["scope", "turned_off", "access"]
+_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # Joins a source and its table, as in "windfarm > manufacturers" with a single right-pointing angle quote.
 IN = "\u203a"
@@ -159,6 +162,37 @@ def notice(refusal: Refusal) -> ChatNotice:
     )
 
 
+def review_needed_notice(target: Any) -> ChatNotice:
+    """Notice asking for Data table review instead of computing with the model.
+
+    Only includes the ``Review in Data`` action when ``target.can_review`` is True.
+    """
+    label = f"{target.title} ({target.caption})" if getattr(target, "caption", "") else target.title
+    actions: tuple[NoticeAction, ...] = ()
+    if getattr(target, "can_review", False):
+        actions = (
+            NoticeAction(
+                "Review in Data", "lumen.review_document_table",
+                {
+                    "document_id": target.document_id,
+                    "version": target.version,
+                    "candidate_id": getattr(target, "candidate_id", None),
+                },
+                icon="rate_review", primary=True,
+            ),
+        )
+        body = (
+            f"The extracted table in {label} hasn't been reviewed and published to Data yet, "
+            "so I cannot calculate totals or aggregates from it. Open it in Data to review and publish."
+        )
+    else:
+        body = (
+            f"The extracted table in {label} hasn't been reviewed and published to Data yet, "
+            "so I cannot calculate totals or aggregates from it. Ask a document manager to review and publish it in Data."
+        )
+    return ChatNotice("info", f"Review required: {target.title}", body, actions=actions)
+
+
 def refusal_notice(
     _args: Mapping[str, Any], result: Any, tool_call_id: str | None = None, run_id: str | None = None,
 ) -> ChatNotice | None:
@@ -200,6 +234,36 @@ def why_turned_off(arguments: Mapping[str, Any], picked: Any = None, run_id: str
     )
 
 
+def review_document_table(
+    arguments: Mapping[str, Any], picked: Any = None, run_id: str | None = None, feed: Any = None,
+) -> None:
+    """Open the document's Data review page only if the live session may open the review UI."""
+    from ..documents.models import DocumentError
+    from ..flowdash.project import DOCUMENT_SESSION
+
+    document_id = arguments.get("document_id")
+    version = arguments.get("version")
+    if (
+        not isinstance(document_id, str)
+        or not isinstance(version, str)
+        or document_id in (".", "..")
+        or version in (".", "..")
+        or not _PATH_SEGMENT.fullmatch(document_id)
+        or not _PATH_SEGMENT.fullmatch(version)
+    ):
+        return
+    editor = getattr(feed, "editor", None)
+    context = getattr(editor, "context", None) if editor is not None else None
+    session = context.get(DOCUMENT_SESSION) if isinstance(context, Mapping) else None
+    if session is None or not session.tables.can_review(document_id):
+        return
+    try:
+        session._store.resolve(document_id, version=version)
+    except (DocumentError, sqlite3.Error):
+        return
+    _navigate(feed, f"/data/documents/{document_id}/{version}")
+
+
 #: The tools whose refusals raise a notice: those that read a table or a source.
 REFUSING_TOOLS = (
     "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "add_sql", "add_metric", "add_analysis",
@@ -212,3 +276,4 @@ def register() -> None:
         register_chat_notice(tool, refusal_notice)
     register_notice_action("lumen.open_table", open_table)
     register_notice_action("lumen.why_turned_off", why_turned_off)
+    register_notice_action("lumen.review_document_table", review_document_table)

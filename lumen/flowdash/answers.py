@@ -16,7 +16,7 @@ import sqlite3
 import time
 import typing as t
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 
@@ -27,6 +27,7 @@ import param
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
+from panel_flowdash.ui.text import code_block, text_typography
 
 from ..documents import DocumentError
 from ..documents.index import PassageIndex
@@ -56,6 +57,141 @@ def _passage(citation, document):
     if isinstance(citation, TextEvidence):
         return f"{document.title}\n{document.collection_label} · {citation.location}"
     return f"{document.title}\n{document.collection_label} · Page {citation.page} · {citation.source_method}"
+
+
+def review_needed_view(
+    targets: Sequence[t.Any], *, on_review: t.Callable[[t.Any], t.Any] | None = None,
+) -> pn.ui.Column | None:
+    """Render a review-needed notice. Only offers ``Review in Data`` to users with ``target.can_review``."""
+    if not targets:
+        return None
+    items: list[t.Any] = []
+    seen: set[tuple[str, str | None]] = set()
+    for target in targets:
+        key = (target.document_id, getattr(target, "candidate_id", None))
+        if key in seen:
+            continue
+        seen.add(key)
+        caption = f" ({target.caption})" if getattr(target, "caption", "") else ""
+        can_review = bool(getattr(target, "can_review", False)) and callable(on_review)
+        note = (
+            f"Table in {target.title}{caption} has not been reviewed and published to Data yet, "
+            "so totals and aggregates cannot be computed from it."
+        )
+        guidance = (
+            "Open Data > Documents to review headers, types and cell coordinates, then publish."
+            if can_review else
+            "Ask a document manager to review and publish this table in Data before computing totals."
+        )
+        controls: list[t.Any] = [
+            pn.ui.Typography("Table review required", variant="subtitle2", margin=0),
+            text_typography(note, variant="body2", margin=0),
+            text_typography(guidance, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        ]
+        if can_review:
+            btn = pn.ui.Button(
+                label="Review in Data", icon="rate_review", size="small", variant="contained", color="primary",
+                margin=(4, 0, 0, 0), css_classes=["lumen-review-in-data-btn"],
+            )
+            btn.on_click(lambda _e, item=target: on_review(item))
+            controls.append(btn)
+        items.append(pn.ui.Paper(
+            *controls, variant="outlined", sizing_mode="stretch_width", margin=0,
+            sx={"p": 1.5, "gap": 0.5, "borderColor": "info.main"},
+            css_classes=["lumen-review-needed-notice"],
+        ))
+    return pn.ui.Column(*items, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
+
+
+def sql_provenance_lines(prov: t.Any) -> list[str]:
+    """Human-readable provenance lines tying a SQL result to its node and contributing tables/versions."""
+    lines = [f"SQL node: {prov.node}"]
+    sources = getattr(prov, "sources", ()) or ()
+    for src in sources:
+        if isinstance(src, Mapping):
+            ref, table = src.get("ref", ""), src.get("table", "")
+            doc_id, title, version = src.get("document_id"), src.get("title"), src.get("version")
+        else:
+            ref, table = src.ref, src.table
+            doc_id, title, version = src.document_id, src.title, src.version
+        if doc_id:
+            who = title or doc_id[:8]
+            ver = f" · v{version[:8]}" if version else ""
+            lines.append(f"Source table: {table} (published from {who}{ver}, ref {ref})")
+        else:
+            lines.append(f"Source table: {ref}.{table}" if ref else f"Source table: {table}")
+    return lines
+
+
+def sql_result_view(
+    sql_results: Sequence[t.Any],
+    *,
+    ops: t.Any = None,
+    placed_views: Sequence[str] = (),
+    on_open_table: t.Callable[[str, str], t.Any] | None = None,
+) -> pn.ui.Column | None:
+    """Render placed SQL-backed views (charts/tables/KPIs) and explicit SQL provenance cards."""
+    if not sql_results:
+        return None
+    cards: list[t.Any] = []
+    # Always show a provenance card distinguishing computed SQL from quoted document cells.
+    for prov in sql_results:
+        lines = sql_provenance_lines(prov)
+        header_items: list[t.Any] = [
+            pn.ui.Chip(label="Computed by SQL", size="small", color="primary", variant="outlined", margin=0),
+            text_typography(f"Node: {prov.node}", variant="subtitle2", margin=0),
+            pn.ui.HSpacer(),
+        ]
+        if callable(on_open_table):
+            for src in getattr(prov, "sources", ()) or ():
+                ref = src["ref"] if isinstance(src, Mapping) else src.ref
+                table = src["table"] if isinstance(src, Mapping) else src.table
+                if ref and table:
+                    btn = pn.ui.Button(
+                        label=f"Open {table} in Data", icon="table_view", size="small", variant="text", margin=0,
+                    )
+                    btn.on_click(lambda _e, r=ref, tbl=table: on_open_table(r, tbl))
+                    header_items.append(btn)
+        header = pn.ui.FlexBox(*header_items, sizing_mode="stretch_width", margin=0, sx={"alignItems": "center", "gap": 1})
+        body: list[t.Any] = [
+            header,
+            *(text_typography(line, variant="caption", margin=0, sx={"color": "text.secondary"}) for line in lines[1:]),
+        ]
+        if ops is not None and not placed_views:
+            try:
+                from ..agent import _graph
+
+                frame = _graph.output(ops, prov.node, "data")
+            except Exception:
+                frame = None
+            if frame is not None and len(frame) > 0:
+                body.append(pn.ui.DataFrame(frame.head(20), sizing_mode="stretch_width", max_height=180, margin=(4, 0, 0, 0)))
+        if prov.sql:
+            sql_block = pn.ui.Typography(code_block(prov.sql), variant="body2", margin=0, sizing_mode="stretch_width")
+            body.append(pn.ui.Accordion(
+                ("SQL query", sql_block), active=[], title_variant="caption", elevation=0,
+                sizing_mode="stretch_width", margin=0,
+            ))
+        cards.append(pn.ui.Paper(
+            *body, variant="outlined", sizing_mode="stretch_width", margin=0,
+            sx={"p": 1, "gap": 0.5}, css_classes=["lumen-sql-provenance-card"],
+        ))
+    # Render any placed views (chart, table, KPI) from the session-local ops canvas.
+    if ops is not None:
+        for view_name in placed_views:
+            try:
+                iid = ops.instance_id(view_name)
+                comp = ops.editor.node_component(iid)
+                rendered = comp.view() if hasattr(comp, "view") else comp.__panel__()
+            except Exception:
+                continue
+            if rendered is not None:
+                cards.append(pn.ui.Paper(
+                    pn.ui.Column(rendered, sizing_mode="stretch_width", min_height=280, height=280, margin=0),
+                    variant="outlined", sizing_mode="stretch_width", margin=0,
+                    sx={"p": 1}, css_classes=["lumen-sql-result-view"],
+                ))
+    return pn.ui.Column(*cards, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
 
 
 def _label_from(entry: t.Any) -> str | None:
@@ -356,8 +492,9 @@ class CitationAnswer:
         sources = pn.ui.Column(sizing_mode="stretch_width")
         for number, citation in enumerate(self.citations, 1):
             location = citation.location if isinstance(citation, TextEvidence) else f"page {citation.page}"
+            cell_tag = f" · {citation.cell_id}" if getattr(citation, "cell_id", None) else ""
             button = pn.ui.Button(
-                label=f"[{number}] {citation.title}, {location}", variant="text", margin=0,
+                label=f"[{number}] {citation.title}, {location}{cell_tag}", variant="text", margin=0,
                 sx={"justifyContent": "flex-start", "overflowWrap": "anywhere", "textTransform": "none"},
             )
             button.on_click(partial(self.open, number))

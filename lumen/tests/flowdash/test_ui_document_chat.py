@@ -144,6 +144,7 @@ def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports, cl
     for messages, info in requests:
         assert {tool.name for tool in info.function_tools} == {
             "list_documents", "read_passage", "search_documents", "quote_passage", "compare_documents",
+            "list_document_tables", "preview_document_table", "quote_document_cell",
         }
         assert reports.name not in repr(messages)
     wire = repr(frames)

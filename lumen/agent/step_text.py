@@ -253,6 +253,18 @@ DOCUMENT_STEPS = {
     "quote_passage": StepText(
         "Checked a quote", running="Checking a quote", summary="checked a quote", failed="Couldn't check a quote",
     ),
+    "list_document_tables": StepText(
+        "Listed document tables", running="Listing document tables", summary="listed document tables",
+        failed="Couldn't list document tables",
+    ),
+    "preview_document_table": StepText(
+        "Previewed a document table", running="Previewing a document table", summary="previewed a document table",
+        failed="Couldn't preview a document table",
+    ),
+    "quote_document_cell": StepText(
+        "Quoted a table cell", running="Quoting a table cell", summary="quoted a table cell",
+        failed="Couldn't quote a table cell",
+    ),
 }
 
 STEP_TEXT = {
