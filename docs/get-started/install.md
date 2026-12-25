@@ -50,6 +50,7 @@ Add optional extras for extra databases, document chat, spatial formats or model
 | `geo` | GeoJSON, GeoParquet, shapefiles and datashader |
 | `docs` | Local and project PDF reading (`pypdfium2`, `pypdf`, `panel-pdf`) |
 | `docs-tables` | Ruled table extraction from PDFs (`pdfplumber`) |
+| `docs-ml` | Optional local ML second pass for borderless or merged PDF tables (`docling-slim`) |
 | `mcp` | MCP server integration (`fastmcp`) |
 | `ai-anthropic`, `ai-google`, `ai-mistralai`, `ai-ollama`, `ai-bedrock` | Provider SDKs beyond OpenAI and OpenAI-compatible endpoints |
 
