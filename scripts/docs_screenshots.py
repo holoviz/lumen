@@ -654,12 +654,123 @@ def capture_get_started(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+_EXTEND_SERVER = """
+import os, secrets, sys
+from pathlib import Path
+import panel as pn
+from bokeh.embed.bundle import extension_dirs
+from bokeh.server.views.multi_root_static_handler import MultiRootStaticHandler
+from analyses import ANALYSES, ANALYSIS_ACCESS, sources
+from lumen.flowdash.app import build_routes
+
+port = int(sys.argv[1])
+db_path = Path(sys.argv[2])
+routes = build_routes(
+    sources(),
+    project="flowdash.yaml",
+    db_path=db_path,
+    analyses=ANALYSES,
+    analysis_access=ANALYSIS_ACCESS,
+)
+extensions = (r"/.+/static/extensions/(.*)", MultiRootStaticHandler, {"root": extension_dirs})
+pn.serve(
+    routes,
+    port=port,
+    address="127.0.0.1",
+    show=False,
+    title="NYC Flight Operations",
+    location=True,
+    subpaths=True,
+    basic_auth="demo_users.json",
+    cookie_secret=secrets.token_urlsafe(32),
+    extra_patterns=[extensions],
+    websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
+)
+"""
+
+
+def _capture_extend_nyc(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Extend: analysis tile (Weather and fleet) and Data > Integrations (MCP server)."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "dashboards.db"
+        subprocess.run(
+            [sys.executable, "seed.py", "--db", str(db_path)],
+            cwd=NYC_FLIGHTS, check=True, stdout=subprocess.DEVNULL,
+        )
+        env = dict(os.environ)
+        env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_MCP_STDIO_COMMANDS"] = "python mcp_server.py"
+        cmd = [sys.executable, "-c", _EXTEND_SERVER, str(port), str(db_path)]
+        with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env):
+            prep_ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+            )
+            prep_page = prep_ctx.new_page()
+            _login_basic_auth(prep_page, base, "ana", "ana-demo")
+            cookies = prep_ctx.cookies()
+            prep_ctx.close()
+
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                )
+                ctx.add_cookies(cookies)
+                page = ctx.new_page()
+
+                if cfg.want("analysis"):
+                    page.goto(f"{base}/asset/weather-and-fleet", wait_until="domcontentloaded")
+                    page.get_by_text("Departures by delay band", exact=False).first.wait_for(timeout=60_000)
+                    page.locator(".vega-embed").nth(3).wait_for(timeout=60_000)
+                    page.wait_for_timeout(1500)
+                    _apply_scheme(page, scheme)
+                    written.append(save_webp(page, section_dir / f"analysis-tile-{scheme}.webp", cfg.quality))
+
+                if cfg.want("mcp"):
+                    page.goto(f"{base}/data/integrations", wait_until="domcontentloaded")
+                    page.get_by_text("airports", exact=False).first.wait_for(timeout=45_000)
+                    page.wait_for_timeout(1500)
+                    test_btn = page.get_by_role("button", name="Test").first
+                    if test_btn.count():
+                        test_btn.click()
+                        toast = page.locator(".MuiAlert-message").filter(has_text="airports: Connected").first
+                        toast.wait_for(timeout=30_000)
+                        close_btn = page.locator(".MuiAlert-root").filter(has_text="airports: Connected").locator("button").first
+                        if close_btn.count():
+                            close_btn.click()
+                        toast.wait_for(state="hidden", timeout=15_000)
+                    _apply_scheme(page, scheme)
+                    written.append(save_webp(page, section_dir / f"mcp-integrations-{scheme}.webp", cfg.quality))
+
+                ctx.close()
+    return written
+
+
+def capture_extend(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Extend how-to guides (analysis tile and MCP integrations)."""
+    section_dir = cfg.out_dir / "extend"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("analysis") or cfg.want("mcp"):
+                written.extend(_capture_extend_nyc(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "extend": capture_extend,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "extend": frozenset({"analysis", "mcp"}),
 }
 
 

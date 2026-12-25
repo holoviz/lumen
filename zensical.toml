@@ -40,8 +40,12 @@ nav = [
       {"Run on local models" = "configuration/local_models.md"}
     ]},
     {"Extend" = [
-      {"Write an analysis" = "configuration/analyses.md"},
-      {"Package your components" = "extending.md"}
+      {"Write an analysis" = "how-to/extend/analyses.md"},
+      {"Add a source type" = "how-to/extend/sources.md"},
+      {"Give the assistant tools" = "how-to/extend/tools.md"},
+      {"Customize the assistant" = "how-to/extend/assistant.md"},
+      {"Add your own components" = "how-to/extend/components.md"},
+      {"Embed Lumen in your app" = "how-to/extend/embed.md"}
     ]}
   ]},
   {"Concepts" = [
