@@ -2779,12 +2779,12 @@ class TableStatsStore(param.Parameterized):
             if stats is None:
                 stats = self._miss(source, table, snapshot, flight.generation)
         except BaseException as e:
+            # Released before resolving, so a waiter that wakes sees the flight gone.
+            self._release(key, flight)
             flight.future.set_exception(e)
             raise
-        else:
-            flight.future.set_result(stats)
-        finally:
-            self._release(key, flight)
+        self._release(key, flight)
+        flight.future.set_result(stats)
         return stats
 
     def _miss(self, source: Source, table: str, snapshot: _Snapshot, generation: tuple) -> TableStats:
