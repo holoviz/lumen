@@ -777,8 +777,24 @@ def _capture_chat_answer_steps(browser: Browser, cfg: CaptureConfig, section_dir
                 step_btn.click()
             expect(retried).to_be_visible(timeout=15_000)
             page.wait_for_timeout(1500)
+            question = page.get_by_text(NYC_QUESTION, exact=True).last
             for scheme in ("light", "dark"):
                 _apply_scheme(page, scheme)
+                question.evaluate(
+                    "el => {"
+                    "  let p = el;"
+                    "  while (p) {"
+                    "    if (p.scrollHeight && p.clientHeight && p.scrollHeight > p.clientHeight + 4) {"
+                    "      p.scrollTop = 0;"
+                    "    }"
+                    "    const next = p.parentElement;"
+                    "    if (next) { p = next; continue; }"
+                    "    const root = p.getRootNode ? p.getRootNode() : null;"
+                    "    p = root && root.host ? root.host : null;"
+                    "  }"
+                    "}"
+                )
+                page.wait_for_timeout(300)
                 written.append(save_webp(page, section_dir / f"answer-steps-{scheme}.webp", cfg.quality))
             ctx.close()
         finally:

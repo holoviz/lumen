@@ -93,7 +93,7 @@ Both remote connectors require `FLOWDASH_SECRET_KEY` in the server environment s
 
     As a named admin, open **Data > Documents > Connect remote**, enter one PDF URL, an optional bearer token (HTTPS only), a size limit and a sync schedule. The server must return an uncompressed `application/pdf` response.
 
-    Select **Test connection** to check headers (a first-byte `GET` for HTTPS so GET-signed URLs work, or `HEAD` for plain HTTP) and read the size estimate. The smaller of the chosen limit, the worker limit and 64 MiB applies even when the server omits `Content-Length`.
+    Select **Test connection** to check headers (a first-byte `GET` for HTTPS so GET-signed URLs work, or `HEAD` for plain HTTP) and read the size estimate from `Content-Range`, falling back to `Content-Length` if the server ignores the range. The smaller of the chosen limit, the worker limit and 64 MiB applies even when the server omits a size.
 
     If the [connection is blocked](../../assets/images/web-pdf-blocked.png), check the approved origins, public address, credentials and server key. Once the [transfer estimate](../../assets/images/web-pdf-estimate.png) appears, select **Save and sync** to create a private collection with assistant access off. Lumen lists the [synced file](../../assets/images/web-pdf-sync.png) as `Remote document.pdf` and does not follow links inside it.
 

@@ -47,17 +47,7 @@ To keep exploring, type in **Ask a follow-up...** at the bottom of the chat. Whe
 
 ## Rate an answer
 
-Each answer card in a saved chat includes three feedback buttons in its footer:
-
-| Button | Rating | When to use it |
-| --- | --- | --- |
-| Thumbs up | **Helpful** | The query and answer are right and worth turning into a regression test. |
-| Thumbs down | **Not helpful** | The answer missed the mark without a specific factual error. |
-| Flag (**This was wrong**) | **Wrong** | The numbers, filter or definition are wrong; adds a short note explaining why. |
-
-Click the chosen button again to withdraw a rating, or pick another button to replace it. Only the chat owner can rate its answers, and session-only answers in **Explore** beside a dashboard do not show rating buttons.
-
-Ratings are saved with the question, answer summary and SQL so admins can review them under **Admin > Feedback** without opening private chats, and export reviewed ratings as eval cases.
+Each answer card in a saved chat includes thumbs-up, thumbs-down and flag (**This was wrong**) buttons in its footer so you can rate the result. Admins review ratings under **Admin > Feedback** without opening private chats; see FlowDash's [Review Feedback on Answers](https://panel-extensions.github.io/panel-flowdash/how-to/answer-feedback/) guide below for rating rules and eval exports.
 
 ## See also
 

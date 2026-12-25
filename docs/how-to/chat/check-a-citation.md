@@ -12,7 +12,7 @@
 
 ## Select documents and approve a question
 
-To enable private document chat in a signed-in project, list each approved model under `documents.assistant_models` in `flowdash.yaml`, pass its ID to `--agent-model` at startup and turn on **Allow assistant access** on the collection.
+To enable private document chat in a signed-in project, list each approved model under `documents.assistant_models` in `flowdash.yaml`, pass its ID to `--agent-model` at startup and turn on **Allow assistant access** on the collection. For example, set `assistant_models: ["ollama:gemma3"]` and run `lumen serve flowdash.yaml --agent-model ollama:gemma3` with your sign-in options. If a model can't load, check its ID and provider credentials. Without compatible FlowDash private chat hooks, the library remains available but chat stays off.
 
 In Ask, only documents that both you and the assistant may read appear in the scope chips. Pick a collection or individual files before asking (match each file to its collection by the first eight characters of the collection ID; admins who manage a connected folder also see its root alias). Inside a dashboard drawer, use **Documents for this chat** to change the selection.
 
