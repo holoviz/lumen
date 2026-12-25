@@ -98,6 +98,28 @@ SECTIONS = {
         ),
         "configuration/cli.md": ("Command line", "lumen serve options, including --documents"),
     },
+    ("Share, permissions and deploy", "Access control, sign-in, hosted documents and cloud deployment."): {
+        "how-to/share/access-rules.md": (
+            "Control who sees which data",
+            "access: rules on catalog sources, tables, metrics and analyses, inheritance, SQL guardrails and check.py",
+        ),
+        "how-to/share/sign-in.md": (
+            "Sign in and share",
+            "basic auth for trials, OAuth for teams, cookie secrets and naming the first admin",
+        ),
+        "how-to/share/signed-in-documents.md": (
+            "Enable documents for signed-in users",
+            "documents: section in flowdash.yaml, roots, uploads, collection access, trash and retention",
+        ),
+        "how-to/share/hosted-pdf-queue.md": (
+            "Run a hosted PDF queue",
+            "rootless Podman parser image, PodmanLauncher limits, PDF byte-range endpoint and OutboundPolicy",
+        ),
+        "how-to/share/deploy.md": (
+            "Deploy to a cloud host",
+            "container image with Litestream SQLite replication, secrets, OAuth redirect and Cloud Run deploy",
+        ),
+    },
     ("Customize and extend", "Add analyses and packaged components."): {
         "extending.md": ("Extending Lumen", "where custom components plug in"),
         "configuration/analyses.md": ("Analyses", "custom deterministic analyses the LLM can call"),
