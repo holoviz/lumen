@@ -147,7 +147,13 @@ Install `lumen[docs-tables]` to look for ruled tables and simple rows separated 
 
 FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-Detection alone never creates a source. A document manager can publish a reviewed table to authorized sessions as described below. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
+Detection alone never creates a source. A document manager can review extracted tables beside the original page in **Data > Documents**, check warnings and cell coordinates, override headers, column types and the table name, and explicitly click **Publish to Data** (or **Unpublish**). Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions, and the table drawer's **View source document** action jumps back to the original PDF region or structural locator. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
+
+![Extracted Tables review beside the source PDF with warnings and highlighted cell](../assets/configuration/document-table-review.png)
+
+![Published document table drawer in Data with provenance action](../assets/configuration/document-table-drawer.png)
+
+![Saved FlowDash chart and analysis over a published document table](../assets/configuration/document-table-chart.png)
 
 Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
@@ -323,6 +329,44 @@ If the [connection is blocked](../assets/images/web-pdf-blocked.png), check the 
 Use **Edit connection** to change the schedule or replace the token. A blank token keeps the saved one. A different URL or size limit requires a new connection.
 
 **Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
+
+#### Sync an S3 or S3-compatible prefix
+
+Install the optional cloud connector extra on the POSIX server:
+
+```bash
+pip install 'lumen[docs-cloud]'
+```
+
+Set `FLOWDASH_SECRET_KEY` and list each approved HTTPS endpoint profile in `LUMEN_DOCUMENT_S3_PROFILES` before starting the signed-in project. Every profile must use an exact public HTTPS origin; arbitrary endpoints are not accepted in the form. For example:
+
+```bash
+export LUMEN_DOCUMENT_S3_PROFILES='{
+  "aws-east": {
+    "label": "AWS S3 (us-east-1)",
+    "endpoint": "https://s3.us-east-1.amazonaws.com",
+    "region": "us-east-1"
+  },
+  "corp-s3": {
+    "label": "Corp Object Store",
+    "endpoint": "https://objects.example.org",
+    "region": "us-east-1",
+    "virtual_hosted_style": false
+  }
+}'
+```
+
+The default is no S3 access. Lumen never reads `AWS_*` or proxy environment variables as a credential or endpoint fallback; provide explicit credentials in the form (or `${FLOWDASH_CONNECTOR_*}` references allowed by `FLOWDASH_CONNECTOR_SECRET_ENV_VARS`), or attach an operator `identity` callback in server code.
+
+As a named admin, open **Data > Documents > Connect remote** and choose **Amazon S3 / S3-compatible**. Pick an operator endpoint profile, enter the bucket, optional key prefix, optional comma-separated filename globs (such as `*.pdf, *.md`), explicit credentials, a per-file size limit and a schedule. Choose **Test connection** to estimate matching files and total bytes without downloading object bodies. Prefixes above 10,000 files or 25 GiB pause for confirmation after discovery.
+
+![S3 prefix estimate in the Connect remote dialog](../assets/configuration/s3-prefix-estimate.png)
+
+Choose **Save and sync** to create a private collection with assistant access off by default. Object keys stay opaque (never interpreted as filesystem paths) and are encrypted in private checkpoints. Sync indexes each object individually so completed files are readable and searchable immediately while remaining objects are queued or awaiting retry.
+
+![Partial S3 prefix indexing with completed files and a retryable failure](../assets/configuration/s3-partial-retry.png)
+
+Repeat sync compares ETag (including multipart ETags), version ID and byte size rather than treating an ETag as a content hash, skipping unchanged objects without downloading bytes. Conditional reads (`If-Match` and version ID when available) catch objects modified during download. Deletions are inferred only after a complete listing; a failed page preserves existing publications. A 401 or 403 response suspends the connection and hides its publications until a successful sync. Editing the endpoint profile, bucket, prefix, filters or size limit requires entering credentials again.
 
 #### Upload private documents
 

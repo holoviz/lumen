@@ -17,7 +17,9 @@ import sqlite3
 import time
 import weakref
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import (
+    Callable, Iterable, Mapping, Sequence,
+)
 from contextlib import aclosing, asynccontextmanager
 from copy import copy
 from dataclasses import asdict, dataclass, replace
@@ -39,8 +41,12 @@ from ..documents.connectors.oauth import (
     google_oauth_config, install_oauth_log_filter, microsoft_oauth_config,
     pkce_pair, refresh_tokens, revoke_token, validate_callback_origin,
 )
+from ..documents.connectors.object_store import (
+    CLOUD_HINT, ObjectStoreConnector, S3Profile, normalize_prefix,
+    parse_filters, s3_egress, validate_bucket, validate_s3_credentials,
+)
 from ..documents.connectors.transport import (
-    OutboundPolicy, _origin, _UnauthorizedResponse, _url,
+    OutboundPolicy, _origin, _origins, _UnauthorizedResponse, _url,
 )
 from ..documents.extractors.base import mime_type
 from ..documents.index import cleanup_index
@@ -61,8 +67,79 @@ HTTP = Connector(
                                                      '1 MiB': str(1 << 20)}),
     ), HTTPConnector, lambda _: 'Web PDF',
 )
-PROVIDERS = {HTTP.name: HTTP}
+
+
+def s3_connector(profiles: Sequence[S3Profile] = ()) -> Connector[RemoteConnection, ObjectStoreConnector]:
+    options = {profile.label: profile.endpoint for profile in profiles}
+    return Connector(
+        's3', 'Amazon S3 / S3-compatible', (
+            Field('endpoint', 'Endpoint profile', required=True, options=options or None),
+            Field('bucket', 'Bucket', required=True, placeholder='company-reports'),
+            Field('prefix', 'Prefix (optional)', placeholder='reports/2025/'),
+            Field('filters', 'Filename globs (optional)', placeholder='*.pdf, *.md'),
+            Field('access_key_id', 'Access key ID', secret=True),
+            Field('secret_access_key', 'Secret access key', secret=True),
+            Field('session_token', 'Session token (optional)', secret=True),
+            Field('max_bytes', 'File size limit', options={
+                'Server limit': str(64 << 20), '16 MiB': str(16 << 20), '4 MiB': str(4 << 20),
+            }),
+        ),
+        ObjectStoreConnector,
+        lambda _: 'Amazon S3 / S3-compatible',
+        requires=('obstore',),
+        extra='docs-cloud',
+        together=(('access_key_id', 'secret_access_key'),),
+    )
+
+
+S3 = s3_connector()
+PROVIDERS = {HTTP.name: HTTP, S3.name: S3}
 SCHEDULE = {'Manual': 0, 'Hourly': 3600, 'Daily': 86400, 'Weekly': 604800}
+
+
+def load_s3_profiles(raw: str | None = None) -> tuple[S3Profile, ...]:
+    """Parse operator-approved S3 / S3-compatible endpoint profiles from JSON."""
+    text = os.getenv('LUMEN_DOCUMENT_S3_PROFILES', '') if raw is None else raw
+    if not text.strip():
+        return ()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        raise ConnectionDenied() from None
+    entries: list[dict] = []
+    if isinstance(parsed, dict):
+        for name, spec in parsed.items():
+            if not isinstance(spec, dict) or 'name' in spec:
+                raise ConnectionDenied()
+            entries.append({'name': name, **spec})
+    elif isinstance(parsed, list):
+        for spec in parsed:
+            if not isinstance(spec, dict):
+                raise ConnectionDenied()
+            entries.append(spec)
+    else:
+        raise ConnectionDenied()
+    allowed = {'name', 'label', 'endpoint', 'region', 'virtual_hosted_style'}
+    profiles: list[S3Profile] = []
+    names, labels, origins = set(), set(), set()
+    for spec in entries:
+        if not set(spec) <= allowed or not {'name', 'label', 'endpoint', 'region'} <= set(spec):
+            raise ConnectionDenied()
+        profile = S3Profile(
+            name=spec['name'],
+            label=spec['label'],
+            endpoint=spec['endpoint'],
+            region=spec['region'],
+            virtual_hosted_style=spec.get('virtual_hosted_style', False),
+        )
+        origin, = _origins([profile.endpoint], 'https')
+        if profile.name in names or profile.label in labels or origin in origins:
+            raise ConnectionDenied()
+        names.add(profile.name)
+        labels.add(profile.label)
+        origins.add(origin)
+        profiles.append(profile)
+    return tuple(profiles)
 
 
 def _private(operation):
@@ -95,6 +172,10 @@ def _provider_error(exc, *, item=False):
             return DocumentError('limit', 'Document provider limit exceeded.')
         if exc.code == 'redirect':
             return DocumentError('redirect', 'Document redirect refused.')
+        if exc.code == 'range':
+            return DocumentError('range', 'Document range unavailable.')
+        if exc.code == 'missing_extra':
+            return DocumentError('missing_extra', CLOUD_HINT)
     return DocumentError('unavailable', 'Document provider unavailable.')
 
 
@@ -139,6 +220,11 @@ def oauth_providers_from_env(environ: Mapping[str, str] | None = None) -> tuple[
         )
     origins = tuple(validate_callback_origin(o) for o in env.get('LUMEN_DOCUMENT_OAUTH_CALLBACK_ORIGINS', '').split())
     return providers, origins
+
+
+async def _invalid_range():
+    raise DocumentError('range', 'Document range unavailable.')
+    yield b''  # pragma: no cover
 
 
 class DocumentConnections:
@@ -221,11 +307,16 @@ class DocumentConnections:
             values = {key: value.strip() for key, value in values.items() if value.strip()}
             location = connector.location(values)
             self._policy.transport(location['endpoint'])
+            if connector.build is ObjectStoreConnector:
+                validate_bucket(location.get('bucket', ''))
+                normalize_prefix(location.get('prefix', ''))
+                parse_filters(location.get('filters', ''))
             ref = uuid4().hex
             if replaces is not None:
                 old = self._read(db, collection, replaces)
                 options = old['options']
-                if not use_identity:
+                has_new_secrets = any(f.secret and values.get(f.name) for f in connector.fields)
+                if not use_identity and (connector.build is not ObjectStoreConnector or not has_new_secrets):
                     # Preserve references, not a snapshot of the server environment.
                     stored = masked(connector, options) | resolved_values(connector, {}, old['secret'])
                     reuse_secrets(connector, values, stored, options)
@@ -241,6 +332,9 @@ class DocumentConnections:
             supplied = any(f.secret and values.get(f.name) for f in connector.fields)
             if connector.problems(values) or (supplied and use_identity):
                 raise ConnectionDenied()
+            if connector.build is ObjectStoreConnector and not use_identity:
+                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
+                validate_s3_credentials(secret_vals)
             if (supplied or use_identity) and not location['endpoint'].lower().startswith('https://'):
                 raise ConnectionDenied()
             options, secret = stored_values(connector, values, signed_in=True)
@@ -263,7 +357,12 @@ class DocumentConnections:
     def bind(self, collection: str, ref: str) -> StorageConnector:
         # Defer secret resolution until SyncJob can suspend publications on denial.
         self.describe(collection, ref)
-        cls = _BoundHTTP if self._connector.build is HTTPConnector else _BoundConnector
+        if self._connector.build is HTTPConnector:
+            cls = _BoundHTTP
+        elif self._connector.build is ObjectStoreConnector:
+            cls = _BoundRange
+        else:
+            cls = _BoundConnector
         return cls(self, collection, ref)
 
 
@@ -282,14 +381,31 @@ class RemoteDocuments:
     """Only the operator can enable providers or approve destinations."""
 
     def __init__(self, store, project, *, on_oauth_revoke: Callable[[str], None] | None = None):
+        max_bytes = min(store._max_bytes, 64 << 20)
         https = os.getenv('LUMEN_DOCUMENT_HTTPS_ORIGINS', '').split()
         public = os.getenv('LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS', '').split()
-        policy = OutboundPolicy(https=https, public_http=public, max_bytes=min(store._max_bytes, 64 << 20))
-        self._installed = {key: spec for key, spec in PROVIDERS.items() if spec.available()}
-        self.providers = self._installed if https or public else {}
-        self._services = {
-            kind: DocumentConnections(store, project, spec, policy) for kind, spec in self._installed.items()
-        }
+        http_policy = OutboundPolicy(https=https, public_http=public, max_bytes=max_bytes)
+        self._installed = {}
+        self.providers = {}
+        self._services = {}
+        if HTTP.available():
+            self._installed[HTTP.name] = HTTP
+            self._services[HTTP.name] = DocumentConnections(store, project, HTTP, http_policy)
+            if https or public:
+                self.providers[HTTP.name] = HTTP
+        profiles = load_s3_profiles()
+        if S3.available():
+            s3_spec = s3_connector(profiles)
+            egress = {profile.endpoint: s3_egress(profile) for profile in profiles}
+            s3_policy = OutboundPolicy(
+                https=[profile.endpoint for profile in profiles],
+                sdk_egress=egress,
+                max_bytes=max_bytes,
+            )
+            self._installed[S3.name] = s3_spec
+            self._services[S3.name] = DocumentConnections(store, project, s3_spec, s3_policy)
+            if profiles:
+                self.providers[S3.name] = s3_spec
         self._store = store
         self._project = project
         self._on_oauth_revoke = on_oauth_revoke
@@ -299,7 +415,7 @@ class RemoteDocuments:
             origins: set[str] = set()
             for config in oauth_providers.values():
                 origins.update(config.required_origins())
-            oauth_policy = OutboundPolicy(https=sorted(origins), max_bytes=min(store._max_bytes, 64 << 20))
+            oauth_policy = OutboundPolicy(https=sorted(origins), max_bytes=max_bytes)
             self.oauth = OAuthConnections(
                 store, project, oauth_providers, oauth_policy,
                 callback_origins=callback_origins, on_revoke=on_oauth_revoke,
@@ -360,6 +476,7 @@ class RemoteSetup:
         self._collection = collection
         self._remote = remote
         self._tested = False
+        self.over = False
 
     @_private
     def _prepare(self):
@@ -374,6 +491,7 @@ class RemoteSetup:
         if self._values.keys() - {f.name for f in connector.fields}:
             raise ConnectionDenied()
         values = {k: v.strip() for k, v in self._values.items() if v.strip()}
+        use_identity = False
         if self._remote:
             with session._store.transaction() as db:
                 current = registry.collections(db).get(self._collection)
@@ -383,24 +501,42 @@ class RemoteSetup:
             if set(values) - {f.name for f in connector.fields if f.secret}:
                 raise ConnectionDenied()
             values.update(connector.location(old['options']))
-            stored = masked(connector, old['options']) | resolved_values(connector, {}, old['secret'])
-            reuse_secrets(connector, values, stored, old['options'])
+            has_new_secrets = any(f.secret and values.get(f.name) for f in connector.fields)
+            if old['identity'] and not has_new_secrets:
+                use_identity = True
+            elif connector.build is not ObjectStoreConnector or not has_new_secrets:
+                stored = masked(connector, old['options']) | resolved_values(connector, {}, old['secret'])
+                reuse_secrets(connector, values, stored, old['options'])
         if connector.problems(values) or any(
             f.options and values.get(f.name, f.default) not in f.options.values() for f in connector.active(values)
         ):
             raise ConnectionDenied()
-        return service, values
+        if connector.build is ObjectStoreConnector:
+            validate_bucket(values.get('bucket', ''))
+            normalize_prefix(values.get('prefix', ''))
+            parse_filters(values.get('filters', ''))
+            if not use_identity:
+                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
+                validate_s3_credentials(secret_vals)
+        return service, values, use_identity
 
     @_private
     def _preview(self):
-        service, values = self._prepare()
+        service, values, use_identity = self._prepare()
         connector = service._connector
         location = connector.location(values)
         transport = service._policy.transport(location['endpoint'])
-        options, secret = stored_values(connector, values, signed_in=True)
+        options, secret = ({}, None) if use_identity else stored_values(connector, values, signed_in=True)
 
         def credentials():
             self._session._check()
+            if use_identity:
+                if service._identity is None:
+                    raise ConnectionDenied()
+                creds = service._identity(location)
+                if not creds or not all(isinstance(v, str) and v.strip() for v in creds.values()):
+                    raise ConnectionDenied()
+                return creds
             data = resolved_values(connector, options, secret)
             return {f.name: data[f.name] for f in connector.fields if f.secret and f.name in data}
 
@@ -408,15 +544,23 @@ class RemoteSetup:
 
     async def estimate(self):
         self._tested = False
+        self.over = False
         try:
             provider = await asyncio.to_thread(self._preview)
             result = await provider.estimate()
             await asyncio.to_thread(self._session._check)
+            if len(result) == 3:
+                count, size, over = result
+            else:
+                count, size = result
+                over = False
+            self.over = bool(over)
             self._tested = True
-            return result
+            return count, size
         except Exception as exc:  # cleanup: ignore[blind-except] Never expose a provider response to the form.
             if isinstance(exc, DocumentError) and exc.code == 'missing':
-                error = DocumentError('missing', 'Document not found.')
+                message = 'Bucket or prefix not found.' if self._kind == 's3' else 'Document not found.'
+                error = DocumentError('missing', message)
             else:
                 error = _provider_error(exc)
         raise error
@@ -426,11 +570,12 @@ class RemoteSetup:
         if not self._tested or type(seconds) is not int or seconds not in SCHEDULE.values():
             raise ConnectionDenied()
         self._tested = False
-        service, values = self._prepare()
+        service, values, use_identity = self._prepare()
         remote = self._remote
         collection, _ = service._save(
             self._collection, values, seconds=seconds, replaces=remote.ref if remote else None,
-            revision=remote.revision if remote else None, new_policy=None if remote else Policy(assistant=assistant),
+            use_identity=use_identity, revision=remote.revision if remote else None,
+            new_policy=None if remote else Policy(assistant=assistant),
         )
         return collection
 
@@ -563,7 +708,14 @@ class _BoundConnector:
         raise error
 
 
-class _BoundHTTP(_BoundConnector):
+class _BoundRange(_BoundConnector):
+    def read_range(self, item: RemoteItem, start: int, stop: int):
+        if type(start) is not int or type(stop) is not int or not 0 <= start < stop:
+            return _invalid_range()
+        return self._chunks(item, stop - start, (start, stop))
+
+
+class _BoundHTTP(_BoundRange):
     def _provider(self):
         initial = self._source is None
         provider = super()._provider()
@@ -575,9 +727,6 @@ class _BoundHTTP(_BoundConnector):
             if row:
                 provider.previous = RemoteItem(**self._restore(row[0], 'item'))
         return provider
-
-    def read_range(self, item: RemoteItem, start: int, stop: int):
-        return self._chunks(item, stop-start, (start, stop))
 
 
 class OAuthConnections:
