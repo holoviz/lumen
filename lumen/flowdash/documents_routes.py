@@ -13,11 +13,14 @@ from urllib.parse import parse_qs
 import panel_flowdash
 
 from tornado.iostream import StreamClosedError
-from tornado.web import RequestHandler
+from tornado.log import app_log
+from tornado.web import HTTPError, RequestHandler
 
 from ..documents import DocumentError
 from ..documents.connectors.base import ConnectionDenied
-from ..documents.connectors.oauth import validate_callback_origin
+from ..documents.connectors.oauth import (
+    install_oauth_log_filter, scrub_oauth_text, validate_callback_origin,
+)
 from ..documents.jobs import TransientError
 from ..documents.policy import unavailable
 from .documents import ProjectDocuments, request_session_fingerprint
@@ -45,6 +48,7 @@ def document_patterns(service: ProjectDocuments) -> list[tuple]:
         _PDFHandler, {"service": service},
     )]
     if service.oauth_enabled:
+        install_oauth_log_filter()
         patterns.append((
             mount + r"/lumen/documents/oauth/(google|microsoft)/callback",
             _OAuthCallbackHandler, {"service": service},
@@ -80,6 +84,15 @@ def _read(path: Path, size: int, start: int, length: int) -> bytes:
         return data
     finally:
         os.close(fd)
+
+
+def _single_query_param(params: dict[str, list[str]], name: str) -> tuple[bool, str | None]:
+    values = params.get(name)
+    if values is None:
+        return True, None
+    if len(values) != 1:
+        return False, None
+    return True, values[0]
 
 
 class _PDFHandler(RequestHandler):
@@ -167,15 +180,6 @@ class _PDFHandler(RequestHandler):
             start += length
 
 
-def _single_query_param(params: dict[str, list[str]], name: str) -> tuple[bool, str | None]:
-    values = params.get(name)
-    if values is None:
-        return True, None
-    if len(values) != 1:
-        return False, None
-    return True, values[0]
-
-
 class _OAuthCallbackHandler(RequestHandler):
     """Prefix-aware OAuth 2.0 PKCE callback. Scrubs query strings from access logs."""
 
@@ -193,6 +197,14 @@ class _OAuthCallbackHandler(RequestHandler):
     def _request_summary(self) -> str:
         # Never let ?code=... or ?state=... enter tornado.access or error logs.
         return f"{self.request.method} {self.request.path} ({self.request.remote_ip})"
+
+    def log_exception(self, typ, value, tb):
+        # Never log repr(self.request) or raw query strings on unexpected failures.
+        if isinstance(value, HTTPError):
+            if value.log_message:
+                app_log.warning("%d %s: %s", value.status_code, self._request_summary(), scrub_oauth_text(value.log_message))
+        else:
+            app_log.error("Uncaught exception %s (%s)", self._request_summary(), typ.__name__ if typ else "Exception")
 
     def write_error(self, status_code: int, **kwargs):
         self.clear()

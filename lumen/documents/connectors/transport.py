@@ -92,8 +92,14 @@ async def _event(wire, reader):
     return event
 
 
+class _UnauthorizedResponse(ConnectionDenied):
+    """HTTP 401 from an approved origin, distinct from 403 or local policy denials."""
+
+
 def _check_response(status, fields, method, limit):
-    if status in (401, 403):
+    if status == 401:
+        raise _UnauthorizedResponse()
+    if status == 403:
         raise ConnectionDenied()
     if status in (408, 429) or status >= 500:
         delay = fields.get('retry-after', '')

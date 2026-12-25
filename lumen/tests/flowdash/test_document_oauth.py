@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 
 from io import BytesIO
 from pathlib import Path
@@ -44,7 +45,7 @@ from lumen.documents.connectors.oauth import (
     GOOGLE, GOOGLE_PICKER_SCOPE, MICROSOFT, MICROSOFT_READONLY_SCOPE,
     MICROSOFT_SHAREPOINT_SCOPE, MODE_PICKER, MODE_RECURSIVE, OAuthLogFilter,
     OAuthRevoked, google_oauth_config, microsoft_oauth_config,
-    scrub_oauth_text,
+    scrub_oauth_text, verify_id_token,
 )
 from lumen.documents.connectors.transport import OutboundPolicy
 from lumen.documents.index import PassageIndex
@@ -55,10 +56,13 @@ from lumen.documents.store import SQLiteStore
 from lumen.flowdash import audit, documents_routes
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.document_connections import (
-    OAuthConnections, oauth_providers_from_env,
+    OAuthConnections, RemoteDocuments, oauth_providers_from_env,
 )
+from lumen.flowdash.documents import ProjectDocuments
 from lumen.flowdash.documents_routes import document_patterns
-from lumen.flowdash.project import DOCUMENT_SERVICE, DOCUMENT_SESSION
+from lumen.flowdash.project import (
+    DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError,
+)
 from lumen.flowdash.redact import redact_spec
 from lumen.tests.documents._helpers import page
 from lumen.tests.flowdash._documents import _login
@@ -66,7 +70,10 @@ from lumen.tests.flowdash._serve import parse
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Document storage requires POSIX")
 
-_PREFIX, _ADDR, _TENANT = "/team/reports", "93.184.216.34", "contoso-tenant-1111"
+_PREFIX, _ADDR = "/team/reports", "93.184.216.34"
+_TENANT = "11111111-2222-3333-4444-555555555555"
+_OTHER_TENANT = "99999999-8888-7777-6666-555555555555"
+_CONSUMER_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
 _PDF = b"%PDF-1.7\n" + b"Q4 confidential earnings 42.5\n" * 16384 + b"%%EOF"
 _GOOGLE_SECRET, _MS_SECRET = "g-secret-canary-9988", "ms-secret-canary-7766"
 
@@ -122,6 +129,7 @@ class FakeOAuthServer:
         self.next_scope: dict[str, str | None] = {GOOGLE: None, MICROSOFT: None}
         self.next_userinfo_sub: str | None = None
         self.next_refresh_error: tuple[int, dict] | None = None
+        self.next_api_statuses: list[int] = []
         self.refresh_gate = self.stream_gate = None
 
     def authorize(self, authorize_url: str, *, provider: str, override_nonce: str | None = None) -> tuple[str, str]:
@@ -154,6 +162,10 @@ class FakeOAuthServer:
                     info[k] = entry["account"][k]
             return self._send(reader, 200, json.dumps(info).encode())
         if method == "GET" and path.startswith("/api/"):
+            if self.next_api_statuses:
+                forced = self.next_api_statuses.pop(0)
+                if forced != 200:
+                    return self._send(reader, forced, b'{"error":"denied"}')
             if not entry:
                 return self._send(reader, 401, b'{"error":"invalid_token"}')
             if self.stream_gate is not None:
@@ -213,7 +225,7 @@ class FakeOAuthServer:
 
     @staticmethod
     def _send(reader: asyncio.StreamReader, status: int, body: bytes):
-        reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 503: "Unavailable"}.get(status, "Error")
+        reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 503: "Unavailable"}.get(status, "Error")
         reader.feed_data(f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
         reader.feed_eof()
 
@@ -342,7 +354,8 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
 
         with self.service._store.transaction() as db:
             dump = "\n".join(db.iterdump())
-        handle = self.alice.bind_oauth(grants[GOOGLE]["collection_id"], grants[GOOGLE]["source_id"])
+        assert not hasattr(self.alice, "bind_oauth")
+        handle = self.service.bind_oauth(self.alice, grants[GOOGLE]["collection_id"], grants[GOOGLE]["source_id"])
         token = self.io_loop.run_sync(handle.access_token)
         redacted = redact_spec({"document_oauth": {"access_token": token, "client_secret": _GOOGLE_SECRET}})
         sinks = "\n".join([*records, dump, json.dumps(grants), repr(start_g), repr(start_ms), repr(handle),
@@ -361,7 +374,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         assert caps["mode"] == MODE_PICKER and caps["picker_only"] is True and caps["folder_sync"] is False
         assert set(caps["disabled_operations"]) == {"folder_sync", "recursive_listing", "change_feed"}
         assert self.alice.set_oauth_picker_items(grant["collection_id"], grant["source_id"], ["file-1"])["capabilities"]["selected_count"] == 1
-        handle = self.alice.bind_oauth(grant["collection_id"], grant["source_id"])
+        handle = self.service.bind_oauth(self.alice, grant["collection_id"], grant["source_id"])
 
         class _FakeDrive:
             source_id = grant["source_id"]
@@ -374,7 +387,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
                 return item
 
             async def stream(self, item, max_bytes):
-                yield b"data"
+                yield b"data-too-long"
 
             async def changes(self, cursor, limit):
                 return Listing((), complete=True), ()
@@ -387,6 +400,9 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
                 check()
         listing = self.io_loop.run_sync(lambda: wrapped.list_page(None, 10))
         assert [i.external_id for i in listing.items] == ["file-1"] and listing.complete is True
+        allowed = RemoteItem("file-1", "Allowed.pdf", 4, "application/pdf", "v1")
+        with pytest.raises(DocumentError, match="transfer policy"):
+            self.io_loop.run_sync(lambda: anext(wrapped.stream(allowed, 4)))
         unapproved = RemoteItem("file-2", "Unapproved.pdf", 4, "application/pdf", "v1")
         with pytest.raises(PermissionError):
             self.io_loop.run_sync(lambda: wrapped.stat(unapproved))
@@ -436,7 +452,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         # Callbacks cannot switch app, tenant, issuer, hosted domain, userinfo subject or nonce.
         for provider, mutate in (
             (MICROSOFT, lambda: self.fake.next_account[MICROSOFT].update({"aud": "other-app"})),
-            (MICROSOFT, lambda: self.fake.next_account[MICROSOFT].update({"tid": "other-tenant-9999"})),
+            (MICROSOFT, lambda: self.fake.next_account[MICROSOFT].update({"tid": _OTHER_TENANT})),
             (MICROSOFT, lambda: self.fake.next_account[MICROSOFT].update({"iss": "https://evil.example.org/v2.0"})),
             (GOOGLE, lambda: self.fake.next_account[GOOGLE].update({"hd": "other.org"})),
             (GOOGLE, lambda: setattr(self.fake, "next_userinfo_sub", "someone-else")),
@@ -475,7 +491,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         assert (await self.aconnect(self.alice, self.alice_cookie, MICROSOFT))[3].code == 303
         grant, = self.alice.oauth_grants()
         col, ref = grant["collection_id"], grant["source_id"]
-        handle = self.alice.bind_oauth(col, ref)
+        handle = self.service.bind_oauth(self.alice, col, ref)
 
         # Transient 503 preserves credentials; invalid_grant revokes and purges them.
         self.now += 4000
@@ -495,7 +511,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
             await handle.access_token()
 
         # Reconnect mismatch (different subject or tenant) stays revoked; same account restores access.
-        for bad in ({"sub": "ms-sub-other", "tid": _TENANT}, {"sub": "ms-sub-alice", "tid": "other-tenant-9999"}):
+        for bad in ({"sub": "ms-sub-other", "tid": _TENANT}, {"sub": "ms-sub-alice", "tid": _OTHER_TENANT}):
             self.fake.next_account[MICROSOFT].update(bad)
             assert (await self.aconnect(self.alice, self.alice_cookie, MICROSOFT, collection=col, ref=ref))[3].code == 403
             assert self.alice.oauth_grants()[0]["state"] == "revoked"
@@ -508,7 +524,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         assert (await self.aconnect(self.alice, self.alice_cookie, GOOGLE))[3].code == 303
         grant, = self.alice.oauth_grants()
         col, ref = grant["collection_id"], grant["source_id"]
-        handle = self.alice.bind_oauth(col, ref)
+        handle = self.service.bind_oauth(self.alice, col, ref)
 
         started, release = asyncio.Event(), asyncio.Event()
         self.fake.stream_gate, received = (started, release), bytearray()
@@ -550,9 +566,15 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         col, ref = grant["collection_id"], grant["source_id"]
 
         bob_store = self.bob._delegated_store()
-        bob_store.set_policy(col, Policy(assistant=True))
+        assert self.bob.access(col).delegated is True and self.bob.access(col).collection.assistant is False
+        self.bob.set_policy(col, Policy(assistant=True))
+        assert self.bob.access(col).collection.assistant is True
         with pytest.raises(DocumentError):
-            bob_store.set_policy(col, Policy(readers=frozenset({"alice"}), assistant=True))
+            self.bob.set_policy(col, Policy(readers=frozenset({"alice"}), assistant=True))
+        with pytest.raises(DocumentError):
+            self.alice.access(col)
+        with pytest.raises(DocumentError):
+            self.alice.set_policy(col, Policy(assistant=False))
         version = PassageIndex(bob_store).publish(
             bob_store.prepare(col, "drive-file-1"), BytesIO(_PDF), title="Bob Private Plan.pdf",
             parser_profile=self.service._config.launcher.profile,
@@ -571,7 +593,7 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
         assert self.fetch(pdf_url, headers={"Cookie": self.bob_cookie, "Range": "bytes=0-4"}).body == b"%PDF-"
         assert self.fetch(pdf_url, headers={"Cookie": self.alice_cookie, "Range": "bytes=0-4"}).code == 404
         for forbidden in (
-            lambda: self.alice.bind_oauth(col, ref),
+            lambda: self.service.bind_oauth(self.alice, col, ref),
             lambda: self.io_loop.run_sync(lambda: self.alice.disconnect_oauth(col, ref)),
             lambda: self.alice.begin_oauth(GOOGLE, origin=self.origin(), collection=col, ref=ref),
         ):
@@ -614,6 +636,165 @@ class TestDocumentOAuth(AsyncHTTPTestCase):
             self.alice.begin_oauth(GOOGLE, origin="https://other.example.org")
         assert self.alice.begin_oauth(GOOGLE, origin="https://docs.example.org").provider == GOOGLE
 
+    def test_malformed_host_port_wrong_prefix_and_callback_exception_never_leak_logs(self):
+        records: list[str] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                records.append(self.format(record))
+
+        capture, loggers = _Capture(), [logging.getLogger(n) for n in ("", "tornado.access", "tornado.general", "tornado.application")]
+        for log in loggers:
+            log.addHandler(capture)
+        self.addCleanup(lambda: [log.removeHandler(capture) for log in loggers])
+
+        leaks = ("LEAKED_CODE_999", "LEAKED_STATE_999", "LEAKED_CODE_888", "LEAKED_STATE_888", "LEAKED_CODE_777", "LEAKED_STATE_777")
+        for bad_host in ("localhost:99999", "localhost:abc"):
+            resp = self.fetch(
+                f"{self.callback_path(GOOGLE)}?code=LEAKED_CODE_999&state=LEAKED_STATE_999",
+                headers={"Cookie": self.alice_cookie, "Host": bad_host},
+            )
+            assert resp.code == 404
+        assert self.fetch(
+            "/lumen/documents/oauth/google/callback?code=LEAKED_CODE_888&state=LEAKED_STATE_888",
+            headers={"Cookie": self.alice_cookie},
+        ).code == 404
+        assert self.fetch(
+            f"{_PREFIX}/lumen/documents/oauth/unknown/callback?code=LEAKED_CODE_888&state=LEAKED_STATE_888",
+            headers={"Cookie": self.alice_cookie},
+        ).code == 404
+
+        with patch.object(self.service, "complete_oauth", side_effect=RuntimeError("boom")):
+            resp = self.fetch(
+                f"{self.callback_path(GOOGLE)}?code=LEAKED_CODE_777&state=LEAKED_STATE_777",
+                headers={"Cookie": self.alice_cookie},
+            )
+            assert resp.code == 500
+        logged = "\n".join(records)
+        for canary in leaks:
+            assert canary not in logged
+
+    @gen_test(timeout=15)
+    async def test_refresh_fencing_picker_update_stale_revocation_and_cancellation(self):
+        # 1. Concurrent set_picker_items during an in-flight refresh keeps both rotated token and picker items.
+        self.fake.next_scope[GOOGLE] = f"openid email {GOOGLE_PICKER_SCOPE}"
+        assert (await self.aconnect(self.alice, self.alice_cookie, GOOGLE))[3].code == 303
+        grant, = self.alice.oauth_grants()
+        col, ref = grant["collection_id"], grant["source_id"]
+        handle = self.service.bind_oauth(self.alice, col, ref)
+
+        self.now += 4000
+        r_start, r_rel = asyncio.Event(), asyncio.Event()
+        self.fake.refresh_gate = (r_start, r_rel)
+        refresh_task = asyncio.create_task(handle.access_token())
+        await r_start.wait()
+        assert self.alice.set_oauth_picker_items(col, ref, ["file-1", "file-2"])["capabilities"]["selected_count"] == 2
+        r_rel.set()
+        new_token = await refresh_task
+        self.fake.refresh_gate = None
+        assert new_token.startswith("access-canary-")
+        assert handle.capabilities().selected_items == ("file-1", "file-2")
+        with self.service._store.transaction() as db:
+            row = db.execute("SELECT state, refresh_owner FROM document_oauth_grants WHERE ref=?", (ref,)).fetchone()
+            assert row["state"] == "active" and row["refresh_owner"] is None
+
+        # 2. Stale invalid_grant after disconnect + verified reconnect does not wipe the reconnected grant.
+        self.now += 4000
+        r_start2, r_rel2 = asyncio.Event(), asyncio.Event()
+        self.fake.refresh_gate = (r_start2, r_rel2)
+        self.fake.next_refresh_error = (400, {"error": "invalid_grant"})
+        stale_task = asyncio.create_task(handle.access_token())
+        await r_start2.wait()
+        await self.alice.disconnect_oauth(col, ref)
+        self.fake.next_scope[GOOGLE] = f"openid email {GOOGLE_PICKER_SCOPE}"
+        assert (await self.aconnect(self.alice, self.alice_cookie, GOOGLE, collection=col, ref=ref))[3].code == 303
+        r_rel2.set()
+        with pytest.raises(OAuthRevoked):
+            await stale_task
+        self.fake.refresh_gate = None
+        assert self.alice.oauth_grants()[0]["state"] == "active"
+        assert (await handle.access_token()).startswith("access-canary-")
+
+        # 3. CancelledError during refresh immediately releases the SQLite refresh lease.
+        self.now += 4000
+        r_start3, r_rel3 = asyncio.Event(), asyncio.Event()
+        self.fake.refresh_gate = (r_start3, r_rel3)
+        cancel_task = asyncio.create_task(handle.access_token())
+        await r_start3.wait()
+        cancel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancel_task
+        self.fake.refresh_gate = None
+        with self.service._store.transaction() as db:
+            row = db.execute("SELECT refresh_owner, refresh_expires FROM document_oauth_grants WHERE ref=?", (ref,)).fetchone()
+            assert row["refresh_owner"] is None and row["refresh_expires"] is None
+        assert (await handle.access_token()).startswith("access-canary-")
+
+    @gen_test(timeout=15)
+    async def test_grant_handle_open_401_retry_vs_403_and_invalid_args(self):
+        assert (await self.aconnect(self.alice, self.alice_cookie, MICROSOFT))[3].code == 303
+        grant, = self.alice.oauth_grants()
+        col, ref = grant["collection_id"], grant["source_id"]
+        handle = self.service.bind_oauth(self.alice, col, ref)
+        url = "https://graph.microsoft.com/api/files/1"
+
+        # Invalid method and case-insensitive Authorization headers are rejected without revoking or refreshing.
+        calls_before = self.fake.refresh_calls
+        for method, hdrs in (("POST", None), ("GET", {"authorization": "Bearer x"}), ("GET", {"Authorization": "Bearer x"})):
+            with pytest.raises(ConnectionDenied):
+                async with handle.open(method, url, headers=hdrs):
+                    pass
+        assert self.fake.refresh_calls == calls_before and self.alice.oauth_grants()[0]["state"] == "active"
+
+        # Single-item 403 Forbidden raises ConnectionDenied without refreshing or revoking the grant.
+        self.fake.next_api_statuses = [403]
+        with pytest.raises(ConnectionDenied) as exc:
+            async with handle.open("GET", url):
+                pass
+        assert not isinstance(exc.value, OAuthRevoked)
+        assert self.fake.refresh_calls == calls_before and self.alice.oauth_grants()[0]["state"] == "active"
+
+        # 401 -> force_refresh -> 200 succeeds with one refresh.
+        self.fake.next_api_statuses = [401, 200]
+        async with handle.open("GET", url) as (status, _, chunks):
+            body = b"".join([c async for c in chunks])
+        assert status == 200 and body == b"authorized-payload"
+        assert self.fake.refresh_calls == calls_before + 1 and self.alice.oauth_grants()[0]["state"] == "active"
+
+        # 401 -> force_refresh -> 401 revokes the grant.
+        self.fake.next_api_statuses = [401, 401]
+        with pytest.raises(OAuthRevoked):
+            async with handle.open("GET", url):
+                pass
+        assert self.alice.oauth_grants()[0]["state"] == "revoked"
+
+    @gen_test(timeout=15)
+    async def test_reconnect_allows_republish_under_wall_clock_retention(self):
+        self.now = time.time()
+        self.fake.next_account[GOOGLE]["sub"] = "g-sub-bob"
+        assert (await self.aconnect(self.bob, self.bob_cookie, GOOGLE))[3].code == 303
+        grant, = self.bob.oauth_grants()
+        col, ref = grant["collection_id"], grant["source_id"]
+        self.bob.set_policy(col, Policy(assistant=True))
+        bob_store = self.bob._delegated_store()
+        PassageIndex(bob_store).publish(
+            bob_store.prepare(col, "drive-file-1"), BytesIO(_PDF), title="Before Disconnect.pdf",
+            parser_profile=self.service._config.launcher.profile,
+            extract=lambda _data, ver: [page(ver, "before disconnect", 1)],
+        )
+        await self.bob.disconnect_oauth(col, ref)
+        with self.service._store.transaction() as db:
+            row = db.execute("SELECT deleted_at, expires_at FROM documents WHERE collection_id=?", (col,)).fetchone()
+            assert row["deleted_at"] is not None and row["expires_at"] > time.time()
+        assert (await self.aconnect(self.bob, self.bob_cookie, GOOGLE, collection=col, ref=ref))[3].code == 303
+        republished = PassageIndex(bob_store).publish(
+            bob_store.prepare(col, "drive-file-1"), BytesIO(_PDF), title="After Reconnect.pdf",
+            parser_profile=self.service._config.launcher.profile,
+            extract=lambda _data, ver: [page(ver, "after reconnect", 1)],
+        )
+        assert [d.title for d in self.bob.list()] == ["After Reconnect.pdf"]
+        assert republished.document_id
+
     def test_feature_detection_without_resolver(self):
         self.patch.delattr(panel_flowdash, "RequestIdentityResolver")
         self.service.capture_gate(_PREFIX)
@@ -649,7 +830,7 @@ class TestMountedDocumentOAuth(AsyncHTTPTestCase):
             routes.update(mounted)
             patterns.extend(document_patterns(service))
             req = HTTPServerRequest(start_line=RequestStartLine("GET", f"/team{mount}/", "HTTP/1.1"), headers=HTTPHeaders({"Host": "localhost", "Cookie": self.cookie}))
-            sess = self.io_loop.run_sync(lambda: self.context.create_session_if_needed(f"alice-{mount}", req))
+            sess = self.io_loop.run_sync(lambda m=mount, r=req: self.context.create_session_if_needed(f"alice-{m}", r))
             self.addCleanup(lambda s=sess: None if s.destroyed else s.destroy())
             with set_curdoc(sess.document):
                 app = mounted[mount]()
@@ -675,7 +856,7 @@ class TestMountedDocumentOAuth(AsyncHTTPTestCase):
         assert len(self.mounts["/a"].oauth_grants()) == 1 and self.mounts["/b"].oauth_grants() == []
 
 
-def test_oauth_env_configuration_and_origin_validation():
+def test_oauth_env_configuration_and_origin_validation(tmp_path, monkeypatch):
     providers, origins = oauth_providers_from_env({
         "LUMEN_DOCUMENT_GOOGLE_CLIENT_ID": "g-client", "LUMEN_DOCUMENT_GOOGLE_CLIENT_SECRET": "g-secret",
         "LUMEN_DOCUMENT_GOOGLE_MODE": MODE_PICKER, "LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID": "ms-client",
@@ -687,7 +868,51 @@ def test_oauth_env_configuration_and_origin_validation():
     assert origins == ("https://docs.example.org",)
     with pytest.raises(ValueError):
         oauth_providers_from_env({"LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID": "ms-client"})
-    with pytest.raises(ValueError):
-        oauth_providers_from_env({"LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID": "ms-client", "LUMEN_DOCUMENT_MICROSOFT_TENANT": "common"})
+    for bad_tenant in ("common", "consumers", "contoso.onmicrosoft.com", _CONSUMER_TENANT):
+        with pytest.raises(ValueError):
+            oauth_providers_from_env({"LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID": "ms-client", "LUMEN_DOCUMENT_MICROSOFT_TENANT": bad_tenant})
     with pytest.raises(ConnectionDenied):
         oauth_providers_from_env({"LUMEN_DOCUMENT_OAUTH_CALLBACK_ORIGINS": "http://docs.example.org"})
+
+    # Under organizations, consumer MSA tenant GUID is refused while a real org GUID succeeds.
+    org_cfg = microsoft_oauth_config("ms-client", "organizations")
+    now = 1_700_000_000.0
+    consumer_jwt = _jwt({
+        "nonce": "n1", "aud": "ms-client", "sub": "u1", "exp": now + 600,
+        "tid": _CONSUMER_TENANT, "iss": f"https://login.microsoftonline.com/{_CONSUMER_TENANT}/v2.0",
+    })
+    with pytest.raises(ConnectionDenied):
+        verify_id_token(org_cfg, consumer_jwt, expected_nonce="n1", now=now)
+    org_jwt = _jwt({
+        "nonce": "n1", "aud": "ms-client", "sub": "u1", "exp": now + 600,
+        "tid": _TENANT, "iss": f"https://login.microsoftonline.com/{_TENANT}/v2.0",
+    })
+    assert verify_id_token(org_cfg, org_jwt, expected_nonce="n1", now=now).tenant == _TENANT
+
+    # RemoteDocuments oauth_policy does not mix in Web PDF HTTPS origins.
+    monkeypatch.setenv("LUMEN_DOCUMENT_HTTPS_ORIGINS", "https://pdf.example.org")
+    monkeypatch.setenv("LUMEN_DOCUMENT_GOOGLE_CLIENT_ID", "g-client")
+    monkeypatch.delenv("LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID", raising=False)
+    monkeypatch.delenv("LUMEN_DOCUMENT_MICROSOFT_TENANT", raising=False)
+    store = SQLiteStore(tmp_path / "store", "proj", lambda *_: Access("alice", write=True))
+    remotes = RemoteDocuments(store, Mock())
+    assert remotes.oauth is not None
+    with pytest.raises(ConnectionDenied):
+        remotes.oauth._policy.transport("https://pdf.example.org")
+
+    # Invalid OAuth env config surfaces an explicit OAuth environment problem on startup.
+    monkeypatch.setenv("LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID", "ms-client")
+    monkeypatch.setenv("LUMEN_DOCUMENT_MICROSOFT_TENANT", "contoso.onmicrosoft.com")
+    cfg_path = tmp_path / "flowdash.yaml"
+    cfg_path.write_text(yaml.safe_dump({
+        "general": {"admins": ["auth:alice"]},
+        "documents": {"project_id": "proj", "storage": str(tmp_path / "priv"), "image": "a" * 64,
+                      "access": {"allow_users": ["alice"]}},
+    }))
+    from lumen.flowdash.documents import load_document_project
+    from lumen.flowdash.project import parse_project
+
+    proj = parse_project(cfg_path.read_text(), cfg_path, lazy=True)
+    load_document_project(proj)
+    with pytest.raises(ProjectError, match="OAuth environment"):
+        ProjectDocuments(proj)

@@ -508,7 +508,7 @@ Register the OAuth client in Google Cloud or Microsoft Entra ID as an operator-o
 | `LUMEN_DOCUMENT_GOOGLE_MODE` | `recursive` (default, requests `drive.readonly`) or `picker` (requests `drive.file` only). |
 | `LUMEN_DOCUMENT_GOOGLE_HOSTED_DOMAIN` | Optional Google Workspace domain (`hd`) required on the verified account. |
 | `LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID` | Operator-owned Microsoft Entra client ID. Requires `LUMEN_DOCUMENT_MICROSOFT_TENANT`. |
-| `LUMEN_DOCUMENT_MICROSOFT_TENANT` | Pinned Microsoft tenant ID, domain or `organizations` (`common` and `consumers` are refused). |
+| `LUMEN_DOCUMENT_MICROSOFT_TENANT` | Pinned Microsoft Entra tenant GUID (UUID) or `organizations` (`common`, `consumers`, domain names and the consumer MSA tenant are refused). |
 | `LUMEN_DOCUMENT_MICROSOFT_CLIENT_SECRET` | Optional Microsoft client secret for confidential web applications. |
 | `LUMEN_DOCUMENT_MICROSOFT_MODE` | `recursive` (default, requests `Files.Read`) or `picker` (`Files.SelectedOperations.Selected`). |
 | `LUMEN_DOCUMENT_MICROSOFT_SHAREPOINT` | Set to `true` to include `Sites.Read.All` alongside `Files.Read` in `recursive` mode. |

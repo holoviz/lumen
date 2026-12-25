@@ -650,7 +650,12 @@ class ProjectDocuments:
                 retention_days=config.retention_days,
             )
             self._store._service = self
-            self._remotes = RemoteDocuments(self._store, project, on_oauth_revoke=self._on_oauth_revoked)
+            try:
+                self._remotes = RemoteDocuments(self._store, project, on_oauth_revoke=self._on_oauth_revoked)
+            except (ValueError, ConnectionDenied):
+                raise ProjectError([project.problem(
+                    ("documents",), "Check private document storage, remote origins and OAuth environment configuration.",
+                )]) from None
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
                 saved_turns.initialize(db)
@@ -660,6 +665,8 @@ class ProjectDocuments:
                     patterns TEXT, seconds INTEGER)""")
                 if not any(r[1] == "ocr_language" for r in db.execute("PRAGMA table_info(folder_syncs)")):
                     db.execute("ALTER TABLE folder_syncs ADD COLUMN ocr_language TEXT")
+        except ProjectError:
+            raise
         except (ValueError, TypeError, RuntimeError, DocumentError, OSError, sqlite3.Error):
             raise ProjectError([project.problem(("documents",), "Check private document storage and input roots.")]) from None
 
@@ -785,6 +792,16 @@ class ProjectDocuments:
 
     def configure_oauth(self, providers, policy, **kwargs):
         return self._remotes.configure_oauth(providers, policy, **kwargs)
+
+    def bind_oauth(self, session: DocumentSession, collection_id: str, ref: str):
+        """Server-side only: bind a worker OAuthGrantHandle for the session owner's grant."""
+        if not isinstance(session, DocumentSession) or session._service is not self:
+            raise ConnectionDenied()
+        session._check()
+        oauth = self._remotes.oauth
+        if oauth is None:
+            raise ConnectionDenied()
+        return oauth.bind(session._delegated_store(), collection_id, ref)
 
     def _on_oauth_revoked(self, collection_id: str) -> None:
         task = self._tasks.get(collection_id)
@@ -1582,19 +1599,35 @@ class DocumentSession:
             raise ConnectionDenied()
         return oauth.set_picker_items(self._delegated_store(), collection_id, ref, item_ids)
 
-    def bind_oauth(self, collection_id: str, ref: str):
+    def _store_for_collection(self, collection: str):
         self._check()
-        oauth = self._service._remotes.oauth
-        if oauth is None:
-            raise ConnectionDenied()
-        return oauth.bind(self._delegated_store(), collection_id, ref)
+        with self._store.transaction() as db:
+            row = db.execute(
+                "SELECT delegated, owner FROM collections WHERE project=? AND collection_id=?",
+                (self._store.project, collection),
+            ).fetchone()
+        if row and row["delegated"] and row["owner"] == self._rights.identity.user:
+            return self._delegated_store()
+        return self._store
+
+    def _store_for_document(self, document_id: str):
+        self._check()
+        with self._store.transaction() as db:
+            row = db.execute(
+                "SELECT c.delegated, c.owner FROM documents d JOIN collections c USING (collection_id) "
+                "WHERE c.project=? AND d.document_id=?",
+                (self._store.project, document_id),
+            ).fetchone()
+        if row and row["delegated"] and row["owner"] == self._rights.identity.user:
+            return self._delegated_store()
+        return self._store
 
     @property
     def retention_days(self):
         return self._rights.settings.retention_days
 
     def access(self, collection: str, document_id: str | None = None):
-        return self._store.sharing(collection, document_id)
+        return self._store_for_collection(collection).sharing(collection, document_id)
 
     def _changed(self, action, collection, resource):
         service = self._service
@@ -1604,11 +1637,11 @@ class DocumentSession:
         record_document(service._project, action, resource)
 
     def set_policy(self, collection: str, policy: Policy | None, *, document_id: str | None = None, revision=None):
-        self._store.set_policy(collection, policy, document_id=document_id, revision=revision)
+        self._store_for_collection(collection).set_policy(collection, policy, document_id=document_id, revision=revision)
         self._changed("policy", collection, document_id or collection)
 
     def delete(self, document_id: str, *, version=None):
-        collection = self._store.delete(document_id, version=version)
+        collection = self._store_for_document(document_id).delete(document_id, version=version)
         self._changed("delete", collection, document_id)
 
     def trash(self):

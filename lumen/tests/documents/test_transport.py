@@ -252,6 +252,89 @@ async def test_timeout_includes_resolution(wire):
     wire.connect.assert_not_called()
 
 
+async def test_post_sends_bounded_https_form_and_returns_body(wire):
+    wire.reply(headers='Content-Length: 10\r\n', body=b'{"ok": 1}\n')
+    status, headers, body = await wire.policy().transport(ORIGIN).post(
+        ORIGIN + '/token', b'grant_type=refresh_token', headers={'Accept': 'application/json'}, max_bytes=128,
+    )
+    assert status == 200 and headers['content-length'] == '10' and body == b'{"ok": 1}\n'
+    req = wire.request().lower()
+    assert req.startswith(b'post /token http/1.1\r\n')
+    assert b'content-type: application/x-www-form-urlencoded\r\n' in req
+    assert b'content-length: 24\r\n' in req
+    assert req.endswith(b'\r\n\r\ngrant_type=refresh_token')
+    wire.writers[0].close.assert_called_once()
+
+
+async def test_post_refuses_http_cross_origin_and_bad_arguments(wire):
+    http_client = wire.policy(public_http=[PUBLIC]).transport(PUBLIC)
+    with pytest.raises(ConnectionDenied):
+        await http_client.post(PUBLIC + '/token', b'a=1')
+    https_client = wire.policy().transport(ORIGIN)
+    with pytest.raises(ConnectionDenied):
+        await https_client.post(CDN + '/token', b'a=1')
+    with pytest.raises(ConnectionDenied):
+        await https_client.post(ORIGIN + '/token', 'not-bytes')  # type: ignore[arg-type]
+    for bad_limit in (-1, True):
+        with pytest.raises(ConnectionDenied):
+            await https_client.post(ORIGIN + '/token', b'a=1', max_bytes=bad_limit)
+    wire.connect.assert_not_called()
+
+
+@pytest.mark.parametrize('status', ['301 Moved', '302 Found', '303 See Other', '307 Temporary', '308 Permanent'])
+async def test_post_refuses_redirects(wire, status):
+    wire.reply(status, 'Location: /other\r\n')
+    with pytest.raises(DocumentError) as err:
+        await wire.policy().transport(ORIGIN).post(ORIGIN + '/token', b'a=1')
+    assert err.value.code == 'redirect'
+    assert wire.connect.await_count == 1
+    wire.writers[0].close.assert_called_once()
+
+
+@pytest.mark.parametrize('name', [
+    'Host', 'Content-Type', 'Content-Length', 'Transfer-Encoding',
+    'Accept-Encoding', 'Connection', 'Upgrade', 'TE', 'Proxy-Authorization',
+])
+async def test_post_refuses_forbidden_headers(wire, name):
+    with pytest.raises(ConnectionDenied):
+        await wire.policy().transport(ORIGIN).post(ORIGIN + '/token', b'a=1', headers={name: 'value'})
+    wire.connect.assert_not_called()
+
+
+@pytest.mark.parametrize('status,allow_error,headers,body', [
+    ('200 OK', False, 'Content-Length: 4\r\n', b'abcd'),
+    ('200 OK', False, '', b'abcd'),
+    ('200 OK', False, 'Content-Encoding: gzip\r\n', b'ab'),
+    ('400 Bad Request', True, 'Content-Length: 4\r\n', b'abcd'),
+    ('400 Bad Request', True, '', b'abcd'),
+    ('400 Bad Request', True, 'Content-Encoding: gzip\r\n', b'ab'),
+    ('401 Unauthorized', True, 'Content-Encoding: gzip\r\n', b'ab'),
+])
+async def test_post_enforces_max_bytes_and_refuses_compression(wire, status, allow_error, headers, body):
+    wire.reply(status, headers, body)
+    with pytest.raises(DocumentError) as err:
+        await wire.policy(max_bytes=3).transport(ORIGIN).post(
+            ORIGIN + '/token', b'a=1', max_bytes=100, allow_error_status=allow_error,
+        )
+    assert err.value.code == 'limit'
+    wire.writers[0].close.assert_called_once()
+
+
+async def test_post_allow_error_status_vs_default(wire):
+    client = wire.policy().transport(ORIGIN)
+    for code, line in ((400, '400 Bad Request'), (401, '401 Unauthorized'), (403, '403 Forbidden')):
+        wire.reply(line, 'Content-Length: 23\r\n', b'{"error":"invalid_req"}')
+        status, _, body = await client.post(ORIGIN + '/token', b'a=1', allow_error_status=True)
+        assert status == code and body == b'{"error":"invalid_req"}'
+    wire.reply('400 Bad Request', 'Content-Length: 2\r\n', b'{}')
+    with pytest.raises(DocumentError):
+        await client.post(ORIGIN + '/token', b'a=1')
+    for line in ('401 Unauthorized', '403 Forbidden'):
+        wire.reply(line, 'Content-Length: 2\r\n', b'{}')
+        with pytest.raises(ConnectionDenied):
+            await client.post(ORIGIN + '/token', b'a=1')
+
+
 class Wire:
     def __init__(self):
         self.replies = []

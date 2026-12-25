@@ -5,6 +5,8 @@ Connector.build accepts a RemoteConnection and returns a StorageConnector.
 Never put either object in an editor context, browser model or agent tool.
 """
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import hmac
@@ -13,6 +15,7 @@ import os
 import secrets
 import sqlite3
 import time
+import weakref
 
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import aclosing, asynccontextmanager
@@ -33,10 +36,12 @@ from ..documents.connectors.oauth import (
     GOOGLE, MICROSOFT, MODE_RECURSIVE, REFRESH_SKEW, OAuthAccount,
     OAuthCapabilities, OAuthConnectorWrapper, OAuthProviderConfig,
     OAuthRevoked, OAuthStart, OAuthTokens, build_authorize_url, exchange_code,
-    google_oauth_config, microsoft_oauth_config, pkce_pair, refresh_tokens,
-    revoke_token, validate_callback_origin,
+    google_oauth_config, install_oauth_log_filter, microsoft_oauth_config,
+    pkce_pair, refresh_tokens, revoke_token, validate_callback_origin,
 )
-from ..documents.connectors.transport import OutboundPolicy
+from ..documents.connectors.transport import (
+    OutboundPolicy, _origin, _UnauthorizedResponse, _url,
+)
 from ..documents.extractors.base import mime_type
 from ..documents.index import cleanup_index
 from ..documents.jobs import TransientError
@@ -111,6 +116,29 @@ def _open(binding, sealed):
 def _handle(*parts):
     # Stable across restarts so SyncJob can detect duplicate keys and cursor loops.
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def oauth_providers_from_env(environ: Mapping[str, str] | None = None) -> tuple[dict[str, OAuthProviderConfig], tuple[str, ...]]:
+    """Read operator-owned Google and Microsoft OAuth applications from the server environment."""
+    env = os.environ if environ is None else environ
+    providers: dict[str, OAuthProviderConfig] = {}
+    if google_id := env.get('LUMEN_DOCUMENT_GOOGLE_CLIENT_ID', '').strip():
+        providers[GOOGLE] = google_oauth_config(
+            google_id, env.get('LUMEN_DOCUMENT_GOOGLE_CLIENT_SECRET', '').strip() or None,
+            mode=env.get('LUMEN_DOCUMENT_GOOGLE_MODE', MODE_RECURSIVE).strip() or MODE_RECURSIVE,
+            hosted_domain=env.get('LUMEN_DOCUMENT_GOOGLE_HOSTED_DOMAIN', '').strip() or None,
+        )
+    ms_id, ms_tenant = env.get('LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID', '').strip(), env.get('LUMEN_DOCUMENT_MICROSOFT_TENANT', '').strip()
+    if ms_id or ms_tenant:
+        if not (ms_id and ms_tenant):
+            raise ValueError('Set both LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID and LUMEN_DOCUMENT_MICROSOFT_TENANT.')
+        providers[MICROSOFT] = microsoft_oauth_config(
+            ms_id, ms_tenant, env.get('LUMEN_DOCUMENT_MICROSOFT_CLIENT_SECRET', '').strip() or None,
+            mode=env.get('LUMEN_DOCUMENT_MICROSOFT_MODE', MODE_RECURSIVE).strip() or MODE_RECURSIVE,
+            allow_sharepoint=env.get('LUMEN_DOCUMENT_MICROSOFT_SHAREPOINT', '').strip().lower() in ('1', 'true', 'yes'),
+        )
+    origins = tuple(validate_callback_origin(o) for o in env.get('LUMEN_DOCUMENT_OAUTH_CALLBACK_ORIGINS', '').split())
+    return providers, origins
 
 
 class DocumentConnections:
@@ -268,7 +296,7 @@ class RemoteDocuments:
         self.oauth: OAuthConnections | None = None
         oauth_providers, callback_origins = oauth_providers_from_env()
         if oauth_providers:
-            origins = set(https)
+            origins: set[str] = set()
             for config in oauth_providers.values():
                 origins.update(config.required_origins())
             oauth_policy = OutboundPolicy(https=sorted(origins), max_bytes=min(store._max_bytes, 64 << 20))
@@ -291,7 +319,7 @@ class RemoteDocuments:
         clock: Callable[[], float] = time.time,
         refresh_lease_seconds: float = 30.0,
         refresh_poll_seconds: float = 0.02,
-    ) -> 'OAuthConnections | None':
+    ) -> OAuthConnections | None:
         if not providers:
             self.oauth = None
             return None
@@ -552,29 +580,6 @@ class _BoundHTTP(_BoundConnector):
         return self._chunks(item, stop-start, (start, stop))
 
 
-def oauth_providers_from_env(environ: Mapping[str, str] | None = None) -> tuple[dict[str, OAuthProviderConfig], tuple[str, ...]]:
-    """Read operator-owned Google and Microsoft OAuth applications from the server environment."""
-    env = os.environ if environ is None else environ
-    providers: dict[str, OAuthProviderConfig] = {}
-    if google_id := env.get('LUMEN_DOCUMENT_GOOGLE_CLIENT_ID', '').strip():
-        providers[GOOGLE] = google_oauth_config(
-            google_id, env.get('LUMEN_DOCUMENT_GOOGLE_CLIENT_SECRET', '').strip() or None,
-            mode=env.get('LUMEN_DOCUMENT_GOOGLE_MODE', MODE_RECURSIVE).strip() or MODE_RECURSIVE,
-            hosted_domain=env.get('LUMEN_DOCUMENT_GOOGLE_HOSTED_DOMAIN', '').strip() or None,
-        )
-    ms_id, ms_tenant = env.get('LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID', '').strip(), env.get('LUMEN_DOCUMENT_MICROSOFT_TENANT', '').strip()
-    if ms_id or ms_tenant:
-        if not (ms_id and ms_tenant):
-            raise ValueError('Set both LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID and LUMEN_DOCUMENT_MICROSOFT_TENANT.')
-        providers[MICROSOFT] = microsoft_oauth_config(
-            ms_id, ms_tenant, env.get('LUMEN_DOCUMENT_MICROSOFT_CLIENT_SECRET', '').strip() or None,
-            mode=env.get('LUMEN_DOCUMENT_MICROSOFT_MODE', MODE_RECURSIVE).strip() or MODE_RECURSIVE,
-            allow_sharepoint=env.get('LUMEN_DOCUMENT_MICROSOFT_SHAREPOINT', '').strip().lower() in ('1', 'true', 'yes'),
-        )
-    origins = tuple(validate_callback_origin(o) for o in env.get('LUMEN_DOCUMENT_OAUTH_CALLBACK_ORIGINS', '').split())
-    return providers, origins
-
-
 class OAuthConnections:
     """Encrypted, strictly owner-only OAuth 2.0 + PKCE grants for Google and Microsoft."""
 
@@ -588,8 +593,9 @@ class OAuthConnections:
         self._allow_loopback_http, self._clock = bool(allow_loopback_http), clock
         self._refresh_lease_seconds, self._refresh_poll_seconds = float(refresh_lease_seconds), float(refresh_poll_seconds)
         self._on_revoke = on_revoke
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._readers: dict[str, set[asyncio.Task]] = {}
+        install_oauth_log_filter()
         validated: dict[str, OAuthProviderConfig] = {}
         for key, config in providers.items():
             if not isinstance(config, OAuthProviderConfig) or key != config.provider:
@@ -609,8 +615,10 @@ class OAuthConnections:
                 collection_id TEXT PRIMARY KEY REFERENCES collections, ref TEXT UNIQUE NOT NULL,
                 owner TEXT NOT NULL, provider TEXT NOT NULL, state TEXT NOT NULL,
                 generation INTEGER NOT NULL DEFAULT 1, sealed TEXT, account_sealed TEXT NOT NULL,
-                refresh_owner TEXT, refresh_expires REAL, updated_at REAL NOT NULL
+                picker_sealed TEXT, refresh_owner TEXT, refresh_expires REAL, updated_at REAL NOT NULL
             )''')
+            if not any(row[1] == 'picker_sealed' for row in db.execute('PRAGMA table_info(document_oauth_grants)')):
+                db.execute('ALTER TABLE document_oauth_grants ADD COLUMN picker_sealed TEXT')
 
     def _binding(self, *parts) -> list:
         return [self._store.project, *parts]
@@ -639,10 +647,17 @@ class OAuthConnections:
 
     def _open_grant(self, row, owner: str) -> OAuthTokens:
         binding = self._binding(row['collection_id'], owner, row['provider'], row['ref'], 'grant', int(row['generation']))
-        return self._decode_tokens(_open(binding, row['sealed']))
+        tokens = self._decode_tokens(_open(binding, row['sealed']))
+        if tokens.capabilities.picker_only and row['picker_sealed'] is not None:
+            items = _open(self._binding(row['collection_id'], owner, row['provider'], row['ref'], 'picker'), row['picker_sealed'])
+            tokens = replace(tokens, capabilities=tokens.capabilities.with_selected_items(items))
+        return tokens
 
     def _seal_grant(self, collection_id: str, owner: str, provider: str, ref: str, generation: int, tokens: OAuthTokens) -> str:
         return _seal(self._binding(collection_id, owner, provider, ref, 'grant', generation), self._encode_tokens(tokens))
+
+    def _seal_picker(self, collection_id: str, owner: str, provider: str, ref: str, item_ids: Iterable[str]) -> str:
+        return _seal(self._binding(collection_id, owner, provider, ref, 'picker'), list(item_ids))
 
     def _owner_grant(self, db, store: SQLiteStore, collection_id: str, ref: str, *, provider: str | None = None):
         collection = store._collection(db, collection_id)
@@ -760,7 +775,7 @@ class OAuthConnections:
                 generation = int(row['generation']) + 1
                 sealed = self._seal_grant(collection_id, owner, provider, ref, generation, tokens)
                 db.execute('''UPDATE document_oauth_grants SET state='active', generation=?, sealed=?,
-                              refresh_owner=NULL, refresh_expires=NULL, updated_at=?
+                              picker_sealed=NULL, refresh_owner=NULL, refresh_expires=NULL, updated_at=?
                               WHERE collection_id=? AND ref=? AND owner=? AND provider=?''',
                            (generation, sealed, now, collection_id, ref, owner, provider))
                 reconnected = True
@@ -768,7 +783,10 @@ class OAuthConnections:
                 collection_id = store._create_collection(db, Policy(assistant=False), delegated=True)
                 account_sealed = _seal(self._binding(collection_id, user, provider, ref, 'account'), tokens.account.to_dict())
                 sealed = self._seal_grant(collection_id, user, provider, ref, 1, tokens)
-                db.execute('''INSERT INTO document_oauth_grants VALUES (?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, ?)''',
+                db.execute('''INSERT INTO document_oauth_grants (
+                              collection_id, ref, owner, provider, state, generation, sealed, account_sealed,
+                              picker_sealed, refresh_owner, refresh_expires, updated_at)
+                              VALUES (?, ?, ?, ?, 'active', 1, ?, ?, NULL, NULL, NULL, ?)''',
                            (collection_id, ref, user, provider, sealed, account_sealed, now))
                 reconnected = False
         return self._describe_row(collection_id, ref, provider, 'active', tokens.capabilities), reconnected
@@ -832,7 +850,7 @@ class OAuthConnections:
         return results
 
     def set_picker_items(self, store: SQLiteStore, collection_id: str, ref: str, item_ids: Iterable[str]) -> dict:
-        """Store explicitly approved item IDs on a picker-only grant."""
+        """Store explicitly approved item IDs on a picker-only grant without bumping token generation."""
         if secret_store.storage_blocked(signed_in=True):
             raise ConnectionDenied()
         with store.transaction(write=True) as db:
@@ -844,11 +862,10 @@ class OAuthConnections:
                 raise OAuthRevoked()
             tokens = self._open_grant(row, owner)
             updated_caps = tokens.capabilities.with_selected_items(list(item_ids))
-            next_gen = int(row['generation']) + 1
-            sealed = self._seal_grant(collection_id, owner, row['provider'], ref, next_gen, replace(tokens, capabilities=updated_caps))
-            db.execute('''UPDATE document_oauth_grants SET generation=?, sealed=?, updated_at=?
-                          WHERE collection_id=? AND ref=? AND owner=? AND state='active' AND generation=?''',
-                       (next_gen, sealed, self._clock(), collection_id, ref, owner, int(row['generation'])))
+            picker_sealed = self._seal_picker(collection_id, owner, row['provider'], ref, updated_caps.selected_items)
+            db.execute('''UPDATE document_oauth_grants SET picker_sealed=?, updated_at=?
+                          WHERE collection_id=? AND ref=? AND owner=? AND state='active' ''',
+                       (picker_sealed, self._clock(), collection_id, ref, owner))
         return self._describe_row(collection_id, ref, row['provider'], 'active', updated_caps)
 
     @_private
@@ -875,7 +892,7 @@ class OAuthConnections:
             generation, tokens = int(row['generation']), self._open_grant(row, owner)
             rotated_by_peer = generation != observed_gen and (not force_refresh or tokens.access_token != observed_token)
             if tokens.expires_at - now > REFRESH_SKEW and (not force_refresh or rotated_by_peer):
-                return ('fresh', tokens.access_token)
+                return ('fresh', tokens.access_token, generation)
             if row['refresh_owner'] and row['refresh_expires'] and float(row['refresh_expires']) > now:
                 return ('wait', None)
             lease = uuid4().hex
@@ -911,11 +928,19 @@ class OAuthConnections:
             return cur.rowcount == 1
 
     @_private
-    def _revoke_local(self, store: SQLiteStore, collection_id: str, ref: str, *, state: str = 'revoked') -> tuple[str | None, str | None]:
+    def _revoke_local(
+        self, store: SQLiteStore, collection_id: str, ref: str, *,
+        state: str = 'revoked', expected_gen: int | None = None, lease: str | None = None,
+    ) -> tuple[str | None, str | None]:
         now = self._clock()
+        store_now = time.time()
         revoke_candidate = None
         with store.transaction(write=True) as db:
             row, owner = self._owner_grant(db, store, collection_id, ref)
+            if expected_gen is not None and int(row['generation']) != expected_gen:
+                return None, None
+            if lease is not None and row['refresh_owner'] != lease:
+                return None, None
             provider = row['provider']
             if row['sealed'] and not secret_store.storage_blocked(signed_in=True):
                 try:
@@ -923,19 +948,48 @@ class OAuthConnections:
                     revoke_candidate = tokens.refresh_token or tokens.access_token
                 except Exception:  # cleanup: ignore[blind-except] Always purge local state even if decrypt fails.
                     revoke_candidate = None
-            db.execute('''UPDATE document_oauth_grants SET state=?, sealed=NULL, refresh_owner=NULL,
-                          refresh_expires=NULL, generation=generation+1, updated_at=?
-                          WHERE collection_id=? AND ref=? AND owner=?''', (state, now, collection_id, ref, owner))
+            where = 'WHERE collection_id=? AND ref=? AND owner=?'
+            params: list = [state, now, collection_id, ref, owner]
+            if expected_gen is not None:
+                where += ' AND generation=?'
+                params.append(expected_gen)
+            if lease is not None:
+                where += ' AND refresh_owner=?'
+                params.append(lease)
+            cur = db.execute(
+                f'''UPDATE document_oauth_grants SET state=?, sealed=NULL, picker_sealed=NULL,
+                    refresh_owner=NULL, refresh_expires=NULL, generation=generation+1, updated_at=? {where}''',
+                params,
+            )
+            if cur.rowcount != 1:
+                return None, None
             db.execute('DELETE FROM document_oauth_states WHERE ref=?', (ref,))
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_checkpoints'").fetchone():
-                db.execute('DELETE FROM document_checkpoints WHERE ref=?', (ref,))
-            db.execute('''UPDATE documents SET deleted_at=?, expires_at=?, generation=generation+1
-                          WHERE collection_id=? AND deleted_at IS NULL''', (now, now + store._retention, collection_id))
-            cleanup_index(db, now)
+            has_manifest = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_manifest'").fetchone() is not None
+            if has_manifest:
+                db.execute('''UPDATE documents SET deleted_at=?, expires_at=?, generation=generation+1
+                              WHERE collection_id=? AND deleted_at IS NULL AND EXISTS (
+                                  SELECT 1 FROM sync_manifest m WHERE m.document_id=documents.document_id
+                                  AND m.publication=documents.current_version)''',
+                           (store_now, store_now + store._retention, collection_id))
+                non_manifest = db.execute('''SELECT document_id FROM documents
+                                             WHERE collection_id=? AND deleted_at IS NULL AND NOT EXISTS (
+                                                 SELECT 1 FROM sync_manifest m WHERE m.document_id=documents.document_id
+                                                 AND m.publication=documents.current_version)''',
+                                          (collection_id,)).fetchall()
+            else:
+                non_manifest = db.execute(
+                    'SELECT document_id FROM documents WHERE collection_id=? AND deleted_at IS NULL',
+                    (collection_id,),
+                ).fetchall()
+            for (doc_id,) in non_manifest:
+                db.execute('''UPDATE documents SET deleted_at=?, expires_at=?, generation=generation+1,
+                              external_id=?, displaced=1 WHERE document_id=?''',
+                           (store_now, store_now + store._retention, uuid4().hex, doc_id))
+            cleanup_index(db, store_now)
             store._invalidate(db, collection_id)
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
                 db.execute('''UPDATE sync_jobs SET state='cancelled', token=NULL, expires=NULL, retry_at=NULL,
-                              finished=? WHERE collection_id=?''', (now, collection_id))
+                              finished=? WHERE collection_id=?''', (store_now, collection_id))
         if not store._retention:
             store.cleanup()
         self._cancel_readers(collection_id)
@@ -950,20 +1004,23 @@ class OAuthConnections:
         if provider and token and provider in self.providers:
             await revoke_token(self.providers[provider], self._policy, token)
 
-    async def access_token(self, store: SQLiteStore, collection_id: str, ref: str, *, force_refresh: bool = False) -> str:
-        """Return a fresh access token, serializing refresh and rotating credentials atomically."""
+    async def _access_token_with_gen(
+        self, store: SQLiteStore, collection_id: str, ref: str, *, force_refresh: bool = False,
+    ) -> tuple[str, int]:
+        """Return ``(access_token, generation)``, serializing refresh and rotating credentials atomically."""
         provider, generation, tokens = await asyncio.to_thread(self._read_active, store, collection_id, ref)
         if not force_refresh and tokens.expires_at - self._clock() > REFRESH_SKEW:
-            return tokens.access_token
+            return tokens.access_token, generation
         observed_gen, observed_token = generation, tokens.access_token
-        async with self._locks.setdefault(ref, asyncio.Lock()):
+        lock = self._locks.setdefault(ref, asyncio.Lock())
+        async with lock:
             deadline = time.monotonic() + self._policy.timeout + self._refresh_lease_seconds
             while True:
                 outcome = await asyncio.to_thread(
                     self._try_claim_refresh, store, collection_id, ref, observed_gen, observed_token, force_refresh,
                 )
                 if outcome[0] == 'fresh':
-                    return outcome[1]
+                    return outcome[1], outcome[2]
                 if outcome[0] == 'claimed':
                     _, lease, provider, current_gen, current_tokens = outcome
                     break
@@ -972,28 +1029,53 @@ class OAuthConnections:
                 await asyncio.sleep(self._refresh_poll_seconds)
             config = self.providers.get(provider)
             if config is None:
-                await asyncio.to_thread(self._revoke_local, store, collection_id, ref, state='revoked')
-                raise OAuthRevoked()
-            try:
-                rotated = await refresh_tokens(
-                    config, self._policy, refresh_token=current_tokens.refresh_token or '',
-                    current_capabilities=current_tokens.capabilities, account=current_tokens.account, clock=self._clock,
+                await asyncio.to_thread(
+                    self._revoke_local, store, collection_id, ref,
+                    state='revoked', expected_gen=current_gen, lease=lease,
                 )
-            except OAuthRevoked:
-                await asyncio.to_thread(self._revoke_local, store, collection_id, ref, state='revoked')
-                raise
-            except TransientError:
-                await asyncio.to_thread(self._release_refresh, store, collection_id, ref, lease)
-                raise
-            except Exception:  # cleanup: ignore[blind-except] Never leak refresh errors.
-                await asyncio.to_thread(self._release_refresh, store, collection_id, ref, lease)
-                raise ConnectionDenied() from None
-            if not await asyncio.to_thread(self._commit_rotation, store, collection_id, ref, lease, current_gen, rotated):
-                await revoke_token(config, self._policy, rotated.refresh_token or rotated.access_token)
                 raise OAuthRevoked()
-            return rotated.access_token
+            settled = False
+            try:
+                try:
+                    rotated = await refresh_tokens(
+                        config, self._policy, refresh_token=current_tokens.refresh_token or '',
+                        current_capabilities=current_tokens.capabilities, account=current_tokens.account, clock=self._clock,
+                    )
+                except OAuthRevoked:
+                    settled = True
+                    await asyncio.to_thread(
+                        self._revoke_local, store, collection_id, ref,
+                        state='revoked', expected_gen=current_gen, lease=lease,
+                    )
+                    raise
+                except TransientError:
+                    settled = True
+                    await asyncio.to_thread(self._release_refresh, store, collection_id, ref, lease)
+                    raise
+                except Exception:  # cleanup: ignore[blind-except] Never leak refresh errors.
+                    settled = True
+                    await asyncio.to_thread(self._release_refresh, store, collection_id, ref, lease)
+                    raise ConnectionDenied() from None
+                if not await asyncio.to_thread(self._commit_rotation, store, collection_id, ref, lease, current_gen, rotated):
+                    settled = True
+                    await revoke_token(config, self._policy, rotated.refresh_token or rotated.access_token)
+                    raise OAuthRevoked()
+                settled = True
+                return rotated.access_token, current_gen + 1
+            finally:
+                if not settled:
+                    # Shield cleanup on CancelledError so the SQLite refresh lease isn't stranded.
+                    try:
+                        await asyncio.shield(asyncio.to_thread(self._release_refresh, store, collection_id, ref, lease))
+                    except (ConnectionDenied, TransientError, DocumentError, asyncio.CancelledError):
+                        pass
 
-    def bind(self, store: SQLiteStore, collection_id: str, ref: str) -> 'OAuthGrantHandle':
+    async def access_token(self, store: SQLiteStore, collection_id: str, ref: str, *, force_refresh: bool = False) -> str:
+        """Return a fresh access token, serializing refresh and rotating credentials atomically."""
+        token, _ = await self._access_token_with_gen(store, collection_id, ref, force_refresh=force_refresh)
+        return token
+
+    def bind(self, store: SQLiteStore, collection_id: str, ref: str) -> OAuthGrantHandle:
         self._read_active(store, collection_id, ref)
         return OAuthGrantHandle(self, store, collection_id, ref)
 
@@ -1022,14 +1104,16 @@ class OAuthGrantHandle:
     @asynccontextmanager
     async def open(self, method: str, url: str, *, headers: Mapping[str, str] | None = None, max_bytes: int | None = None):
         """Stream an authorized provider response, stopping immediately on disconnect or revocation."""
-        from ..documents.connectors.transport import _origin, _url
-
+        if method not in ('GET', 'HEAD') or any(k.lower() == 'authorization' for k in (headers or ())):
+            raise ConnectionDenied()
         task = asyncio.current_task()
         if task is not None:
             self._manager._readers.setdefault(self.collection_id, set()).add(task)
         try:
             for attempt in range(2):
-                token = await self.access_token(force_refresh=attempt == 1)
+                token, used_gen = await self._manager._access_token_with_gen(
+                    self._store, self.collection_id, self.source_id, force_refresh=attempt == 1,
+                )
                 provider, _, _ = await asyncio.to_thread(self._manager._read_active, self._store, self.collection_id, self.source_id)
                 config = self._manager.providers.get(provider)
                 if config is None:
@@ -1053,14 +1137,15 @@ class OAuthGrantHandle:
                         yielded = True
                         yield response.status, response.headers, checked_chunks()
                         return
-                except OAuthRevoked:
-                    raise
-                except ConnectionDenied:
+                except _UnauthorizedResponse:
                     if yielded:
                         raise
                     if attempt == 0:
                         continue
-                    await asyncio.to_thread(self._manager._revoke_local, self._store, self.collection_id, self.source_id, state='revoked')
+                    await asyncio.to_thread(
+                        self._manager._revoke_local, self._store, self.collection_id, self.source_id,
+                        state='revoked', expected_gen=used_gen,
+                    )
                     raise OAuthRevoked() from None
         except asyncio.CancelledError:
             try:
