@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import sys
 import tomllib
+import tracemalloc
+import types
 import zipfile
 
 from importlib.util import find_spec
@@ -14,41 +17,44 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip('pypdfium2')
-pytest.importorskip('pypdf')
-
 from lumen.documents import DocumentError, DocumentLibrary, worker
-from lumen.documents.coords import quad
+from lumen.documents.coords import PageGeometry, quad
 from lumen.documents.extractors.base import (
     COPYLEFT_MODULES, ExtractorRegistry, TableExtractorPlugin,
     assert_no_copyleft_imports, audit_packages, is_permissive_license,
 )
 from lumen.documents.extractors.ml_tables import (
-    MAX_ML_PAGES, DoclingTableAdapter, FixtureSpec, cell_f1,
+    MAX_ML_PAGES, DoclingTableAdapter, FixtureSpec, _docling_page, cell_f1,
     compare_table_fixtures, create_default_registry, explain_ml_error,
-    map_ml_tables, meets_enablement_gate, verify_weights,
+    map_ml_tables, meets_enablement_gate, run_second_pass, verify_weights,
 )
 from lumen.documents.extractors.pdf import _rotate
-from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
 from lumen.documents.library import compatible_profile
-from lumen.documents.models import Version
-from lumen.documents.policy import Access, Policy
-from lumen.documents.publications import Publications
-from lumen.documents.store import SQLiteStore
+from lumen.documents.models import (
+    Page, TableCandidate, TableCell, Version,
+)
 from lumen.documents.tables import reviewed_table
-from lumen.tests.documents._helpers import at
-from lumen.tests.documents.pdfs import _serialize, make_pdf, pypdf
-from lumen.tests.documents.test_pdf_tables import HEADERS, ROWS, sheet
 
-pytestmark = pytest.mark.skipif(os.name != 'posix' or not find_spec('pdfplumber'), reason='Requires docs-tables on POSIX')
+_HAS_PDF_TABLES = os.name == 'posix' and all(find_spec(pkg) for pkg in ('pypdfium2', 'pypdf', 'pdfplumber'))
+requires_pdf_tables = pytest.mark.skipif(not _HAS_PDF_TABLES, reason='Requires docs-tables on POSIX')
+if _HAS_PDF_TABLES:
+    from lumen.documents.index import PassageIndex
+    from lumen.documents.policy import Access, Policy
+    from lumen.documents.publications import Publications
+    from lumen.documents.store import SQLiteStore
+    from lumen.tests.documents._helpers import at
+    from lumen.tests.documents.pdfs import _serialize, make_pdf, pypdf
+    from lumen.tests.documents.test_pdf_tables import HEADERS, ROWS, sheet
+else:
+    HEADERS, ROWS = ('Item', 'Status', 'Date', 'Amount'), ()
 REPO_ROOT = Path(__file__).parents[3]
 
 
-def _make_fake_plugin(callback, *, name: str = 'fake', tag: str = 'fake-0123456789ab'):
+def _make_fake_plugin(callback, *, name: str = 'fake', tag: str | None = None):
     return TableExtractorPlugin(
         name=name, extractor=callback, code_license='MIT', weights_license='Apache-2.0',
-        packages=(), local_only=True, no_downloads=True, profile_tag=tag,
+        packages=(), local_only=True, no_downloads=True, profile_tag=f'{name}-0123456789ab' if tag is None else tag,
     )
 
 
@@ -146,7 +152,9 @@ def _extract_ml(data, *, registry, extractor='fake', ml_pages=(1,), threshold=0.
 @pytest.mark.parametrize(('expr', 'expected'), [
     ('MIT', True), ('Apache-2.0', True), ('BSD-3-Clause', True),
     ('CDLA-Permissive-2.0 AND Apache-2.0', True), ('FTL OR GPL-2.0-only', True),
-    ('Apache-2.0 WITH LLVM-exception', True), ('(MIT OR BSD-2-Clause) AND Zlib', True),
+    ('Apache-2.0 WITH LLVM-exception', True), ('MIT WITH fmt-exception', True),
+    ('(MIT OR BSD-2-Clause) AND Zlib', True),
+    ('MIT WITH Copyleft-Rider', False), ('Apache-2.0 WITH Classpath-exception-2.0', False),
     ('GPL-3.0-only', False), ('LGPL-2.1-only', False), ('AGPL-3.0-only', False),
     ('MPL-2.0', False), ('GPL-2.0-only WITH Classpath-exception-2.0', False),
     ('MIT AND GPL-3.0-only', False), ('GPL-3.0-only OR LGPL-2.1-only', False),
@@ -154,6 +162,22 @@ def _extract_ml(data, *, registry, extractor='fake', ml_pages=(1,), threshold=0.
 ])
 def test_spdx_permissive_license_allowlist(expr, expected):
     assert is_permissive_license(expr) is expected
+
+
+@pytest.mark.parametrize(('meta', 'allowed'), [
+    ({'License-Expression': 'MIT', 'License': 'GPL-3.0-only'}, True),
+    ({'License-Expression': 'MIT WITH Copyleft-Rider'}, False),
+    ({'License': 'MIT\nAND GPL-3.0-only'}, False),
+    ({'License': 'GPL-3.0-only', 'Classifiers': ['License :: OSI Approved :: MIT License']}, False),
+    ({'License': 'UNKNOWN', 'Classifiers': ['License :: OSI Approved :: MIT License', 'License :: OSI Approved :: BSD License']}, True),
+    ({'Classifiers': ['License :: OSI Approved', 'License :: OSI Approved :: MIT License']}, True),
+    ({'Classifiers': ['License :: OSI Approved']}, False),
+    ({'Classifiers': ['License :: OSI Approved :: MIT License', 'License :: OSI Approved :: GNU General Public License v3 (GPLv3)']}, False),
+    ({'Classifiers': ['License :: OSI Approved :: MIT License', 'License :: Other/Proprietary License']}, False),
+])
+def test_audit_packages_metadata_license_edge_cases(meta, allowed):
+    issues = audit_packages(('sample-pkg',), metadata_lookup=lambda _pkg: meta)
+    assert (issues == ()) is allowed
 
 
 def test_registry_is_disabled_by_default_and_rejects_unapproved_or_unsafe_plugins(tmp_path):
@@ -202,11 +226,31 @@ def test_registry_audits_package_licenses_and_blocks_copyleft_imports(monkeypatc
     assert blocked.value.code == 'ml_copyleft_blocked'
 
 
-def test_plugin_selection_stays_in_python_api_and_rejects_hosted_fallback(tmp_path):
-    base_runner = PDFTables()
-    page, = tuple(base_runner(BytesIO(make_pdf(at(40, 710, 'extractor: docling plugin: custom_ml'))),
-                              Version('d', 'v1', 'e1', base_runner.profile)))
-    assert not page.tables and page.table_error is None
+def test_hosted_profile_rejects_ml_suffix_and_resolved_tag_matches_profile(tmp_path):
+    hosted_base = 'podman-v1:' + '0' * 64
+    assert PDFTables.matches(f'{hosted_base}:tables-v1', hosted_base) is True
+    for bogus in (
+        f'{hosted_base}:tables-v1:ml-v1:evil-1234',
+        f'{hosted_base}:tables-v1:ml-v1:docling-0123456789ab',
+    ):
+        assert PDFTables.matches(bogus, hosted_base) is False
+        assert compatible_profile(bogus, hosted_base) is False
+
+    local_base = 'layout-v3:pypdfium2-5:pypdf-6:scan-v1'
+    for name, tag in (('custom1', 'custom1-v1.0'), ('my-plugin', 'my-plugin-abc_123')):
+        plugin = _make_fake_plugin(lambda *_: {'tables': []}, name=name, tag=tag)
+        resolved = plugin.resolved_tag()
+        assert resolved == tag
+        assert PDFTables.matches(f'{local_base}:tables-v1:pdfplumber-0.11.7:ml-v1:{resolved}', local_base) is True
+
+    alt_plugin = DoclingTableAdapter(weights_dir=tmp_path / 'missing').plugin(name='alt_docling')
+    assert alt_plugin.resolved_tag() == 'alt_docling-unavailable'
+    assert PDFTables.matches(f'{local_base}:tables-v1:pdfplumber-0.11.7:ml-v1:{alt_plugin.resolved_tag()}', local_base) is True
+
+    for bad_tag in ('custom1', 'other-1234', 'custom1-', 'custom1-bad:colon', ''):
+        plugin = _make_fake_plugin(lambda *_: {'tables': []}, name='custom1', tag=bad_tag)
+        with pytest.raises(ValueError, match='profile tag'):
+            plugin.resolved_tag()
 
     reg = create_default_registry(tmp_path, enable_docling=True)
     with pytest.raises(DocumentError) as exc:
@@ -214,15 +258,309 @@ def test_plugin_selection_stays_in_python_api_and_rejects_hosted_fallback(tmp_pa
     assert exc.value.code == 'extractor_disabled'
     with pytest.raises(ValueError, match='ml_pages'):
         PDFTables(ml_registry=reg, ml_extractor='docling')
+    for empty_pages in ((), set()):
+        with pytest.raises(ValueError, match='at least one'):
+            PDFTables(ml_registry=reg, ml_extractor='docling', ml_pages=empty_pages)
     with pytest.raises(DocumentError) as exc:
         PDFTables(ml_registry=reg, ml_extractor='docling', ml_pages=range(1, MAX_ML_PAGES + 2))
     assert exc.value.code == 'limit'
-    fake_launcher = type('L', (), {'profile': 'podman-v1:' + '0' * 64, 'limits': worker.Limits()})()
+    fake_launcher = type('L', (), {'profile': hosted_base, 'limits': worker.Limits()})()
     with pytest.raises(DocumentError) as exc:
         PDFTables(launcher=fake_launcher, ml_registry=reg, ml_extractor='docling', ml_pages={1})
     assert exc.value.code == 'containment_required'
 
 
+def test_weights_verification_rejects_symlinks_and_computes_manifest(tmp_path):
+    weights = tmp_path / 'weights'
+    weights.mkdir()
+    (weights / 'model.safetensors').write_bytes(b'fake-weights-payload')
+    manifest = verify_weights(weights)
+    assert manifest.files == ('model.safetensors',) and len(manifest.fingerprint) == 64
+
+    with pytest.raises(DocumentError) as rel_err:
+        verify_weights(Path('relative/weights'))
+    assert rel_err.value.code == 'ml_missing_weights'
+
+    if os.name == 'posix':
+        outside_file = tmp_path / 'outside.safetensors'
+        outside_file.write_bytes(b'outside')
+        file_sym = tmp_path / 'sym_file'
+        file_sym.mkdir()
+        (file_sym / 'model.safetensors').write_bytes(b'ok')
+        (file_sym / 'escape.safetensors').symlink_to(outside_file)
+        with pytest.raises(DocumentError) as exc:
+            verify_weights(file_sym)
+        assert exc.value.code == 'ml_missing_weights'
+
+        outside_dir = tmp_path / 'outside_dir'
+        outside_dir.mkdir()
+        (outside_dir / 'secret.bin').write_bytes(b'secret')
+        dir_sym = tmp_path / 'sym_dir'
+        dir_sym.mkdir()
+        (dir_sym / 'model.safetensors').write_bytes(b'ok')
+        (dir_sym / 'escaped_dir').symlink_to(outside_dir, target_is_directory=True)
+        with pytest.raises(DocumentError) as exc:
+            verify_weights(dir_sym)
+        assert exc.value.code == 'ml_missing_weights'
+
+        dangling_sym = tmp_path / 'sym_dangling'
+        dangling_sym.mkdir()
+        (dangling_sym / 'model.safetensors').write_bytes(b'ok')
+        (dangling_sym / 'broken_dir').symlink_to(tmp_path / 'nonexistent_dir', target_is_directory=True)
+        with pytest.raises(DocumentError) as exc:
+            verify_weights(dangling_sym)
+        assert exc.value.code == 'ml_missing_weights'
+
+
+def _synthetic_page(tokens: tuple[tuple[str, tuple[float, float, float, float]], ...], *, tables=()) -> Page:
+    text_parts, quads = [], []
+    for idx, (word, bounds) in enumerate(tokens):
+        if idx:
+            text_parts.append(' ')
+            quads.append(None)
+        x0, y0, x1, y1 = bounds
+        step = (x1 - x0) / max(len(word), 1)
+        for ci, ch in enumerate(word):
+            text_parts.append(ch)
+            quads.append(quad((x0 + ci * step, y0, x0 + (ci + 1) * step, y1)))
+    geom = PageGeometry((0.0, 0.0, 600.0, 800.0), (0.0, 0.0, 600.0, 800.0), 0, 1.0)
+    return Page(
+        document_id='doc', version='v1', extraction_id='e1', page=1, page_count=1,
+        text=''.join(text_parts), quads=tuple(quads), geometry=geom, status='ok', tables=tables,
+    )
+
+
+async def test_map_ml_tables_bounds_sparse_rows_oversized_payload_header_span_and_rss():
+    page = _synthetic_page((('A', (40, 700, 100, 720)), ('B', (140, 700, 200, 720)),
+                            ('1', (40, 660, 100, 680)), ('2', (140, 660, 200, 680))))
+    for bad_cells in (
+        [{'row': 0, 'col': 0, 'text': 'A', 'bbox': [40, 80, 100, 100]},
+         {'row': 500_000, 'col': 1, 'text': '1', 'bbox': [140, 120, 200, 140]}],
+        [{'row': 0, 'col': 0, 'text': 'A', 'bbox': [40, 80, 100, 100]},
+         {'row': 0, 'col': 1, 'text': 'B', 'bbox': [140, 80, 200, 100]},
+         {'row': 2, 'col': 0, 'text': '1', 'bbox': [40, 120, 100, 140]},
+         {'row': 2, 'col': 1, 'text': '2', 'bbox': [140, 120, 200, 140]}],
+    ):
+        with pytest.raises(DocumentError) as exc:
+            map_ml_tables(page, {'tables': [{'bbox': [40, 80, 200, 140], 'cells': bad_cells}]}, extractor_name='fake')
+        assert exc.value.code == 'ml_invalid_output'
+
+    # Header cell spanning into data row must add merged_cells and cap confidence at 0.25.
+    hdr_span_cells = [
+        {'row': 0, 'col': 0, 'rowspan': 2, 'colspan': 1, 'is_header': True, 'text': 'A', 'bbox': [40, 80, 100, 140]},
+        {'row': 0, 'col': 1, 'is_header': True, 'text': 'B', 'bbox': [140, 80, 200, 100]},
+        {'row': 1, 'col': 1, 'is_header': False, 'text': '2', 'bbox': [140, 120, 200, 140]},
+    ]
+    cand, = map_ml_tables(page, {'tables': [{'bbox': [40, 80, 200, 140], 'cells': hdr_span_cells}]}, extractor_name='fake')
+    assert {'merged_header', 'merged_cells'} <= set(cand.warnings) and cand.confidence <= 0.25
+
+    valid_table = {
+        'bbox': [40, 80, 200, 140],
+        'cells': [
+            {'row': 0, 'col': 0, 'is_header': True, 'text': 'A', 'bbox': [40, 80, 100, 100]},
+            {'row': 0, 'col': 1, 'is_header': True, 'text': 'B', 'bbox': [140, 80, 200, 100]},
+            {'row': 1, 'col': 0, 'is_header': False, 'text': '1', 'bbox': [40, 120, 100, 140]},
+            {'row': 1, 'col': 1, 'is_header': False, 'text': '2', 'bbox': [140, 120, 200, 140]},
+        ],
+    }
+    for payload, expected_status, expected_code, expected_rss in (
+        (b'{"tables":[]}' + b' ' * (2 * 1024 * 1024), 'failed', 'ml_output_limit', 0),
+        (b'{"tables":[],"tables":[]}', 'failed', 'ml_invalid_output', 0),
+        (json.dumps({'tables': [valid_table], 'peak_rss': True}).encode('utf-8'), 'applied', None, 0),
+        (json.dumps({'tables': [valid_table], 'peak_rss': -5}).encode('utf-8'), 'applied', None, 0),
+        (json.dumps({'tables': [valid_table], 'peak_rss': 4096}).encode('utf-8'), 'applied', None, 4096),
+    ):
+        reg = ExtractorRegistry()
+        reg.register(_make_fake_plugin(lambda *_, p=payload: p), enabled=True)
+        _, outcomes = await run_second_pass(
+            [page], b'%PDF-1.4', registry=reg, extractor_name='fake', requested_pages=frozenset({1}), limits=worker.Limits(),
+        )
+        assert outcomes[0].status == expected_status
+        assert outcomes[0].reason_code == expected_code
+        assert outcomes[0].peak_memory_bytes == expected_rss
+
+
+def test_split_collapsed_pass1_numeric_cell_does_not_flag_conflict():
+    page = _synthetic_page((
+        ('Item', (40, 700, 120, 720)), ('Q1', (160, 700, 240, 720)), ('Q2', (280, 700, 360, 720)),
+        ('Alpha', (40, 660, 120, 680)), ('10', (160, 660, 240, 680)), ('20', (280, 660, 360, 680)),
+    ))
+    collapsed_orig = TableCandidate(
+        'orig-1', 'doc', 'v1', 'e1', 'ruled', '', ('Item', 'Q1 Q2'),
+        (
+            (TableCell(0, 0, 'Item', (), 1, quad((40, 700, 120, 720))),
+             TableCell(0, 1, 'Q1 Q2', (), 1, quad((160, 700, 360, 720)))),
+            (TableCell(1, 0, 'Alpha', (), 1, quad((40, 660, 120, 680))),
+             TableCell(1, 1, '10 20', (), 1, quad((160, 660, 360, 680)), warnings=('collapsed_columns',))),
+        ),
+        0.25, ('collapsed_columns',), 1, (1,),
+    )
+    split_payload = {
+        'tables': [{
+            'bbox': [40, 80, 360, 140], 'origin': 'topleft', 'coord_space': 'crop',
+            'cells': [
+                {'row': 0, 'col': 0, 'is_header': True, 'text': 'Item', 'bbox': [40, 80, 120, 100]},
+                {'row': 0, 'col': 1, 'is_header': True, 'text': 'Q1', 'bbox': [160, 80, 240, 100]},
+                {'row': 0, 'col': 2, 'is_header': True, 'text': 'Q2', 'bbox': [280, 80, 360, 100]},
+                {'row': 1, 'col': 0, 'is_header': False, 'text': 'Alpha', 'bbox': [40, 120, 120, 140]},
+                {'row': 1, 'col': 1, 'is_header': False, 'text': '10', 'bbox': [160, 120, 240, 140]},
+                {'row': 1, 'col': 2, 'is_header': False, 'text': '20', 'bbox': [280, 120, 360, 140]},
+            ],
+        }],
+    }
+    cand, = map_ml_tables(page, split_payload, extractor_name='fake', originals=(collapsed_orig,))
+    assert 'conflicting_numbers' not in cand.warnings and 'uncertain_cell' not in cand.warnings
+    assert cand.confidence == 0.8
+    assert cand.data_rows[0][1].suggested_type == 'integer' and cand.data_rows[0][2].suggested_type == 'integer'
+
+    # Dropping one of the split numbers from the collapsed cell must still flag a conflict.
+    dropped_payload = {
+        'tables': [{
+            'bbox': [40, 80, 360, 140], 'origin': 'topleft', 'coord_space': 'crop',
+            'cells': [
+                {'row': 0, 'col': 0, 'is_header': True, 'text': 'Item', 'bbox': [40, 80, 120, 100]},
+                {'row': 0, 'col': 1, 'is_header': True, 'text': 'Q1', 'bbox': [160, 80, 240, 100]},
+                {'row': 1, 'col': 0, 'is_header': False, 'text': 'Alpha', 'bbox': [40, 120, 120, 140]},
+                {'row': 1, 'col': 1, 'is_header': False, 'text': '10', 'bbox': [160, 120, 240, 140]},
+            ],
+        }],
+    }
+    dropped, = map_ml_tables(page, dropped_payload, extractor_name='fake', originals=(collapsed_orig,))
+    assert 'conflicting_numbers' in dropped.warnings
+    assert 'conflicting_numbers' in dropped.data_rows[0][1].warnings
+
+
+def test_docling_page_stubbed_extraction_env_and_lazy_copyleft_blocking(tmp_path, monkeypatch):
+    weights = tmp_path / 'weights'
+    weights.mkdir()
+    (weights / 'model.safetensors').write_bytes(b'weights')
+
+    class _FakePdfPage:
+        def get_size(self):
+            return (600.0, 800.0)
+
+        def close(self):
+            pass
+
+    class _FakePdfDoc:
+        def __init__(self, _data):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _idx):
+            return _FakePdfPage()
+
+    fake_pdfium = types.ModuleType('pypdfium2')
+    fake_pdfium.PdfDocument = _FakePdfDoc
+    monkeypatch.setitem(sys.modules, 'pypdfium2', fake_pdfium)
+
+    convert_hook = {'action': None}
+    seen_env = {}
+
+    class _Origin:
+        value = 'BOTTOMLEFT'
+
+    class _BBox:
+        def __init__(self, l, t, r, b):
+            self.l, self.t, self.r, self.b, self.coord_origin = l, t, r, b, _Origin()
+
+    class _Cell:
+        def __init__(self, r0, c0, r1, c1, text, hdr, bbox):
+            self.start_row_offset_idx, self.start_col_offset_idx = r0, c0
+            self.end_row_offset_idx, self.end_col_offset_idx = r1, c1
+            self.text, self.column_header, self.bbox = text, hdr, bbox
+
+    class _Table:
+        def __init__(self):
+            self.prov = [types.SimpleNamespace(page_no=1, bbox=_BBox(40, 650, 240, 590))]
+            self.data = types.SimpleNamespace(table_cells=[
+                _Cell(0, 0, 1, 1, 'Item', True, _BBox(40, 650, 140, 620)),
+                _Cell(0, 1, 1, 2, 'Amount', True, _BBox(140, 650, 240, 620)),
+                _Cell(1, 0, 2, 1, 'A1', False, _BBox(40, 620, 140, 590)),
+                _Cell(1, 1, 2, 2, '28.40', False, _BBox(140, 620, 240, 590)),
+            ])
+
+        def caption_text(self, _doc):
+            return 'Table 1: Stubbed'
+
+    class _Converter:
+        def __init__(self, format_options):
+            self.format_options = format_options
+
+        def convert(self, _stream, page_range):
+            assert page_range == (1, 1)
+            for key in ('HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'HF_DATASETS_OFFLINE',
+                        'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+                        'NUMEXPR_NUM_THREADS', 'TOKENIZERS_PARALLELISM'):
+                seen_env[key] = os.environ.get(key)
+            if convert_hook['action'] == 'import_fitz':
+                import fitz  # noqa: F401
+            elif convert_hook['action'] == 'inject_surya':
+                monkeypatch.setitem(sys.modules, 'surya', object())
+            doc = types.SimpleNamespace(
+                pages={1: types.SimpleNamespace(size=types.SimpleNamespace(width=600.0, height=800.0))},
+                tables=[_Table()],
+            )
+            return types.SimpleNamespace(document=doc)
+
+    mod_docling = types.ModuleType('docling')
+    mod_backend = types.ModuleType('docling.backend.pypdfium2_backend')
+    mod_backend.PyPdfiumDocumentBackend = object
+    mod_base = types.ModuleType('docling.datamodel.base_models')
+    mod_base.DocumentStream = lambda name, stream: (name, stream)
+    mod_base.InputFormat = types.SimpleNamespace(PDF='pdf')
+    mod_opts = types.ModuleType('docling.datamodel.pipeline_options')
+    mod_opts.PdfPipelineOptions = lambda **kw: types.SimpleNamespace(**kw, enable_remote_services=True)
+    mod_conv = types.ModuleType('docling.document_converter')
+    mod_conv.DocumentConverter = _Converter
+    mod_conv.PdfFormatOption = lambda **kw: kw
+    for name, mod in (
+        ('docling', mod_docling), ('docling.backend', types.ModuleType('docling.backend')),
+        ('docling.backend.pypdfium2_backend', mod_backend),
+        ('docling.datamodel', types.ModuleType('docling.datamodel')),
+        ('docling.datamodel.base_models', mod_base),
+        ('docling.datamodel.pipeline_options', mod_opts),
+        ('docling.document_converter', mod_conv),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    meta_len_before = len(sys.meta_path)
+    out = _docling_page(b'%PDF-1.4', 1, weights, 144, 1.0, 12_000_000)
+    assert len(sys.meta_path) == meta_len_before
+    assert seen_env == {
+        'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'HF_DATASETS_OFFLINE': '1',
+        'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1',
+        'NUMEXPR_NUM_THREADS': '1', 'TOKENIZERS_PARALLELISM': 'false',
+    }
+    assert len(out['tables']) == 1 and out['tables'][0]['origin'] == 'bottomleft'
+    assert out['tables'][0]['caption'] == 'Table 1: Stubbed' and len(out['tables'][0]['cells']) == 4
+
+    convert_hook['action'] = 'import_fitz'
+    assert _docling_page(b'%PDF-1.4', 1, weights, 144, 1.0, 12_000_000) == {'error': 'ml_copyleft_blocked'}
+    assert len(sys.meta_path) == meta_len_before
+
+    convert_hook['action'] = 'inject_surya'
+    assert _docling_page(b'%PDF-1.4', 1, weights, 144, 1.0, 12_000_000) == {'error': 'ml_copyleft_blocked'}
+    assert len(sys.meta_path) == meta_len_before
+
+
+@requires_pdf_tables
+def test_plugin_selection_stays_in_python_api(tmp_path):
+    base_runner = PDFTables()
+    page, = tuple(base_runner(BytesIO(make_pdf(at(40, 710, 'extractor: docling plugin: custom_ml'))),
+                              Version('d', 'v1', 'e1', base_runner.profile)))
+    assert not page.tables and page.table_error is None
+
+
+@requires_pdf_tables
 @pytest.mark.parametrize('origin', ['topleft', 'bottomleft'])
 @pytest.mark.parametrize('coord_space', ['crop', 'media', 'raster'])
 @pytest.mark.parametrize(('angle', 'matrix', 'amount_box'), [
@@ -280,6 +618,7 @@ def test_rotated_shifted_crop_coordinates_map_to_unrotated_quads(angle, matrix, 
     assert page.resolve(cell.raw).cell == cell
 
 
+@requires_pdf_tables
 def test_disagreements_conflicting_numbers_region_citations_and_no_autopublish(tmp_path):
     data = make_pdf(sheet(ROWS[:2], style='borderless'))
     detect = lambda _d, page, _l: _table_payload_from_sheet(
@@ -318,6 +657,7 @@ def test_disagreements_conflicting_numbers_region_citations_and_no_autopublish(t
         assert len(reviews) == 1 and reviews[0].candidate.method == 'ml:fake'
 
 
+@requires_pdf_tables
 def test_pass2_flags_conflicting_numbers_against_overlapping_pass1_candidate():
     sparse = (('Node', '100.00', '', ''), ('', '200.00', '', ''))
     detect = lambda _d, page, _l: _table_payload_from_sheet(
@@ -331,6 +671,7 @@ def test_pass2_flags_conflicting_numbers_against_overlapping_pass1_candidate():
     assert 'conflicting_numbers' in pages[0].tables[0].data_rows[0][1].warnings
 
 
+@requires_pdf_tables
 def test_confined_to_requested_low_confidence_pages_only():
     data = make_pdf(sheet(ROWS[:2], style='ruled'), sheet(ROWS[:2], style='borderless'), sheet(ROWS[2:4], style='borderless'))
     called = []
@@ -348,6 +689,7 @@ def test_confined_to_requested_low_confidence_pages_only():
     assert pages[2].tables[0].method == 'ml:fake' and pages[2].tables[0].data_rows[0][0].raw == 'A103'
 
 
+@requires_pdf_tables
 def test_missing_weights_preserves_original_candidate_and_explains_why(tmp_path):
     sparse = (('Node', '10.00', '', ''), ('', '20.00', '', ''))
     missing_dir = tmp_path / 'no-weights'
@@ -368,19 +710,8 @@ def test_missing_weights_preserves_original_candidate_and_explains_why(tmp_path)
     manifest = verify_weights(missing_dir)
     assert runner.profile.endswith(f':ml-v1:docling-{manifest.fingerprint[:12]}')
 
-    with pytest.raises(DocumentError) as rel_err:
-        verify_weights(Path('relative/weights'))
-    assert rel_err.value.code == 'ml_missing_weights'
-    outside = tmp_path / 'outside.safetensors'
-    outside.write_bytes(b'outside')
-    sym_dir = tmp_path / 'sym'
-    sym_dir.mkdir()
-    (sym_dir / 'escape.safetensors').symlink_to(outside)
-    with pytest.raises(DocumentError) as sym_err:
-        verify_weights(sym_dir)
-    assert sym_err.value.code == 'ml_missing_weights'
 
-
+@requires_pdf_tables
 @pytest.mark.parametrize(('failure', 'expected_code'), [
     (RuntimeError('boom'), 'ml_failed'),
     (TimeoutError('slow'), 'ml_timeout'),
@@ -413,6 +744,7 @@ def test_partial_failure_preserves_original_and_continues_other_pages(failure, e
         assert pages[2].tables[0].method == 'ml:fake' and pages[2].table_error is None
 
 
+@requires_pdf_tables
 async def test_docling_adapter_enforces_pixel_budget_before_spawn(tmp_path, monkeypatch):
     weights = tmp_path / 'weights'
     weights.mkdir()
@@ -424,6 +756,22 @@ async def test_docling_adapter_enforces_pixel_budget_before_spawn(tmp_path, monk
     with pytest.raises(DocumentError) as exc:
         await adapter.detect_page(data, page, worker.Limits())
     assert exc.value.code == 'ml_pixel_limit'
+
+
+@requires_pdf_tables
+@pytest.mark.skipif(find_spec('docling') is not None, reason='Requires environment without docling installed')
+async def test_docling_adapter_subprocess_reports_missing_extra(tmp_path):
+    weights = tmp_path / 'weights'
+    weights.mkdir()
+    (weights / 'model.safetensors').write_bytes(b'weights')
+    adapter = DoclingTableAdapter(weights_dir=weights)
+    data = make_pdf(sheet(ROWS[:2], style='borderless'))
+    page = await worker.read_page(data, 'd', 'v', 'e', 1)
+    raw = await adapter.detect_page(data, page, worker.Limits())
+    assert json.loads(raw.decode('utf-8')) == {'error': 'ml_missing_extra'}
+    with pytest.raises(DocumentError) as exc:
+        map_ml_tables(page, raw, extractor_name='docling')
+    assert exc.value.code == 'ml_missing_extra'
 
 
 def test_dependency_isolation_and_light_packaging_metadata():
@@ -479,24 +827,28 @@ def _build_quality_fixtures() -> tuple[FixtureSpec, ...]:
     )
 
 
+@requires_pdf_tables
 def test_local_quality_comparison_gate_and_metrics():
     fixtures = _build_quality_fixtures()
 
     def simulated_docling(_data, page, _limits):
         if page.status == 'needs_ocr':
-            return _table_payload_from_sheet(ROWS[:2], page=page)
-        if 'Input' in page.text and 'Output' in page.text:
-            return {'tables': []}
-        if 'Invoices' in page.text:
-            return _table_payload_from_sheet(ROWS[:2], page=page, merged=True, text_override={(2, 1): 'Paid'})
-        if 'Metrics' in page.text:
+            out = _table_payload_from_sheet(ROWS[:2], page=page)
+        elif 'Input' in page.text and 'Output' in page.text:
+            out = {'tables': []}
+        elif 'Invoices' in page.text:
+            out = _table_payload_from_sheet(ROWS[:2], page=page, merged=True, text_override={(2, 1): 'Paid'})
+        elif 'Metrics' in page.text:
             xs, lines = (40.0, 76.0, 126.0, 184.0, 240.0), (HEADERS, *ROWS[:3])
             cells = [{'row': r, 'col': c, 'is_header': r == 0, 'text': val,
                       'bbox': [xs[c], 800.0 - (650.0 - r * 28.0), xs[c + 1], 800.0 - (622.0 - r * 28.0)]}
                      for r, row in enumerate(lines) for c, val in enumerate(row)]
-            return {'tables': [{'bbox': [40.0, 150.0, 240.0, 262.0], 'origin': 'topleft',
-                                'coord_space': 'crop', 'page_size': [600.0, 800.0], 'cells': cells}]}
-        return _table_payload_from_sheet(ROWS[:3], page=page)
+            out = {'tables': [{'bbox': [40.0, 150.0, 240.0, 262.0], 'origin': 'topleft',
+                               'coord_space': 'crop', 'page_size': [600.0, 800.0], 'cells': cells}]}
+        else:
+            out = _table_payload_from_sheet(ROWS[:3], page=page)
+        out['peak_rss'] = 50_000_000
+        return out
 
     reg = ExtractorRegistry()
     reg.register(_make_fake_plugin(simulated_docling, name='docling'), enabled=True)
@@ -508,7 +860,14 @@ def test_local_quality_comparison_gate_and_metrics():
     assert by_name['scanned_orders'].baseline_f1 == 0.0 and by_name['scanned_orders'].ml_f1 == 1.0
     assert by_name['flowchart_diagram'].high_conf_false_positives == 0
     assert all(r.baseline_runtime_s > 0 and r.ml_runtime_s > 0 and r.baseline_peak_bytes > 0 and r.ml_peak_bytes > 0 for r in reports)
+    assert all(r.ml_child_peak_rss_bytes == 50_000_000 and r.ml_peak_bytes < 50_000_000 for r in reports)
     assert meets_enablement_gate(reports) == (True, ())
+
+    # Error mid-comparison must not leak global tracemalloc state.
+    assert not tracemalloc.is_tracing()
+    with pytest.raises(DocumentError):
+        compare_table_fixtures((FixtureSpec('bad', 'borderless', b'not-a-pdf'),), registry=reg, extractor_name='docling')
+    assert not tracemalloc.is_tracing()
 
     merged_data = make_pdf(sheet(ROWS[:2], style='borderless'))
     page, = tuple(PDFTables()(BytesIO(merged_data), Version('m', 'v', 'e', PDFTables().profile)))
@@ -518,6 +877,7 @@ def test_local_quality_comparison_gate_and_metrics():
         reviewed_table(cand, tuple((h, 'text') for h in cand.headers))
 
 
+@requires_pdf_tables
 @pytest.mark.skipif(not os.environ.get('LUMEN_TEST_DOCLING_WEIGHTS'),
                     reason='Opt-in live Docling comparison; set LUMEN_TEST_DOCLING_WEIGHTS=/abs/path/to/weights')
 def test_opt_in_live_docling_quality_comparison():

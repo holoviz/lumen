@@ -190,7 +190,7 @@ The optional `PDFTables(launcher=...)` helper is only for reprocessing files tha
 
 #### Optional local ML table second pass
 
-Where ruled and horizontal detection miss a borderless or merged table, an administrator can opt in to a local second pass through the Python API using `ExtractorRegistry` and `DoclingTableAdapter`. Base `lumen`, `lumen[docs]` and `lumen[docs-tables]` stay light. Install the separate `lumen[docs-ml]` extra (which uses the minimal permissive `docling-slim[convert-core,format-pdf-pypdfium2,models-local]` subset with `PyPdfiumDocumentBackend`) and preprovision local Docling model weights (`docling-project/docling-models`, licensed under `CDLA-Permissive-2.0` and `Apache-2.0`) in an absolute read-only directory.
+Where ruled and horizontal detection miss a borderless or merged table, an administrator can opt in to a local second pass through the Python API using `ExtractorRegistry` and `DoclingTableAdapter`. Base `lumen`, `lumen[docs]` and `lumen[docs-tables]` stay light. Install the separate `lumen[docs-ml]` extra (which uses the minimal permissive `docling-slim[convert-core,format-pdf-pypdfium2,models-local]` subset with `PyPdfiumDocumentBackend`) and preprovision local Docling model weights (`docling-project/docling-models`, licensed under `CDLA-Permissive-2.0` and `Apache-2.0`) in an absolute read-only directory. On Linux, default PyPI `torch` wheels pull proprietary NVIDIA CUDA packages, so permissive-only Linux deployments should install CPU-only PyTorch wheels (or conda-forge `pytorch-cpu`) alongside `docling-slim`.
 
 ```python
 from pathlib import Path

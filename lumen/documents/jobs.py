@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from . import blobs
-from .extractors.base import HOSTED_PROFILE, ExtractorRegistry
+from .extractors.base import (
+    HOSTED_PROFILE, ML_PROFILE_TAG_RE, ExtractorRegistry,
+)
 from .extractors.ml_tables import (
-    MAX_ML_PAGES, ML_PROFILE_TAG_RE, ML_TABLES_SUFFIX, MLPageOutcome,
-    run_second_pass,
+    MAX_ML_PAGES, ML_TABLES_SUFFIX, MLPageOutcome, run_second_pass,
 )
 from .models import DocumentError, Page, Version
 from .policy import unavailable
@@ -84,6 +85,8 @@ class PDFTables:
         if isinstance(self.ml_pages, (str, bytes)):
             raise ValueError('Specify ml_pages as a collection of positive page integers.')
         pages = frozenset(self.ml_pages)
+        if not pages:
+            raise ValueError('Specify at least one 1-based page in ml_pages.')
         if any(type(n) is not int or n < 1 for n in pages):
             raise ValueError('ml_pages must contain positive 1-based page integers.')
         if len(pages) > MAX_ML_PAGES:
@@ -112,14 +115,14 @@ class PDFTables:
     @staticmethod
     def matches(current: str, base: str) -> bool:
         """Direct reads need the same text parser, not the optional table detector."""
+        profile = base + TABLES_SUFFIX
+        if base.startswith(HOSTED_PROFILE):
+            return current == profile
         head, sep, ml_tag = current.partition(ML_TABLES_SUFFIX)
         if sep:
             if not ML_PROFILE_TAG_RE.fullmatch(ml_tag):
                 return False
             current = head
-        profile = base + TABLES_SUFFIX
-        if base.startswith(HOSTED_PROFILE):
-            return current == profile
         prefix, _, detector = current.partition(':pdfplumber-')
         return prefix == profile and bool(detector) and ':' not in detector
 

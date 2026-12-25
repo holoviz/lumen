@@ -16,12 +16,14 @@ import math
 import os
 import re
 import runpy
+import stat
 import sys
 import time
 import tracemalloc
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
@@ -33,8 +35,6 @@ MAX_ML_PAGES = 25
 MAX_ML_PIXELS = 12_000_000
 DEFAULT_ML_DPI = 144
 ML_TABLES_SUFFIX = ':ml-v1:'
-ML_PROFILE_TAG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}-[a-z0-9_.-]{1,64}$')
-ML_HINT = 'Install lumen[docs-ml] and provision local Docling weights to run optional ML table extraction.'
 _WEIGHT_SUFFIXES = frozenset(('.safetensors', '.bin', '.onnx', '.pt', '.pth'))
 _MAX_WEIGHT_FILES = 512
 _MAX_TABLES_PER_PAGE = 16
@@ -42,6 +42,7 @@ _MAX_COLUMNS = 64
 _MAX_POSITIONS = 4096
 _MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 _NUMBER_RE = re.compile(r'[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?')
+# Keep in sync with lumen.documents.extractors.base.COPYLEFT_MODULES; this helper runs without the package.
 _COPYLEFT_ROOTS = frozenset(('camelot', 'fitz', 'marker', 'nougat', 'pymupdf', 'pymupdf4llm', 'surya'))
 
 ML_ERROR_EXPLANATIONS: Mapping[str, str] = {
@@ -59,29 +60,50 @@ ML_ERROR_EXPLANATIONS: Mapping[str, str] = {
 }
 
 
+class _CopyleftBlockedError(ImportError):
+    """Raised by the helper import hook when a forbidden copyleft module is imported."""
+
+
+class _CopyleftBlocker:
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
+        root = fullname.partition('.')[0].lower().replace('-', '_')
+        if root in _COPYLEFT_ROOTS:
+            raise _CopyleftBlockedError(f'Forbidden copyleft module {root!r} is blocked.')
+
+
+def _has_copyleft_module() -> bool:
+    return any(m.partition('.')[0].lower().replace('-', '_') in _COPYLEFT_ROOTS for m in list(sys.modules))
+
+
 def _check_weights_dir(root: Path, required_files: Sequence[str] = ()) -> tuple[list[Path], int]:
     if not root.is_absolute() or not root.is_dir():
         raise FileNotFoundError('Preprovisioned weights directory is missing or not absolute.')
     resolved_root = root.resolve()
     files, total_bytes, has_weights = [], 0, False
-    for path in sorted(resolved_root.rglob('*')):
-        if path.is_dir():
-            continue
-        resolved = path.resolve()
-        if not resolved.is_relative_to(resolved_root):
-            raise ValueError('Weights directory contains a symlink escaping its root.')
-        if not resolved.is_file():
-            continue
-        files.append(resolved)
-        if len(files) > _MAX_WEIGHT_FILES:
-            raise ValueError('Weights directory exceeds file count limit.')
-        size = resolved.stat().st_size
-        total_bytes += size
-        if size > 0 and resolved.suffix.lower() in _WEIGHT_SUFFIXES:
-            has_weights = True
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        current = Path(dirpath)
+        dirnames.sort()
+        for name in (*dirnames, *sorted(filenames)):
+            entry = current / name
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise ValueError('Weights directory must not contain symlinks.')
+            resolved = entry.resolve()
+            if not resolved.is_relative_to(resolved_root):
+                raise ValueError('Weights directory contains an entry escaping its root.')
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            files.append(resolved)
+            if len(files) > _MAX_WEIGHT_FILES:
+                raise ValueError('Weights directory exceeds file count limit.')
+            total_bytes += info.st_size
+            if info.st_size > 0 and resolved.suffix.lower() in _WEIGHT_SUFFIXES:
+                has_weights = True
+    files.sort(key=lambda path: path.relative_to(resolved_root).as_posix())
+    verified = set(files)
     for rel in required_files:
         cand = (resolved_root / rel).resolve()
-        if not cand.is_relative_to(resolved_root) or not cand.is_file() or cand.stat().st_size <= 0:
+        if cand not in verified or cand.stat().st_size <= 0:
             raise FileNotFoundError(f'Missing required weight artifact: {rel}')
     if not has_weights:
         raise FileNotFoundError('No non-empty model weight files found in weights directory.')
@@ -91,7 +113,10 @@ def _check_weights_dir(root: Path, required_files: Sequence[str] = ()) -> tuple[
 def _docling_page(data: bytes, number: int, weights_dir: Path, dpi: int, unit: float, pixels: int) -> dict[str, Any]:
     os.environ.update({
         'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'HF_DATASETS_OFFLINE': '1',
-        'DOCLING_ARTIFACTS_PATH': str(weights_dir), 'OMP_NUM_THREADS': '1', 'TOKENIZERS_PARALLELISM': 'false',
+        'DOCLING_ARTIFACTS_PATH': str(weights_dir),
+        'OMP_NUM_THREADS': '1', 'OPENBLAS_NUM_THREADS': '1',
+        'MKL_NUM_THREADS': '1', 'NUMEXPR_NUM_THREADS': '1',
+        'TOKENIZERS_PARALLELISM': 'false',
     })
     try:
         _check_weights_dir(weights_dir)
@@ -114,32 +139,51 @@ def _docling_page(data: bytes, number: int, weights_dir: Path, dpi: int, unit: f
         finally:
             page.close()
 
-    try:
-        from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
-        from docling.datamodel.base_models import DocumentStream, InputFormat
-        from docling.datamodel.pipeline_options import PdfPipelineOptions
-        from docling.document_converter import (
-            DocumentConverter, PdfFormatOption,
-        )
-    except ImportError:
-        return {'error': 'ml_missing_extra'}
-
-    if any(m.partition('.')[0].lower().replace('-', '_') in _COPYLEFT_ROOTS for m in list(sys.modules)):
+    if _has_copyleft_module():
         return {'error': 'ml_copyleft_blocked'}
+    blocker = _CopyleftBlocker()
+    sys.meta_path.insert(0, blocker)
+    try:
+        try:
+            from docling.backend.pypdfium2_backend import (
+                PyPdfiumDocumentBackend,
+            )
+            from docling.datamodel.base_models import (
+                DocumentStream, InputFormat,
+            )
+            from docling.datamodel.pipeline_options import PdfPipelineOptions
+            from docling.document_converter import (
+                DocumentConverter, PdfFormatOption,
+            )
+        except _CopyleftBlockedError:
+            return {'error': 'ml_copyleft_blocked'}
+        except ImportError:
+            return {'error': 'ml_missing_extra'}
 
-    options = PdfPipelineOptions(
-        artifacts_path=weights_dir, do_ocr=False, do_table_structure=True,
-        generate_page_images=False, images_scale=dpi / 72.0,
-    )
-    for flag in ('enable_remote_services', 'do_picture_classification', 'do_picture_description',
-                 'do_code_enrichment', 'do_formula_enrichment'):
-        if hasattr(options, flag):
-            setattr(options, flag, False)
+        if _has_copyleft_module():
+            return {'error': 'ml_copyleft_blocked'}
 
-    converter = DocumentConverter(format_options={
-        InputFormat.PDF: PdfFormatOption(pipeline_options=options, backend=PyPdfiumDocumentBackend),
-    })
-    document = converter.convert(DocumentStream(name='input.pdf', stream=BytesIO(data)), page_range=(number, number)).document
+        options = PdfPipelineOptions(
+            artifacts_path=weights_dir, do_ocr=False, do_table_structure=True,
+            generate_page_images=False, images_scale=dpi / 72.0,
+        )
+        for flag in ('enable_remote_services', 'do_picture_classification', 'do_picture_description',
+                     'do_code_enrichment', 'do_formula_enrichment'):
+            if hasattr(options, flag):
+                setattr(options, flag, False)
+
+        try:
+            converter = DocumentConverter(format_options={
+                InputFormat.PDF: PdfFormatOption(pipeline_options=options, backend=PyPdfiumDocumentBackend),
+            })
+            document = converter.convert(DocumentStream(name='input.pdf', stream=BytesIO(data)), page_range=(number, number)).document
+        except _CopyleftBlockedError:
+            return {'error': 'ml_copyleft_blocked'}
+        if _has_copyleft_module():
+            return {'error': 'ml_copyleft_blocked'}
+    finally:
+        if blocker in sys.meta_path:
+            sys.meta_path.remove(blocker)
     page_info = document.pages.get(number)
     page_w = float(page_info.size.width) if page_info is not None else 0.0
     page_h = float(page_info.size.height) if page_info is not None else 0.0
@@ -350,6 +394,8 @@ def _check_baseline_conflicts(
     candidate_cells: Sequence[tuple[int, int, Box | None, str]], region: Box, originals: Sequence[TableCandidate],
 ) -> set[tuple[int, int]]:
     conflicts: set[tuple[int, int]] = set()
+    boxed_ml = [(r, c, b, _numeric_signature(raw)) for r, c, b, raw in candidate_cells if b is not None]
+    unboxed_ml = [(r, c, _numeric_signature(raw)) for r, c, b, raw in candidate_cells if b is None]
     for orig in originals:
         orig_cells = [(c, _quad_box(c.quad)) for row in orig.rows for c in row if c.quad is not None and c.raw.strip()]
         if not orig_cells:
@@ -358,20 +404,37 @@ def _check_baseline_conflicts(
                        max(b[2] for _, b in orig_cells), max(b[3] for _, b in orig_cells))
         if _box_overlap_ratio(region, orig_region) < 0.25:
             continue
+        orig_nums_list = [_numeric_signature(cell.raw) for cell, _ in orig_cells]
         orig_all: Counter[tuple[Decimal, bool]] = Counter()
-        for cell, _ in orig_cells:
-            orig_all.update(_numeric_signature(cell.raw))
-        for row_idx, col_idx, cell_box, raw in candidate_cells:
-            if not (ml_nums := _numeric_signature(raw)):
-                continue
-            if cell_box is not None:
-                overlapping = [c for c, ob in orig_cells if _box_overlap_ratio(cell_box, ob) >= 0.3]
+        for nums in orig_nums_list:
+            orig_all.update(nums)
+        ml_to_orig: dict[tuple[int, int], list[int]] = {}
+        orig_to_ml: dict[int, list[tuple[int, int, Counter[tuple[Decimal, bool]]]]] = defaultdict(list)
+        for row_idx, col_idx, cell_box, ml_nums in boxed_ml:
+            matched = [idx for idx, (_, ob) in enumerate(orig_cells) if _box_overlap_ratio(cell_box, ob) >= 0.3]
+            ml_to_orig[(row_idx, col_idx)] = matched
+            for idx in matched:
+                orig_to_ml[idx].append((row_idx, col_idx, ml_nums))
+            if ml_nums and matched:
                 orig_nums: Counter[tuple[Decimal, bool]] = Counter()
-                for c in overlapping:
-                    orig_nums.update(_numeric_signature(c.raw))
-                if orig_nums and orig_nums != ml_nums:
+                for idx in matched:
+                    orig_nums.update(orig_nums_list[idx])
+                if orig_nums and not all(orig_nums[k] >= v for k, v in ml_nums.items()):
                     conflicts.add((row_idx, col_idx))
-            elif orig_all and not all(orig_all[k] >= v for k, v in ml_nums.items()):
+        for idx, o_nums in enumerate(orig_nums_list):
+            if not o_nums or idx not in orig_to_ml:
+                continue
+            overlapping_ml = orig_to_ml[idx]
+            combined_ml: Counter[tuple[Decimal, bool]] = Counter()
+            for _, _, ml_nums in overlapping_ml:
+                combined_ml.update(ml_nums)
+            exclusive = all(len(ml_to_orig[(r, c)]) == 1 for r, c, _ in overlapping_ml)
+            ok = combined_ml == o_nums if exclusive else all(combined_ml[k] >= v for k, v in o_nums.items())
+            if not ok:
+                for r, c, _ in overlapping_ml:
+                    conflicts.add((r, c))
+        for row_idx, col_idx, ml_nums in unboxed_ml:
+            if ml_nums and orig_all and not all(orig_all[k] >= v for k, v in ml_nums.items()):
                 conflicts.add((row_idx, col_idx))
     return conflicts
 
@@ -398,7 +461,7 @@ def _map_table(
         r, c, rs, cs = entry.get('row'), entry.get('col'), entry.get('rowspan', 1), entry.get('colspan', 1)
         if any(type(v) is not int for v in (r, c, rs, cs)) or r < 0 or c < 0 or rs < 1 or cs < 1:
             raise ValueError('Invalid ML cell coordinates or spans.')
-        if c + cs > _MAX_COLUMNS or len(occupied) + rs * cs > _MAX_POSITIONS:
+        if r + rs > _MAX_POSITIONS or c + cs > _MAX_COLUMNS or len(occupied) + rs * cs > _MAX_POSITIONS:
             raise ValueError('ML table exceeds grid limits.')
         for rr in range(r, r + rs):
             for cc in range(c, c + cs):
@@ -406,6 +469,8 @@ def _map_table(
                     raise ValueError('Overlapping logical ML cells.')
                 occupied.add((rr, cc))
         max_row, max_col = max(max_row, r + rs), max(max_col, c + cs)
+        if max_row * max_col > _MAX_POSITIONS:
+            raise ValueError('ML table exceeds grid limits.')
         c_box = None
         if entry.get('bbox') is not None:
             c_box = _displayed_to_pdf_box(
@@ -425,6 +490,8 @@ def _map_table(
 
     if max_row < 2 or max_col < 2:
         return None
+    if {rr for rr, _ in occupied} != set(range(max_row)):
+        raise ValueError('ML table contains empty rows.')
     if region_box is None:
         if not cell_boxes:
             raise ValueError('ML table lacks both table region and cell coordinates.')
@@ -489,7 +556,10 @@ def _map_table(
     warnings: set[str] = {'ml_second_pass'}
     if any(rs > 1 or cs > 1 for r, _, rs, cs, _, _, _, _ in parsed_cells if r < header_rows):
         warnings.add('merged_header')
-    if any(rs > 1 or cs > 1 for r, _, rs, cs, _, _, _, _ in parsed_cells if r >= header_rows):
+    if any(
+        (rs > 1 or cs > 1) and (r >= header_rows or r + rs > header_rows)
+        for r, _, rs, cs, _, _, _, _ in parsed_cells
+    ):
         warnings.add('merged_cells')
 
     rows: list[list[TableCell]] = [[] for _ in range(max_row)]
@@ -563,22 +633,25 @@ def _map_table(
     )
 
 
-def map_ml_tables(
-    page: Page, payload: Mapping[str, Any] | bytes | str, *, extractor_name: str, originals: Sequence[TableCandidate] = (),
-) -> tuple[TableCandidate, ...]:
-    """Validate untrusted ML detector output and map it to common TableCandidate records."""
+def _decode_ml_payload(payload: Mapping[str, Any] | bytes | bytearray | str) -> dict[str, Any]:
     if isinstance(payload, (bytes, bytearray, str)):
         raw_bytes = payload.encode('utf-8') if isinstance(payload, str) else bytes(payload)
         if len(raw_bytes) > _MAX_PAYLOAD_BYTES:
             raise DocumentError('ml_output_limit', ML_ERROR_EXPLANATIONS['ml_output_limit'])
         try:
-            parsed = parser_result(raw_bytes.decode('utf-8'))
+            return parser_result(raw_bytes.decode('utf-8'))
         except (UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
             raise DocumentError('ml_invalid_output', ML_ERROR_EXPLANATIONS['ml_invalid_output']) from exc
-    elif isinstance(payload, Mapping):
-        parsed = dict(payload)
-    else:
-        raise DocumentError('ml_invalid_output', ML_ERROR_EXPLANATIONS['ml_invalid_output'])
+    if isinstance(payload, Mapping):
+        return dict(payload)
+    raise DocumentError('ml_invalid_output', ML_ERROR_EXPLANATIONS['ml_invalid_output'])
+
+
+def map_ml_tables(
+    page: Page, payload: Mapping[str, Any] | bytes | str, *, extractor_name: str, originals: Sequence[TableCandidate] = (),
+) -> tuple[TableCandidate, ...]:
+    """Validate untrusted ML detector output and map it to common TableCandidate records."""
+    parsed = _decode_ml_payload(payload)
 
     if 'error' in parsed:
         code = str(parsed['error'])
@@ -660,9 +733,9 @@ class DoclingTableAdapter:
         except DocumentError:
             return None
 
-    def profile_tag(self) -> str:
+    def profile_tag(self, name: str = 'docling') -> str:
         fp = self.weights_fingerprint()
-        return f'docling-{fp}' if fp else 'docling-unavailable'
+        return f'{name}-{fp}' if fp else f'{name}-unavailable'
 
     def plugin(self, *, name: str = 'docling') -> TableExtractorPlugin:
         """Build an administrator-approvable plugin descriptor for Docling."""
@@ -670,7 +743,7 @@ class DoclingTableAdapter:
             name=name, extractor=self, code_license='MIT',
             weights_license='CDLA-Permissive-2.0 AND Apache-2.0',
             packages=('docling-slim', 'docling-core', 'docling-ibm-models'),
-            local_only=True, no_downloads=True, profile_tag=self.profile_tag,
+            local_only=True, no_downloads=True, profile_tag=lambda: self.profile_tag(name),
         )
 
     async def detect_page(self, data: bytes, page: Page, limits: worker.Limits) -> bytes:
@@ -743,16 +816,11 @@ async def run_second_pass(
         start, peak_rss = time.perf_counter(), 0
         try:
             raw_payload = await _invoke_plugin(plugin, data, page, limits)
-            if isinstance(raw_payload, Mapping) and isinstance(raw_payload.get('peak_rss'), int):
-                peak_rss = raw_payload['peak_rss']
-            elif isinstance(raw_payload, (bytes, bytearray)):
-                try:
-                    decoded = json.loads(raw_payload.decode('utf-8'))
-                    if isinstance(decoded, dict) and isinstance(decoded.get('peak_rss'), int):
-                        peak_rss = decoded['peak_rss']
-                except (UnicodeDecodeError, ValueError):
-                    pass
-            candidates = map_ml_tables(page, raw_payload, extractor_name=plugin.name, originals=page.tables)
+            parsed = _decode_ml_payload(raw_payload)
+            raw_rss = parsed.get('peak_rss')
+            if type(raw_rss) is int and raw_rss >= 0:
+                peak_rss = raw_rss
+            candidates = map_ml_tables(page, parsed, extractor_name=plugin.name, originals=page.tables)
             elapsed = time.perf_counter() - start
             if candidates:
                 updated.append(replace(page, tables=candidates, table_error=None))
@@ -811,7 +879,26 @@ class FixtureComparison:
     ml_runtime_s: float
     baseline_peak_bytes: int
     ml_peak_bytes: int
+    ml_child_peak_rss_bytes: int
     ml_outcomes: tuple[MLPageOutcome, ...]
+
+
+@contextmanager
+def _measure_heap():
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    else:
+        tracemalloc.reset_peak()
+    metrics = [0.0, 0]
+    start = time.perf_counter()
+    try:
+        yield metrics
+    finally:
+        metrics[0] = time.perf_counter() - start
+        metrics[1] = tracemalloc.get_traced_memory()[1]
+        if not was_tracing:
+            tracemalloc.stop()
 
 
 def compare_table_fixtures(
@@ -825,22 +912,18 @@ def compare_table_fixtures(
     for fixture in fixtures:
         baseline = PDFTables()
         b_ver = Version(fixture.name, 'v1', f'{fixture.name}-base', baseline.profile)
-        tracemalloc.start()
-        t0 = time.perf_counter()
-        b_pages = tuple(baseline(BytesIO(fixture.pdf_bytes), b_ver))
-        b_runtime, (_, b_peak) = time.perf_counter() - t0, tracemalloc.get_traced_memory()
-        tracemalloc.stop()
+        with _measure_heap() as b_metrics:
+            b_pages = tuple(baseline(BytesIO(fixture.pdf_bytes), b_ver))
+        b_runtime, b_peak = b_metrics
 
         ml_ext = PDFTables(ml_registry=registry, ml_extractor=extractor_name,
                            ml_pages=fixture.target_pages, ml_confidence_threshold=confidence_threshold)
         m_ver = Version(fixture.name, 'v1', f'{fixture.name}-ml', ml_ext.profile)
-        tracemalloc.start()
-        t1 = time.perf_counter()
-        m_pages, outcomes = ml_ext.extract_with_outcomes(BytesIO(fixture.pdf_bytes), m_ver)
-        m_runtime, (_, m_peak) = time.perf_counter() - t1, tracemalloc.get_traced_memory()
-        tracemalloc.stop()
+        with _measure_heap() as m_metrics:
+            m_pages, outcomes = ml_ext.extract_with_outcomes(BytesIO(fixture.pdf_bytes), m_ver)
+        m_runtime, m_peak = m_metrics
 
-        m_peak = max(m_peak, max((o.peak_memory_bytes for o in outcomes), default=0))
+        child_rss = max((o.peak_memory_bytes for o in outcomes), default=0)
         b_tables = [t for p in b_pages for t in p.tables]
         m_tables = [t for p in m_pages for t in p.tables]
         if fixture.category == 'diagram':
@@ -851,7 +934,7 @@ def compare_table_fixtures(
 
         reports.append(FixtureComparison(
             fixture.name, fixture.category, b_f1, m_f1, m_f1 - b_f1, len(b_tables), len(m_tables),
-            false_pos, b_runtime, m_runtime, b_peak, m_peak, tuple(outcomes),
+            false_pos, b_runtime, m_runtime, b_peak, m_peak, child_rss, tuple(outcomes),
         ))
     return tuple(reports)
 

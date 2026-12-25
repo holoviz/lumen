@@ -49,6 +49,26 @@ _OFFICE_LOCATORS = {
         r"^xlsx:(?:'(?:[^'\x00-\x1f]|''){1,64}'|[A-Za-z0-9_.\-]{1,64})![A-Z]{1,3}[1-9]\d*(?::[A-Z]{1,3}[1-9]\d*)?$"
     ),
 }
+PERMISSIVE_LICENSES = frozenset((
+    '0bsd', 'apache-2.0', 'bsd-2-clause', 'bsd-3-clause', 'bsd-3-clause-clear',
+    'cc0-1.0', 'cdla-permissive-1.0', 'cdla-permissive-2.0', 'ftl', 'isc',
+    'mit', 'mit-0', 'mit-cmu', 'psf-2.0', 'unlicense', 'zlib',
+))
+PERMISSIVE_EXCEPTIONS = frozenset(('fmt-exception', 'llvm-exception', 'swift-exception'))
+COPYLEFT_MODULES = frozenset(('camelot', 'fitz', 'marker', 'nougat', 'pymupdf', 'pymupdf4llm', 'surya'))
+_PLUGIN_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
+_TAG_SUFFIX = re.compile(r'^[a-z0-9_.-]{1,64}$')
+ML_PROFILE_TAG_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}-[a-z0-9_.-]{1,64}$')
+_SPDX_TOKEN = re.compile(r'\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9.+_-]+', re.I)
+_LICENSE_ALIASES = {
+    'apache': 'apache-2.0', 'apache 2.0': 'apache-2.0', 'apache 2.0 license': 'apache-2.0',
+    'apache license 2.0': 'apache-2.0', 'apache software license': 'apache-2.0',
+    'bsd': 'bsd-3-clause', 'bsd license': 'bsd-3-clause', 'isc license (iscl)': 'isc',
+    'mit license': 'mit', 'mit no attribution license (mit-0)': 'mit-0',
+    'psfl': 'psf-2.0', 'python software foundation license': 'psf-2.0',
+    'the unlicense (unlicense)': 'unlicense', 'zero-clause bsd (0bsd)': '0bsd',
+    'zlib/libpng license': 'zlib',
+}
 
 
 def mime_type(name, mime=''):
@@ -280,22 +300,6 @@ def sections(payload, version):
         raise DocumentError('corrupt', 'Invalid document structure.') from exc
 
 
-PERMISSIVE_LICENSES = frozenset((
-    '0bsd', 'apache-2.0', 'bsd-2-clause', 'bsd-3-clause', 'bsd-3-clause-clear',
-    'cc0-1.0', 'cdla-permissive-1.0', 'cdla-permissive-2.0', 'ftl', 'isc',
-    'mit', 'mit-0', 'mit-cmu', 'psf-2.0', 'unlicense', 'zlib',
-))
-COPYLEFT_MODULES = frozenset(('camelot', 'fitz', 'marker', 'nougat', 'pymupdf', 'pymupdf4llm', 'surya'))
-_PLUGIN_NAME = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
-_SPDX_TOKEN = re.compile(r'\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9.+_-]+', re.I)
-_LICENSE_ALIASES = {
-    'apache': 'apache-2.0', 'apache 2.0': 'apache-2.0', 'apache 2.0 license': 'apache-2.0',
-    'apache license 2.0': 'apache-2.0', 'apache software license': 'apache-2.0',
-    'bsd': 'bsd-3-clause', 'bsd license': 'bsd-3-clause', 'isc license (iscl)': 'isc',
-    'mit license': 'mit', 'psfl': 'psf-2.0', 'python software foundation license': 'psf-2.0',
-}
-
-
 def _normalize_package(name: str) -> str:
     return re.sub(r'[-_.]+', '_', name.strip().lower())
 
@@ -349,7 +353,9 @@ def is_permissive_license(expression: str) -> bool:
             pos += 1
             if pos >= len(tokens) or tokens[pos] in ('(', ')') or tokens[pos].upper() in ('AND', 'OR', 'WITH'):
                 raise ValueError('Missing exception.')
+            exc = tokens[pos].lower()
             pos += 1
+            return base in PERMISSIVE_LICENSES and exc in PERMISSIVE_EXCEPTIONS
         return base in PERMISSIVE_LICENSES
 
     try:
@@ -362,12 +368,26 @@ def _metadata_license(meta: Mapping[str, Any]) -> str:
     if isinstance(expr := meta.get('License-Expression'), str) and expr.strip():
         return expr.strip()
     raw = meta.get('License')
-    if isinstance(raw, str) and raw.strip() and raw.strip().upper() != 'UNKNOWN':
-        if is_permissive_license(first := raw.strip().splitlines()[0].strip()):
-            return first
+    if isinstance(raw, str) and (trimmed := raw.strip()) and trimmed.upper() != 'UNKNOWN':
+        return trimmed
     classifiers = meta.get_all('Classifier') if hasattr(meta, 'get_all') else meta.get('Classifiers') or ()
-    found = [c.rsplit(' :: ', 1)[1].strip() for c in (classifiers or ()) if isinstance(c, str) and c.startswith('License :: OSI Approved :: ')]
-    return ' AND '.join(found) if found else (raw.strip() if isinstance(raw, str) else '')
+    mapped = []
+    for entry in classifiers or ():
+        if not isinstance(entry, str) or not entry.startswith('License :: '):
+            continue
+        if entry == 'License :: OSI Approved':
+            continue
+        if not entry.startswith('License :: OSI Approved :: '):
+            return entry
+        label = entry.rsplit(' :: ', 1)[1].strip()
+        canonical = _LICENSE_ALIASES.get(label.lower())
+        if canonical is None:
+            if label.lower() in PERMISSIVE_LICENSES:
+                canonical = label.lower()
+            else:
+                return label
+        mapped.append(canonical)
+    return ' AND '.join(mapped)
 
 
 def audit_packages(
@@ -431,8 +451,14 @@ class TableExtractorPlugin:
 
     def resolved_tag(self) -> str:
         raw = self.profile_tag() if callable(self.profile_tag) else self.profile_tag
-        if not isinstance(raw, str) or not raw or ':' in raw or not re.fullmatch(r'[a-z0-9][a-z0-9_.-]{0,63}', raw):
-            raise ValueError(f'Invalid extractor profile tag {raw!r}.')
+        prefix = f'{self.name}-'
+        if (
+            not isinstance(raw, str)
+            or not raw.startswith(prefix)
+            or not _TAG_SUFFIX.fullmatch(raw.removeprefix(prefix))
+            or not ML_PROFILE_TAG_RE.fullmatch(raw)
+        ):
+            raise ValueError(f'Invalid extractor profile tag {raw!r}; expected {prefix}<fingerprint>.')
         return raw
 
 
