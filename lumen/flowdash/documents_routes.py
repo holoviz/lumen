@@ -1,4 +1,4 @@
-"""Private HTTP byte ranges for the current hosted PDF publication."""
+"""Private HTTP byte ranges and OAuth PKCE callbacks for hosted documents."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import re
 import stat
 
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import panel_flowdash
 
@@ -15,8 +16,11 @@ from tornado.iostream import StreamClosedError
 from tornado.web import RequestHandler
 
 from ..documents import DocumentError
+from ..documents.connectors.base import ConnectionDenied
+from ..documents.connectors.oauth import validate_callback_origin
+from ..documents.jobs import TransientError
 from ..documents.policy import unavailable
-from .documents import ProjectDocuments
+from .documents import ProjectDocuments, request_session_fingerprint
 
 _CHUNK_SIZE = 256 * 1024
 
@@ -35,10 +39,17 @@ def document_patterns(service: ProjectDocuments) -> list[tuple]:
         return []
     if service._resolver is None:
         service._resolver = resolver(gate, get_auth_config=service._auth_config)
-    return [(
-        re.escape(service._mount or "") + r"/lumen/documents/([0-9a-f]{32})/versions/([0-9a-f]{32})/content",
+    mount = re.escape(service._mount or "")
+    patterns = [(
+        mount + r"/lumen/documents/([0-9a-f]{32})/versions/([0-9a-f]{32})/content",
         _PDFHandler, {"service": service},
     )]
+    if service.oauth_enabled:
+        patterns.append((
+            mount + r"/lumen/documents/oauth/(google|microsoft)/callback",
+            _OAuthCallbackHandler, {"service": service},
+        ))
+    return patterns
 
 
 def _byte_range(value: str, size: int) -> tuple[int, int] | None:
@@ -154,3 +165,107 @@ class _PDFHandler(RequestHandler):
             self.write(data)
             await self.flush()
             start += length
+
+
+def _single_query_param(params: dict[str, list[str]], name: str) -> tuple[bool, str | None]:
+    values = params.get(name)
+    if values is None:
+        return True, None
+    if len(values) != 1:
+        return False, None
+    return True, values[0]
+
+
+class _OAuthCallbackHandler(RequestHandler):
+    """Prefix-aware OAuth 2.0 PKCE callback. Scrubs query strings from access logs."""
+
+    def initialize(self, service: ProjectDocuments):
+        self._service = service
+
+    def set_default_headers(self):
+        self.set_header("Cache-Control", "private, no-store")
+        self.set_header("Pragma", "no-cache")
+        self.set_header("Referrer-Policy", "no-referrer")
+        self.set_header("X-Content-Type-Options", "nosniff")
+        self.set_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.set_header("Cross-Origin-Resource-Policy", "same-origin")
+
+    def _request_summary(self) -> str:
+        # Never let ?code=... or ?state=... enter tornado.access or error logs.
+        return f"{self.request.method} {self.request.path} ({self.request.remote_ip})"
+
+    def write_error(self, status_code: int, **kwargs):
+        self.clear()
+        self.set_default_headers()
+        self.set_status(status_code)
+        self.finish()
+
+    def _resolve(self):
+        try:
+            identity = self._service._resolver.resolve(self)
+            fingerprint = request_session_fingerprint(self.request)
+            if identity is None or not fingerprint:
+                return None
+            return identity, fingerprint
+        except Exception:  # cleanup: ignore[blind-except] Keep provider errors private.
+            return None
+
+    def _deny(self, status: int = 403):
+        self.clear()
+        self.set_default_headers()
+        self.set_status(status)
+        if status == 403:
+            self.set_header("Content-Type", "text/plain; charset=utf-8")
+            self.finish("OAuth authorization unavailable.")
+        else:
+            self.finish()
+
+    async def get(self, provider: str):
+        request = self.request
+        oauth = self._service._remotes.oauth
+        if oauth is None:
+            self._deny(404)
+            return
+        try:
+            expected_origin = validate_callback_origin(
+                f"{request.protocol}://{request.host}", allow_loopback_http=oauth._allow_loopback_http,
+            )
+        except ConnectionDenied:
+            self._deny(404)
+            return
+        origin = request.headers.get("Origin")
+        if (
+            request.headers.get("Sec-Fetch-Dest") not in (None, "document") or
+            (origin is not None and origin != expected_origin)
+        ):
+            self._deny(404)
+            return
+        resolved = await asyncio.to_thread(self._resolve)
+        if resolved is None:
+            self._deny(404)
+            return
+        identity, fingerprint = resolved
+        params = parse_qs(request.query, keep_blank_values=True, strict_parsing=False)
+        ok_state, state = _single_query_param(params, "state")
+        ok_code, code = _single_query_param(params, "code")
+        ok_error, error = _single_query_param(params, "error")
+        if not (ok_state and ok_code and ok_error) or not state:
+            self._deny(403)
+            return
+        callback_uri = f"{expected_origin}{request.path}"
+        try:
+            await self._service.complete_oauth(
+                identity, fingerprint, provider, callback_uri, state, code, error=error,
+            )
+        except (ConnectionDenied, DocumentError, TransientError):
+            self._deny(403)
+            return
+        gate = self._service._gate
+        if gate is None:
+            self._deny(404)
+            return
+        self.clear()
+        self.set_default_headers()
+        self.set_status(303)
+        self.set_header("Location", f"{gate.url_prefix}/data/documents")
+        self.finish()

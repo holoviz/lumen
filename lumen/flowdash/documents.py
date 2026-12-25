@@ -17,10 +17,11 @@ from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import Context
 from dataclasses import dataclass, field, replace
 from functools import partial
-from hashlib import blake2s
+from hashlib import blake2s, sha256
 from importlib.util import find_spec
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import panel as pn
 
@@ -46,6 +47,7 @@ from ..documents import (
 )
 from ..documents._pdf_viewer import pdf_components
 from ..documents.chunking import Source
+from ..documents.connectors.base import ConnectionDenied
 from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
 from ..documents.embeddings import SemanticIndex
@@ -97,6 +99,29 @@ def _sync_owners(project, config):
     if config.access.deny_groups:
         return frozenset()
     return frozenset(admin_names(project_admins(project), signed_in=True))
+
+
+def request_session_fingerprint(request: Any) -> str | None:
+    """Stable SHA-256 digest of Panel's signed OAuth login cookies; never stores raw cookies."""
+    try:
+        from bokeh.server.contexts import _RequestProxy
+
+        proxy_types = tuple(cls for cls in _RequestProxy.__mro__ if cls is not object)
+        while isinstance(request, proxy_types):
+            request = request._request
+    except ImportError:
+        pass
+    cookies = getattr(request, "cookies", None)
+    if not cookies or not pn.config.oauth_provider:
+        return None
+    user_cookie, token_cookie = cookies.get("user"), cookies.get("id_token")
+    if user_cookie is None or token_cookie is None:
+        return None
+    raw_user = user_cookie.value if hasattr(user_cookie, "value") else str(user_cookie)
+    raw_token = token_cookie.value if hasattr(token_cookie, "value") else str(token_cookie)
+    if not raw_user or not raw_token:
+        return None
+    return sha256(f"{pn.config.oauth_provider}\0{raw_user}\0{raw_token}".encode()).hexdigest()
 
 
 def _library_page(db, row, number, section=None):
@@ -422,6 +447,12 @@ class _Rights:
             return Access(self.identity.user, write=True)
         return None
 
+    def delegated_access(self, project, collection, document):
+        # Strictly owner-only write grant for a user's own delegated OAuth collection.
+        if self.access(project, collection, document):
+            return Access(self.identity.user, write=True, admin=False)
+        return None
+
     def access(self, project, collection, document):
         config = self.settings
         if project != config.project_id:
@@ -619,7 +650,7 @@ class ProjectDocuments:
                 retention_days=config.retention_days,
             )
             self._store._service = self
-            self._remotes = RemoteDocuments(self._store, project)
+            self._remotes = RemoteDocuments(self._store, project, on_oauth_revoke=self._on_oauth_revoked)
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
                 saved_turns.initialize(db)
@@ -745,7 +776,61 @@ class ProjectDocuments:
             doc.on_session_destroyed(lambda session_context: session.close())
             if self._resolver and self._resolver.bind_session(doc.session_context, app.identity):
                 session._content_prefix = self._gate.url_prefix
+                session._session_fingerprint = request_session_fingerprint(doc.session_context.request)
                 session._viewer = pdf_components()
+
+    @property
+    def oauth_enabled(self) -> bool:
+        return bool(self._remotes.oauth_providers) and self._gate is not None and not self._gate.conflict
+
+    def configure_oauth(self, providers, policy, **kwargs):
+        return self._remotes.configure_oauth(providers, policy, **kwargs)
+
+    def _on_oauth_revoked(self, collection_id: str) -> None:
+        task = self._tasks.get(collection_id)
+        if task is not None and self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(task.cancel)
+        self._notify()
+
+    async def complete_oauth(
+        self, identity: Identity, session_fingerprint: str, provider: str, callback_uri: str,
+        state: str, code: str | None, *, error: str | None = None,
+    ) -> dict:
+        oauth = self._remotes.oauth
+        if oauth is None or not identity or not identity.user or identity.user != identity.oauth_user:
+            raise ConnectionDenied()
+        project, config = self._current()
+        rights = _Rights(config, identity, self._request_admin(project, identity), False)
+        if not rights.access(config.project_id, None, None):
+            raise ConnectionDenied()
+
+        def check_session(session_id: str, expected_user: str, expected_fp: str) -> bool:
+            for s in list(self._sessions):
+                if s._session_id == session_id:
+                    if s._closed or s._revoked or s._session_fingerprint != expected_fp:
+                        return False
+                    try:
+                        s._check()
+                    except DocumentError:
+                        return False
+                    return s._rights.identity.user == expected_user
+            return False
+
+        def check_live():
+            cur_project, cur_config = self._current()
+            if cur_config != config:
+                raise unavailable()
+            cur_rights = _Rights(cur_config, identity, self._request_admin(cur_project, identity), False)
+            if not cur_rights.access(cur_config.project_id, None, None):
+                raise unavailable()
+
+        store = self._store.scoped(rights, check_live).with_access(rights.delegated_access)
+        card = await oauth.complete(
+            store, user=identity.user, session_fingerprint=session_fingerprint, provider=provider,
+            callback_uri=callback_uri, state=state, code=code, check_session=check_session, error=error,
+        )
+        self._notify()
+        return card
 
     async def start(self):
         """Call on the server loop after fork, before accepting hosted inputs."""
@@ -857,7 +942,24 @@ class ProjectDocuments:
         job.interval = folder.seconds or None
         return job
 
+    def _is_delegated(self, db, collection: str) -> bool:
+        row = db.execute(
+            "SELECT delegated FROM collections WHERE project=? AND collection_id=?",
+            (self._config.project_id, collection),
+        ).fetchone()
+        if row and row[0]:
+            return True
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_oauth_grants'").fetchone():
+            return db.execute(
+                "SELECT 1 FROM document_oauth_grants WHERE collection_id=?", (collection,),
+            ).fetchone() is not None
+        return False
+
     def _background_job(self, collection, config, origin=None):
+        with self._store.transaction() as db:
+            if self._is_delegated(db, collection):
+                # Never let a detached background job inherit a user's delegated OAuth credentials.
+                raise unavailable()
         owner, revision = self._owner(collection)
         if origin is not None:
             session = origin()
@@ -922,7 +1024,7 @@ class ProjectDocuments:
         _, config = self._current()
         now = time.time()
         with self._store.transaction() as db:
-            folders = self._syncs(db, config)
+            folders = {k: v for k, v in self._syncs(db, config).items() if not self._is_delegated(db, k)}
             due = {key for key, folder in folders.items() if folder.seconds}
             if folders:
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
@@ -982,6 +1084,8 @@ class DocumentSession:
         self._app = app
         self._closed = False
         self._revoked = False
+        self._session_id = uuid4().hex
+        self._session_fingerprint: str | None = None
         self._content_prefix: str | None = None
         self._viewer = None
         self._source_target = None
@@ -1431,6 +1535,59 @@ class DocumentSession:
         collection = self._store.create_collection(delegated=delegated)
         record_document(self._service._project, "create", collection)
         return collection
+
+    def _delegated_store(self):
+        self._check()
+        return self._service._store.scoped(self._rights, self._check).with_access(self._rights.delegated_access)
+
+    @property
+    def oauth_providers(self) -> tuple[str, ...]:
+        self._check()
+        if not (self._service.oauth_enabled and self._content_prefix is not None and self._session_fingerprint):
+            return ()
+        return self._service._remotes.oauth_providers
+
+    def oauth_grants(self) -> list[dict]:
+        self._check()
+        oauth = self._service._remotes.oauth
+        if oauth is None:
+            return []
+        return oauth.list_grants(self._delegated_store(), self._rights.identity.user)
+
+    def begin_oauth(
+        self, provider: str, *, origin: str, collection: str | None = None, ref: str | None = None, mode: str | None = None,
+    ):
+        self._check()
+        oauth = self._service._remotes.oauth
+        if oauth is None or self._content_prefix is None or not self._session_fingerprint:
+            raise ConnectionDenied()
+        callback_path = f"{self._content_prefix}/lumen/documents/oauth/{provider}/callback"
+        return oauth.begin(
+            self._delegated_store(), provider=provider, user=self._rights.identity.user,
+            session_id=self._session_id, session_fingerprint=self._session_fingerprint,
+            origin=origin, callback_path=callback_path, collection=collection, ref=ref, mode=mode,
+        )
+
+    async def disconnect_oauth(self, collection_id: str, ref: str) -> None:
+        self._check()
+        oauth = self._service._remotes.oauth
+        if oauth is None:
+            raise ConnectionDenied()
+        await oauth.disconnect(self._delegated_store(), collection_id, ref)
+
+    def set_oauth_picker_items(self, collection_id: str, ref: str, item_ids) -> dict:
+        self._check()
+        oauth = self._service._remotes.oauth
+        if oauth is None:
+            raise ConnectionDenied()
+        return oauth.set_picker_items(self._delegated_store(), collection_id, ref, item_ids)
+
+    def bind_oauth(self, collection_id: str, ref: str):
+        self._check()
+        oauth = self._service._remotes.oauth
+        if oauth is None:
+            raise ConnectionDenied()
+        return oauth.bind(self._delegated_store(), collection_id, ref)
 
     @property
     def retention_days(self):
