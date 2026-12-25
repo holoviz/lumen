@@ -17,6 +17,7 @@ import sqlglot
 
 from sqlglot import exp
 
+from .extractors.base import text_reader
 from .index import _installed, _table, geometry_path
 from .jobs import PDFTables
 from .models import DocumentError, TableCandidate
@@ -124,7 +125,9 @@ class Publications:
             END''')
 
     def _build(self, db, parent):
-        if not PDFTables.matches(parent['parser_profile'], self.profile) or not _installed(db):
+        profile = parent['parser_profile']
+        structural = bool(text_reader(profile)) and profile.startswith(self.profile + ':')
+        if (not PDFTables.matches(profile, self.profile) and not structural) or not _installed(db):
             return None
         build = db.execute('SELECT build FROM passage_builds WHERE extraction_id=?',
                            (parent['extraction_id'],)).fetchone()
@@ -132,10 +135,14 @@ class Publications:
 
     @staticmethod
     def _candidates(db, build):
-        # Read only table annotations, not the glyphs and text of every page.
-        pages = db.execute("""SELECT json_extract(geometry, ?) FROM passage_sources
-                              WHERE build=? AND geometry IS NOT NULL ORDER BY locator""", (geometry_path('tables'), build))
-        return stitch(_table(t) for (tables,) in pages if tables for t in json.loads(tables))
+        # Read only table annotations, not the glyphs and text of every page or section.
+        rows = db.execute("""
+            SELECT CASE WHEN geometry IS NOT NULL THEN json_extract(geometry, ?)
+                        ELSE json_extract(glyphs, '$.tables') END
+            FROM passage_sources
+            WHERE build=? ORDER BY rowid
+        """, (geometry_path('tables'), build))
+        return stitch(_table(t) for (tables,) in rows if tables for t in json.loads(tables))
 
     def candidates(self, document_id: str) -> tuple[TableReview, ...]:
         with self.store.transaction() as db:

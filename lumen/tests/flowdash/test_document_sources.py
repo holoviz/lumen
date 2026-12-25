@@ -425,3 +425,77 @@ def test_safe_names_and_occupied_ref_never_replace_a_host_binding(reports_db):
 class Double(Analysis):
     def __call__(self, pipeline, context):
         return pipeline.data * 2
+
+
+def test_doc_tables_ui_validation_highlights_and_provenance(reports_db):
+    from lumen.documents.models import TableCandidate, TableCell
+    from lumen.flowdash.doc_tables_ui import (
+        candidate_highlights, effective_readership_text, format_normalized,
+        provenance_highlights, suggest_column_types, table_provenance,
+        validate_review,
+    )
+
+    candidate = reports_db.review.candidate
+    assert suggest_column_types(candidate) == ('text', 'decimal', 'date', 'integer')
+    sql_table, sql_schema, errors, cell_errors = validate_review(candidate, 'Sales 2026', list(COLUMNS))
+    assert sql_table == 'sales_2026' and not errors and not cell_errors
+    assert sql_schema[1] == ('net_amount', 'decimal')
+
+    # Invalid integer conversion for decimal values reports per-cell errors.
+    bad_cols = [('Order', 'text'), ('Amount', 'integer'), ('Date', 'date'), ('Units', 'integer')]
+    _, _, bad_errors, bad_cells = validate_review(candidate, 'Sales 2026', bad_cols)
+    assert len(bad_errors) == 2 and (0, 1) in bad_cells and (1, 1) in bad_cells
+    assert format_normalized('28.40', 'integer') == ('Invalid (integer): 28.40', False)
+    assert format_normalized('=SUM(A1:A2)', 'text') == ('=SUM(A1:A2)', True)
+    assert format_normalized('<b>raw</b>', 'text') == ('<b>raw</b>', True)
+    assert format_normalized('', 'integer') == ('NULL', True)
+
+    # Linked region, row and cell highlights resolve page 2 cell cleanly.
+    specs, active = candidate_highlights(candidate, selected=(1, 1))
+    assert active == 'table-cell-2-2'
+    assert [s.id for s in specs] == ['table-region', 'table-row-2', 'table-cell-2-2']
+    assert all(s.page == 2 for s in specs)
+
+    prov = table_provenance(candidate)
+    assert prov.page == 1 and prov.locator is None and prov.quads
+    prov_specs, prov_active = provenance_highlights(prov)
+    assert prov_active == 'table-region' and len(prov_specs) == 1
+
+    # Structural locator provenance (no PDF pages or quads).
+    s_cell = TableCell(1, 0, 'val', ((0, 3),), locator='html:3')
+    s_cand = TableCandidate('s1', 'd', 'v', 'e', 'html', 'Metrics', ('Col',), ((TableCell(0, 0, 'Col', ((0, 3),), locator='html:3'),), (s_cell,)), 0.9, (), 1, (), (), 'html:3')
+    s_prov = table_provenance(s_cand)
+    assert s_prov.locator == 'html:3' and not s_prov.quads
+    assert provenance_highlights(s_prov) == ((), None)
+
+    # Effective readership summary reflects owner, invited readers and assistant off.
+    sharing = reports_db.owner.session.access(reports_db.collection, reports_db.version.document_id)
+    text = effective_readership_text(sharing)
+    assert 'Owner (alice) and bob' in text and 'Assistant access: Off' in text
+
+
+def test_catalog_drawer_provenance_resolves_and_blocks_after_revoke(reports_db):
+    from lumen.flowdash.catalog_admin import CatalogSettings
+
+    db = reports_db
+    pub = _publish(db)
+    opened = []
+    catalog = CatalogSettings(
+        db.service._project, editable=True, app=db.owner, show_add=False, on_open=opened.append,
+    )
+    rows = catalog.rows()
+    assert [(r['ref'], r['table']) for r in rows] == [(pub.ref, pub.table)]
+    assert catalog.table_actions(rows[0]) == []
+
+    catalog.selected = (pub.ref, pub.table)
+    assert catalog.open_provenance() is True
+    assert opened == [f'/data/documents/{db.version.document_id}/{db.version.version}']
+    target = db.owner.session.take_source_target(db.version.document_id, db.version.version)
+    assert target is not None and target[0].candidate_id == pub.candidate_id
+
+    # Revoking the parent document closes the drawer and blocks the back-link.
+    db.owner.session.delete(db.version.document_id)
+    catalog.selected = (pub.ref, pub.table)
+    assert catalog.open_provenance() is False
+    assert catalog.selected is None
+    assert len(opened) == 1
