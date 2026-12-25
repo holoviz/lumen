@@ -17,4 +17,4 @@ Welcome to the Lumen API documentation. Browse the modules below:
 These API modules are for reference. For practical guides on using these components, see:
 
 - [Data Sources](../configuration/sources.md) — Connect to databases and files
-- [LLM Providers](../configuration/llm_providers.md) — Configure your AI models
+- [Choose models and providers](../how-to/models/providers.md) - Configure your AI models

@@ -42,7 +42,7 @@ Yes. Install with local LLM:
 pip install 'lumen[ai-llama]'
 ```
 
-See [LLM Providers](configuration/llm_providers.md) for setup.
+See [Choose models and providers](how-to/models/providers.md) and [Run on local models](how-to/models/local-models.md) for setup.
 
 ## Which LLM providers?
 
