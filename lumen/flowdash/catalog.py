@@ -52,7 +52,9 @@ from .access import (
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
-from .documents_tables import document_read, require_access
+from .documents_tables import (
+    assistant_allows_document_source, document_read, require_access,
+)
 from .project import (
     Problem, Project, ProjectError, Section, register_section,
 )
@@ -307,7 +309,7 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
-    if document_read(source):
+    if document_read(source) and not assistant_allows_document_source(source, context):
         return TableNames(source.tables)
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
@@ -329,7 +331,7 @@ def assistant_tables(
     without those turned off, of ``listed`` when given instead of listing
     them again.
     """
-    if document_read(source):
+    if document_read(source) and not assistant_allows_document_source(source, context):
         return []
     hidden = hidden_tables(source, context)
     return [table for table in authorized_tables(source, context, listed=listed) if table not in hidden]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 
 from dataclasses import asdict, dataclass
 from functools import cache
@@ -154,6 +155,33 @@ class Publications:
         """, (geometry_path('tables'), build))
         return stitch(_table(t) for (tables,) in rows if tables for t in json.loads(tables))
 
+    def can_review(self, document_id: str) -> bool:
+        """Whether this session has management permission to review and publish tables for ``document_id``."""
+        try:
+            with self.store.transaction() as db:
+                parent = self.store._current(db, document_id)
+                self.store._manager(parent)
+                return self._build(db, parent) is not None
+        except (DocumentError, sqlite3.Error):
+            return False
+
+    def readable_candidates(self, document_id: str, *, assistant: bool = False) -> tuple[TableCandidate, ...]:
+        """Extracted table candidates readable by this session, checked at both transaction boundaries."""
+        with self.store.transaction() as db:
+            parent = self.store._current(db, document_id, assistant=assistant)
+            if not (build := self._build(db, parent)):
+                return ()
+            candidates = tuple(self._candidates(db, build))
+        if candidates:
+            with self.store.transaction() as db:
+                current = self.store._current(
+                    db, document_id, version=parent['version'],
+                    extraction_id=parent['extraction_id'], assistant=assistant,
+                )
+                if self._build(db, current) != build:
+                    raise unavailable()
+        return candidates
+
     def candidates(self, document_id: str) -> tuple[TableReview, ...]:
         with self.store.transaction() as db:
             parent = self.store._current(db, document_id)
@@ -214,6 +242,17 @@ class Publications:
             if parent['version'] != version:
                 raise unavailable()
             return _fence(parent)
+
+    def assistant_revision(self, ref: str, version: str) -> str:
+        """Revision only while the publication's parent document and collection permit assistant access."""
+        with self.store.transaction() as db:
+            parent, row = self._current(db, ref)
+            if parent['version'] != version:
+                raise unavailable()
+            checked = self.store._current(db, row['document_id'], version=version, assistant=True)
+            if _fence(checked) != _fence(parent):
+                raise unavailable()
+            return _fence(checked)
 
     def available(self, document_id: str | None = None) -> tuple[Publication, ...]:
         with self.store.transaction() as db:

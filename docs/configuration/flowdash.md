@@ -147,7 +147,22 @@ Install `lumen[docs-tables]` to look for ruled tables and simple rows separated 
 
 FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-Detection alone never creates a source. A document manager can review extracted tables beside the original page in **Data > Documents**, check warnings and cell coordinates, override headers, column types and the table name, and explicitly click **Publish to Data** (or **Unpublish**). Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions, and the table drawer's **View source document** action jumps back to the original PDF region or structural locator. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
+Detection alone never creates a source. A document manager can review extracted tables beside the original page in **Data > Documents**, check warnings and cell coordinates, override headers, column types and the table name, and explicitly click **Publish to Data** (or **Unpublish**). Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions, and the table drawer's **View source document** action jumps back to the original PDF region or structural locator.
+
+### Combine quoted cells and computed SQL in chat
+
+In chat, Lumen separates direct cell evidence from SQL calculations:
+
+- **Direct cell quotes require no SQL.** Read-only `list_document_tables`, `preview_document_table` and `quote_document_cell` tools inspect extracted tables within the turn budget and bind each quoted value to its exact `cell_id`, page and glyph coordinates.
+- **Unapproved tables ask for review instead of computing.** When a table has not been reviewed and published to Data, the assistant cannot compute sums or aggregates from it and shows a review-needed notice. Only users with document management permission see the **Review in Data** action; agents never have a table publish tool.
+- **Approved tables compute via placed SQL.** When a published document table (whose parent document and collection allow assistant access) is selected in scope, either alone or in a mixed scope alongside permitted confined SQL sources, the assistant runs queries with `add_sql` (preserving `answered_from_run_sql` so raw `run_sql` cannot answer without placement) and can chart the result with `add_chart`. SQL answers show the SQL node name, query and contributing table/version provenance rather than a fabricated cell ID.
+- **Live execution guards and protected replay.** Assistant flags, sharing policy, catalog ACLs, SQL scope and engine confinement are checked at execution time. Persistent edits derived from document evidence require explicit user confirmation and refuse free-text or secret-bearing copies. Protected chat turns record both document and SQL table dependencies so revoking access or unpublishing a table invalidates replay immediately.
+
+![Quoted cell answer with cell ID and highlighted PDF region](../assets/configuration/document-sql-quoted-cell.png)
+
+![SQL-backed result card with chart and table/version provenance](../assets/configuration/document-sql-provenance-card.png)
+
+![Review-needed notice with permission-gated Review in Data action](../assets/configuration/document-sql-review-needed.png)
 
 ![Extracted Tables review beside the source PDF with warnings and highlighted cell](../assets/configuration/document-table-review.png)
 

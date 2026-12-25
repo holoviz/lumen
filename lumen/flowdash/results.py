@@ -113,6 +113,10 @@ def merge(sources: Any) -> Any:
         raise ValueError(not_a_source(wrong[0]))
     roots = {id(root_of(source)): root_of(source) for source in sources}
     if len(roots) > 1:
+        if any(document_read(r) for r in roots.values()):
+            from .documents_tables import join_document_sources
+
+            return join_document_sources(sources)
         raise ValueError(
             "Joining results of different sources is not supported: every input must derive from the same source."
         )

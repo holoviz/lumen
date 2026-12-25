@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import time
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 
+from .chunking import Section
 from .models import Page
 from .policy import unavailable
 from .retrieval import cuts_number
+from .text import TextEvidence
 
 NAMESPACE = 'lumen.documents'
 
@@ -20,14 +22,21 @@ def initialize(db):
         key TEXT PRIMARY KEY, project TEXT NOT NULL, principal TEXT NOT NULL,
         chat TEXT NOT NULL, run TEXT NOT NULL, model TEXT NOT NULL, target TEXT NOT NULL,
         scope TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, spans TEXT NOT NULL,
-        created REAL NOT NULL, UNIQUE (project, chat, run))''')
+        created REAL NOT NULL, sql_provenance TEXT DEFAULT '[]', UNIQUE (project, chat, run))''')
+    if not any(r[1] == 'sql_provenance' for r in db.execute('PRAGMA table_info(document_turns)')):
+        db.execute("ALTER TABLE document_turns ADD COLUMN sql_provenance TEXT DEFAULT '[]'")
     db.execute('''CREATE TABLE IF NOT EXISTS turn_inputs (
         key TEXT REFERENCES document_turns ON DELETE CASCADE,
         document_id TEXT NOT NULL REFERENCES documents, collection_id TEXT NOT NULL, version TEXT NOT NULL,
         extraction_id TEXT NOT NULL, revision INTEGER NOT NULL, generation INTEGER NOT NULL,
         PRIMARY KEY (document_id, key))''')
     db.execute('CREATE INDEX IF NOT EXISTS inputs_by_turn ON turn_inputs(key)')
-    # Invalidate the whole answer in the same commit, including for background sync.
+    db.execute('''CREATE TABLE IF NOT EXISTS turn_sql_deps (
+        key TEXT REFERENCES document_turns ON DELETE CASCADE,
+        ref TEXT NOT NULL, table_name TEXT NOT NULL, document_id TEXT, version TEXT, revision TEXT,
+        PRIMARY KEY (key, ref, table_name))''')
+    db.execute('CREATE INDEX IF NOT EXISTS sql_deps_by_turn ON turn_sql_deps(key)')
+    # Invalidate the whole answer in the same commit, including for background sync or unpublish.
     db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_document_turns
         AFTER UPDATE OF collection_id, current_version, deleted_at, title, restriction, generation ON documents BEGIN
             DELETE FROM document_turns WHERE key IN
@@ -43,6 +52,12 @@ def initialize(db):
             DELETE FROM document_turns WHERE key IN
                 (SELECT key FROM turn_inputs WHERE collection_id = OLD.collection_id);
         END''')
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='document_tables'").fetchone():
+        db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_published_table_turns
+            AFTER DELETE ON document_tables BEGIN
+                DELETE FROM document_turns WHERE key IN
+                    (SELECT key FROM turn_sql_deps WHERE ref = OLD.ref);
+            END''')
 
 
 def target(model):
@@ -63,14 +78,27 @@ class SavedTurn:
     question: str
     answer: str
     spans: list
+    sql_dependencies: frozenset[tuple] = field(default_factory=frozenset)
+    sql_provenance: tuple[dict, ...] = ()
 
     async def anchors(self, library, files):
         documents = {d.document_id: d for d in files}
         anchors = []
-        for doc_id, number, start, end, digest in self.spans:
+        for entry in self.spans:
+            doc_id, number, start, end, digest = entry[:5]
             if doc_id not in documents:
                 raise unavailable()
             doc = documents[doc_id]
+            if isinstance(number, str):
+                section = library.index.read(doc_id, number) if hasattr(library, 'index') else None
+                if not isinstance(section, Section) or not 0 <= start < end <= len(section.text):
+                    raise unavailable()
+                quote = section.text[start:end]
+                if sha256(quote.encode()).hexdigest() != digest:
+                    raise unavailable()
+                anchor = section.anchor(doc_id, doc.version, doc.extraction_id, start, end)
+                anchors.append((TextEvidence.from_anchor(anchor, doc.title), doc.title))
+                continue
             page = await library.read(doc_id, number)
             if (not isinstance(page, Page) or (page.document_id, page.version, page.extraction_id, page.page) !=
                     (doc_id, doc.version, doc.extraction_id, number) or not 0 <= start < end <= len(page.text)):
@@ -85,13 +113,38 @@ class SavedTurn:
         return anchors
 
 
-def save(store, ref, principal, model_id, model, scope, files, question, turn):
+def _serialize_provenance(sql_results) -> list[dict]:
+    items = []
+    for prov in (sql_results or {}).values():
+        items.append({
+            'node': prov.node,
+            'sql': prov.sql,
+            'row_count': prov.row_count,
+            'columns': list(prov.columns),
+            'sources': [
+                {
+                    'ref': s.ref, 'table': s.table, 'document_id': s.document_id,
+                    'title': s.title, 'version': s.version, 'candidate_id': s.candidate_id,
+                }
+                for s in prov.sources
+            ],
+        })
+    return items
+
+
+def save(store, ref, principal, model_id, model, scope, files, question, turn, *, sql_deps=()):
     # Citation number is the index into this list. Never save a model marker or excerpt.
-    spans = [(c.document_id, c.page, c.start, c.end, sha256(c.quote.encode()).hexdigest()) for c in turn.citations]
+    spans = [
+        (c.document_id, c.locator if isinstance(c, TextEvidence) else c.page,
+         c.start, c.end, sha256(c.quote.encode()).hexdigest())
+        for c in turn.citations
+    ]
+    provenance = _serialize_provenance(getattr(turn, 'sql_results', None))
     with store.transaction(write=True) as db:
-        db.execute('INSERT INTO document_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (
+        db.execute('INSERT INTO document_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (
             ref.key, store.project, principal, ref.chat_id, ref.run_id, model_id, target(model),
             json.dumps(sorted(scope)), question, turn.verified, json.dumps(spans), time.time(),
+            json.dumps(provenance),
         ))
         for doc_id, collection, version, extraction, revision, generation in inputs(files):
             row = store._current(db, doc_id, version=version, extraction_id=extraction, assistant=True)
@@ -99,6 +152,10 @@ def save(store, ref, principal, model_id, model, scope, files, question, turn):
                 raise unavailable()
             db.execute('INSERT INTO turn_inputs VALUES (?, ?, ?, ?, ?, ?, ?)',
                        (ref.key, doc_id, collection, version, extraction, revision, generation))
+        for dep in sql_deps:
+            s_ref, s_table, s_doc, s_ver, s_rev = dep
+            db.execute('INSERT OR REPLACE INTO turn_sql_deps VALUES (?, ?, ?, ?, ?, ?)',
+                       (ref.key, s_ref, s_table, s_doc, s_ver, s_rev))
 
 
 def load(store, ref, principal):
@@ -110,8 +167,13 @@ def load(store, ref, principal):
         dependencies = frozenset(tuple(r) for r in db.execute('''
             SELECT document_id, collection_id, version, extraction_id, revision, generation FROM turn_inputs WHERE key=?
         ''', (ref.key,)))
+        sql_deps = frozenset(tuple(r) for r in db.execute('''
+            SELECT ref, table_name, document_id, version, revision FROM turn_sql_deps WHERE key=?
+        ''', (ref.key,)))
+        raw_prov = row['sql_provenance'] if 'sql_provenance' in row.keys() and row['sql_provenance'] else '[]'
         return SavedTurn(row['model'], row['target'], frozenset(json.loads(row['scope'])), dependencies,
-                         row['question'], row['answer'], json.loads(row['spans']))
+                         row['question'], row['answer'], json.loads(row['spans']),
+                         sql_deps, tuple(json.loads(raw_prov)))
 
 
 def delete(store, ref, principal):
