@@ -11,10 +11,11 @@ extra_css = ["assets/extra.css"]
 nav = [
   {"Home" = "index.md"},
   {"Get started" = [
-    {"Quick start" = "quick_start.md"},
-    {"Installation" = "installation.md"},
+    {"Install and run Lumen" = "get-started/install.md"},
     {"Your first answer and dashboard" = "get-started/first-dashboard.md"},
-    {"Ask questions in a notebook" = "getting_started/lumen_in_notebooks.md"}
+    {"Set up a project for your team" = "get-started/project-setup.md"},
+    {"Ask questions in a notebook" = "get-started/notebook.md"},
+    {"Chat with a folder of PDFs" = "get-started/documents.md"}
   ]},
   {"How-to guides" = [
     {"The FlowDash app" = "configuration/flowdash.md"},
@@ -59,6 +60,7 @@ nav = [
       {"Transforms" = "reference/api/transforms.md"},
       {"Views" = "reference/api/views.md"}
     ]},
+    {"Notebook API" = "reference/notebook.md"},
     {"Lumen for LLMs" = "reference/lumen_for_llms.md"},
     {"FAQ" = "faq.md"},
     {"Releases" = "releases.md"},

@@ -18,7 +18,7 @@ hide:
 
 Lumen connects to your sources, runs SQL where the data lives and works with the model you choose. Dashboards draw hundreds of millions of points with datashader, and every chart, card and map answers the same brush.
 
-[:material-play: Get started](quick_start.md){ .md-button .md-button--primary }
+[:material-play: Get started](get-started/install.md){ .md-button .md-button--primary }
 [Explore 232M ship positions](https://panel-extensions.github.io/panel-flowdash/examples/ship-traffic/){ .md-button }
 
 ```bash
@@ -189,7 +189,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-rocket-launch-outline:</span>Install and run</p>
 <p markdown>Serve a CSV with a model in one command, then your own data.</p>
-<p class="lumen-card__links" markdown>[Install and run](quick_start.md) [First dashboard](get-started/first-dashboard.md)</p>
+<p class="lumen-card__links" markdown>[Install and run](get-started/install.md) [First dashboard](get-started/first-dashboard.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
@@ -201,7 +201,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-forum-outline:</span>Chat with data and documents</p>
 <p markdown>Ask, check the steps and SQL, and cite PDFs page by page.</p>
-<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](configuration/flowdash.md#upload-private-pdfs)</p>
+<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](configuration/flowdash.md#upload-private-documents)</p>
 </div>
 
 <div class="lumen-card" markdown>
