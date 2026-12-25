@@ -15,6 +15,15 @@ from ..documents.extractors import ocr
 from ..documents.models import Page
 from ..documents.retrieval import cuts_number
 
+_SECTION_KINDS = {
+    'notes': 'Speaker notes',
+    'table': 'Table candidate',
+    'heading': 'Heading',
+    'caption': 'Caption',
+    'code': 'Code',
+    'paragraph': 'Paragraph',
+}
+
 
 def selected_anchor(page, detail):
     """Match one short visible PDF line by text and PDF-space glyph positions."""
@@ -86,6 +95,41 @@ def ocr_language():
         "English": "eng", "French": "fra", "German": "deu", "Italian": "ita", "Portuguese": "por",
         "Spanish": "spa", "Chinese (simplified)": "chi_sim", "Japanese": "jpn",
     })
+
+
+def _table_preview(section: Section) -> list:
+    cards = []
+    for table in section.tables:
+        header_line = ' | '.join(h or '(blank)' for h in table.headers)
+        lines = [header_line, '-' * min(max(len(header_line), 3), 80)]
+        for row in table.data_rows[:25]:
+            cells = []
+            for cell in row:
+                if cell.raw:
+                    cells.append(cell.raw.replace('\n', ' '))
+                elif 'uncached_formula' in cell.warnings:
+                    cells.append('(uncached formula)')
+                else:
+                    cells.append('')
+            lines.append(' | '.join(cells))
+        if len(table.data_rows) > 25:
+            lines.append(f'… ({len(table.data_rows) - 25} more rows)')
+        summary = (
+            f'Table candidate · {section.locator} · '
+            f'{len(table.data_rows)} data row{"s" if len(table.data_rows) != 1 else ""} x '
+            f'{len(table.headers)} column{"s" if len(table.headers) != 1 else ""}'
+        )
+        items = [plain_text(summary)]
+        if table.warnings:
+            items.append(pn.ui.Typography(
+                escape_markdown('Review warnings: ' + ', '.join(table.warnings)),
+                variant='body2', color='warning', margin=0,
+            ))
+        items.append(plain_text('\n'.join(lines)))
+        cards.append(pn.ui.Paper(
+            *items, variant='outlined', margin=0, sizing_mode='stretch_width', sx={'p': 1.5, 'gap': 1},
+        ))
+    return cards
 
 
 class PDFGuard(JSComponent):
@@ -199,51 +243,6 @@ class SourcePreview:
             guard = PDFGuard(reader=reader, url=url, sizing_mode="stretch_width", height=480, margin=0)
             guard.on_event("failed", lambda event: failed(event.data.get("detail")))
             self.layout.append(guard)
-
-
-_SECTION_KINDS = {
-    'notes': 'Speaker notes',
-    'table': 'Table candidate',
-    'heading': 'Heading',
-    'caption': 'Caption',
-    'code': 'Code',
-    'paragraph': 'Paragraph',
-}
-
-
-def _table_preview(section: Section) -> list:
-    cards = []
-    for table in section.tables:
-        header_line = ' | '.join(h or '(blank)' for h in table.headers)
-        lines = [header_line, '-' * min(max(len(header_line), 3), 80)]
-        for row in table.data_rows[:25]:
-            cells = []
-            for cell in row:
-                if cell.raw:
-                    cells.append(cell.raw.replace('\n', ' '))
-                elif 'uncached_formula' in cell.warnings:
-                    cells.append('(uncached formula)')
-                else:
-                    cells.append('')
-            lines.append(' | '.join(cells))
-        if len(table.data_rows) > 25:
-            lines.append(f'… ({len(table.data_rows) - 25} more rows)')
-        summary = (
-            f'Table candidate · {section.locator} · '
-            f'{len(table.data_rows)} data row{"s" if len(table.data_rows) != 1 else ""} x '
-            f'{len(table.headers)} column{"s" if len(table.headers) != 1 else ""}'
-        )
-        items = [plain_text(summary)]
-        if table.warnings:
-            items.append(pn.ui.Typography(
-                escape_markdown('Review warnings: ' + ', '.join(table.warnings)),
-                variant='body2', color='warning', margin=0,
-            ))
-        items.append(plain_text('\n'.join(lines)))
-        cards.append(pn.ui.Paper(
-            *items, variant='outlined', margin=0, sizing_mode='stretch_width', sx={'p': 1.5, 'gap': 1},
-        ))
-    return cards
 
 
 class DocumentDetail(pn.viewable.Viewer):

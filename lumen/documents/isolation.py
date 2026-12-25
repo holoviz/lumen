@@ -90,7 +90,10 @@ def _inside():
 
         if not (pypdf.PdfReader and pypdfium2.PdfDocument and sys.stdin.buffer.read() == _PROBE):
             sys.exit(_SANDBOX_ERROR)
-        if sys.argv[5:] == ['tables']:
+        checks = set(sys.argv[5:])
+        if not checks <= {'tables', 'office'}:
+            sys.exit(_SANDBOX_ERROR)
+        if 'tables' in checks:
             try:
                 import pdfplumber
 
@@ -98,9 +101,9 @@ def _inside():
                     sys.exit(_SANDBOX_ERROR)
                 runpy.run_path('/opt/parser/pdf_tables.py')
             except (ImportError, OSError):
-                sys.stdout.buffer.write(b'missing_extra')
+                sys.stdout.buffer.write(b'missing_tables' if len(checks) > 1 else b'missing_extra')
                 return
-        if sys.argv[5:] == ['office']:
+        if 'office' in checks:
             try:
                 import docx
                 import openpyxl
@@ -111,7 +114,7 @@ def _inside():
                 runpy.run_path('/opt/parser/archives.py')
                 runpy.run_path('/opt/parser/office.py')
             except (ImportError, OSError):
-                sys.stdout.buffer.write(b'missing_extra')
+                sys.stdout.buffer.write(b'missing_office' if len(checks) > 1 else b'missing_extra')
                 return
         try:
             runpy.run_path('/opt/parser/text.py')
@@ -260,19 +263,17 @@ class PodmanLauncher:
     async def check(self, *, tables: bool = False, office: bool = False) -> None:
         """Exercise the complete profile without exposing any document bytes."""
         message = 'Hosted ingestion disabled. Check rootless Podman, the parser image, mounts and cgroup v2 limits.'
+        checks = [name for name, enabled in (('tables', tables), ('office', office)) if enabled]
         try:
-            if tables:
-                result = await self._run(_PROBE, 'check', 'tables')
-            elif office:
-                result = await self._run(_PROBE, 'check', 'office')
-            else:
-                result = await self._run(_PROBE, 'check')
+            result = await self._run(_PROBE, 'check', *checks)
         except DocumentError as exc:
             raise DocumentError('containment_required', message) from exc
-        if tables and result == b'missing_extra':
+        if result == b'missing_tables' or (tables and not office and result == b'missing_extra'):
             raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
-        if office and result == b'missing_extra':
+        if result == b'missing_office' or (office and not tables and result == b'missing_extra'):
             raise DocumentError('missing_extra', f'{OFFICE_HINT} Include archives.py and office.py in the parser image.')
+        if (tables or office) and result == b'missing_extra':
+            raise DocumentError('missing_extra', f'{TABLES_HINT} {OFFICE_HINT}')
         if result in (_PROBE, b'missing_text'):
             raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader, lxml and markdown-it-py.')
         if result != _READY:

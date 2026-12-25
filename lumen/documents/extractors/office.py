@@ -76,9 +76,20 @@ def _sheet_ref(name: str) -> str:
     return clean if _SIMPLE_SHEET.fullmatch(clean) else f"'{clean.replace(chr(39), chr(39) * 2)}'"
 
 
+def _add_cell_flag(entry: list, flag: str) -> None:
+    if len(entry) == 3:
+        entry.append([flag])
+    elif flag not in entry[3]:
+        entry[3].append(flag)
+
+
 def _parse_cell_ref(ref: str) -> tuple[int, int] | None:
     match = _CELL_REF.fullmatch(ref.strip().upper())
-    return (int(match.group(2)), _col_index(match.group(1))) if match else None
+    if not match:
+        return None
+    row_str = match.group(2)
+    row = MAX_SHEET_ROWS + 1 if len(row_str) > 9 else int(row_str)
+    return row, _col_index(match.group(1))
 
 
 def _parse_range(ref: str) -> tuple[int, int, int, int] | None:
@@ -96,7 +107,7 @@ def _docx_visible_text(p_elem) -> str:
     def walk(node):
         for child in node:
             tag = child.tag
-            if tag in (f'{_W}del', f'{_W}moveFrom', f'{_W}pPr', f'{_W}rPr', f'{_W}fldData', f'{_W}instrText'):
+            if tag in (f'{_W}del', f'{_W}moveFrom', f'{_W}pPr', f'{_W}rPr', f'{_W}fldData'):
                 continue
             if tag == f'{_W}r':
                 rpr = child.find(f'{_W}rPr')
@@ -134,11 +145,8 @@ def _docx_table_rows(tbl_elem, deadline: float):
     for tr in tbl_elem.findall(f'{_W}tr'):
         _check_time(deadline)
         trpr = tr.find(f'{_W}trPr')
-        if leading_header and trpr is not None and trpr.find(f'{_W}tblHeader') is not None:
-            header_count += 1
-        else:
-            leading_header = False
-        row_entries, col, next_vmerge = [], 0, {}
+        is_header = trpr is not None and trpr.find(f'{_W}tblHeader') is not None
+        row_entries, col, next_vmerge, extended = [], 0, {}, {}
         for tc in tr.findall(f'{_W}tc'):
             tcpr = tc.find(f'{_W}tcPr')
             gs = tcpr.find(f'{_W}gridSpan') if tcpr is not None else None
@@ -147,7 +155,7 @@ def _docx_table_rows(tbl_elem, deadline: float):
             vmerge_val = (vm.get(f'{_W}val') or 'continue').lower() if vm is not None else None
             if vmerge_val == 'continue' and col in active_vmerge:
                 origin = active_vmerge[col]
-                origin[1] += 1
+                extended[id(origin)] = origin
                 for c in range(col, col + span):
                     next_vmerge[c] = origin
                 col += span
@@ -163,9 +171,16 @@ def _docx_table_rows(tbl_elem, deadline: float):
                 raise archives.ArchiveError('output_limit', 'Table exceeds maximum column count.')
         active_vmerge = next_vmerge
         if row_entries:
+            for origin in extended.values():
+                origin[1] += 1
+            if leading_header and is_header:
+                header_count += 1
+            else:
+                leading_header = False
             raw_rows.append(row_entries)
-        elif raw_rows:
-            raise archives.ArchiveError('corrupt', 'Unsupported empty continuation row in DOCX table.')
+        elif extended:
+            for origin in extended.values():
+                _add_cell_flag(origin, 'merged_cells')
     return (header_count or (1 if len(raw_rows) >= 2 else 0)), raw_rows
 
 
@@ -227,8 +242,8 @@ def _pptx_shape_hidden(shape) -> bool:
 
 
 def _pptx_table_rows(table, deadline: float):
-    raw_rows = []
-    for row in table.rows:
+    raw_rows, covering, n_rows = [], {}, len(table.rows)
+    for r_idx, row in enumerate(table.rows):
         _check_time(deadline)
         row_entries = []
         for cell in row.cells:
@@ -236,10 +251,20 @@ def _pptx_table_rows(table, deadline: float):
             if ((tc.get('hMerge') or '').strip().lower() in ('1', 'true') or
                     (tc.get('vMerge') or '').strip().lower() in ('1', 'true')):
                 continue
-            text = '\n'.join(p.text for p in cell.text_frame.paragraphs if p.text.strip()) if cell.text_frame else ''
-            row_entries.append([text, max(1, int(tc.get('rowSpan') or 1)), max(1, int(tc.get('gridSpan') or 1))])
+            text = '\n'.join(line for p in cell.text_frame.paragraphs if (line := p.text.strip())) if cell.text_frame else ''
+            rspan, cspan = max(1, int(tc.get('rowSpan') or 1)), max(1, int(tc.get('gridSpan') or 1))
+            entry = [text, rspan, cspan]
+            row_entries.append(entry)
+            if rspan > 1:
+                for rr in range(r_idx + 1, min(r_idx + rspan, n_rows)):
+                    covering.setdefault(rr, []).append(entry)
         if row_entries:
             raw_rows.append(row_entries)
+        else:
+            for origin in covering.get(r_idx, ()):
+                if origin[1] > 1:
+                    origin[1] -= 1
+                    _add_cell_flag(origin, 'merged_cells')
     return (1 if getattr(table, 'first_row', True) and len(raw_rows) >= 2 else 0), raw_rows
 
 
@@ -308,13 +333,21 @@ def _extract_pptx(data: bytes, deadline: float):
 
 
 def _xlsx_sheet_paths(zf: zipfile.ZipFile) -> list[tuple[str, str, str]]:
+    wb_path = 'xl/workbook.xml'
+    if '_rels/.rels' in zf.namelist():
+        for rel in ET.fromstring(zf.read('_rels/.rels')).findall(f'{_REL}Relationship'):
+            if (rel.get('Type') or '').strip().rsplit('/', 1)[-1].lower() == 'officedocument' and (target := (rel.get('Target') or '').strip()):
+                wb_path = archives._resolve_rel_target('_rels/.rels', target)
+                break
+    wb_dir = posixpath.dirname(wb_path)
+    rels_path = posixpath.join(wb_dir, '_rels', f'{posixpath.basename(wb_path)}.rels') if wb_dir else f'_rels/{wb_path}.rels'
     rels = {}
-    if 'xl/_rels/workbook.xml.rels' in zf.namelist():
-        for rel in ET.fromstring(zf.read('xl/_rels/workbook.xml.rels')).findall(f'{_REL}Relationship'):
+    if rels_path in zf.namelist():
+        for rel in ET.fromstring(zf.read(rels_path)).findall(f'{_REL}Relationship'):
             rid, target = rel.get('Id', ''), rel.get('Target', '')
             if rid and target:
-                rels[rid] = target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl', target))
-    sheets_elem = ET.fromstring(zf.read('xl/workbook.xml')).find(f'{_S}sheets')
+                rels[rid] = archives._resolve_rel_target(rels_path, target)
+    sheets_elem = ET.fromstring(zf.read(wb_path)).find(f'{_S}sheets')
     if sheets_elem is None:
         return []
     return [(s.get('name', ''), (s.get('state') or 'visible').lower(), rels.get(s.get(f'{_R}id', ''), ''))
@@ -322,8 +355,9 @@ def _xlsx_sheet_paths(zf: zipfile.ZipFile) -> list[tuple[str, str, str]]:
 
 
 def _xlsx_sheet_metadata(zf: zipfile.ZipFile, path: str, deadline: float):
-    hidden_rows, hidden_cols, merges, uncached = set(), set(), {}, set()
+    hidden_rows, hidden_cols, merges, uncached_by_row = set(), set(), {}, {}
     current_cell, has_formula, has_value = None, False, False
+    last_row = last_col = 0
     with zf.open(path, 'r') as stream:
         for idx, (event, elem) in enumerate(ET.iterparse(stream, events=('start', 'end'))):
             if idx & 2047 == 0:
@@ -338,28 +372,56 @@ def _xlsx_sheet_metadata(zf: zipfile.ZipFile, path: str, deadline: float):
                     lo, hi = int(elem.get('min') or 0), min(int(elem.get('max') or 0), MAX_SHEET_COLS)
                     if 1 <= lo <= hi:
                         hidden_cols.update(range(lo, hi + 1))
-                elif tag == f'{_S}row' and (r_attr := elem.get('r')) and r_attr.isdigit():
-                    r_num = int(r_attr)
+                elif tag == f'{_S}row':
+                    r_attr = elem.get('r')
+                    if r_attr:
+                        if not r_attr.isdigit():
+                            raise archives.ArchiveError('corrupt', 'Invalid worksheet row index.')
+                        if len(r_attr) > 9:
+                            raise archives.ArchiveError('limit', 'Worksheet exceeds row limit.')
+                        r_num = int(r_attr)
+                        if r_num < 1:
+                            raise archives.ArchiveError('corrupt', 'Invalid worksheet row index.')
+                    else:
+                        r_num = last_row + 1
                     if r_num > MAX_SHEET_ROWS:
                         raise archives.ArchiveError('limit', 'Worksheet exceeds row limit.')
+                    last_row, last_col = r_num, 0
                     if (elem.get('hidden') or '').strip().lower() in ('1', 'true'):
                         hidden_rows.add(r_num)
                 elif tag == f'{_S}c':
-                    current_cell, has_formula, has_value = _parse_cell_ref(elem.get('r', '')), False, False
+                    c_attr = elem.get('r')
+                    if c_attr:
+                        current_cell = _parse_cell_ref(c_attr)
+                        if current_cell is None:
+                            raise archives.ArchiveError('corrupt', 'Invalid worksheet cell reference.')
+                        last_col = current_cell[1]
+                    elif last_row >= 1:
+                        last_col += 1
+                        current_cell = (last_row, last_col)
+                    else:
+                        current_cell = None
+                    if current_cell is not None and (current_cell[0] > MAX_SHEET_ROWS or current_cell[1] > MAX_SHEET_COLS):
+                        raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
+                    has_formula, has_value = False, False
                 elif tag == f'{_S}f' and current_cell is not None:
                     has_formula = True
                 elif tag == f'{_S}mergeCell' and (bounds := _parse_range(elem.get('ref', ''))):
+                    if bounds[2] > MAX_SHEET_ROWS or bounds[3] > MAX_SHEET_COLS:
+                        raise archives.ArchiveError('limit', 'Worksheet merge exceeds row or column limit.')
+                    if len(merges) >= MAX_WORKBOOK_CELLS:
+                        raise archives.ArchiveError('limit', 'Worksheet exceeds merged cell limit.')
                     merges[(bounds[0], bounds[1])] = (bounds[2], bounds[3])
             elif tag == f'{_S}v' and current_cell is not None and elem.text not in (None, ''):
                 has_value = True
             elif tag == f'{_S}c':
                 if current_cell is not None and has_formula and not has_value:
-                    uncached.add(current_cell)
+                    uncached_by_row.setdefault(current_cell[0], set()).add(current_cell[1])
                 current_cell = None
                 elem.clear()
             elif tag in (f'{_S}row', f'{_S}col', f'{_S}mergeCell', f'{_S}dimension'):
                 elem.clear()
-    return hidden_rows, hidden_cols, merges, uncached
+    return hidden_rows, hidden_cols, merges, uncached_by_row
 
 
 def _format_cell(value) -> str:
@@ -376,14 +438,17 @@ def _format_cell(value) -> str:
     return str(value)
 
 
-def _xlsx_emit_band(sheet_name: str, band, merges, uncached, hidden_cols):
+def _xlsx_emit_band(sheet_name: str, band, merges, uncached_by_row, hidden_cols):
     visible_rows = [r for r, _ in band]
     row_set = set(visible_rows)
+    band_r1, band_r2 = visible_rows[0], visible_rows[-1]
+    band_merges = [
+        (vr, mc1, mc2) for (mr1, mc1), (mr2, mc2) in merges.items()
+        if mr1 <= band_r2 and mr2 >= band_r1 and (vr := [r for r in range(mr1, mr2 + 1) if r in row_set])
+    ]
     used_cols = {c for _, cells in band for c in cells}
-    for r, _ in band:
-        for (mr, mc), (mr2, mc2) in merges.items():
-            if mr <= r <= mr2:
-                used_cols.update(c for c in range(mc, mc2 + 1) if c not in hidden_cols)
+    for _, mc1, mc2 in band_merges:
+        used_cols.update(c for c in range(mc1, mc2 + 1) if c not in hidden_cols)
     if not used_cols:
         return None
     vis_cols = [c for c in range(min(used_cols), max(used_cols) + 1) if c not in hidden_cols]
@@ -397,27 +462,41 @@ def _xlsx_emit_band(sheet_name: str, band, merges, uncached, hidden_cols):
     if len(visible_rows) >= 2 and len(vis_cols) >= 2:
         if len(visible_rows) * len(vis_cols) > MAX_CELLS:
             raise archives.ArchiveError('output_limit', 'Worksheet table range exceeds cell limit.')
-        covered, spans = set(), {}
-        for (mr1, mc1), (mr2, mc2) in merges.items():
-            vr = [r for r in range(mr1, mr2 + 1) if r in row_set]
+        covered, merge_spans = set(), []
+        for vr, mc1, mc2 in band_merges:
             vc = [c for c in range(mc1, mc2 + 1) if c in col_set]
-            if vr and vc:
-                spans[(vr[0], vc[0])] = (len(vr), len(vc))
+            if vc:
+                merge_spans.append((vr, vc))
                 covered.update((r, c) for r in vr for c in vc if (r, c) != (vr[0], vc[0]))
-        rows, has_text = [], False
-        for r, cells in band:
-            row_entries = []
-            for c in vis_cols:
-                if (r, c) in covered:
-                    continue
-                val = cells.get(c, '')
-                has_text = has_text or bool(val.strip())
-                h, w = spans.get((r, c), (1, 1))
-                row_entries.append([val, h, w, ['uncached_formula']] if (r, c) in uncached else [val, h, w])
-            if not row_entries:
-                raise archives.ArchiveError('corrupt', 'Unsupported full-row merge continuation in worksheet.')
-            rows.append(row_entries)
-        return [locator, 'table', 1, [sheet_name], path, '', rows] if has_text else None
+        kept_band = [(r, cells) for r, cells in band if any((r, c) not in covered for c in vis_cols)]
+        if kept_band:
+            kept_row_set = {r for r, _ in kept_band}
+            spans, collapsed_merges = {}, set()
+            for vr, vc in merge_spans:
+                kept_vr = [r for r in vr if r in kept_row_set]
+                if kept_vr:
+                    origin = (kept_vr[0], vc[0])
+                    spans[origin] = (len(kept_vr), len(vc))
+                    if len(kept_vr) < len(vr):
+                        collapsed_merges.add(origin)
+            rows, has_text = [], False
+            for r, cells in kept_band:
+                row_entries = []
+                row_uncached = uncached_by_row.get(r, ())
+                for c in vis_cols:
+                    if (r, c) in covered:
+                        continue
+                    val = cells.get(c, '')
+                    has_text = has_text or bool(val.strip())
+                    h, w = spans.get((r, c), (1, 1))
+                    entry = [val, h, w]
+                    if c in row_uncached:
+                        _add_cell_flag(entry, 'uncached_formula')
+                    if (r, c) in collapsed_merges:
+                        _add_cell_flag(entry, 'merged_cells')
+                    row_entries.append(entry)
+                rows.append(row_entries)
+            return [locator, 'table', 1, [sheet_name], path, '', rows] if has_text else None
 
     text = '\n'.join(line for _, cells in band if (line := ' '.join(cells[c].strip() for c in vis_cols if cells.get(c, '').strip())))
     if not text.strip():
@@ -450,8 +529,18 @@ def _extract_xlsx(data: bytes, deadline: float):
                 continue
             if (ws.max_row and ws.max_row > MAX_SHEET_ROWS) or (ws.max_column and ws.max_column > MAX_SHEET_COLS):
                 raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
-            hidden_rows, hidden_cols, merges, uncached = meta_by_name.get(ws.title, (set(), set(), {}, set()))
-            merge_rows = {r for (mr1, _), (mr2, _) in merges.items() for r in range(mr1, mr2 + 1)}
+            hidden_rows, hidden_cols, merges, uncached_by_row = meta_by_name.get(ws.title, (set(), set(), {}, {}))
+            merge_rows = set()
+            if merges:
+                intervals = sorted((mr1, mr2) for (mr1, _), (mr2, _) in merges.items())
+                cur_lo, cur_hi = intervals[0]
+                for lo, hi in intervals[1:]:
+                    if lo <= cur_hi + 1:
+                        cur_hi = max(cur_hi, hi)
+                    else:
+                        merge_rows.update(range(cur_lo, cur_hi + 1))
+                        cur_lo, cur_hi = lo, hi
+                merge_rows.update(range(cur_lo, cur_hi + 1))
             bands, current = [], []
             for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
                 if r_idx & 255 == 0:
@@ -460,6 +549,7 @@ def _extract_xlsx(data: bytes, deadline: float):
                     raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
                 if r_idx in hidden_rows:
                     continue
+                row_uncached = uncached_by_row.get(r_idx, ())
                 cells = {}
                 for c_idx, raw_val in enumerate(row, 1):
                     if c_idx in hidden_cols:
@@ -468,11 +558,11 @@ def _extract_xlsx(data: bytes, deadline: float):
                     if formatted.strip():
                         cells[c_idx] = formatted
                         total_cells += 1
-                    elif (r_idx, c_idx) in uncached:
+                    elif c_idx in row_uncached:
                         cells[c_idx] = ''
                         total_cells += 1
-                for ur, uc in uncached:
-                    if ur == r_idx and uc not in hidden_cols and uc not in cells:
+                for uc in row_uncached:
+                    if uc not in hidden_cols and uc not in cells:
                         cells[uc] = ''
                         total_cells += 1
                 if total_cells > MAX_WORKBOOK_CELLS:
@@ -486,7 +576,7 @@ def _extract_xlsx(data: bytes, deadline: float):
                 bands.append(current)
             for band in bands:
                 _check_time(deadline)
-                if block := _xlsx_emit_band(ws.title, band, merges, uncached, hidden_cols):
+                if block := _xlsx_emit_band(ws.title, band, merges, uncached_by_row, hidden_cols):
                     sections.append(block)
                     if len(sections) > MAX_SECTIONS:
                         raise archives.ArchiveError('output_limit', 'Workbook exceeds section limit.')

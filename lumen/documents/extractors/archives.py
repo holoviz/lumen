@@ -11,11 +11,14 @@ import zipfile
 import zlib
 
 from dataclasses import dataclass
+from urllib.parse import unquote
 from xml.parsers import expat
 
 _CHUNK = 65_536
 _RATIO_FLOOR = 65_536
 _TOTAL_RATIO_FLOOR = 262_144
+_UTF16LE_WS = (b' \x00', b'\t\x00', b'\r\x00', b'\n\x00')
+_UTF16BE_WS = (b'\x00 ', b'\x00\t', b'\x00\r', b'\x00\n')
 
 _MAIN_CONTENT_TYPES = {
     'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml',
@@ -38,26 +41,6 @@ _FORBIDDEN_REL_TYPES = frozenset((
 _FORBIDDEN_XML_LOCAL = frozenset((
     'externalreferences', 'externalreference', 'ddelink', 'oleobjects', 'oleobject',
 ))
-
-
-class ArchiveError(Exception):
-    """Typed refusal for malformed, oversized or unsafe OOXML archives."""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
-
-
-@dataclass(frozen=True, slots=True)
-class ArchiveLimits:
-    max_compressed_bytes: int = 10 * 1024**2
-    max_members: int = 512
-    max_member_bytes: int = 16 * 1024**2
-    max_total_bytes: int = 32 * 1024**2
-    max_ratio: float = 100.0
-    max_xml_depth: int = 64
-    max_xml_elements: int = 250_000
-    max_seconds: float = 30.0
 
 
 def _check_deadline(deadline: float) -> None:
@@ -103,6 +86,31 @@ def _resolve_rel_target(rels_member: str, target: str) -> str:
     return normalized
 
 
+def _looks_like_xml(chunk: bytes) -> bool | None:
+    """Return True if chunk begins with XML, False if not XML, or None if only BOM/whitespace."""
+    if chunk.startswith((b'\xff\xfe', b'\xfe\xff')):
+        ws, lt = (_UTF16LE_WS, b'<\x00') if chunk[:2] == b'\xff\xfe' else (_UTF16BE_WS, b'\x00<')
+        body = chunk[2:]
+        i = 0
+        while i + 1 < len(body) and body[i:i + 2] in ws:
+            i += 2
+        return None if i >= len(body) else body[i:i + 2] == lt
+    if chunk.startswith(b'\xef\xbb\xbf'):
+        chunk = chunk[3:]
+    stripped = chunk.lstrip(b' \t\r\n')
+    if not stripped:
+        return None
+    if stripped.startswith(b'<'):
+        return True
+    for ws, lt in ((_UTF16LE_WS, b'<\x00'), (_UTF16BE_WS, b'\x00<')):
+        i = 0
+        while i + 1 < len(chunk) and chunk[i:i + 2] in ws:
+            i += 2
+        if i < len(chunk) and chunk[i:i + 2] == lt:
+            return True
+    return False
+
+
 def _xml_validator(member: str, limits: ArchiveLimits, deadline: float, state: dict):
     parser = expat.ParserCreate(namespace_separator=' ')
     depth = 0
@@ -130,6 +138,14 @@ def _xml_validator(member: str, limits: ArchiveLimits, deadline: float, state: d
                 raise ArchiveError('corrupt', 'Macro-enabled or active content is not allowed.')
             if ctype:
                 state['content_types'].add(ctype)
+                if ctype.endswith(('+xml', '/xml')):
+                    if local == 'Override' and (part := (attrs.get('PartName') or '').strip().lstrip('/')):
+                        norm = posixpath.normpath(part)
+                        state['xml_parts'].add(norm.casefold())
+                        if '%' in norm:
+                            state['xml_parts'].add(unquote(norm).casefold())
+                    elif local == 'Default' and (ext := (attrs.get('Extension') or '').strip().lstrip('.')):
+                        state['xml_exts'].add(ext.casefold())
         elif is_rels and local == 'Relationship':
             if (attrs.get('TargetMode') or 'Internal').strip().lower() != 'internal':
                 raise ArchiveError('corrupt', 'External relationships are not allowed.')
@@ -171,7 +187,7 @@ def validate_ooxml(data: bytes, kind: str, limits: ArchiveLimits | None = None) 
             raise ArchiveError('corrupt', 'Empty Office archive.')
         if len(infos) > limits.max_members:
             raise ArchiveError('limit', 'Archive exceeds member count limit.')
-        seen, members, declared_total = set(), [], 0
+        seen, members, file_infos, declared_total = set(), [], [], 0
         for info in infos:
             if info.flag_bits & 0x1:
                 raise ArchiveError('encrypted', 'Encrypted Office files are not supported.')
@@ -182,27 +198,52 @@ def validate_ooxml(data: bytes, kind: str, limits: ArchiveLimits | None = None) 
             if info.is_dir():
                 continue
             members.append(name)
+            file_infos.append(info)
             declared_total += info.file_size
             if (info.file_size > limits.max_member_bytes or declared_total > limits.max_total_bytes or
                     (info.file_size > _RATIO_FLOOR and info.file_size > limits.max_ratio * max(info.compress_size, 1))):
                 raise ArchiveError('limit', 'Archive exceeds size or compression ratio limit.')
 
-        state = {'elements': 0, 'content_types': set(), 'office_docs': []}
+        member_set = set(members)
+        if '[Content_Types].xml' not in member_set or '_rels/.rels' not in member_set:
+            raise ArchiveError('corrupt', 'Missing required OOXML package metadata.')
+
+        state = {
+            'elements': 0, 'content_types': set(), 'office_docs': [],
+            'xml_parts': set(), 'xml_exts': set(),
+        }
         total_bytes = 0
-        for info in infos:
-            if info.is_dir():
-                continue
+        # Validate [Content_Types].xml first so XML part overrides and extensions apply to all remaining members.
+        ordered = sorted(file_infos, key=lambda info: info.filename != '[Content_Types].xml')
+        for info in ordered:
             _check_deadline(deadline)
             name = info.filename
-            is_xml = name.lower().endswith(('.xml', '.rels'))
+            low = name.lower()
+            ext = low.rsplit('.', 1)[1] if '.' in low else ''
+            is_xml = (low.endswith(('.xml', '.rels')) or name.casefold() in state['xml_parts'] or
+                      (bool(ext) and ext in state['xml_exts']))
             parser = _xml_validator(name, limits, deadline, state) if is_xml else None
+            sniff_pending, sniff_bom = not is_xml, b''
             member_bytes = 0
             try:
                 with zf.open(info, 'r') as stream:
                     while chunk := stream.read(_CHUNK):
                         _check_deadline(deadline)
-                        if not member_bytes and not is_xml and chunk.lstrip().startswith((b'<?xml', b'<!')):
-                            parser = _xml_validator(name, limits, deadline, state)
+                        if sniff_pending:
+                            if not member_bytes:
+                                if chunk.startswith((b'\xff\xfe', b'\xfe\xff')):
+                                    sniff_bom = chunk[:2]
+                                elif chunk.startswith(b'\xef\xbb\xbf'):
+                                    sniff_bom = chunk[:3]
+                            probe = sniff_bom + chunk if member_bytes and sniff_bom else chunk
+                            verdict = _looks_like_xml(probe)
+                            if verdict is True:
+                                parser = _xml_validator(name, limits, deadline, state)
+                                if member_bytes and sniff_bom:
+                                    parser.Parse(sniff_bom, False)
+                                sniff_pending = False
+                            elif verdict is False:
+                                sniff_pending = False
                         member_bytes += len(chunk)
                         total_bytes += len(chunk)
                         if (member_bytes > limits.max_member_bytes or total_bytes > limits.max_total_bytes or
@@ -218,11 +259,28 @@ def validate_ooxml(data: bytes, kind: str, limits: ArchiveLimits | None = None) 
             except (expat.ExpatError, zipfile.BadZipFile, zlib.error, RuntimeError, OSError, ValueError) as exc:
                 raise ArchiveError('corrupt', 'Malformed Office archive or XML.') from exc
 
-        member_set = set(members)
-        if '[Content_Types].xml' not in member_set or '_rels/.rels' not in member_set:
-            raise ArchiveError('corrupt', 'Missing required OOXML package metadata.')
         if _MAIN_CONTENT_TYPES[kind] not in state['content_types']:
             raise ArchiveError('format', f'Archive is not a valid {kind.upper()} document.')
         if not state['office_docs'] or not all(doc in member_set for doc in state['office_docs']):
             raise ArchiveError('corrupt', 'Missing main Office document part.')
         return tuple(members)
+
+
+class ArchiveError(Exception):
+    """Typed refusal for malformed, oversized or unsafe OOXML archives."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveLimits:
+    max_compressed_bytes: int = 10 * 1024**2
+    max_members: int = 512
+    max_member_bytes: int = 16 * 1024**2
+    max_total_bytes: int = 32 * 1024**2
+    max_ratio: float = 100.0
+    max_xml_depth: int = 64
+    max_xml_elements: int = 250_000
+    max_seconds: float = 30.0

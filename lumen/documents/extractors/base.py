@@ -25,12 +25,14 @@ READERS = {
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
 }
 TEXT_READERS = frozenset(('markdown', 'html', 'text'))
-OFFICE_READERS = frozenset(('docx', 'pptx', 'xlsx'))
+OFFICE_PACKAGES = {'docx': 'python-docx', 'pptx': 'python-pptx', 'xlsx': 'openpyxl'}
+OFFICE_READERS = frozenset(OFFICE_PACKAGES)
 OFFICE_MIMES = frozenset(mime for mime, reader in READERS.items() if reader in OFFICE_READERS)
 OFFICE_HINT = 'Install lumen[docs-office] to read Office documents.'
+HOSTED_PROFILE = 'podman-v1:'
 _TEXT_PROFILE = ':sections-v1:'
 _OFFICE_PROFILE = ':office-v1:'
-_ALLOWED_CELL_FLAGS = frozenset(('uncached_formula',))
+_ALLOWED_CELL_FLAGS = frozenset(('uncached_formula', 'merged_cells'))
 _OFFICE_LOCATORS = {
     'docx': re.compile(r'^docx:s[1-9]\d*/[pt][1-9]\d*$'),
     'pptx': re.compile(r'^pptx:slide-[1-9]\d*/(?:shape-[1-9]\d*|table-[1-9]\d*|notes(?:-[1-9]\d*)?)$'),
@@ -63,6 +65,22 @@ def text_reader(profile):
 
 def office_reader(profile):
     return profile.partition(_OFFICE_PROFILE)[2]
+
+
+def office_matches(current: str, base: str) -> bool:
+    """Match hosted Office profiles exactly and local per-package Office profiles to a local base."""
+    if not base:
+        return False
+    prefix, sep, reader = current.partition(_OFFICE_PROFILE)
+    if not sep or reader not in OFFICE_READERS:
+        return False
+    if base.startswith(HOSTED_PROFILE):
+        return current == f'{base}{_OFFICE_PROFILE}{reader}'
+    if prefix == base:
+        return True
+    local_prefix = f'local:{OFFICE_PACKAGES[reader]}-'
+    ver = prefix.removeprefix(local_prefix)
+    return prefix.startswith(local_prefix) and bool(ver) and ':' not in ver
 
 
 def structural_reader(profile):

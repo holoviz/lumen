@@ -22,10 +22,12 @@ from lumen.documents.extractors.archives import (
     ArchiveError, ArchiveLimits, validate_ooxml,
 )
 from lumen.documents.extractors.base import (
-    OFFICE_HINT, mime_type, office_reader, profile_for, sections,
+    OFFICE_HINT, mime_type, office_matches, office_reader, profile_for,
+    sections,
 )
 from lumen.documents.extractors.office import extract
 from lumen.documents.isolation import PodmanLauncher
+from lumen.documents.jobs import HOSTED_PROFILE
 from lumen.documents.models import Version
 from lumen.documents.policy import Policy
 from lumen.documents.retrieval import IndexedLibrary, Search
@@ -236,6 +238,56 @@ def test_archive_validation_refuses_unsafe_or_oversized_inputs(data, kind, limit
     assert exc.value.code == code
 
 
+def _non_xml_part_docx(part_name: str, payload: bytes, *, declared_xml: bool = True) -> bytes:
+    main = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml'
+    if declared_xml:
+        ctypes = (
+            f'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            f'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            f'<Override PartName="/{part_name}" ContentType="{main}"/></Types>'
+        ).encode()
+        rels = (
+            f'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="{part_name}"/>'
+            f'</Relationships>'
+        ).encode()
+        return _zip_bytes({'[Content_Types].xml': ctypes, '_rels/.rels': rels, part_name: payload})
+    return _minimal_ooxml('docx', extra={part_name: payload})
+
+
+@pytest.mark.parametrize(('data', 'code'), [
+    (_non_xml_part_docx('word/docpart', b'<a>' * 80 + b'x' + b'</a>' * 80), 'limit'),
+    (_non_xml_part_docx('word/docpart', b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:oleObject/></w:document>'), 'corrupt'),
+    (_non_xml_part_docx('word/docpart', b'\xef\xbb\xbf<!DOCTYPE foo [<!ENTITY xxe "x">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'), 'corrupt'),
+    (_non_xml_part_docx('word/docpart', '<!DOCTYPE foo><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>'.encode('utf-16-le'), declared_xml=False), 'corrupt'),
+    (_non_xml_part_docx('word/extra.vml', b'\xff\xfe' + '<!DOCTYPE foo><a/>'.encode('utf-16-le'), declared_xml=False), 'corrupt'),
+    (_non_xml_part_docx('word/extra.vml', b'\xfe\xff' + '<!DOCTYPE foo><a/>'.encode('utf-16-be'), declared_xml=False), 'corrupt'),
+    (_non_xml_part_docx('word/extra.vml', b'\xef\xbb\xbf  <!DOCTYPE foo><a/>', declared_xml=False), 'corrupt'),
+])
+def test_archive_validation_checks_non_xml_parts_and_boms(data, code):
+    with pytest.raises(ArchiveError) as exc:
+        validate_ooxml(data, 'docx')
+    assert exc.value.code == code
+
+
+def test_office_matches_hosted_and_local_profiles():
+    hosted = f'{HOSTED_PROFILE}{"a" * 64}'
+    other = f'{HOSTED_PROFILE}{"b" * 64}'
+    assert office_matches(f'{hosted}:office-v1:xlsx', hosted)
+    assert not office_matches(f'{other}:office-v1:xlsx', hosted)
+    assert not office_matches('local:openpyxl-3.1.5:office-v1:xlsx', hosted)
+    assert not office_matches(f'{hosted}:office-v1:pdf', hosted)
+    for local_base in ('local', 'layout-v1:pypdfium2-4.30:pypdf-5.0:scan-v1', 'local:no-pdf'):
+        assert office_matches('local:openpyxl-3.1.5:office-v1:xlsx', local_base)
+        assert office_matches('local:python-pptx-1.0.2:office-v1:pptx', local_base)
+        assert office_matches('local:python-docx-1.1.2:office-v1:docx', local_base)
+        assert office_matches(f'{local_base}:office-v1:xlsx', local_base)
+        assert not office_matches('local:openpyxl-3.1.5:office-v1:pptx', local_base)
+        assert not office_matches('local:openpyxl-3.1.5:extra:office-v1:xlsx', local_base)
+        assert not office_matches(f'{hosted}:office-v1:xlsx', local_base)
+        assert not office_matches('local:openpyxl-3.1.5:office-v1:bad', local_base)
+
+
 @pytest.mark.parametrize(('kind', 'module'), [('docx', 'docx'), ('pptx', 'pptx'), ('xlsx', 'openpyxl')])
 def test_missing_extra_gives_install_hint(kind, module, monkeypatch):
     monkeypatch.setitem(sys.modules, module, None)
@@ -311,9 +363,109 @@ def test_xlsx_sheet_ranges_formulas_merges_and_hidden(monkeypatch):
         reviewed_table(q1, (('category', 'text'), ('amount', 'integer')))
 
 
+def test_docx_multicolumn_vmerge_continue_does_not_double_count_rowspan():
+    docx = pytest.importorskip('docx')
+    from docx.oxml import OxmlElement
+
+    doc = docx.Document()
+    tbl = doc.add_table(rows=2, cols=3)
+    tbl.cell(0, 0).merge(tbl.cell(0, 1)).text = 'Group'
+    tbl.cell(0, 2).text = 'Val'
+    restart = OxmlElement('w:vMerge')
+    restart.set('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val', 'restart')
+    tbl.cell(0, 0)._tc.get_or_add_tcPr().append(restart)
+    for c in (0, 1):
+        tbl.cell(1, c)._tc.get_or_add_tcPr().append(OxmlElement('w:vMerge'))
+    tbl.cell(1, 2).text = '42'
+    buf = io.BytesIO()
+    doc.save(buf)
+    table, = next(b for b in _read_office('vmerge.docx', buf.getvalue()) if b.tables).tables
+    assert table.rows[0][0].rowspan == 2 and table.rows[0][0].colspan == 2
+    assert table.rows[1][0].column == 2 and table.rows[1][0].raw == '42'
+
+
+def test_pptx_full_row_vmerge_and_trailing_cr():
+    pptx = pytest.importorskip('pptx')
+    from pptx.util import Inches
+
+    prs = pptx.Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[5])
+    tbl = slide.shapes.add_table(3, 2, Inches(1), Inches(1), Inches(4), Inches(2)).table
+    tbl.cell(0, 0).merge(tbl.cell(1, 1))
+    tbl.cell(0, 0).text = 'Banner'
+    tbl.cell(2, 0).text, tbl.cell(2, 1).text = 'Key', '10'
+    buf, out = io.BytesIO(), io.BytesIO()
+    prs.save(buf)
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue()), 'r') as zin, zipfile.ZipFile(out, 'w') as zout:
+        for item in zin.infolist():
+            content = zin.read(item.filename)
+            if item.filename == 'ppt/slides/slide1.xml':
+                content = content.replace(b'>Banner<', b'>Banner&#13;<')
+            zout.writestr(item, content)
+    table, = next(b for b in _read_office('banner.pptx', out.getvalue()) if b.tables).tables
+    assert 'merged_cells' in table.warnings and len(table.rows) == 2
+    assert table.rows[0][0].raw == 'Banner' and table.rows[0][0].rowspan == 1 and table.rows[0][0].colspan == 2
+    assert [c.raw for c in table.rows[1]] == ['Key', '10']
+
+
+def test_xlsx_merged_banner_and_vertical_collapse_preserve_warning():
+    openpyxl = pytest.importorskip('openpyxl')
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Banner'
+    ws.merge_cells('A1:C2')
+    ws['A1'] = 'Q1 Summary'
+    ws.append([])
+    ws.append(['Region', 'Units', 'Revenue'])
+    ws.append(['North', 10, 20])
+    ws2 = wb.create_sheet('Vert')
+    ws2.merge_cells('A1:A2')
+    ws2.merge_cells('B1:B2')
+    ws2['A1'], ws2['B1'] = 'Item', 'Val'
+    ws2.append([])
+    ws2.append(['X', 5])
+    buf = io.BytesIO()
+    wb.save(buf)
+    blocks = {b.locator: b.tables[0] for b in _read_office('banner.xlsx', buf.getvalue()) if b.tables}
+    banner = blocks['xlsx:Banner!A1:C4']
+    assert 'merged_cells' in banner.warnings and len(banner.rows) == 3 and banner.rows[0][0].raw == 'Q1 Summary'
+    vert = blocks['xlsx:Vert!A1:B3']
+    assert 'merged_cells' in vert.warnings and len(vert.rows) == 2 and [c.raw for c in vert.rows[1]] == ['X', '5']
+
+
+def test_xlsx_omitted_row_and_cell_r_attributes():
+    openpyxl = pytest.importorskip('openpyxl')
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'NoR'
+    ws['A1'] = 'placeholder'
+    buf, out = io.BytesIO(), io.BytesIO()
+    wb.save(buf)
+    sheet_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        b'<row><c t="inlineStr"><is><t>Name</t></is></c><c t="inlineStr"><is><t>Total</t></is></c></row>'
+        b'<row hidden="1"><c t="inlineStr"><is><t>SECRET_ROW</t></is></c><c><v>999</v></c></row>'
+        b'<row><c t="inlineStr"><is><t>Visible</t></is></c><c><f>=1+1</f></c></row>'
+        b'</sheetData></worksheet>'
+    )
+    with zipfile.ZipFile(io.BytesIO(buf.getvalue()), 'r') as zin, zipfile.ZipFile(out, 'w') as zout:
+        for item in zin.infolist():
+            zout.writestr(item, sheet_xml if item.filename == 'xl/worksheets/sheet1.xml' else zin.read(item.filename))
+    blocks = _read_office('nor.xlsx', out.getvalue())
+    text = '\n'.join(b.text for b in blocks)
+    assert 'SECRET_ROW' not in text and '999' not in text
+    table, = blocks[0].tables
+    assert 'uncached_formula' in table.warnings and 'uncached_formula' in table.data_rows[0][1].warnings
+
+
 @pytest.mark.parametrize(('old', 'new'), [
     (b'ref="A1:A1"', b'ref="A1:A100000"'),
     (b'<dimension ref="A1:A1"/>', b''),
+    (b'</sheetData>', b'</sheetData><mergeCells count="1"><mergeCell ref="A1:A50000000"/></mergeCells>'),
+    (b'<c r="A1"', b'<c r="A50000000"'),
 ])
 def test_xlsx_dimension_bounds_rejected_before_and_during_reading(old, new):
     openpyxl = pytest.importorskip('openpyxl')
@@ -359,10 +511,11 @@ async def test_sync_citations_verify_and_publish_office_tables(tmp_path, queue):
         pytest.importorskip('duckdb')
         from lumen.documents.publications import Publications
 
-        xlsx_version = queue.store.resolve(docs['clean.xlsx'].document_id)
         with queue.store.transaction(write=True) as db:
             Publications.initialize(db)
-        pubs = Publications(queue.store, xlsx_version.parser_profile)
+        pubs = Publications(queue.store, job.profile)
+        pptx_reviews = pubs.candidates(docs['deck.pptx'].document_id)
+        assert any(r.candidate.headers == ('Segment', 'Revenue') for r in pptx_reviews)
         summary_review = next(r for r in pubs.candidates(docs['clean.xlsx'].document_id)
                               if r.candidate.headers == ('Region', 'Units', 'Revenue'))
         pub = pubs.publish(summary_review, 'Clean Summary', [('Region', 'text'), ('Units', 'integer'), ('Revenue', 'decimal')])

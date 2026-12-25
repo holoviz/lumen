@@ -17,9 +17,9 @@ import sqlglot
 
 from sqlglot import exp
 
-from .extractors.base import office_reader
+from .extractors.base import office_matches
 from .index import _installed, _table, geometry_path
-from .jobs import HOSTED_PROFILE, PDFTables
+from .jobs import PDFTables
 from .models import DocumentError, TableCandidate
 from .policy import unavailable
 from .store import SQLiteStore
@@ -125,14 +125,7 @@ class Publications:
             END''')
 
     def _matches_profile(self, parser_profile: str) -> bool:
-        if PDFTables.matches(parser_profile, self.profile):
-            return True
-        reader = office_reader(parser_profile)
-        if not reader:
-            return False
-        if self.profile.startswith(HOSTED_PROFILE):
-            return parser_profile == f'{self.profile}:office-v1:{reader}'
-        return parser_profile == self.profile or parser_profile.startswith(f'{self.profile}:office-v1:')
+        return PDFTables.matches(parser_profile, self.profile) or office_matches(parser_profile, self.profile)
 
     def _build(self, db, parent):
         if not self._matches_profile(parent['parser_profile']) or not _installed(db):

@@ -27,8 +27,8 @@ from .connectors.base import (
 from .connectors.local import LocalConnector
 from .extractors import ocr
 from .extractors.base import (
-    OFFICE_MIMES, READERS, mime_type, office_reader, profile_for, sections,
-    text_reader,
+    OFFICE_MIMES, OFFICE_PACKAGES, READERS, mime_type, office_reader,
+    profile_for, sections, text_reader,
 )
 from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
@@ -421,7 +421,7 @@ class SyncJob:
     def _office_base(self, reader):
         if self.launcher is not None:
             return self.launcher.profile
-        package = {'docx': 'python-docx', 'pptx': 'python-pptx', 'xlsx': 'openpyxl'}[reader]
+        package = OFFICE_PACKAGES[reader]
         try:
             return f'local:{package}-{package_version(package)}'
         except PackageNotFoundError:
