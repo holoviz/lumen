@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pydantic_ai")
 
-from panel_flowdash.agent import FlowDashDeps
+from panel_flowdash.agent import OperationError
 from panel_flowdash.agent.assistant import Offer
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai import ModelRetry
@@ -20,13 +20,14 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import (
-    AgentSession, _graph, assistant, create_agent, create_explore_agent,
+    AgentSession, _graph, assistant, authoring, create_agent,
+    create_explore_agent,
 )
 from lumen.agent.authoring import (
-    EMBED_ID, _sensible_columns, add_row_map, add_sql, has_row_map,
-    update_chart,
+    EMBED_ID, CheckedConfig, _sensible_columns, add_row_map, add_sql,
+    has_row_map, update_chart,
 )
-from lumen.agent.data import list_tables
+from lumen.agent.data import WITHHELD, list_tables
 from lumen.agent.edits import dashboard_state
 from lumen.agent.headless import streamable
 from lumen.agent.labels import TOOL_LABELS
@@ -36,10 +37,15 @@ from lumen.agent.scenarios import (
 from lumen.agent.scenarios.checks import Check, has_view, no_hidden_leftovers
 from lumen.agent.scenarios.fixtures import fixture_source
 from lumen.data.sharing import sharing
-from lumen.flowdash import DECKGL_ID, bound_sources
+from lumen.flowdash import (
+    DECKGL_ID, FILTER_ID, METRIC_ID, TABLE_ID, bound_sources,
+)
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import CATALOG_KEY, Catalog
 from lumen.flowdash.home import chip_id
+from lumen.flowdash.metrics import (
+    METRICS_KEY, Dimension, Measure, Metric,
+)
 from lumen.sources.duckdb import DuckDBSource
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
@@ -291,7 +297,7 @@ async def test_add_row_map_text_columns_only_keeps_columns_scoped(penguin_sessio
         def encode(self, texts):
             return np.asarray([[len(t), sum(ord(c) for c in t) % 17] for t in texts], dtype=np.float32)
 
-    monkeypatch.setattr(fd_proj, "_text_model", lambda: StubModel())
+    monkeypatch.setattr(fd_proj, "_text_model", StubModel)
     ctx = SimpleNamespace(deps=penguin_session.deps)
     await add_sql(ctx, "data", "penguin_rows", "SELECT * FROM penguins")
 
@@ -408,9 +414,362 @@ async def test_add_row_map_skips_masked_pii_columns_and_withholds_labels(monkeyp
         result_schema = await add_row_map(ctx, "people_rows", "people_map_schema", columns=["age", "score"], method="pca")
         assert "Placed row map 'people_map_schema'" in result_schema
         assert "123-45-6789" not in result_schema
+
+        # Under share="none", column labels and config are withheld cleanly without character-by-character explosion.
+        monkeypatch.setattr(sharing, "share", "none")
+        result_none = await add_row_map(ctx, "people_rows", "people_map_none", columns=["age", "score"], method="pca")
+        assert "Placed row map 'people_map_none'" in result_none
+        assert "age" not in result_none
+        assert "score" not in result_none
+
+        with pytest.raises(ModelRetry) as exc_unknown:
+            await add_row_map(ctx, "people_rows", "people_map_bad", columns=["missing_col"], method="pca")
+        assert "Available columns" not in str(exc_unknown.value)
+
+        await add_sql(ctx, "data", "dup_rows", "SELECT 1 AS k, age FROM people")
+        with pytest.raises(ModelRetry, match="Could not build the row map with these settings"):
+            await add_row_map(
+                ctx, "dup_rows", "people_map_bad2", columns=["age"], row_key="k", method="pca",
+            )
+
+        listed = await list_tables(ctx)
+        assert f"people_map_none_projection (projection of people_rows; config {WITHHELD})" in listed
+        state = dashboard_state(session.ops)
+        assert state is not None
+        assert "<, w, i" not in state
+        assert f"people_map_none_projection (projection: {WITHHELD}; reads people_rows)" in state
+        assert "age" not in state.split("people_map_none_projection")[1].splitlines()[0]
     finally:
         session.close()
         src.close()
+
+
+async def test_checked_config_guards_embed_and_downstream_deckgl():
+    src = DuckDBSource(uri=":memory:", tables={
+        "orders": "SELECT 1 AS id, 10.0 AS amount, 'east' AS region UNION ALL SELECT 2, 20.0, 'west'",
+        "salaries": "SELECT 1 AS id, 100000 AS salary, 'eng' AS dept UNION ALL SELECT 2, 120000, 'sales'",
+    })
+    session = AgentSession(src, "test")
+    cap = CheckedConfig()
+
+    async def invoke(tool_name: str, args: dict):
+        called = []
+
+        async def handler(a):
+            called.append(a)
+            return "ok"
+
+        res = await cap.wrap_tool_execute(
+            SimpleNamespace(deps=session.deps),
+            call=None,
+            tool_def=SimpleNamespace(name=tool_name),
+            args=args,
+            handler=handler,
+        )
+        return res, called
+
+    try:
+        ctx = SimpleNamespace(deps=session.deps)
+        await add_sql(ctx, "data", "pay", "SELECT * FROM salaries")
+        await add_row_map(ctx, "pay", "pay_map", columns=["salary"], category="dept", method="pca")
+
+        # Valid set_config on EmbedAndProject and on downstream Views/DeckGL pass.
+        _, called = await invoke("set_config", {"name": "pay_map_projection", "config": {"columns": ["salary"], "sample_size": 500}})
+        assert len(called) == 1
+        _, called = await invoke("set_config", {
+            "name": "pay_map",
+            "config": {"spec": {"layers": [{"@@type": "DatashaderLayer", "coordinates": "cartesian", "getPosition": "@@=[x, y]", "category": "dept"}]}},
+        })
+        assert len(called) == 1
+
+        # Validation on EmbedAndProject: sample_size bounds, method, types, unknown columns.
+        for bad_size in (0, 50_001, True, "100", None):
+            with pytest.raises(ModelRetry, match="sample_size must be an integer"):
+                await invoke("set_config", {"name": "pay_map_projection", "config": {"sample_size": bad_size}})
+        with pytest.raises(ModelRetry, match="method must be one of"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"method": "tsne"}})
+        with pytest.raises(ModelRetry, match="columns must be a list"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"columns": "salary"}})
+        with pytest.raises(ModelRetry, match="Unknown column"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"columns": ["nope"]}})
+        with pytest.raises(ModelRetry, match="Unknown column"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"text_columns": ["nope"]}})
+        with pytest.raises(ModelRetry, match="Unknown column"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"row_key": "nope"}})
+
+        # Validation on downstream Views/DeckGL rejects unknown projected columns.
+        with pytest.raises(ModelRetry, match="nope"):
+            await invoke("set_config", {
+                "name": "pay_map",
+                "config": {"spec": {"layers": [{"@@type": "DatashaderLayer", "coordinates": "cartesian", "getPosition": "@@=[x, y]", "category": "nope"}]}},
+            })
+
+        # Turning off salaries blocks set_config on both EmbedAndProject and its DeckGL view, and connect into EmbedAndProject.
+        session.editor.context[CATALOG_KEY] = Catalog({"data": frozenset({"salaries"})})
+        with pytest.raises(ModelRetry, match="turned off"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"columns": ["salary"], "row_key": "dept"}})
+        with pytest.raises(ModelRetry, match="turned off"):
+            await invoke("set_config", {
+                "name": "pay_map",
+                "config": {"spec": {"layers": [{"@@type": "DatashaderLayer", "coordinates": "cartesian", "getPosition": "@@=[x, y]"}]}},
+            })
+        with pytest.raises(ModelRetry, match="turned off"):
+            await invoke("connect", {"source": "pay.result", "target": "pay_map_projection.data"})
+
+        # Out-of-scope table also blocks set_config on EmbedAndProject.
+        session.editor.context[CATALOG_KEY] = Catalog({})
+        set_chat_scope(session.editor.dashboard, [DataChip(id=chip_id("data", "orders"), label="orders")])
+        with pytest.raises(ModelRetry, match="outside this chat"):
+            await invoke("set_config", {"name": "pay_map_projection", "config": {"sample_size": 100}})
+    finally:
+        session.close()
+        src.close()
+
+
+async def test_checked_config_embed_respects_withheld_labels(penguin_session, monkeypatch):
+    ctx = SimpleNamespace(deps=penguin_session.deps)
+    await add_sql(ctx, "data", "penguin_rows", "SELECT * FROM penguins")
+    await add_row_map(ctx, "penguin_rows", "penguin_map", columns=["bill_length_mm"], method="pca")
+    monkeypatch.setattr(sharing, "share", "none")
+
+    cap = CheckedConfig()
+    with pytest.raises(ModelRetry) as exc:
+        await cap.wrap_tool_execute(
+            SimpleNamespace(deps=penguin_session.deps),
+            call=None,
+            tool_def=SimpleNamespace(name="set_config"),
+            args={"name": "penguin_map_projection", "config": {"columns": ["does_not_exist"]}},
+            handler=lambda a: None,
+        )
+    assert "does_not_exist" in str(exc.value)
+    assert "Available columns" not in str(exc.value)
+
+
+async def test_add_row_map_handles_empty_optional_strings_unhashable_and_wide_fallback():
+    # 1. Empty string category="" / row_key="" treated as omitted; DuckDB LIST/STRUCT columns skipped.
+    src = DuckDBSource(uri=":memory:", tables={
+        "nested": (
+            "SELECT 1 AS a, 2.0 AS b, [1, 2] AS tags, {'k': 1} AS meta "
+            "UNION ALL SELECT 2, 4.0, [3, 4], {'k': 2} "
+            "UNION ALL SELECT 3, 6.0, [5, 6], {'k': 3}"
+        ),
+        "only_nested": (
+            "SELECT [1, 2] AS tags, {'k': 1} AS meta "
+            "UNION ALL SELECT [3, 4], {'k': 2}"
+        ),
+    })
+    session = AgentSession(src, "test")
+    try:
+        ctx = SimpleNamespace(deps=session.deps)
+        await add_sql(ctx, "data", "nested_rows", "SELECT * FROM nested")
+        res = await add_row_map(ctx, "nested_rows", "nested_map", category="", row_key="", method="pca")
+        assert "Placed row map 'nested_map'" in res
+        assert _graph.config_of(session.ops, "nested_map_projection")["columns"] == ["a", "b"]
+        assert "category" not in _graph.config_of(session.ops, "nested_map")["spec"]["layers"][0]
+
+        with pytest.raises(ModelRetry, match="unhashable"):
+            await add_row_map(ctx, "nested_rows", "bad_cat_map", columns=["a", "b"], category="tags", method="pca")
+
+        await add_sql(ctx, "data", "only_nested_rows", "SELECT * FROM only_nested")
+        with pytest.raises(ModelRetry, match="no suitable feature columns"):
+            await add_row_map(ctx, "only_nested_rows", "empty_map", method="pca")
+    finally:
+        session.close()
+        src.close()
+
+    # 2. >20 high-cardinality fallback string columns (no numeric or low-card categoricals) still selects 20.
+    wide = pd.DataFrame({f"text_{c:02d}": [f"v{c}_{r}" for r in range(40)] for c in range(25)})
+    chosen = _sensible_columns(wide)
+    assert len(chosen) == 20
+    assert chosen == [f"text_{c:02d}" for c in range(20)]
+
+
+async def test_add_row_map_rollback_on_failed_in_place_updates(monkeypatch):
+    src = DuckDBSource(uri=":memory:", tables={
+        "t1": "SELECT 1 AS id, 1.0 AS a, 2.0 AS b UNION ALL SELECT 2, 3.0, 4.0 UNION ALL SELECT 3, 5.0, 6.0",
+        "t2": "SELECT 1 AS dup, 10.0 AS c, 20.0 AS d UNION ALL SELECT 1, 30.0, 40.0 UNION ALL SELECT 2, 50.0, 60.0",
+    })
+    session = AgentSession(src, "test")
+    try:
+        ctx = SimpleNamespace(deps=session.deps)
+        ops = session.ops
+        await add_sql(ctx, "data", "rows1", "SELECT * FROM t1")
+        await add_sql(ctx, "data", "rows2", "SELECT * FROM t2")
+        await add_row_map(ctx, "rows1", "rmap", columns=["a", "b"], row_key="id", sample_size=500, method="pca")
+
+        # 1. set_config on existing_proj fails after rewiring -> wiring restored to rows1.result.
+        real_set_config = ops.set_config
+
+        def fail_proj_config(name, config, *args, **kwargs):
+            if name == "rmap_projection" and config.get("columns") == ["c", "d"]:
+                raise OperationError("boom proj config")
+            return real_set_config(name, config, *args, **kwargs)
+
+        monkeypatch.setattr(ops, "set_config", fail_proj_config)
+        with pytest.raises(ModelRetry, match="boom proj config"):
+            await add_row_map(ctx, "rows2", "rmap", columns=["c", "d"], method="pca")
+        assert _graph.feeding(ops, "rmap_projection.data") == "rows1.result"
+        assert _graph.config_of(ops, "rmap_projection")["columns"] == ["a", "b"]
+        assert _graph.config_of(ops, "rmap_projection")["sample_size"] == 500
+        monkeypatch.setattr(ops, "set_config", real_set_config)
+
+        # 2. Projection fails after rewire + set_config (non-unique row_key on rows2 with disjoint columns)
+        # -> wiring restored BEFORE config, original columns and sample_size=500 intact.
+        with pytest.raises(ModelRetry, match="unique"):
+            await add_row_map(ctx, "rows2", "rmap", columns=["c", "d"], row_key="dup", sample_size=250, method="pca")
+        assert _graph.feeding(ops, "rmap_projection.data") == "rows1.result"
+        assert _graph.config_of(ops, "rmap_projection")["columns"] == ["a", "b"]
+        assert _graph.config_of(ops, "rmap_projection")["row_key"] == "id"
+        assert _graph.config_of(ops, "rmap_projection")["sample_size"] == 500
+
+        # 3. Updating in place with sample_size=None resets prior custom sample_size back to default 10,000.
+        await add_row_map(ctx, "rows1", "rmap", columns=["a", "b"], row_key="id", method="pca")
+        assert _graph.config_of(ops, "rmap_projection")["sample_size"] == 10_000
+
+        # 4. When a second map shares rmap_projection, updating rmap creates a new projection node;
+        # if set_config(rmap) fails, the new projection is removed and rmap.data stays wired to rmap_projection.
+        ops.add_node(DECKGL_ID, {"spec": _graph.config_of(ops, "rmap")["spec"]}, name="rmap_peer")
+        ops.connect("rmap_projection.projected", "rmap_peer.data")
+        before_nodes = set(_graph.nodes(ops))
+
+        def fail_map_config(name, config, *args, **kwargs):
+            if name == "rmap" and "spec" in config:
+                raise OperationError("boom map config")
+            return real_set_config(name, config, *args, **kwargs)
+
+        monkeypatch.setattr(ops, "set_config", fail_map_config)
+        with pytest.raises(ModelRetry, match="boom map config"):
+            await add_row_map(ctx, "rows2", "rmap", columns=["c", "d"], method="pca")
+        monkeypatch.setattr(ops, "set_config", real_set_config)
+        assert set(_graph.nodes(ops)) == before_nodes
+        assert _graph.feeding(ops, "rmap.data") == "rmap_projection.projected"
+    finally:
+        session.close()
+        src.close()
+
+
+async def test_add_row_map_rollback_removes_orphan_copy_in_explore(monkeypatch):
+    import panel_agents
+
+    from panel_flowdash import agent_edits
+    from panel_flowdash.agent import ExplorationOps, FlowDashDeps
+
+    src = DuckDBSource.from_df({
+        "t": pd.DataFrame({"id": [1, 2, 3], "dup": [1, 1, 2], "a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]}),
+    })
+    session = AgentSession(src, "test")
+    await add_sql(SimpleNamespace(deps=session.deps), "data", "rows", "SELECT * FROM t")
+    expl_ops = ExplorationOps(session.ops)
+    ctx = SimpleNamespace(deps=FlowDashDeps(expl_ops))
+    run = {"id": "run-1"}
+    monkeypatch.setattr(panel_agents, "current_run_id", lambda: run["id"])
+    try:
+        with agent_edits("run-1", "initial"):
+            await add_row_map(ctx, "rows", "rmap", columns=["a", "b"], row_key="id", method="pca")
+        nodes_after_run1 = set(_graph.nodes(expl_ops))
+
+        # New run freezes run-1 nodes; failed in-place update must remove any copy created
+        # and allow a subsequent valid retry in the same run.
+        run["id"] = "run-2"
+        with agent_edits("run-2", "broken follow-up"):
+            with pytest.raises(ModelRetry, match="unique"):
+                await add_row_map(ctx, "rows", "rmap", columns=["a", "b"], row_key="dup", method="pca")
+            assert set(_graph.nodes(expl_ops)) == nodes_after_run1
+            assert _graph.config_of(expl_ops, "rmap_projection")["row_key"] == "id"
+            retried = await add_row_map(ctx, "rows", "rmap", columns=["a"], row_key="id", method="pca")
+            assert retried.startswith("Changed row map 'rmap_2'")
+    finally:
+        expl_ops.dispose()
+        session.close()
+        src.close()
+
+
+async def test_add_row_map_skips_fetch_when_columns_explicit_and_no_category(penguin_session, monkeypatch):
+    ctx = SimpleNamespace(deps=penguin_session.deps)
+    await add_sql(ctx, "data", "penguin_rows", "SELECT * FROM penguins")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("fetch should not be called when columns are given and category is omitted")
+
+    monkeypatch.setattr(authoring, "fetch", boom)
+    res = await add_row_map(
+        ctx, "penguin_rows", "fast_map",
+        columns=["bill_length_mm", "bill_depth_mm"],
+        method="pca",
+    )
+    assert "Placed row map 'fast_map'" in res
+
+
+async def test_add_row_map_missing_umap_hint(penguin_session, monkeypatch):
+    import panel_flowdash.projection as fd_proj
+
+    def no_umap(*args, **kwargs):
+        raise ImportError("UMAP projection requires panel-flowdash[umap].")
+
+    monkeypatch.setattr(fd_proj, "_project", no_umap)
+    ctx = SimpleNamespace(deps=penguin_session.deps)
+    await add_sql(ctx, "data", "penguin_rows", "SELECT * FROM penguins")
+
+    with pytest.raises(ModelRetry, match="Retry with method='pca' or method='auto'"):
+        await add_row_map(
+            ctx, "penguin_rows", "umap_map",
+            columns=["bill_length_mm", "bill_depth_mm"],
+            method="umap",
+        )
+    assert "umap_map" not in _graph.nodes(penguin_session.ops)
+    assert "umap_map_projection" not in _graph.nodes(penguin_session.ops)
+
+
+async def test_add_row_map_accepts_table_filter_and_metric_inputs(penguin_session):
+    ctx = SimpleNamespace(deps=penguin_session.deps)
+    ops = penguin_session.ops
+
+    # 1. Lumen/table input
+    ops.add_node(TABLE_ID, {"ref": "data", "table": "penguins"}, name="peng_table")
+    await _graph.settled(ops, "peng_table")
+    res_tbl = await add_row_map(
+        ctx, "peng_table", "table_map",
+        columns=["bill_length_mm", "bill_depth_mm"], category="species", method="pca",
+    )
+    assert "Placed row map 'table_map'" in res_tbl
+    assert _graph.feeding(ops, "table_map_projection.data") == "peng_table.pipeline"
+
+    # 2. Lumen/filter input
+    ops.add_node(FILTER_ID, {"field": "species"}, name="peng_filter")
+    ops.connect("peng_table.pipeline", "peng_filter.pipeline")
+    await _graph.settled(ops, "peng_filter")
+    res_flt = await add_row_map(
+        ctx, "peng_filter", "filter_map",
+        columns=["bill_length_mm", "bill_depth_mm"], method="pca",
+    )
+    assert "Placed row map 'filter_map'" in res_flt
+    assert _graph.feeding(ops, "filter_map_projection.data") == "peng_filter.filtered"
+
+    # 3. Lumen/metric input
+    ops.editor.context[METRICS_KEY] = {
+        "penguin_stats": Metric(
+            name="penguin_stats",
+            source="data",
+            table="penguins",
+            measures={"avg_mass": Measure("avg_mass", "AVG(body_mass_g)"), "avg_bill": Measure("avg_bill", "AVG(bill_length_mm)")},
+            dimensions={
+                "species": Dimension("species", "species", column="species"),
+                "island": Dimension("island", "island", column="island"),
+            },
+        ),
+    }
+    ops.add_node(
+        METRIC_ID,
+        {"metric": "penguin_stats", "measures": ["avg_mass", "avg_bill"], "dimensions": ["species", "island"]},
+        name="peng_metric",
+    )
+    await _graph.settled(ops, "peng_metric")
+    res_met = await add_row_map(
+        ctx, "peng_metric", "metric_map",
+        columns=["avg_mass", "avg_bill"], category="species", method="pca",
+    )
+    assert "Placed row map 'metric_map'" in res_met
+    assert _graph.feeding(ops, "metric_map_projection.data") == "peng_metric.result"
 
 
 # -- scenario tests with a fake model ---------------------------------------------------------------

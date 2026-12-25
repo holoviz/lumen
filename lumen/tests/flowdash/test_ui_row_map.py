@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
 from panel.tests.util import serve_component
+from PIL import Image
 from playwright.sync_api import expect
 from pydantic_ai.messages import (
     ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart,
@@ -170,10 +172,6 @@ def test_explore_renders_row_map_answer(page, tmp_path, monkeypatch):
         canvas = card.locator("canvas[data-selection-tool]").first
         expect(canvas).to_be_visible(timeout=15000)
         # Wait until the WebGL canvas draws non-uniform pixels (points rendered).
-        from io import BytesIO
-
-        from PIL import Image
-
         def drawn() -> bool:
             rgb = np.asarray(Image.open(BytesIO(canvas.screenshot())).convert("RGB"))
             return int(np.ptp(rgb, axis=2).sum()) > 0
