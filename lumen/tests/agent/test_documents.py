@@ -1008,8 +1008,9 @@ async def test_turn_budget_charges_each_call_and_truncates_before_issuing_marker
 
 
 async def test_large_page_never_sends_more_than_the_call_limit(tmp_path, pdf):
+    line_text = 'detailed regional survey observation and reference notes ' * 2
     content = b' '.join(
-        f'BT /F 6 Tf 20 {y} Td (Column {y} amount 28.4) Tj ET'.encode() for y in range(780, 20, -8)
+        f'BT /F 4 Tf 10 {y} Td (Column {y} {line_text}amount 28.4) Tj ET'.encode() for y in range(780, 30, -5)
     )
     (tmp_path / 'long.pdf').write_bytes(pdf.make_pdf(content))
     with DocumentLibrary.from_folder(tmp_path) as library:
@@ -1023,6 +1024,151 @@ async def test_large_page_never_sends_more_than_the_call_limit(tmp_path, pdf):
     payload = requests[-1][0][-1].parts[-1].content
     assert payload['truncated'] and payload['passages'] and len(json.dumps(payload)) <= 12_000
     assert 'truncated' in turn.output
+
+
+async def test_resumed_read_passage_clears_truncation_while_unread_keeps_notice(tmp_path, pdf):
+    line_text = 'detailed regional survey observation and reference notes ' * 2
+    content = b' '.join(
+        f'BT /F 4 Tf 10 {y} Td (Column {y} {line_text}amount 28.4) Tj ET'.encode() for y in range(780, 230, -5)
+    )
+    (tmp_path / 'long.pdf').write_bytes(pdf.make_pdf(content))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+
+        def resume(data):
+            assert data['truncated'] and data['passages']
+            last = data['passages'][-1]
+            return ToolCallPart('read_passage', {
+                'document_id': doc.document_id, 'page': 1, 'start': last['start'] + len(last['quote']),
+            })
+
+        def skip_ahead(data):
+            assert data['truncated'] and data['passages']
+            last = data['passages'][-1]
+            return ToolCallPart('read_passage', {
+                'document_id': doc.document_id, 'page': 1, 'start': last['start'] + len(last['quote']) + 200,
+            })
+
+        # Stopping after a truncated read keeps the limitation notice on a cited answer.
+        stopped_model, _ = scripted(
+            ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
+            lambda data: f'Column 780 amount 28.4 {data["passages"][0]["marker"]}',
+            profile={'context_window': 160_000},
+        )
+        with closing(DocumentAgentSession(stopped_model, library, allow_document_text=True)) as session:
+            stopped = await session.ask('What was column 780?')
+        assert stopped.citations and 'truncated' in stopped.output
+
+        # Resuming from the end of the truncated read and finishing the page clears the notice.
+        resumed_model, _ = scripted(
+            ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
+            resume,
+            lambda data: f'Final amount 28.4 {data["passages"][-1]["marker"]}',
+            profile={'context_window': 160_000},
+        )
+        with closing(DocumentAgentSession(resumed_model, library, allow_document_text=True)) as session:
+            resumed = await session.ask('Read the whole page.')
+        assert resumed.citations and 'truncated' not in resumed.output and 'could not finish' not in resumed.output
+
+        # Skipping past the unread gap keeps the limitation notice even when the tail finishes.
+        skipped_model, _ = scripted(
+            ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
+            skip_ahead,
+            lambda data: f'Final amount 28.4 {data["passages"][-1]["marker"]}',
+            profile={'context_window': 160_000},
+        )
+        with closing(DocumentAgentSession(skipped_model, library, allow_document_text=True)) as session:
+            skipped = await session.ask('Read the whole page.')
+        assert skipped.citations and 'truncated' in skipped.output
+
+
+async def test_page_specific_question_over_three_small_pdfs_has_no_limitation_notice(hosted):
+    from pathlib import Path
+
+    from lumen.documents.extractors.pdf import _extract
+    from lumen.documents.policy import Policy
+    from lumen.documents.worker import _decode
+    from lumen.flowdash.home import COLLECTION_PREFIX
+
+    examples = Path(__file__).resolve().parents[3] / 'examples' / 'documents'
+    pdfs = sorted(examples.glob('*.pdf'))
+    assert len(pdfs) == 3
+
+    question = (
+        'According to page 1 of usgs-mcs2025-rare-earths.pdf, '
+        'what was U.S. domestic production in 2024? Quote the exact sentence.'
+    )
+    target_quote = 'An estimated 45,000 tons of REO in mineral concentrates were produced and were valued at $260 million.'
+
+    def read_rare_earths(listing):
+        rare = next(d for d in listing['documents'] if d['title'] == 'usgs-mcs2025-rare-earths.pdf')
+        return ToolCallPart('read_passage', {'document_id': rare['document_id'], 'page': 1})
+
+    def quote_sentence(data):
+        assert data['status'] == 'ok' and not data['truncated']
+        match = next(p for p in data['passages'] if '45,000 tons of REO' in p['quote'])
+        return ToolCallPart('quote_passage', {'marker': match['marker'], 'quote': target_quote})
+
+    # Local folder library (3 USGS PDFs).
+    model, _ = scripted(
+        ToolCallPart('list_documents', {}),
+        read_rare_earths,
+        quote_sentence,
+        lambda data: f'"{target_quote}" {data["passages"][0]["marker"]}',
+        profile={'context_window': 160_000},
+    )
+    with DocumentLibrary.from_folder(examples) as library, closing(
+        DocumentAgentSession(model, library, allow_document_text=True)
+    ) as session:
+        turn = await session.ask(question)
+    assert turn.citations and not turn.error
+    assert target_quote in turn.output
+    assert 'could not finish' not in turn.output and 'truncated' not in turn.output
+
+    # Hosted indexed collection with the same 3 USGS PDFs.
+    def extract_pdf(stream, version):
+        raw = stream.read()
+        number = 1
+        while True:
+            page = _decode(
+                json.dumps(_extract(raw, number)).encode(),
+                version.document_id, version.version, version.extraction_id, number,
+            )
+            yield page
+            if number == page.page_count:
+                break
+            number += 1
+
+    collection = hosted.owner.create_collection()
+    hosted.owner.set_policy(collection, Policy(assistant=True, readers=frozenset({'bob'})))
+    for pdf_path in pdfs:
+        hosted.index.publish(
+            hosted.owner._store.prepare(collection, pdf_path.stem),
+            BytesIO(pdf_path.read_bytes()),
+            title=pdf_path.name,
+            parser_profile=hosted.service._config.launcher.profile,
+            extract=extract_pdf,
+        )
+    hosted.models['test']._profile = {'context_window': 160_000}
+    host = hosted.open('bob')
+    _scope(host, COLLECTION_PREFIX + collection)
+    hosted.steps.extend([
+        ('list_documents', {}),
+        lambda data: ('read_passage', {
+            'document_id': next(d['document_id'] for d in data['documents'] if d['title'] == 'usgs-mcs2025-rare-earths.pdf'),
+            'page': 1,
+        }),
+        lambda data: ('quote_passage', {
+            'marker': next(p['marker'] for p in data['passages'] if '45,000 tons of REO' in p['quote']),
+            'quote': target_quote,
+        }),
+        lambda data: f'"{target_quote}" {data["passages"][0]["marker"]}',
+    ])
+    slot = await _ask(host, question)
+    answer_text = slot[2].object
+    assert '45,000 tons of REO in mineral concentrates' in answer_text
+    assert '260 million' in answer_text
+    assert 'could not finish' not in answer_text and 'truncated' not in answer_text
 
 
 async def test_narrowed_quote_cannot_turn_part_of_a_number_into_evidence(reports):

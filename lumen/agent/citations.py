@@ -154,10 +154,12 @@ def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[
         image = claim.endswith('!') and match.end(1) == match.start(2)
         if not claim or image or claim.endswith('\\') or not numbers.issuperset(NUMBER.findall(claim)):
             return None
+        normalized = re.sub(r'[ \t]*\r?\n[ \t]*', ' ', source.quote)
         for quote in QUOTED.finditer(claim):
             phrase = next(filter(None, quote.groups()))
-            start = source.quote.find(phrase)
-            if start < 0 or source.quote.find(phrase, start + 1) >= 0:
+            haystack = source.quote if '\n' in phrase or '\r' in phrase else normalized
+            start = haystack.find(phrase)
+            if start < 0 or haystack.find(phrase, start + 1) >= 0:
                 return None
         if re.search(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''', QUOTED.sub('', claim)):
             return None
