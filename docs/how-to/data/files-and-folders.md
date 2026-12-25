@@ -32,7 +32,7 @@ All tabular data files you pass (and every data file inside a served folder) are
 
 ## How sources and tables are named
 
-A dashboard never opens connections on its own. The app exposes the data you served, and nodes reference each source by its `ref`. A **Lumen Table** node picks a source by `ref` and one of its tables; a **Lumen Source** node exposes the source to SQL nodes or to several table nodes wired from its output.
+A dashboard never opens connections on its own. The app exposes the data you served, and nodes reference each source by its `ref`. A **Lumen Table** node picks a source by `ref` and one of its tables; a **Lumen Source** node exposes the source to SQL nodes or to several table nodes wired from its output (a table node with a source connected reads that source instead of its `ref`).
 
 `lumen serve` names sources and tables deterministically from the arguments you pass:
 
@@ -60,7 +60,7 @@ A `Source` object passed to `build_routes([source])` from Python keeps its own `
 
 Dashboards saved with earlier source or table names keep working wherever the name is unambiguous:
 
-- **Source refs:** `data`, `data_2`, `data_3`, `files`, `local`, a served folder's name, each file's stem and tagged names such as `shop_db` or `turbines_files` still resolve.
+- **Source refs:** `data` names the first source and `data_2`, `data_3` and so on the next ones, in the order earlier releases read them (database files and connections first, then the data files); `files`, `local`, a served folder's name, each file's stem and tagged names such as `shop_db` or `turbines_files` still resolve.
 - **Table names:** earlier names such as `turbines_csv` or the path form (`x_sales_csv` for `x/sales.csv`) still work in queries, even though only the new names are listed.
 
 If an older name could match two sources or two files, it resolves to neither and the node reports an error rather than reading the wrong data. A source's own `ref` always wins over an alias.
@@ -130,11 +130,11 @@ For large public remote datasets on `https://`, `s3://` or `gs://`:
   )
   ```
 
-- Cut a remote GeoParquet file or glob to a longitude/latitude bounding box `(west, south, east, north)` with `bbox=`:
+- Cut a remote GeoParquet file or glob to a longitude/latitude bounding box `(west, south, east, north)` with `bbox=` (Overture removes older releases over time, so substitute the latest release tag if needed):
 
   ```python
   source = lumen.read(
-      "s3://overturemaps-us-west-2/release/2025-01-22.0/theme=places/type=place/*",
+      "s3://overturemaps-us-west-2/release/2026-12-16.0/theme=places/type=place/*",
       bbox=(-74.05, 40.68, -73.90, 40.82),
   )
   ```

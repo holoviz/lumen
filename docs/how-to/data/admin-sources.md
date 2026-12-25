@@ -30,7 +30,7 @@ Connected sources are persisted in `uploads/manifest.json` (in `--upload-dir`, o
 
 ## Supported connectors
 
-Lumen registers 18 built-in connectors grouped by category. Connectors whose Python driver is not installed on the server still appear muted with the `pip install` extra they need:
+Lumen registers built-in connectors grouped by category. Connectors whose Python driver is not installed on the server still appear muted with the `pip install` extra they need:
 
 | Group | Connectors | Install extra |
 | --- | --- | --- |

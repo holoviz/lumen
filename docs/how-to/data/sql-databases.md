@@ -12,7 +12,7 @@
 
     | Database or warehouse | Extra |
     | --- | --- |
-    | SQLite, PostgreSQL and generic SQLAlchemy URLs | `pip install 'lumen[sql]'` (plus `psycopg2` or `psycopg` for PostgreSQL) |
+    | SQLite, PostgreSQL and generic SQLAlchemy URLs | `pip install 'lumen[sql]'` (plus `psycopg2` for `lumen serve` and `postgresql://` URLs; `psycopg` also works in Python with `postgresql+psycopg` and in **Admin > Sources**) |
     | MySQL / MariaDB | `pip install 'lumen[mysql]'` |
     | SQL Server | `pip install 'lumen[sqlserver]'` |
     | Azure SQL Database / Azure Synapse SQL | `pip install 'lumen[azure-sql]'` |
@@ -30,7 +30,7 @@ Pass a database file or connection string directly to `lumen serve`, or construc
 === "DuckDB"
 
     ```bash
-    lumen serve warehouse.duckdb
+    lumen serve warehouse.db
     lumen serve duckdb:///warehouse.duckdb
     ```
 
@@ -67,7 +67,7 @@ Pass a database file or connection string directly to `lumen serve`, or construc
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     source = SQLAlchemySource(
-        drivername="postgresql+psycopg2",
+        drivername="postgresql+psycopg2",  # or "postgresql+psycopg" for psycopg 3
         username="user",
         password="password",
         host="localhost",
@@ -80,10 +80,6 @@ Pass a database file or connection string directly to `lumen serve`, or construc
     ```
 
 === "MySQL"
-
-    ```bash
-    lumen serve mysql+pymysql://user:password@localhost:3306/mydb
-    ```
 
     ```python
     from lumen.flowdash.app import build_routes

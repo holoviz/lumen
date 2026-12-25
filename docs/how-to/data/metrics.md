@@ -99,7 +99,7 @@ A **Lumen Metric** node accepts parameter values either as a mapping in the insp
 How filters behave on metrics:
 
 - **Pre-aggregation vs post-aggregation:** A filter on a source column filters rows before aggregation; a filter on a measure filters the aggregated result.
-- **Time dimensions:** A date range on a `column` time dimension filters the rows' own timestamps (so a weekly series starting on a Wednesday includes rows from Wednesday onward), and global range filters span the rows' first and last timestamps. A single date, a list of dates, a chart brush or a time dimension defined by `expr` selects whole buckets.
+- **Time dimensions:** A date range on a `column` time dimension filters the rows' own timestamps (so a weekly series starting on a Wednesday includes rows from Wednesday onward), and global range filters span the rows' first and last timestamps. A single date, a list of dates, a chart brush, a time dimension defined by `expr`, or a range on a metric whose rows cannot be read apart from the aggregation (such as one over a table that takes parameters) selects whole buckets.
 - **SQL metrics:** A filter on a column belonging to a table in the query's outer `FROM` or `JOIN` filters that table inside the query; tables inside subqueries or CTEs are left untouched so shares keep their denominator totals.
 
 ## See also
