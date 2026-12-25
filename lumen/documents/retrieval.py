@@ -85,7 +85,7 @@ def _separated(prev: tuple[float, float, float, float, bool] | None,
     else:
         thickness = max(prev[2] - prev[0], curr[2] - curr[0], 1.0)
         gap = max(prev[0] - curr[2], curr[0] - prev[2])
-    return gap > 1.0 * thickness
+    return gap > thickness
 
 
 def _layout_group(groups, start: int, end: int):
@@ -93,6 +93,12 @@ def _layout_group(groups, start: int, end: int):
         if group.start <= start and end <= group.end:
             return group
     return None
+
+
+def _in_table(group, cells, start: int, end: int) -> bool:
+    if group is not None and group.kind == 'table':
+        return True
+    return any(a < end and start < b for a, b, _, _ in cells)
 
 
 def _emit_span(page: Page, cuts: dict, start: int, end: int):
@@ -111,7 +117,8 @@ def _emit_span(page: Page, cuts: dict, start: int, end: int):
 def passages(page: Page, start: int = 0):
     """Group adjacent compatible lines up to the anchor limit without normalizing the source text."""
     cuts = _number_cuts(page.text)
-    groups = tuple(page._groups())
+    groups = tuple(page.groups())
+    cells = page.cell_ranges()
     run_start = run_end = None
     run_group = None
     prev_box = None
@@ -132,6 +139,13 @@ def passages(page: Page, start: int = 0):
                 prev_box = None
             continue
         group = _layout_group(groups, offset, end)
+        if _in_table(group, cells, offset, end):
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            yield from _emit_span(page, cuts, offset, end)
+            continue
         if (run_start is not None and (
             end - run_start > 1024 or group != run_group or _separated(prev_box, box)
         )):

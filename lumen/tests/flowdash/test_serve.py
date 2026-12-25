@@ -784,7 +784,7 @@ async def test_local_document_chat_sends_no_request_on_a_closed_library():
 
 def test_document_steps_remain_distinct_when_provider_reuses_ids():
     state = documents._DocumentState()
-    state.start(SimpleNamespace(run_id="run", outcomes={}), "Question")
+    state.start(SimpleNamespace(run_id="run", outcomes={}, outcome_reasons={}), "Question")
     for tool in ("list_documents", "read_passage", "quote_passage"):
         state.apply(ev.ToolCallStart(run_id="run", tool_call_id="call_0", tool_name=tool))
         state.apply(ev.ToolCallResult(run_id="run", tool_call_id="call_0"))

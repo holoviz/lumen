@@ -1200,6 +1200,198 @@ async def test_cannot_quote_text_not_returned_by_the_tool(reports):
     assert 'marker' not in repr(requests[-1][0][-1].parts[-1].content)
 
 
+@pytest.mark.parametrize('mode', ['both', 'layout_only', 'cells_only'])
+def test_passages_keeps_detected_tables_at_row_granularity(mode):
+    from lumen.documents.models import LayoutSpan, TableCandidate, TableCell
+
+    lines = [
+        'Summary line one.',
+        'Summary line two.',
+        'Country Tons',
+        'United States 45,000',
+        'China 270,000',
+        'Burma 31,000',
+        'Total',
+        'Footnote text.',
+    ]
+    text = '\r\n'.join(lines)
+    quads = []
+    offsets = []
+    cursor = 0
+    for idx, line in enumerate(lines):
+        offsets.append((cursor, cursor + len(line)))
+        y_top = 700 - idx * 12
+        y_bot = y_top - 10
+        quad = ((40, y_top), (200, y_top), (200, y_bot), (40, y_bot))
+        quads.extend([quad] * len(line))
+        cursor += len(line)
+        if idx < len(lines) - 1:
+            quads.extend([None, None])
+            cursor += 2
+
+    region = (40, 600, 300, 680)
+    table_indices = range(2, 7)
+    layout = tuple(
+        LayoutSpan(offsets[i][0], offsets[i][1], 'table', region)
+        for i in table_indices
+    ) if mode in ('both', 'layout_only') else ()
+
+    rows = []
+    for row_idx, line_idx in enumerate(table_indices):
+        start, end = offsets[line_idx]
+        line = lines[line_idx]
+        if ' ' in line:
+            label, value = line.rsplit(' ', 1)
+            split = start + len(label)
+            rows.append((
+                TableCell(row_idx, 0, label, ((start, split),)),
+                TableCell(row_idx, 1, value, ((split + 1, end),)),
+            ))
+        else:
+            rows.append((TableCell(row_idx, 0, line, ((start, end),)),))
+    table = TableCandidate(
+        candidate_id='tbl-1', document_id='doc', version='version', extraction_id='extraction',
+        method='ruled', caption='', headers=('Country', 'Tons'), rows=tuple(rows),
+        confidence=0.95, warnings=(), header_rows=1, pages=(1,),
+    )
+    box = (0, 0, 600, 800)
+    page = Page(
+        'doc', 'version', 'extraction', 1, 1, PageGeometry(box, box, 0, 1),
+        'ok', text, tuple(quads), layout=layout,
+        tables=(table,) if mode in ('both', 'cells_only') else (),
+    )
+
+    anchors = list(passages(page))
+    assert [a.quote for a in anchors] == [
+        'Summary line one.\r\nSummary line two.',
+        'Country Tons',
+        'United States 45,000',
+        'China 270,000',
+        'Burma 31,000',
+        'Total',
+        'Footnote text.',
+    ]
+
+    total_anchor = anchors[5]
+    if mode in ('both', 'cells_only'):
+        assert total_anchor.cell == rows[-1][0]
+        assert total_anchor.candidate_id == 'tbl-1'
+        assert Citation.from_anchor(total_anchor, 'report.pdf').source_method == 'Table cell'
+
+    us_source = Citation.from_anchor(anchors[2], 'report.pdf')
+    marker = '[[0123456789abcdef01234567]]'
+    assert cited_answer(f'U.S. production was 45,000 tons {marker}', {marker: us_source}) == (
+        'U.S. production was 45,000 tons [1]', [us_source],
+    )
+    assert cited_answer(f'U.S. production was 270,000 tons {marker}', {marker: us_source}) is None
+
+
+@pytest.mark.parametrize(('text', 'quote', 'start', 'expected_status', 'expected_value'), [
+    (
+        'An estimated 45,000\r\ntons were produced.',
+        'An estimated 45,000 tons were produced.',
+        None,
+        'ok',
+        'An estimated 45,000\r\ntons were produced.',
+    ),
+    (
+        'rare\r\nearths and rare\r\nearths',
+        'rare earths',
+        None,
+        'error',
+        'Use an exact visible quote and a start offset for repeated text.',
+    ),
+    (
+        'An estimated 45,000\r\ntons were produced.',
+        'An estimated 45,000 tons',
+        0,
+        'error',
+        'Use an exact visible quote and a start offset for repeated text.',
+    ),
+    (
+        'Output 145,000\r\ntons total.',
+        '45,000 tons',
+        None,
+        'error',
+        'Include the whole number in the quote.',
+    ),
+    (
+        'Output\r\n45,000 tons.',
+        'Output 45',
+        None,
+        'error',
+        'Include the whole number in the quote.',
+    ),
+])
+async def test_quote_passage_wrapped_line_matching(text, quote, start, expected_status, expected_value):
+    from lumen.agent.documents import (
+        DocumentAccess, DocumentDeps, DocumentTurn, quote_passage,
+    )
+
+    page = text_page(text)
+    library = SimpleNamespace(read=AsyncMock(return_value=page))
+    model = FunctionModel(lambda messages, info: ModelResponse([TextPart('NO_ANSWER')]))
+    access = DocumentAccess(library, model, allowed=True)
+    turn = DocumentTurn(access, model, 'Quote the sentence.')
+    turn.titles = {'doc': 'report.pdf'}
+    delivered = turn.deliver([page.resolve(text, start=0)])
+    marker = delivered['passages'][0]['marker']
+    ctx = SimpleNamespace(deps=DocumentDeps(turn), run_id=turn.run_id, model=model)
+
+    result = await quote_passage(ctx, marker, quote, start=start)
+    assert result['status'] == expected_status
+    if expected_status == 'ok':
+        narrowed = result['passages'][0]
+        assert narrowed['quote'] == expected_value
+        assert turn.evidence[narrowed['marker']].quote == expected_value
+    else:
+        assert result['reason'] == expected_value
+
+
+def test_cited_answer_wrapped_quote_matching():
+    marker = '[[0123456789abcdef01234567]]'
+
+    wrapped_text = 'An estimated 45,000\r\ntons were produced.'
+    wrapped = Citation.from_anchor(text_page(wrapped_text).resolve(wrapped_text), 'report.pdf')
+    assert cited_answer(f'"An estimated 45,000 tons" {marker}', {marker: wrapped}) == (
+        '"An estimated 45,000 tons" [1]', [wrapped],
+    )
+
+    mixed_text = 'An estimated 45,000\r\ntons. Later: An estimated 45,000 tons.'
+    mixed = Citation.from_anchor(text_page(mixed_text).resolve(mixed_text), 'report.pdf')
+    assert cited_answer(f'"An estimated 45,000 tons" {marker}', {marker: mixed}) is None
+
+    repeated_text = 'rare\r\nearths and rare\r\nearths'
+    repeated = Citation.from_anchor(text_page(repeated_text).resolve(repeated_text), 'report.pdf')
+    assert cited_answer(f'"rare earths" {marker}', {marker: repeated}) is None
+
+
+def test_document_tool_error_reasons_are_mapped():
+    import ast
+
+    from pathlib import Path
+
+    from lumen.agent import documents as agent_documents
+
+    tree = ast.parse(Path(agent_documents.__file__).read_text(encoding='utf-8'))
+    tool_names = {tool.__name__ for tool in agent_documents.DOCUMENT_TOOLS}
+    returned_reasons = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in tool_names:
+            for child in ast.walk(node):
+                if isinstance(child, ast.Dict):
+                    for key, value in zip(child.keys, child.values, strict=True):
+                        if (isinstance(key, ast.Constant) and key.value == 'reason' and
+                                isinstance(value, ast.Constant) and isinstance(value.value, str)):
+                            returned_reasons.add(value.value)
+
+    assert returned_reasons
+    unshown = {'Context limit. Reply [].'}
+    doc_error_codes = {'missing_extra', 'corrupt', 'needs_ocr', 'changed', 'limit'}
+    assert returned_reasons - unshown == set(agent_documents._ERROR_REASONS) - doc_error_codes
+    assert all(isinstance(msg, str) and msg.strip() for msg in agent_documents._ERROR_REASONS.values())
+
+
 def test_document_agent_resolves_ollama_and_uses_request_model_settings(monkeypatch):
     pytest.importorskip('pydantic_ai.providers.ollama')
     monkeypatch.delenv('OLLAMA_BASE_URL', raising=False)
