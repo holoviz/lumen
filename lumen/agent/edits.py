@@ -54,9 +54,12 @@ FENCE_MARKER = re.compile(r"<(?=\s*/?\s*(?:data|dashboard)-)", re.IGNORECASE)
 # What an earlier turn's state block becomes in the history, as the latest one supersedes it.
 STATE_STUB = "[The dashboard as it was at this turn; the latest user message has it as it is now.]"
 
+EMBED_ID = "Data/EmbedAndProject"
+
 KINDS = {
     SQL_ID: "SQL", VIEW_ID: "chart", TABLE_VIEW_ID: "table", DECKGL_ID: "map", METRIC_ID: "metric",
     ANALYSIS_ID: "analysis", SOURCE_ID: "source", TABLE_ID: "table node", FILTER_ID: "filter",
+    EMBED_ID: "projection",
     _graph.HEADING_ID: "heading", _graph.MARKDOWN_ID: "markdown", _graph.DIVIDER_ID: "divider",
 }
 
@@ -152,6 +155,15 @@ def _gist(component: str, config: dict[str, Any]) -> str:
         return f"table {config.get('table')!r}"
     if component == FILTER_ID:
         return f"on {config.get('field')!r}"
+    if component == EMBED_ID:
+        parts = []
+        if cols := config.get("columns"):
+            parts.append(f"columns {', '.join(map(str, cols))}")
+        if text_cols := config.get("text_columns"):
+            parts.append(f"text {', '.join(map(str, text_cols))}")
+        if method := config.get("method"):
+            parts.append(str(method))
+        return "; ".join(parts)
     if component in _graph.TEXT_FIELDS:
         text = config.get(_graph.TEXT_FIELDS[component]) or ""
         return repr(_cut(text, STATE_TEXT_CHARS)) if text else ""

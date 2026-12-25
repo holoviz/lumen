@@ -1129,7 +1129,7 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
         if sql_chars is not None and len(sql) > sql_chars:
             sql = f"{sql[:sql_chars]} [... {len(sql) - sql_chars} more characters]"
         return f"- {name} (SQL; {columns}): {sql}"
-    configured = (VIEW_ID, FILTER_ID, ANALYSIS_ID, *TRANSFORM_COMPONENTS, *_graph.TEXT_FIELDS)
+    configured = (VIEW_ID, FILTER_ID, ANALYSIS_ID, "Data/EmbedAndProject", *TRANSFORM_COMPONENTS, *_graph.TEXT_FIELDS)
     if (component in configured or _graph.view_kind(component) is not None) and not config_shown(ops, name):
         return _withheld_line(ops, name, component)
     if component == VIEW_ID:
@@ -1178,6 +1178,17 @@ def _describe_node(ops, name: str, sql_chars: int | None) -> str | None:
         return f"- {name} (metric {config.get('metric')!r}; {'; '.join([*picked, columns])})"
     if component in TRANSFORM_COMPONENTS:
         return f"- {name} ({_transform_text(component, config)} of {_feeder(ops, name)})"
+    if component == "Data/EmbedAndProject":
+        parts = [f"projection of {_feeder(ops, name)}"]
+        if cols := config.get("columns"):
+            parts.append(f"columns: {', '.join(map(str, cols))}")
+        if text_cols := config.get("text_columns"):
+            parts.append(f"text: {', '.join(map(str, text_cols))}")
+        if method := config.get("method"):
+            parts.append(f"method {method}")
+        if row_key := config.get("row_key"):
+            parts.append(f"row_key {row_key}")
+        return f"- {name} ({'; '.join(parts)})"
     if component == ANALYSIS_ID:
         parts = [f"analysis {config.get('analysis')!r} of {_feeder(ops, name)}"]
         if params := config.get("params"):
@@ -1207,6 +1218,8 @@ def _withheld_line(ops, name: str, component: str) -> str:
         kind = "analysis"
     elif component in TRANSFORM_COMPONENTS:
         kind = "transform"
+    elif component == "Data/EmbedAndProject":
+        kind = "projection"
     else:
         kind = component.rsplit("/", maxsplit=1)[-1].lower()
     return f"- {name} ({kind} of {_feeder(ops, name)}; config {WITHHELD})"
@@ -1228,7 +1241,7 @@ def _transform_text(component: str, config: dict) -> str:
 
 
 # The nodes list_tables shows besides the sources and the Lumen view nodes.
-LISTED = (SQL_ID, METRIC_ID, ANALYSIS_ID, VIEW_ID, TABLE_ID, FILTER_ID, DATA_ID, *TRANSFORM_COMPONENTS, *_graph.TEXT_FIELDS)
+LISTED = (SQL_ID, METRIC_ID, ANALYSIS_ID, VIEW_ID, TABLE_ID, FILTER_ID, DATA_ID, "Data/EmbedAndProject", *TRANSFORM_COMPONENTS, *_graph.TEXT_FIELDS)
 
 
 def _line(text: Any, limit: int) -> str:

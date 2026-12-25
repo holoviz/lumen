@@ -1393,6 +1393,8 @@ def test_a_sensitive_lumen_component_holds_back_the_tool_placing_it(csv, sensiti
     (["Views/VegaLite"], "add_chart", {}),
     (["Views/Table"], "add_table", {}),
     (["Views/DeckGL"], "add_map", {}),
+    (["Data/EmbedAndProject"], "add_row_map", {}),
+    (["Views/DeckGL"], "add_row_map", {}),
     (["Text/Markdown"], "add_text", {"kind": "markdown"}),
     (["Text/Markdown"], "add_text", {}),
     (["Widgets/KPI"], "add_kpi", {}),
@@ -1419,12 +1421,12 @@ def test_a_text_tool_is_held_back_only_for_the_kind_it_places(csv):
 
 def test_the_component_ids_held_back_are_those_the_agent_places():
     pytest.importorskip("pydantic_ai")
-    from lumen.agent import _graph, controls
+    from lumen.agent import _graph, authoring, controls
     from lumen.flowdash.app import (
-        CONTROL_IDS, DATA_ID, KPI_ID, TEXT_IDS,
+        CONTROL_IDS, DATA_ID, EMBED_ID, KPI_ID, TEXT_IDS,
     )
 
-    assert (KPI_ID, DATA_ID) == (controls.KPI_ID, controls.DATA_ID)
+    assert (KPI_ID, DATA_ID, EMBED_ID) == (controls.KPI_ID, controls.DATA_ID, authoring.EMBED_ID)
     assert set(CONTROL_IDS) == set(controls.CONTROLS.values())
     assert set(TEXT_IDS.values()) == {_graph.HEADING_ID, _graph.MARKDOWN_ID, _graph.DIVIDER_ID}
 

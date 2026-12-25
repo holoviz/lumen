@@ -855,9 +855,9 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
 
 # What add_text places for each kind; a call naming none is held back for any of them.
 TEXT_IDS = {"heading": "Text/Heading", "markdown": "Text/Markdown", "divider": "Text/Divider"}
-# What add_kpi and add_filter_control place besides Lumen's own nodes; lumen.agent,
-# which needs pydantic-ai, names them too.
-KPI_ID, DATA_ID = "Widgets/KPI", "Lumen/data"
+# What add_kpi, add_filter_control and add_row_map place besides Lumen's own nodes;
+# lumen.agent, which needs pydantic-ai, names them too.
+KPI_ID, DATA_ID, EMBED_ID = "Widgets/KPI", "Lumen/data", "Data/EmbedAndProject"
 CONTROL_IDS = ("Widgets/Select", "Widgets/MultiChoice", "Widgets/RangeSlider", "Widgets/DateRange")
 
 # Lumen's agent tools that place components without FlowDash's add_node, with every
@@ -870,6 +870,7 @@ COMPONENT_TOOLS: dict[str, tuple[str, ...]] = {
     "add_chart": (VIEW_ID,),
     "add_table": (TABLE_VIEW_ID,),
     "add_map": (DECKGL_ID,),
+    "add_row_map": (EMBED_ID, DECKGL_ID),
     "add_text": tuple(TEXT_IDS.values()),
     "add_kpi": (KPI_ID, DATA_ID, AGGREGATE_ID),
     "add_filter_control": (FILTER_ID, *CONTROL_IDS),

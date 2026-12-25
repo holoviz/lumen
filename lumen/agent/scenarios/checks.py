@@ -42,6 +42,7 @@ KINDS: dict[str, tuple[str, ...]] = {
     "chart": (VIEW_ID,),
     "table": (TABLE_VIEW_ID,),
     "map": (DECKGL_ID,),
+    "projection": ("Data/EmbedAndProject",),
     "kpi": (KPI_ID, "Views/kpi"),
     "heading": (HEADING_ID,),
     "markdown": (MARKDOWN_ID,),

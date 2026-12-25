@@ -28,6 +28,7 @@ TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "add_chart": lambda a: f"Chart {_node(a)}",
     "add_table": lambda a: f"Show the table {_node(a)}",
     "add_map": lambda a: f"Map {_node(a)}",
+    "add_row_map": lambda a: f"Map rows of {_quoted(a.get('data'), _node(a))}",
     "add_text": lambda a: f"Write {_node(a)}",
     "update_chart": lambda a: f"Change the chart {_node(a)}",
     "add_kpi": lambda a: f"Add the KPI {_quoted(a.get('label'), _node(a))}",
