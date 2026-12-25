@@ -706,11 +706,11 @@ def build_synthetic_5000_project(total_tables: int = 5000) -> tuple[list[TableCa
 
 
 class ConceptSpaceEncoder:
-    """Deterministic offline encoder modeling semantic concept similarity without external weights.
+    """Synthetic offline pipeline fixture fitted to the benchmark vocabulary.
 
-    Maps both table-card descriptions and paraphrased user questions into a
-    shared concept subspace so tests can verify DX47 dense vector indexing,
-    scoped cosine scoring, RRF fusion, and reranking offline in CI.
+    Do not treat recall numbers from this fixture as measured semantic model
+    accuracy; it exists solely to exercise DX47 dense vector indexing, scoped
+    cosine scoring, and RRF fusion offline in CI without external model weights.
     """
 
     def __init__(self, cases: list[ParaphraseCase], targets: list[TableCard], *, tier: str = 'static'):
@@ -755,7 +755,7 @@ class ConceptSpaceEncoder:
 
 
 class ConceptCrossReranker:
-    """Deterministic offline cross-encoder reranker scoring exact semantic concept alignment."""
+    """Synthetic offline cross-encoder fixture for exercising reranking plumbing without ONNX weights."""
 
     def __init__(self, encoder: ConceptSpaceEncoder):
         self._encoder = encoder
@@ -846,9 +846,13 @@ def measure_prompt_costs(cards: list[TableCard]) -> list[dict]:
         import tiktoken
 
         enc = tiktoken.get_encoding('o200k_base')
-        tok = lambda s: len(enc.encode(s))  # noqa: E731
+
+        def tok(s: str) -> int:
+            return len(enc.encode(s))
     except Exception:
-        tok = lambda s: max(1, len(s) // 4)  # noqa: E731
+
+        def tok(s: str) -> int:
+            return max(1, len(s) // 4)
 
     tool_schema_tokens = 130
     top8_text = '\n'.join(format_table_card(c) for c in cards[:8])
@@ -920,7 +924,7 @@ def run_benchmark(
                     semantic.close()
                     index.semantic = None
         else:
-            # Offline deterministic concept-space encoder + cross-encoder reranker.
+            # Synthetic offline fixtures: exercises vector backfill, RRF fusion, and reranking plumbing only.
             encoder = ConceptSpaceEncoder(cases, authorized, tier='static')
             semantic = SemanticIndex(encoder, batch_size=64)
             index.semantic = semantic
@@ -930,11 +934,13 @@ def run_benchmark(
             assert status == 'ready', status
             hybrid_metrics = evaluate_index(index, allowed_ids, denied_ids, cases)
             hybrid_metrics['backfill_seconds'] = round(backfill_s, 3)
-            report['tiers']['hybrid_offline_semantic'] = hybrid_metrics
+            hybrid_metrics['synthetic'] = True
+            report['tiers']['synthetic_hybrid_pipeline'] = hybrid_metrics
 
             semantic.reranker = ConceptCrossReranker(encoder)
             rerank_metrics = evaluate_index(index, allowed_ids, denied_ids, cases)
-            report['tiers']['hybrid_offline_semantic_rerank'] = rerank_metrics
+            rerank_metrics['synthetic'] = True
+            report['tiers']['synthetic_hybrid_rerank_pipeline'] = rerank_metrics
             index.semantic = None
 
         index.close()
@@ -946,4 +952,4 @@ if __name__ == '__main__':
     static = Path(args[0]) if len(args) >= 1 else None
     bge = Path(args[1]) if len(args) >= 2 else None
     reranker = Path(args[2]) if len(args) >= 3 else None
-    print(json.dumps(run_benchmark(5000, static_dir=static, bge_dir=bge, reranker_dir=reranker), indent=2))
+    sys.stdout.write(json.dumps(run_benchmark(5000, static_dir=static, bge_dir=bge, reranker_dir=reranker), indent=2) + '\n')

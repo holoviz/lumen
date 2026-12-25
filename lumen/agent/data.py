@@ -1500,8 +1500,10 @@ def _table_search_threshold(context: dict[str, Any]) -> int:
     return TABLE_SEARCH_THRESHOLD
 
 
-def _accessible_table_count(deps: FlowDashDeps) -> tuple[int, dict[str, tuple[str | None, Source | None]]]:
-    """Count tables across all sources the assistant can currently read."""
+async def _accessible_table_count_async(
+    deps: FlowDashDeps,
+) -> tuple[int, dict[str, tuple[str | None, Source | None]]]:
+    """Count tables across all sources the assistant can currently read without blocking the event loop."""
     ops = deps.ops
     context = ops.editor.context
     scope = scope_of(ops)
@@ -1513,21 +1515,25 @@ def _accessible_table_count(deps: FlowDashDeps) -> tuple[int, dict[str, tuple[st
             for ref, src in authorized_sources(context).items()
             if not document_read(src) and (scope is None or scope.allows_source(src))
         }
-    total = 0
-    for _, value in found.values():
-        if value is not None:
+    live = [value for _, value in found.values() if value is not None]
+    if not live:
+        return 0, found
+
+    def _count(sources: list[Source]) -> int:
+        subtotal = 0
+        for value in sources:
             try:
-                total += len(_scoped_tables(ops, value, scope))
-            except Exception:
+                subtotal += len(_scoped_tables(ops, value, scope))
+            except Exception:  # cleanup: ignore[blind-except] Skip unreadable sources when counting tables.
                 continue
+        return subtotal
+
+    thread_bound = [src for src in live if getattr(src, "_thread_bound", False)]
+    offload = [src for src in live if not getattr(src, "_thread_bound", False)]
+    total = _count(thread_bound) if thread_bound else 0
+    if offload:
+        total += await asyncio.to_thread(_count, offload)
     return total, found
-
-
-def _use_table_search(deps: FlowDashDeps) -> tuple[bool, int]:
-    context = deps.ops.editor.context
-    threshold = _table_search_threshold(context)
-    total, _ = _accessible_table_count(deps)
-    return total > threshold, total
 
 
 class TableSearchCapability(AbstractCapability[FlowDashDeps]):
@@ -1537,9 +1543,25 @@ class TableSearchCapability(AbstractCapability[FlowDashDeps]):
     workflow with zero extra tool-definition or instruction tokens.
     """
 
+    def __init__(self) -> None:
+        self._step_cache: tuple[int, bool, int] | None = None
+
+    async def for_run(self, ctx: RunContext[FlowDashDeps]) -> TableSearchCapability:
+        return TableSearchCapability()
+
+    async def _resolve(self, ctx: RunContext[FlowDashDeps]) -> tuple[bool, int]:
+        step = getattr(ctx, "run_step", -1)
+        if self._step_cache is not None and self._step_cache[0] == step:
+            return self._step_cache[1], self._step_cache[2]
+        threshold = _table_search_threshold(ctx.deps.ops.editor.context)
+        total, _ = await _accessible_table_count_async(ctx.deps)
+        use_search = total > threshold
+        self._step_cache = (step, use_search, total)
+        return use_search, total
+
     def get_instructions(self):
-        def instructions(ctx: RunContext[FlowDashDeps]) -> str | None:
-            use_search, total = _use_table_search(ctx.deps)
+        async def instructions(ctx: RunContext[FlowDashDeps]) -> str | None:
+            use_search, total = await self._resolve(ctx)
             if not use_search:
                 return None
             return FIND_TABLES_INSTRUCTIONS.format(count=total)
@@ -1547,7 +1569,7 @@ class TableSearchCapability(AbstractCapability[FlowDashDeps]):
         return instructions
 
     async def prepare_tools(self, ctx, tool_defs):
-        use_search, _ = _use_table_search(ctx.deps)
+        use_search, _ = await self._resolve(ctx)
         if use_search:
             return tool_defs
         return [tool_def for tool_def in tool_defs if tool_def.name != "find_tables"]
@@ -1579,14 +1601,19 @@ async def find_tables(
             resolved_source = name
     manager = project_table_cards(context)
     thread_bound = any(getattr(src, "_thread_bound", False) for src in live_sources.values())
+    # DX33 published document tables are excluded from the general SQL agent (its tools
+    # refuse document_read sources and do not enforce documents.assistant_models consent);
+    # ProjectTableCards still indexes and authorizes them for document-aware callers.
     if thread_bound:
         result = manager.search(
-            query, context, ops=ops, sources=live_sources, source_filter=resolved_source, limit=k, assistant=True,
+            query, context, ops=ops, sources=live_sources, source_filter=resolved_source,
+            limit=k, assistant=True, include_documents=False,
         )
     else:
         result = await asyncio.to_thread(
             manager.search,
-            query, context, ops=ops, sources=live_sources, source_filter=resolved_source, limit=k, assistant=True,
+            query, context, ops=ops, sources=live_sources, source_filter=resolved_source,
+            limit=k, assistant=True, include_documents=False,
         )
     if result.status == "index_unavailable":
         return "Table search index is unavailable; use list_tables instead."

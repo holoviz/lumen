@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import signal
-import time
+import subprocess
+import sys
 
 from io import BytesIO
 from types import SimpleNamespace
@@ -15,14 +16,11 @@ import pytest
 from lumen.documents import embeddings
 from lumen.documents.chunking import Section
 from lumen.documents.coords import quad
-from lumen.documents.embeddings import (
-    LocalEncoder, LocalReranker, Profile, SemanticIndex,
-)
+from lumen.documents.embeddings import LocalReranker, Profile, SemanticIndex
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
 from lumen.documents.models import LayoutSpan, Page, PageGeometry
 from lumen.documents.policy import Access, Policy
-from lumen.documents.publications import Publications
 from lumen.documents.store import SQLiteStore
 from lumen.documents.table_cards import (
     ColumnCard, TableCard, TableCardIndex, TableOrigin,
@@ -282,6 +280,9 @@ def test_local_reranker_configuration_defaults_off(tmp_path, monkeypatch):
 def test_build_document_table_card_extracts_page_heading_text_units_and_stats(tmp_path):
     if os.name != 'posix':
         pytest.skip('Local storage requires POSIX')
+    pytest.importorskip('duckdb')
+    from lumen.documents.publications import Publications
+
     store = SQLiteStore(tmp_path / 'private', 'proj', lambda *_: Access('alice', write=True, admin=True))
     collection = store.create_collection(Policy(frozenset({'bob'}), assistant=True))
     index = PassageIndex(store)
@@ -365,9 +366,11 @@ def test_build_document_table_card_extracts_page_heading_text_units_and_stats(tm
 def test_build_document_table_card_for_structural_html_section(tmp_path):
     if os.name != 'posix':
         pytest.skip('Local storage requires POSIX')
+    pytest.importorskip('duckdb')
     import json
 
     from lumen.documents.extractors.base import profile_for, sections
+    from lumen.documents.publications import Publications
 
     store = SQLiteStore(tmp_path / 'private', 'proj', lambda *_: Access('alice', write=True, admin=True))
     collection = store.create_collection(Policy(frozenset({'alice'}), assistant=True))
@@ -447,3 +450,158 @@ def test_local_reranker_subprocess_worker_and_timeout_recovery(tmp_path):
         assert reranker.fingerprint is None
     finally:
         reranker.close()
+
+
+def test_format_table_card_omits_masked_and_unshared_stats():
+    card = TableCard(
+        make_card_id('db', 'customers'),
+        'db',
+        'customers',
+        caption='Customer directory',
+        columns=(
+            ColumnCard(
+                'customer_email', 'VARCHAR', '', 'Contact email',
+                samples=('alice@example.com', 'zoe@example.com'),
+                stats='alice@example.com..zoe@example.com',
+            ),
+            ColumnCard(
+                'amount_usd', 'DOUBLE', 'USD', 'Order total',
+                samples=('10.0', '500.0'),
+                stats='10.0..500.0',
+            ),
+        ),
+    )
+
+    masked = format_table_card(card, include_samples=True, masked_columns=frozenset({'customer_email'}))
+    assert 'alice@example.com' not in masked
+    assert 'zoe@example.com' not in masked
+    assert '10.0..500.0' in masked
+
+    unshared = format_table_card(card, include_samples=False)
+    assert 'alice@example.com' not in unshared
+    assert 'zoe@example.com' not in unshared
+    assert '10.0..500.0' not in unshared
+    assert 'e.g.' not in unshared
+
+
+def test_backfill_table_cards_rejects_stale_vectors_on_concurrent_upsert():
+    """Updating a card mid-encode must not persist stale vectors permanently."""
+    index = TableCardIndex()
+    card_id = make_card_id('wh', 'events')
+    initial = TableCard(card_id, 'wh', 'events', caption='Substation blackout events')
+    updated = TableCard(card_id, 'wh', 'events', caption='Hospital emergency patient triage')
+    index.upsert([initial])
+
+    mutated = False
+
+    class RacingEncoder(FakeEncoder):
+        def encode(self, texts, fingerprint, timeout):
+            nonlocal mutated
+            vecs = super().encode(texts, fingerprint, timeout)
+            if not mutated:
+                mutated = True
+                index.upsert([updated])
+            return vecs
+
+    encoder = RacingEncoder()
+    semantic = SemanticIndex(encoder, batch_size=2)
+    index.semantic = semantic
+    try:
+        # First backfill observes the in-flight fingerprint change and must NOT mark ready or store stale vector.
+        assert index.backfill_vectors() == 'superseded'
+        with index._db.transaction() as db:
+            assert db.execute('SELECT count(*) FROM table_card_vectors').fetchone()[0] == 0
+
+        # Second backfill embeds the updated card and writes the fresh vector ([0, 0, 1, 0]).
+        assert index.backfill_vectors() == 'ready'
+        with index._db.transaction() as db:
+            blob = db.execute('SELECT vector FROM table_card_vectors').fetchone()[0]
+        vec = np.frombuffer(blob, dtype='<f4')
+        assert np.allclose(vec, np.array([0.0, 0.0, 1.0, 0.0], dtype='<f4'))
+        res = index.search('hospital patient triage', allowed_cards=[card_id])
+        assert res.strategy == 'hybrid'
+        assert res.hits and res.hits[0].card.card_id == card_id
+    finally:
+        index.close()
+
+
+def test_hybrid_and_reranked_scores_are_monotonic_with_rank():
+    index = TableCardIndex()
+    cards = [
+        TableCard(make_card_id('s', 'a'), 's', 'a', caption='electricity blackout restoration'),
+        TableCard(make_card_id('s', 'b'), 's', 'b', caption='electricity substation grid'),
+        TableCard(make_card_id('s', 'c'), 's', 'c', caption='outage duration log'),
+    ]
+    allowed = [c.card_id for c in cards]
+    index.upsert(cards)
+    semantic = SemanticIndex(FakeEncoder(), batch_size=4)
+    index.semantic = semantic
+    try:
+        assert index.backfill_vectors() == 'ready'
+        hybrid = index.search('blackout', allowed_cards=allowed, limit=10)
+        assert hybrid.strategy == 'hybrid'
+        assert len(hybrid.hits) >= 2
+        hybrid_scores = [h.score for h in hybrid.hits]
+        assert hybrid_scores == sorted(hybrid_scores, reverse=True)
+
+        semantic.reranker = FakeReranker()
+        reranked = index.search('blackout', allowed_cards=allowed, limit=10)
+        assert reranked.strategy == 'hybrid+rerank'
+        rerank_scores = [h.score for h in reranked.hits]
+        assert rerank_scores == sorted(rerank_scores, reverse=True)
+    finally:
+        index.close()
+
+
+def test_local_reranker_ipc_timeout_restart_and_close(tmp_path, monkeypatch):
+    """Exercise LocalReranker subprocess socketpair IPC, timeout kill, restart, and closed short-circuit without ONNX."""
+    if os.name != 'posix':
+        pytest.skip('Local reranker requires POSIX')
+
+    stub_script = tmp_path / 'stub_rerank_worker.py'
+    stub_script.write_text(
+        'import json, socket, struct, sys\n'
+        'fd = int(sys.argv[1])\n'
+        'with socket.socket(fileno=fd) as ch, ch.makefile("rb") as req:\n'
+        '    ch.sendall(b"a" * 64)\n'
+        '    for line in req:\n'
+        '        p = json.loads(line)\n'
+        '        q = p["query"].lower()\n'
+        '        vals = [10.0 if q in t.lower() else 1.0 for t in p["texts"]]\n'
+        '        ch.sendall(struct.pack(f"<{len(vals)}f", *vals))\n',
+        encoding='utf-8',
+    )
+    real_popen = subprocess.Popen
+
+    def fake_popen(cmd, **kwargs):
+        # cmd is [sys.executable, '-I', __file__, 'rerank', str(fd), root, max_length]
+        return real_popen([sys.executable, '-I', str(stub_script), cmd[4]], **kwargs)
+
+    monkeypatch.setattr(embeddings.subprocess, 'Popen', fake_popen)
+
+    reranker = LocalReranker(tmp_path)
+    semantic = SemanticIndex(FakeEncoder(), reranker=reranker)
+    try:
+        scores = semantic.rerank('blackout', ['substation blackout', 'billing churn'])
+        assert scores == [10.0, 1.0]
+        assert reranker.fingerprint == 'a' * 64
+
+        # Hung worker is killed on timeout and fingerprint cleared.
+        proc = reranker._process
+        proc.send_signal(signal.SIGSTOP)
+        os.waitpid(proc.pid, os.WUNTRACED)
+        with pytest.raises(TimeoutError):
+            reranker.score('blackout', ['substation blackout'], timeout=0.1)
+        assert proc.poll() is not None
+        assert reranker.fingerprint is None
+
+        # Subsequent semantic.rerank restarts the worker cleanly (without cooldown since direct score raised).
+        scores_after = semantic.rerank('blackout', ['billing churn', 'substation blackout'])
+        assert scores_after == [1.0, 10.0]
+        assert reranker.fingerprint == 'a' * 64
+
+        # Closing SemanticIndex stops reranker and short-circuits rerank() to None.
+        semantic.close()
+        assert semantic.rerank('blackout', ['substation blackout']) is None
+    finally:
+        semantic.close()

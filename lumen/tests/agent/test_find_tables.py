@@ -10,6 +10,9 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+pytest.importorskip('duckdb')
+pytest.importorskip('pydantic_ai')
+
 from panel_flowdash import AssetModel, FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.auth import Identity, Permission
@@ -19,10 +22,10 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, create_agent
+from lumen.agent import AgentSession
 from lumen.agent.data import (
     FIND_TABLES_INSTRUCTIONS, LOOKING_TOOLS, TABLE_SEARCH_THRESHOLD,
-    data_toolset, find_tables, list_tables,
+    TableSearchCapability, data_toolset, find_tables, list_tables,
 )
 from lumen.agent.history import LOOKUP_TOOLS, SUPERSEDED
 from lumen.agent.labels import TOOL_LABELS
@@ -35,7 +38,7 @@ from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
 from lumen.documents.models import Page, PageGeometry
 from lumen.documents.policy import Policy
-from lumen.documents.table_cards import TableCardIndex, make_card_id
+from lumen.documents.table_cards import TableCardIndex
 from lumen.documents.tables import annotate
 from lumen.flowdash import (
     CATALOG_KEY, COMPONENTS, SOURCES_KEY, Catalog, bind_source,
@@ -229,6 +232,8 @@ async def test_find_tables_enforces_access_catalog_scope_and_sharing(monkeypatch
         # Bob cannot see salaries or board_compensation even though both are in the shared index!
         bob_res = await find_tables(_ctx_for(bob_ed), 'salary bonus compensation USD')
         assert 'salaries' not in bob_res and 'board_compensation' not in bob_res
+        # Bob's sync must never delete Alice's authorized 'secret' source from the shared index.
+        assert shared_cards.index.count('secret') == 1
 
         # Chat scope restricts find_tables strictly to scoped tables.
         bob_ed.dashboard = AssetModel(asset_id='chat', user_id='bob', title='Orders', kind='chat')
@@ -252,7 +257,7 @@ async def test_find_tables_enforces_access_catalog_scope_and_sharing(monkeypatch
         secret_src.close()
 
 
-async def test_find_tables_includes_authorized_dx33_document_tables(tmp_path):
+async def test_find_tables_includes_authorized_dx33_document_tables(tmp_path, monkeypatch):
     if os.name != 'posix':
         pytest.skip('Document storage requires POSIX')
     from lumen.tests.flowdash.test_documents import app as make_app
@@ -262,35 +267,46 @@ async def test_find_tables_includes_authorized_dx33_document_tables(tmp_path):
     cfg = tmp_path / 'flowdash.yaml'
     cfg.write_text(yaml.safe_dump({
         'general': {'admins': ['auth:alice']},
+        'permissions': {'assistant_groups': ['ai-users']},
         'documents': {
             'project_id': 'docsearch', 'storage': str(tmp_path / 'private'), 'image': 'b' * 64,
-            'access': {'allow_users': ['alice', 'bob', 'carol']}, 'roots': {'docs': str(root)},
+            'access': {'allow_users': ['alice', 'bob', 'carol', 'dave']}, 'roots': {'docs': str(root)},
+            'assistant_models': ['openai:gpt-test'],
         },
     }))
     service = ProjectDocuments(load_project(cfg))
 
-    def connect(user):
-        host = make_app(user, admin=user == 'alice')
+    def connect(user, *, groups=()):
+        host = make_app(user, admin=user == 'alice', groups=groups)
         host.editor = FlowDash(components=COMPONENTS, notifications=False, history=False)
         host.editor.context[SOURCES_KEY] = {}
         attach_access(host)
         service.attach(host, None)
         return host
 
-    alice = connect('alice')
-    bob = connect('bob')
-    carol = connect('carol')
+    alice = connect('alice', groups=('ai-users',))
+    bob = connect('bob', groups=('ai-users',))
+    carol = connect('carol', groups=('ai-users',))
+    dave = connect('dave', groups=())  # Readable human session, but _rights.assistant == False.
+    regular_src = DuckDBSource(uri=':memory:', tables={'sales_orders': "SELECT 1 AS id, 99.0 AS revenue_usd"})
+    regular_src.lock_down([])
     try:
+        bind_source(bob.editor, regular_src, 'sales')
+
         col = alice.editor.context[DOCUMENT_SESSION].create_collection()
-        # Grant bob + assistant access; carol has NO access.
-        alice.editor.context[DOCUMENT_SESSION].set_policy(col, Policy(frozenset({'bob'}), assistant=True))
+        # Grant bob and dave + assistant access; carol has NO access.
+        alice.editor.context[DOCUMENT_SESSION].set_policy(col, Policy(frozenset({'bob', 'dave'}), assistant=True))
         index = PassageIndex(alice.editor.context[DOCUMENT_SESSION]._store)
         profile = PDFTables(launcher=alice.editor.context[DOCUMENT_SESSION]._rights.settings.launcher).profile
 
         def extract(stream, version):
             geom = PageGeometry((0, 0, 400, 200), (0, 0, 400, 200), 0, 1)
             heading = 'Battery Cobalt Refinery Capacity\r\n'
-            rows = (('Region', 'Capacity (kt)'), ('Finland', '18.5'), ('Canada', '12.0'))
+            rows = (
+                ('Region', 'Capacity (kt)', 'Contact Email'),
+                ('Finland', '18.5', 'alice.secret@example.com'),
+                ('Canada', '12.0', 'ops.team@example.com'),
+            )
             text = heading
             glyphs = [quad((10 + i, 180, 11 + i, 190)) for i in range(len(heading))]
             grid = []
@@ -310,29 +326,87 @@ async def test_find_tables_includes_authorized_dx33_document_tables(tmp_path):
         )
         review, = alice.editor.context[DOCUMENT_SESSION].tables.candidates(version.document_id)
         pub = alice.editor.context[DOCUMENT_SESSION].tables.publish(
-            review, 'Cobalt Smelters', (('Region', 'text'), ('Capacity (kt)', 'decimal')),
+            review, 'Cobalt Smelters', (('Region', 'text'), ('Capacity (kt)', 'decimal'), ('Contact Email', 'text')),
         )
 
-        # Bob (authorized + assistant=True) finds the published document table via its heading & PDF origin!
-        bob_res = await find_tables(_ctx_for(bob.editor), 'battery cobalt refinery kt')
-        assert 'cobalt_smelters' in bob_res
-        assert 'Cobalt-2025.pdf' in bob_res
-        assert 'Battery Cobalt Refinery Capacity' in bob_res
+        # 1. PII masking: syncing under mask_pii=True never indexes emails into FTS5 or card_json.
+        monkeypatch.setattr(sharing, 'mask_pii', True)
+        bob_cards = project_table_cards(bob.editor.context)
+        bob_doc_res = bob_cards.search(
+            'battery cobalt refinery kt', bob.editor.context, assistant=True, include_documents=True,
+            assistant_model='openai:gpt-test',
+        )
+        assert bob_doc_res.hits and bob_doc_res.hits[0].card.name == 'cobalt_smelters'
+        assert 'Cobalt-2025.pdf' in bob_doc_res.hits[0].card.origin.label
+        assert 'Battery Cobalt Refinery Capacity' in bob_doc_res.hits[0].card.surrounding_heading
+        pii_search = bob_cards.search(
+            'alice.secret@example.com', bob.editor.context, assistant=True, include_documents=True,
+        )
+        assert not pii_search.hits
+        stored_card = bob_cards.index.get(bob_doc_res.hits[0].card.card_id)
+        assert stored_card is not None
+        assert all('alice.secret@example.com' not in col.samples for col in stored_card.columns)
 
-        # Carol (not in readers) gets ZERO hits!
-        carol_res = await find_tables(_ctx_for(carol.editor), 'battery cobalt refinery kt')
-        assert 'cobalt_smelters' not in carol_res
+        # Unapproved assistant model is refused fail-closed.
+        unapproved = bob_cards.search(
+            'battery cobalt refinery kt', bob.editor.context, assistant=True, include_documents=True,
+            assistant_model='openai:unapproved-model',
+        )
+        assert not unapproved.hits
 
-        # Turning assistant=False hides the card from the assistant even for bob!
+        # 2. General SQL agent find_tables enforces the DX33 boundary (never returns document_read tables).
+        sql_agent_res = await find_tables(_ctx_for(bob.editor), 'battery cobalt refinery kt')
+        assert 'cobalt_smelters' not in sql_agent_res
+
+        # 3. Carol (not in readers) gets ZERO hits.
+        carol_cards = project_table_cards(carol.editor.context)
+        assert not carol_cards.search(
+            'battery cobalt refinery kt', carol.editor.context, assistant=True, include_documents=True,
+        ).hits
+
+        # 4. Dave (_rights.assistant == False) gets ZERO hits when assistant=True, but can search when assistant=False.
+        dave_cards = project_table_cards(dave.editor.context)
+        assert not dave_cards.search(
+            'battery cobalt refinery kt', dave.editor.context, assistant=True, include_documents=True,
+        ).hits
+        assert dave_cards.search(
+            'battery cobalt refinery kt', dave.editor.context, assistant=False, include_documents=True,
+        ).hits
+
+        # 5. Chat scope strictly limited to sales::sales_orders excludes the published document table.
+        bob.editor.dashboard = AssetModel(asset_id='chat', user_id='bob', title='Sales', kind='chat')
+        set_chat_scope(bob.editor.dashboard, [DataChip(id=chip_id('sales', 'sales_orders'), label='sales_orders')])
+        bob_ops = DashboardOps(bob.editor)
+        scoped_res = bob_cards.search(
+            'battery cobalt refinery kt', bob.editor.context, ops=bob_ops, assistant=True, include_documents=True,
+        )
+        assert not scoped_res.hits
+
+        # 6. Catalog denial on the published document table fails closed even though pub is in available().
+        bob.editor.dashboard = None
+        bob.editor.context[CATALOG_KEY] = Catalog(
+            table_access={pub.ref: {'cobalt_smelters': Permission.from_spec(deny_users=['bob'])}},
+        )
+        bob.editor.context[DOCUMENT_SESSION].tables.refresh()
+        assert pub.ref not in bob.editor.context[DOCUMENT_SESSION].tables._bound
+        catalog_denied = bob_cards.search(
+            'battery cobalt refinery kt', bob.editor.context, assistant=True, include_documents=True,
+        )
+        assert not catalog_denied.hits
+
+        # 7. Revoking Bob's document session fails closed for documents without breaking regular find_tables!
+        bob.editor.context[DOCUMENT_SESSION].close()
+        reg_res = await find_tables(_ctx_for(bob.editor), 'sales revenue USD')
+        assert 'sales_orders' in reg_res
+
+        # 8. Turning assistant=False withdraws the publication and hides the card.
         alice.editor.context[DOCUMENT_SESSION].set_policy(col, Policy(frozenset({'bob'}), assistant=False))
-        # Note: changing policy withdraws document_tables via trigger too!
-        bob_after = await find_tables(_ctx_for(bob.editor), 'battery cobalt refinery kt')
-        assert 'cobalt_smelters' not in bob_after
         assert pub.ref not in bob.editor.context[SOURCES_KEY]
     finally:
-        for h in (alice, bob, carol):
+        for h in (alice, bob, carol, dave):
             h.editor.context[DOCUMENT_SESSION].close()
             h.editor.dispose()
+        regular_src.close()
 
 
 async def test_agent_threshold_switches_from_list_tables_to_find_tables():
@@ -465,3 +539,63 @@ async def test_5000_table_synthetic_project_paraphrased_recall_and_agent_search(
             editor.dispose()
     finally:
         index.close()
+
+
+async def test_table_search_capability_counts_once_per_step_off_event_loop():
+    """prepare_tools and get_instructions share one off-thread count per run step."""
+    import threading
+
+    calls: list[int] = []
+    main_tid = threading.get_ident()
+
+    class CountingWarehouse(_FakeWarehouseSource):
+        def get_tables(self):
+            calls.append(threading.get_ident())
+            return super().get_tables()
+
+    wh = CountingWarehouse({f'tbl_{i}': {'description': f'Table {i}'} for i in range(TABLE_SEARCH_THRESHOLD + 2)})
+    editor = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bind_source(editor, wh, 'wh')
+    calls.clear()
+    try:
+        cap = TableSearchCapability()
+        run_cap = await cap.for_run(None)  # type: ignore[arg-type]
+        ctx = SimpleNamespace(deps=SimpleNamespace(ops=DashboardOps(editor)), run_step=1)
+        tool_defs = [SimpleNamespace(name='list_tables'), SimpleNamespace(name='find_tables')]
+
+        kept = await run_cap.prepare_tools(ctx, tool_defs)
+        assert [t.name for t in kept] == ['list_tables', 'find_tables']
+        instr_fn = run_cap.get_instructions()
+        instr = await instr_fn(ctx)
+        assert instr is not None and 'find_tables(query)' in instr
+        # Counted exactly once across prepare_tools + instructions, off the main event-loop thread!
+        assert len(calls) == 1
+        assert calls[0] != main_tid
+    finally:
+        editor.dispose()
+
+
+def test_sync_does_not_block_on_large_backfill():
+    """Syncing > 32 new cards must not run synchronous backfill_vectors() inline."""
+    backfill_calls = 0
+
+    class TrackingSemantic:
+        status = 'ready'
+
+        def backfill(self, store, *, timeout=1800):
+            nonlocal backfill_calls
+            backfill_calls += 1
+            return 'ready'
+
+    wh = _FakeWarehouseSource({f'tbl_{i}': {'description': f'Metric table {i}'} for i in range(40)})
+    editor = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bind_source(editor, wh, 'wh')
+    index = TableCardIndex(semantic=TrackingSemantic())
+    manager = ProjectTableCards(index)
+    try:
+        added, _, _ = manager.sync(editor.context)
+        assert added == 40
+        assert backfill_calls == 0
+    finally:
+        manager.close()
+        editor.dispose()

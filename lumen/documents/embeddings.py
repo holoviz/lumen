@@ -40,6 +40,8 @@ _MIB = 1024**2
 _WORKER_MEMORY = 1024 * _MIB
 _LIMIT = 64
 _BLOCK = 1024
+# The least time a caller that waited for the encoder needs left to send a request.
+_MIN_REQUEST_SECONDS = 0.1
 _ACTIVE = '''
     SELECT b.build, b.chunks FROM passage_builds b JOIN versions v USING (extraction_id)
     JOIN documents d ON d.current_version = v.version
@@ -229,15 +231,20 @@ def _head(db):
     return tuple(row) if row else (None, None)
 
 
-def _fuse(lexical, dense):
+def _fuse_scored(lexical, dense):
     scores, rows = {}, {}
     for ranking in (lexical, dense):
         for rank, row in enumerate(ranking, 1):
             key = row['id']
-            scores[key] = scores.get(key, 0) + 1 / (60 + rank)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (60 + rank)
             rows.setdefault(key, row)  # Keep the lexical row for heading-only matches.
     # Stable ties prefer lexical rank, including exact identifiers.
-    return [rows[key] for key in sorted(scores, key=scores.get, reverse=True)[:_LIMIT]]
+    ordered = sorted(scores, key=scores.get, reverse=True)[:_LIMIT]
+    return [(rows[key], scores[key]) for key in ordered]
+
+
+def _fuse(lexical, dense):
+    return [row for row, _ in _fuse_scored(lexical, dense)]
 
 
 def _drain_stderr(stream, tail):
@@ -245,10 +252,6 @@ def _drain_stderr(stream, tail):
     with stream:
         while data := stream.read(1024):
             tail.append(data)
-
-
-# The least time a caller that waited for the encoder needs left to send a request.
-_MIN_REQUEST_SECONDS = 0.1
 
 
 class LocalEncoder:
@@ -505,16 +508,16 @@ class SemanticIndex:
 
     def rerank(self, query: str, texts: Sequence[str], *, timeout: float | None = None) -> list[float] | None:
         """Score ``(query, text)`` pairs with the configured reranker, returning None on failure."""
-        if self.reranker is None or not texts:
+        if self._closed or self.reranker is None or not texts:
             return None
         if time.monotonic() < self._rerank_retry_at:
             return None
         limit = self.timeout if timeout is None else timeout
         try:
-            if hasattr(self.reranker, 'start') and getattr(self.reranker, 'fingerprint', None) is None:
+            if hasattr(self.reranker, 'start'):
                 self.reranker.start()
             if hasattr(self.reranker, 'score'):
-                raw = self.reranker.score(query, texts, getattr(self.reranker, 'fingerprint', None), limit)
+                raw = self.reranker.score(query, texts, None, limit)
             else:
                 raw = self.reranker(query, texts)
             scores = np.asarray(raw, dtype='<f4').reshape(-1)
@@ -569,16 +572,16 @@ class SemanticIndex:
                 card_head = tuple(row) if row else (None, None)
             if card_head[1] == fingerprint:
                 rows = db.execute('''
-                    SELECT c.id, c.literal FROM table_cards c
+                    SELECT c.id, c.fingerprint, c.literal FROM table_cards c
                     LEFT JOIN table_card_vectors v ON v.card_row_id = c.id
                     WHERE v.card_row_id IS NULL ORDER BY c.id
                 ''').fetchall()
                 if not rows:
                     return True
             else:
-                rows = db.execute('SELECT id, literal FROM table_cards ORDER BY id').fetchall()
+                rows = db.execute('SELECT id, fingerprint, literal FROM table_cards ORDER BY id').fetchall()
         profile = self.encoder.profile
-        encoded: list[tuple[int, bytes]] = []
+        encoded: list[tuple[int, str, bytes]] = []
         for i in range(0, len(rows), self.batch_size):
             if self._closed or time.monotonic() >= deadline:
                 raise TimeoutError
@@ -587,7 +590,7 @@ class SemanticIndex:
             batch = self.encoder.encode(texts, fingerprint, 10)
             unit = _unit(batch, len(chunk), profile.dimensions)
             for row, vec in zip(chunk, unit, strict=True):
-                encoded.append((int(row['id']), vec.tobytes()))
+                encoded.append((int(row['id']), str(row['fingerprint']), vec.tobytes()))
         with store.transaction(write=True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS table_card_dense (generation TEXT PRIMARY KEY, profile TEXT)')
             db.execute('''CREATE TABLE IF NOT EXISTS table_card_vectors (
@@ -602,17 +605,30 @@ class SemanticIndex:
                 return False
             if card_head[1] != fingerprint:
                 db.execute('DELETE FROM table_card_vectors')
-            # Only insert vectors for cards that still exist in table_cards.
-            existing = {r[0] for r in db.execute('SELECT id FROM table_cards')}
-            db.executemany(
-                'INSERT OR REPLACE INTO table_card_vectors(card_row_id, vector) VALUES (?, ?)',
-                [(cid, blob) for cid, blob in encoded if cid in existing],
-            )
-            db.execute('DELETE FROM table_card_dense')
-            db.execute('INSERT INTO table_card_dense VALUES (?, ?)', (uuid4().hex, fingerprint))
+            # Only write vectors whose card row still has the exact encoded fingerprint.
+            existing = dict(db.execute('SELECT id, fingerprint FROM table_cards'))
+            fresh = [(cid, blob) for cid, card_fp, blob in encoded if existing.get(cid) == card_fp]
+            stale_or_missing = len(fresh) != len(encoded)
+            if fresh:
+                db.executemany(
+                    'INSERT OR REPLACE INTO table_card_vectors(card_row_id, vector) VALUES (?, ?)',
+                    fresh,
+                )
+            if fresh or card_head[1] != fingerprint:
+                db.execute('DELETE FROM table_card_dense')
+                db.execute('INSERT INTO table_card_dense VALUES (?, ?)', (uuid4().hex, fingerprint))
+            if stale_or_missing:
+                return False
+            missing_after = db.execute('''
+                SELECT 1 FROM table_cards c
+                LEFT JOIN table_card_vectors v ON v.card_row_id = c.id
+                WHERE v.card_row_id IS NULL LIMIT 1
+            ''').fetchone()
+            if missing_after is not None:
+                return False
         return True
 
-    def _backfill(self, store):
+    def _backfill(self, store, *, timeout: float = 1800):
         with store.transaction() as db:
             has_builds = db.execute("SELECT 1 FROM sqlite_master WHERE name='passage_builds'").fetchone() is not None
             active = dict(db.execute(_ACTIVE)) if has_builds else {}
@@ -634,7 +650,7 @@ class SemanticIndex:
             logger.warning('Document encoder failed to start. Retrying in 10 minutes.', exc_info=True)
             return type(exc).__name__
         fingerprint = self.encoder.fingerprint
-        deadline = time.monotonic() + 1800
+        deadline = time.monotonic() + timeout
         if active:
             missing = set(active)
             if head[1] == fingerprint:
@@ -661,17 +677,17 @@ class SemanticIndex:
                     db.executemany('INSERT INTO passage_vectors VALUES (?, ?, ?, ?)', blocks)
                     db.execute('DELETE FROM passage_dense')
                     db.execute('INSERT INTO passage_dense VALUES (?, ?)', (uuid4().hex, fingerprint))
-        if has_cards:
-            self._backfill_table_cards(store, fingerprint, deadline)
+        if has_cards and not self._backfill_table_cards(store, fingerprint, deadline):
+            return 'superseded'
         return 'ready'
 
-    def backfill(self, store: SQLiteStore) -> str:
+    def backfill(self, store: SQLiteStore, *, timeout: float = 1800) -> str:
         """Run on a trusted worker, not a session or the event loop."""
         with self._building:
             if time.monotonic() < self._retry_at:
                 return self.status
             try:
-                self.status = self._backfill(store)
+                self.status = self._backfill(store, timeout=timeout)
             except (OSError, ValueError, RuntimeError, MemoryError, sqlite3.Error) as exc:
                 self.status = type(exc).__name__
                 logger.warning('Document vector backfill failed (%s). Using lexical search.', self.status)
@@ -754,11 +770,12 @@ class SemanticIndex:
 
     def rank_table_cards(self, db, query, lexical):
         """Fuse scoped lexical table-card hits with exact cosine similarity and optional reranking."""
+        lexical_scored = [(row, float(row['rank_score'])) for row in lexical]
         fingerprint = self.encoder.fingerprint
         if self.status != 'ready':
-            return lexical, f'lexical: {self.status}'
+            return lexical_scored, f'lexical: {self.status}'
         if not fingerprint:
-            return lexical, 'lexical: model unavailable'
+            return lexical_scored, 'lexical: model unavailable'
         try:
             row = (
                 db.execute('SELECT generation, profile FROM table_card_dense').fetchone()
@@ -766,20 +783,25 @@ class SemanticIndex:
                 else None
             )
             if not row or row[1] != fingerprint:
-                return lexical, 'lexical: profile changed'
+                return lexical_scored, 'lexical: profile changed'
             dense = self._score_table_cards(db, query, fingerprint)
         except (OSError, RuntimeError, ValueError, MemoryError, sqlite3.Error) as exc:
-            return lexical, f'lexical: {type(exc).__name__}'
-        fused = _fuse(lexical, dense)
+            return lexical_scored, f'lexical: {type(exc).__name__}'
+        fused = _fuse_scored(lexical, dense)
         if self.reranker is not None and fused:
             top = fused[:self.rerank_limit]
-            scores = self.rerank(query, [row['literal'] for row in top])
+            scores = self.rerank(query, [row['literal'] for row, _ in top])
             if scores is not None:
-                ordered = [row for _, _, row in sorted(
-                    ((score, -i, row) for i, (score, row) in enumerate(zip(scores, top, strict=True))),
+                ranked = sorted(
+                    ((score, -i, row) for i, (score, (row, _)) in enumerate(zip(scores, top, strict=True))),
                     reverse=True,
-                )]
-                return [*ordered, *fused[self.rerank_limit:]], 'hybrid+rerank'
+                )
+                ordered = [(row, score) for score, _, row in ranked]
+                tail = fused[self.rerank_limit:]
+                if tail and ordered:
+                    floor = ordered[-1][1] - 1.0
+                    tail = [(row, floor - idx * 1e-4) for idx, (row, _) in enumerate(tail, 1)]
+                return [*ordered, *tail], 'hybrid+rerank'
         return fused, 'hybrid'
 
     def rank(self, db, query, lexical):

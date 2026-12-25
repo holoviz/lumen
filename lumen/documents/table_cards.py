@@ -22,8 +22,11 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import (
+    Callable, Iterable, Iterator, Mapping, Sequence,
+)
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -226,13 +229,6 @@ def _tokenize(text: str, *, include_stems: bool = True) -> list[str]:
     tokens: list[str] = []
     for raw in WORD.findall(folded):
         tokens.append(raw)
-        pieces = [p for p in _IDENT_SPLIT_RE.split(raw) if p and p != raw]
-        for piece in pieces:
-            tokens.append(piece)
-            if include_stems:
-                st = _stem(piece)
-                if st != piece:
-                    tokens.append(st)
         if include_stems:
             st = _stem(raw)
             if st != raw:
@@ -455,7 +451,7 @@ def format_table_card(
             if col.description:
                 desc = col.description if len(col.description) <= 60 else col.description[:57].rstrip() + '...'
                 meta.append(desc)
-            if col.stats and (include_samples or col.name.lower() not in masked):
+            if col.stats and include_samples and col.name.lower() not in masked:
                 meta.append(col.stats)
             if include_samples and col.samples and col.name.lower() not in masked:
                 sample_str = ', '.join(col.samples[:3])
@@ -468,6 +464,247 @@ def format_table_card(
     return '\n'.join(lines)
 
 
+def _close_connection(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except sqlite3.Error:
+        pass
+
+
+def _installed(db: sqlite3.Connection) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'table_card_fts'").fetchone() is not None
+
+
+def _surrounding_pdf_context(page: Page, candidate: TableCandidate) -> tuple[str, str, str]:
+    """Extract ``(heading, surrounding_text, fallback_caption)`` around a PDF table, excluding table cells."""
+    cell_spans = [
+        (start, end)
+        for row in candidate.rows for cell in row
+        if cell.page == page.page
+        for start, end in cell.ranges
+    ]
+    if cell_spans:
+        table_start = min(start for start, _ in cell_spans)
+        table_end = max(end for _, end in cell_spans)
+    else:
+        table_start, table_end = 0, len(page.text)
+
+    before_lines: list[str] = []
+    after_lines: list[str] = []
+    for block in page.blocks:
+        if block.layout and block.layout.kind in ('header', 'footer', 'table'):
+            continue
+        if any(not (block.end <= s or block.start >= e) for s, e in cell_spans):
+            continue
+        line = ' '.join(block.text.split())
+        if not line:
+            continue
+        if block.end <= table_start:
+            before_lines.append(line)
+        elif block.start >= table_end:
+            after_lines.append(line)
+
+    heading = ''
+    fallback_caption = ''
+    cand_caption = ' '.join(candidate.caption.split()) if candidate.caption else ''
+    for line in reversed(before_lines[-6:]):
+        if cand_caption and line == cand_caption:
+            continue
+        if CAPTION.match(line) or _TABLE_CAPTION_RE.match(line):
+            if not fallback_caption:
+                fallback_caption = line
+            continue
+        if len(line) <= 120 and not line.endswith('.'):
+            heading = line
+            break
+    skip = {line for line in (heading, cand_caption, fallback_caption) if line}
+    prose_before = [line for line in before_lines[-4:] if line not in skip]
+    prose_after = after_lines[:3]
+    surrounding = ' '.join([*prose_before, *prose_after]).strip()
+    if len(surrounding) > 500:
+        surrounding = surrounding[:497].rstrip() + '...'
+    return heading, surrounding, fallback_caption
+
+
+def _surrounding_section_context(db: sqlite3.Connection, build: str, locator: str, section: Section) -> tuple[str, str]:
+    """Extract heading and surrounding prose around a structural document table."""
+    heading = ' > '.join(h.strip() for h in section.headings if h.strip())
+    rows = db.execute(
+        '''SELECT locator, blocks, headings, glyphs FROM passage_sources
+           WHERE build = ? AND geometry IS NULL
+           ORDER BY coalesce(json_extract(glyphs, '$.position'), rowid)''',
+        (build,),
+    ).fetchall()
+    locators = [r['locator'] for r in rows]
+    snippets: list[str] = []
+    if locator in locators:
+        idx = locators.index(locator)
+        for neighbor in (*rows[max(0, idx - 2):idx], *rows[idx + 1:idx + 3]):
+            meta = json.loads(neighbor['glyphs'] or '{}')
+            if meta.get('kind') == 'table':
+                continue
+            text = ' '.join(''.join(line for _, line in json.loads(neighbor['blocks'])).split())
+            if not text:
+                continue
+            if not heading and meta.get('kind') == 'heading':
+                heading = text[:120]
+            elif text:
+                snippets.append(text)
+    surrounding = ' '.join(snippets).strip()
+    if len(surrounding) > 500:
+        surrounding = surrounding[:497].rstrip() + '...'
+    return heading, surrounding
+
+
+def _arrow_column_card(
+    name: str,
+    declared_type: str,
+    header_label: str,
+    array: Any,
+    *,
+    include_samples: bool,
+    mask_column: Callable[[str, Sequence[str]], bool] | None = None,
+) -> ColumnCard:
+    unit = extract_unit(header_label) or extract_unit(name)
+    total = len(array)
+    nulls = int(array.null_count) if total else 0
+    non_null = [v for v in array.to_pylist() if v is not None]
+    sample_candidates = [str(v).strip() for v in non_null[:20] if str(v).strip()]
+    is_masked = mask_column is not None and (
+        mask_column(name, sample_candidates)
+        or (bool(header_label) and mask_column(header_label, sample_candidates))
+    )
+    allow_vals = include_samples and not is_masked
+    samples: tuple[str, ...] = ()
+    if allow_vals and non_null:
+        seen = []
+        for val in non_null:
+            text = str(val).strip()
+            if text and text not in seen:
+                seen.append(text[:60])
+                if len(seen) >= 4:
+                    break
+        samples = tuple(seen)
+    stat_parts = []
+    if total and nulls:
+        stat_parts.append(f'nulls={nulls / total:.0%}')
+    if non_null:
+        distinct = len({str(v) for v in non_null})
+        if allow_vals and declared_type in ('integer', 'decimal', 'date'):
+            try:
+                lo, hi = min(non_null), max(non_null)
+                stat_parts.append(f'{lo}..{hi}')
+            except TypeError:
+                pass
+        stat_parts.append(f'distinct={distinct}')
+    desc = header_label if header_label and header_label.lower() != name.lower() else ''
+    return ColumnCard(
+        name=name,
+        type=declared_type,
+        unit=unit,
+        description=desc,
+        samples=samples,
+        stats=', '.join(stat_parts),
+    )
+
+
+def build_document_table_card(
+    store: SQLiteStore,
+    publication: Publication,
+    *,
+    publications: Publications,
+    source_ref: str | None = None,
+    include_samples: bool = True,
+    mask_column: Callable[[str, Sequence[str]], bool] | None = None,
+) -> TableCard:
+    """Build a ``TableCard`` for a DX33 published document table, including page/heading/text context."""
+    ref = source_ref or publication.ref
+    candidate, _ = publications.provenance(publication.ref)
+    arrow_table = publications.read(publication)
+    heading = ''
+    surrounding = ''
+    fallback_caption = ''
+    doc_title = ''
+    locator = ''
+    with store.transaction() as db:
+        parent = store._current(db, publication.document_id, version=publication.version)
+        doc_title = parent['title']
+        row = db.execute(
+            'SELECT v.*, b.build FROM versions v JOIN passage_builds b USING (extraction_id) WHERE v.version = ?',
+            (publication.version,),
+        ).fetchone()
+        if row is not None:
+            if candidate.pages:
+                source = _read(db, row, candidate.pages[0])
+                if isinstance(source, Page):
+                    heading, surrounding, fallback_caption = _surrounding_pdf_context(source, candidate)
+            else:
+                first_loc = next(
+                    (cell.locator for r in candidate.rows for cell in r if cell.locator),
+                    candidate.caption_locator,
+                )
+                if first_loc:
+                    locator = first_loc
+                    source = _read(db, row, first_loc)
+                    if isinstance(source, Section):
+                        heading, surrounding = _surrounding_section_context(db, row['build'], first_loc, source)
+
+    pages = candidate.pages
+    first_page = pages[0] if pages else None
+    if pages:
+        page_label = f'page {pages[0]}' if len(pages) == 1 else f'pages {pages[0]}-{pages[-1]}'
+        origin_label = f'PDF: {doc_title} ({page_label})' if doc_title else f'PDF ({page_label})'
+    elif locator:
+        origin_label = f'Document: {doc_title} ({locator})' if doc_title else f'Document ({locator})'
+    else:
+        origin_label = f'Document: {doc_title}' if doc_title else 'Published document table'
+
+    origin = TableOrigin(
+        kind='document',
+        label=origin_label,
+        source_ref=ref,
+        file=doc_title,
+        page=first_page,
+        pages=pages,
+        locator=locator,
+        document_id=publication.document_id,
+        publication_ref=publication.ref,
+    )
+    columns = []
+    for i, (col_name, col_type) in enumerate(publication.columns):
+        header_label = candidate.headers[i] if i < len(candidate.headers) else ''
+        arr = arrow_table.column(col_name) if col_name in arrow_table.column_names else None
+        if arr is not None:
+            columns.append(_arrow_column_card(
+                col_name, col_type, header_label, arr,
+                include_samples=include_samples,
+                mask_column=mask_column,
+            ))
+        else:
+            columns.append(ColumnCard(
+                name=col_name,
+                type=col_type,
+                unit=extract_unit(header_label) or extract_unit(col_name),
+                description=header_label if header_label.lower() != col_name.lower() else '',
+            ))
+
+    row_count = int(arrow_table.num_rows)
+    caption = (candidate.caption.strip() if candidate.caption else '') or fallback_caption
+    return TableCard(
+        card_id=make_card_id(ref, publication.table),
+        source_ref=ref,
+        name=publication.table,
+        caption=caption,
+        origin=origin,
+        columns=tuple(columns),
+        row_count=row_count,
+        stats_summary=f'{row_count:,} rows (published document table)',
+        surrounding_heading=heading,
+        surrounding_text=surrounding,
+        dialect='duckdb',
+    ).with_fingerprint()
+
+
 class _StandaloneDB:
     """Thin WAL/in-memory SQLite transaction adapter matching ``SQLiteStore.transaction``."""
 
@@ -476,8 +713,10 @@ class _StandaloneDB:
         self._memory = self._path == ':memory:'
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._finalizer: weakref.finalize | None = None
         if self._memory:
             self._conn = self._open()
+            self._finalizer = weakref.finalize(self, _close_connection, self._conn)
         else:
             Path(self._path).parent.mkdir(parents=True, exist_ok=True)
             with self.transaction(write=True) as db:
@@ -507,13 +746,12 @@ class _StandaloneDB:
 
     def close(self) -> None:
         with self._lock:
+            if self._finalizer is not None:
+                self._finalizer.detach()
+                self._finalizer = None
             if self._conn is not None:
-                self._conn.close()
+                _close_connection(self._conn)
                 self._conn = None
-
-
-def _installed(db: sqlite3.Connection) -> bool:
-    return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'table_card_fts'").fetchone() is not None
 
 
 class TableCardIndex:
@@ -683,34 +921,41 @@ class TableCardIndex:
             row = db.execute('SELECT card_json FROM table_cards WHERE card_id = ?', (card_id,)).fetchone()
             return card_from_dict(json.loads(row['card_json'])) if row else None
 
-    def backfill_vectors(self) -> str:
+    def backfill_vectors(self, *, timeout: float = 1800) -> str:
         """Backfill DX47 dense vectors for indexed table cards via ``self.semantic``."""
         if self.semantic is None:
             return 'disabled'
-        return self.semantic.backfill(self._db)
+        return self.semantic.backfill(self._db, timeout=timeout)
 
-    def _rerank_standalone(self, query: str, rows: list[sqlite3.Row]) -> tuple[list[sqlite3.Row], bool]:
-        if self.reranker is None or not rows:
-            return rows, False
-        top = rows[:self.rerank_limit]
-        texts = [row['literal'] for row in top]
+    def _rerank_standalone(
+        self, query: str, scored_rows: list[tuple[sqlite3.Row, float]],
+    ) -> tuple[list[tuple[sqlite3.Row, float]], bool]:
+        if self.reranker is None or not scored_rows:
+            return scored_rows, False
+        top = scored_rows[:self.rerank_limit]
+        texts = [row['literal'] for row, _ in top]
         try:
-            if hasattr(self.reranker, 'start') and getattr(self.reranker, 'fingerprint', None) is None:
+            if hasattr(self.reranker, 'start'):
                 self.reranker.start()
             if hasattr(self.reranker, 'score'):
-                raw = self.reranker.score(query, texts, getattr(self.reranker, 'fingerprint', None), 2.0)
+                raw = self.reranker.score(query, texts, None, 2.0)
             else:
                 raw = self.reranker(query, texts)
             scores = [float(s) for s in raw]
             if len(scores) != len(top) or not all(math.isfinite(s) for s in scores):
-                return rows, False
+                return scored_rows, False
         except Exception:  # cleanup: ignore[blind-except] Fail open to lexical/hybrid rank.
-            return rows, False
-        ordered = [row for _, _, row in sorted(
-            ((score, -i, row) for i, (score, row) in enumerate(zip(scores, top, strict=True))),
+            return scored_rows, False
+        ranked = sorted(
+            ((score, -i, row) for i, (score, (row, _)) in enumerate(zip(scores, top, strict=True))),
             reverse=True,
-        )]
-        return [*ordered, *rows[self.rerank_limit:]], True
+        )
+        ordered = [(row, score) for score, _, row in ranked]
+        tail = scored_rows[self.rerank_limit:]
+        if tail and ordered:
+            floor = ordered[-1][1] - 1.0
+            tail = [(row, floor - idx * 1e-4) for idx, (row, _) in enumerate(tail, 1)]
+        return [*ordered, *tail], True
 
     def search(
         self,
@@ -756,22 +1001,24 @@ class TableCardIndex:
                 _RANK_CARDS,
                 {'terms': json.dumps(terms), 'phrase': phrase, 'boost': bool(identifiers)},
             ).fetchall()) if terms else []
-            rows = lexical
+            scored_rows: list[tuple[sqlite3.Row, float]] = [
+                (row, float(row['rank_score'])) for row in lexical
+            ]
             strategy = 'lexical'
             if self.semantic is not None and terms:
-                rows, strategy = self.semantic.rank_table_cards(db, query, lexical)
-            if self.reranker is not None and not strategy.endswith('+rerank') and rows:
-                rows, ok = self._rerank_standalone(query, rows)
+                scored_rows, strategy = self.semantic.rank_table_cards(db, query, lexical)
+            if self.reranker is not None and not strategy.endswith('+rerank') and scored_rows:
+                scored_rows, ok = self._rerank_standalone(query, scored_rows)
                 if ok:
                     strategy = f'{strategy}+rerank'
-            truncated = len(rows) > limit
+            truncated = len(scored_rows) > limit
             hits = tuple(
                 TableCardHit(
                     card=card_from_dict(json.loads(row['card_json'])),
-                    score=float(row['rank_score']) if 'rank_score' in row.keys() and row['rank_score'] is not None else 1.0 / (60 + rank),
+                    score=float(score),
                     rank=rank,
                 )
-                for rank, row in enumerate(rows[:limit], 1)
+                for rank, (row, score) in enumerate(scored_rows[:limit], 1)
             )
             return TableSearchResult(
                 status='ok' if hits else 'not_found',
@@ -780,214 +1027,3 @@ class TableCardIndex:
                 total_scoped=total_scoped,
                 truncated=truncated,
             )
-
-
-def _surrounding_pdf_context(page: Page, candidate: TableCandidate) -> tuple[str, str, str]:
-    """Extract ``(heading, surrounding_text, fallback_caption)`` around a PDF table, excluding table cells."""
-    cell_spans = [
-        (start, end)
-        for row in candidate.rows for cell in row
-        if cell.page == page.page
-        for start, end in cell.ranges
-    ]
-    if cell_spans:
-        table_start = min(start for start, _ in cell_spans)
-        table_end = max(end for _, end in cell_spans)
-    else:
-        table_start, table_end = 0, len(page.text)
-
-    before_lines: list[str] = []
-    after_lines: list[str] = []
-    for block in page.blocks:
-        if block.layout and block.layout.kind in ('header', 'footer', 'table'):
-            continue
-        if any(not (block.end <= s or block.start >= e) for s, e in cell_spans):
-            continue
-        line = ' '.join(block.text.split())
-        if not line:
-            continue
-        if block.end <= table_start:
-            before_lines.append(line)
-        elif block.start >= table_end:
-            after_lines.append(line)
-
-    heading = ''
-    fallback_caption = ''
-    cand_caption = ' '.join(candidate.caption.split()) if candidate.caption else ''
-    for line in reversed(before_lines[-6:]):
-        if cand_caption and line == cand_caption:
-            continue
-        if CAPTION.match(line) or _TABLE_CAPTION_RE.match(line):
-            if not fallback_caption:
-                fallback_caption = line
-            continue
-        if len(line) <= 120 and not line.endswith('.'):
-            heading = line
-            break
-    skip = {line for line in (heading, cand_caption, fallback_caption) if line}
-    prose_before = [line for line in before_lines[-4:] if line not in skip]
-    prose_after = after_lines[:3]
-    surrounding = ' '.join([*prose_before, *prose_after]).strip()
-    if len(surrounding) > 500:
-        surrounding = surrounding[:497].rstrip() + '...'
-    return heading, surrounding, fallback_caption
-
-
-def _surrounding_section_context(db: sqlite3.Connection, build: str, locator: str, section: Section) -> tuple[str, str]:
-    """Extract heading and surrounding prose around a structural document table."""
-    heading = ' > '.join(h.strip() for h in section.headings if h.strip())
-    rows = db.execute(
-        '''SELECT locator, blocks, headings, glyphs FROM passage_sources
-           WHERE build = ? AND geometry IS NULL
-           ORDER BY coalesce(json_extract(glyphs, '$.position'), rowid)''',
-        (build,),
-    ).fetchall()
-    locators = [r['locator'] for r in rows]
-    snippets: list[str] = []
-    if locator in locators:
-        idx = locators.index(locator)
-        for neighbor in (*rows[max(0, idx - 2):idx], *rows[idx + 1:idx + 3]):
-            meta = json.loads(neighbor['glyphs'] or '{}')
-            if meta.get('kind') == 'table':
-                continue
-            text = ' '.join(''.join(line for _, line in json.loads(neighbor['blocks'])).split())
-            if not text:
-                continue
-            if not heading and meta.get('kind') == 'heading':
-                heading = text[:120]
-            elif text:
-                snippets.append(text)
-    surrounding = ' '.join(snippets).strip()
-    if len(surrounding) > 500:
-        surrounding = surrounding[:497].rstrip() + '...'
-    return heading, surrounding
-
-
-def _arrow_column_card(name: str, declared_type: str, header_label: str, array: Any, *, include_samples: bool) -> ColumnCard:
-    unit = extract_unit(header_label) or extract_unit(name)
-    total = len(array)
-    nulls = int(array.null_count) if total else 0
-    non_null = [v for v in array.to_pylist() if v is not None]
-    samples: tuple[str, ...] = ()
-    if include_samples and non_null:
-        seen = []
-        for val in non_null:
-            text = str(val).strip()
-            if text and text not in seen:
-                seen.append(text[:60])
-                if len(seen) >= 4:
-                    break
-        samples = tuple(seen)
-    stat_parts = []
-    if total and nulls:
-        stat_parts.append(f'nulls={nulls / total:.0%}')
-    if non_null:
-        distinct = len({str(v) for v in non_null})
-        if declared_type in ('integer', 'decimal', 'date'):
-            try:
-                lo, hi = min(non_null), max(non_null)
-                stat_parts.append(f'{lo}..{hi}')
-            except TypeError:
-                pass
-        stat_parts.append(f'distinct={distinct}')
-    desc = header_label if header_label and header_label.lower() != name.lower() else ''
-    return ColumnCard(
-        name=name,
-        type=declared_type,
-        unit=unit,
-        description=desc,
-        samples=samples,
-        stats=', '.join(stat_parts),
-    )
-
-
-def build_document_table_card(
-    store: SQLiteStore,
-    publication: Publication,
-    *,
-    publications: Publications,
-    source_ref: str | None = None,
-    include_samples: bool = True,
-) -> TableCard:
-    """Build a ``TableCard`` for a DX33 published document table, including page/heading/text context."""
-    ref = source_ref or publication.ref
-    candidate, _ = publications.provenance(publication.ref)
-    arrow_table = publications.read(publication)
-    heading = ''
-    surrounding = ''
-    fallback_caption = ''
-    doc_title = ''
-    locator = ''
-    with store.transaction() as db:
-        parent = store._current(db, publication.document_id, version=publication.version)
-        doc_title = parent['title']
-        row = db.execute(
-            'SELECT v.*, b.build FROM versions v JOIN passage_builds b USING (extraction_id) WHERE v.version = ?',
-            (publication.version,),
-        ).fetchone()
-        if row is not None:
-            if candidate.pages:
-                source = _read(db, row, candidate.pages[0])
-                if isinstance(source, Page):
-                    heading, surrounding, fallback_caption = _surrounding_pdf_context(source, candidate)
-            else:
-                first_loc = next(
-                    (cell.locator for r in candidate.rows for cell in r if cell.locator),
-                    candidate.caption_locator,
-                )
-                if first_loc:
-                    locator = first_loc
-                    source = _read(db, row, first_loc)
-                    if isinstance(source, Section):
-                        heading, surrounding = _surrounding_section_context(db, row['build'], first_loc, source)
-
-    pages = candidate.pages
-    first_page = pages[0] if pages else None
-    if pages:
-        page_label = f'page {pages[0]}' if len(pages) == 1 else f'pages {pages[0]}-{pages[-1]}'
-        origin_label = f'PDF: {doc_title} ({page_label})' if doc_title else f'PDF ({page_label})'
-    elif locator:
-        origin_label = f'Document: {doc_title} ({locator})' if doc_title else f'Document ({locator})'
-    else:
-        origin_label = f'Document: {doc_title}' if doc_title else 'Published document table'
-
-    origin = TableOrigin(
-        kind='document',
-        label=origin_label,
-        source_ref=ref,
-        file=doc_title,
-        page=first_page,
-        pages=pages,
-        locator=locator,
-        document_id=publication.document_id,
-        publication_ref=publication.ref,
-    )
-    columns = []
-    for i, (col_name, col_type) in enumerate(publication.columns):
-        header_label = candidate.headers[i] if i < len(candidate.headers) else ''
-        arr = arrow_table.column(col_name) if col_name in arrow_table.column_names else None
-        if arr is not None:
-            columns.append(_arrow_column_card(col_name, col_type, header_label, arr, include_samples=include_samples))
-        else:
-            columns.append(ColumnCard(
-                name=col_name,
-                type=col_type,
-                unit=extract_unit(header_label) or extract_unit(col_name),
-                description=header_label if header_label.lower() != col_name.lower() else '',
-            ))
-
-    row_count = int(arrow_table.num_rows)
-    caption = (candidate.caption.strip() if candidate.caption else '') or fallback_caption
-    return TableCard(
-        card_id=make_card_id(ref, publication.table),
-        source_ref=ref,
-        name=publication.table,
-        caption=caption,
-        origin=origin,
-        columns=tuple(columns),
-        row_count=row_count,
-        stats_summary=f'{row_count:,} rows (published document table)',
-        surrounding_heading=heading,
-        surrounding_text=surrounding,
-        dialect='duckdb',
-    ).with_fingerprint()

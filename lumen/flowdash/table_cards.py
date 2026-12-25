@@ -9,13 +9,16 @@ with ``PassageIndex``.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
 import sqlite3
 import threading
+import weakref
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -57,21 +60,24 @@ _FILE_EXPR_RE = re.compile(r"""read_\w+\s*\(\s*\[?\s*['"]([^'"]+)['"]""", re.IGN
 # during indexing and rely on bulk information_schema, metadata, descriptions and cached stats.
 _BULK_THRESHOLD = 60
 
+# Maximum newly added/updated cards to embed inline when no background scheduler is running.
+_INLINE_BACKFILL_MAX = 32
+_INLINE_BACKFILL_TIMEOUT = 2.0
+
 # Bump when a source's schema or metadata is explicitly invalidated.
-_DIRTY_REVISIONS: dict[int, int] = {}
+_DIRTY_REVISIONS: weakref.WeakKeyDictionary[Source, int] = weakref.WeakKeyDictionary()
 _DIRTY_LOCK = threading.Lock()
 
 
 def mark_table_cards_dirty(source: Source) -> None:
     """Signal that ``source``'s schema or metadata changed so its table cards refresh on next search."""
-    key = id(source)
     with _DIRTY_LOCK:
-        _DIRTY_REVISIONS[key] = _DIRTY_REVISIONS.get(key, 0) + 1
+        _DIRTY_REVISIONS[source] = _DIRTY_REVISIONS.get(source, 0) + 1
 
 
 def _dirty_revision(source: Source) -> int:
     with _DIRTY_LOCK:
-        return _DIRTY_REVISIONS.get(id(source), 0)
+        return _DIRTY_REVISIONS.get(source, 0)
 
 
 def _redact_connection(text: str) -> str:
@@ -217,50 +223,57 @@ def _column_samples_and_stats(
     *,
     include_samples: bool,
 ) -> tuple[tuple[str, ...], str]:
-    allow_vals = include_samples and shares_values()
-    if allow_vals and sharing.mask_pii and looks_like_pii(col_name, []):
-        allow_vals = False
+    is_pii = sharing.mask_pii and looks_like_pii(col_name, [])
+    allow_vals = include_samples and shares_values() and not is_pii
 
     samples: list[str] = []
     stat_parts: list[str] = []
 
     if col_stats is not None:
+        raw_vals = [v[0] for v in (col_stats.values or ()) if v and v[0] is not None]
+        if not raw_vals and col_stats.examples:
+            raw_vals = [v for v in col_stats.examples if v is not None]
+        bound_vals = [v for v in (col_stats.min, col_stats.max) if v is not None]
+        if sharing.mask_pii and not is_pii:
+            check_vals = [str(v) for v in (*raw_vals, *bound_vals)]
+            if check_vals and looks_like_pii(col_name, check_vals):
+                is_pii = True
+                allow_vals = False
         if col_stats.primary_key:
             stat_parts.append('PK')
         if col_stats.nulls is not None and col_stats.nulls > 0:
             stat_parts.append(f'nulls={col_stats.nulls:.0%}')
-        if col_stats.min is not None or col_stats.max is not None:
-            if allow_vals or col_stats.kind in ('numeric', 'temporal'):
-                lo = '' if col_stats.min is None else _format_sample(col_stats.min)
-                hi = '' if col_stats.max is None else _format_sample(col_stats.max)
-                stat_parts.append(f'{lo}..{hi}')
+        if (col_stats.min is not None or col_stats.max is not None) and allow_vals:
+            lo = '' if col_stats.min is None else _format_sample(col_stats.min)
+            hi = '' if col_stats.max is None else _format_sample(col_stats.max)
+            stat_parts.append(f'{lo}..{hi}')
         if col_stats.distinct is not None:
             stat_parts.append(f'distinct={col_stats.distinct:,}')
         if allow_vals:
-            raw_vals = [v[0] for v in (col_stats.values or ()) if v and v[0] is not None]
-            if not raw_vals and col_stats.examples:
-                raw_vals = [v for v in col_stats.examples if v is not None]
-            if sharing.mask_pii and raw_vals and looks_like_pii(col_name, [str(v) for v in raw_vals]):
-                allow_vals = False
-            else:
-                for v in raw_vals:
-                    s = _format_sample(v)
-                    if s and s not in samples:
-                        samples.append(s)
-                        if len(samples) >= 4:
-                            break
+            for v in raw_vals:
+                s = _format_sample(v)
+                if s and s not in samples:
+                    samples.append(s)
+                    if len(samples) >= 4:
+                        break
     elif isinstance(schema_spec, Mapping):
         lo = schema_spec.get('min', schema_spec.get('inclusiveMinimum'))
         hi = schema_spec.get('max', schema_spec.get('inclusiveMaximum'))
-        if lo is not None or hi is not None:
+        enum = schema_spec.get('enum')
+        enum_vals = [v for v in enum if v is not None and v != '...'] if enum else []
+        bound_vals = [v for v in (lo, hi) if v is not None]
+        if sharing.mask_pii and not is_pii:
+            check_vals = [str(v) for v in (*enum_vals, *bound_vals)]
+            if check_vals and looks_like_pii(col_name, check_vals):
+                is_pii = True
+                allow_vals = False
+        if (lo is not None or hi is not None) and allow_vals:
             stat_parts.append(f'{lo}..{hi}')
-        if allow_vals and (enum := schema_spec.get('enum')):
-            raw_vals = [v for v in enum if v is not None and v != '...']
-            if not (sharing.mask_pii and looks_like_pii(col_name, [str(v) for v in raw_vals])):
-                for v in raw_vals[:4]:
-                    s = _format_sample(v)
-                    if s and s not in samples:
-                        samples.append(s)
+        if allow_vals and enum_vals:
+            for v in enum_vals[:4]:
+                s = _format_sample(v)
+                if s and s not in samples:
+                    samples.append(s)
 
     if allow_vals and not samples and isinstance(col_meta, Mapping):
         raw_samples = col_meta.get('samples') or col_meta.get('examples')
@@ -272,7 +285,7 @@ def _column_samples_and_stats(
                     if s and s not in samples:
                         samples.append(s)
 
-    if not stat_parts and isinstance(col_meta, Mapping) and isinstance(col_meta.get('stats'), str):
+    if allow_vals and not stat_parts and isinstance(col_meta, Mapping) and isinstance(col_meta.get('stats'), str):
         stat_parts.append(col_meta['stats'].strip())
 
     return tuple(samples), ', '.join(stat_parts)
@@ -280,21 +293,19 @@ def _column_samples_and_stats(
 
 def _bulk_duckdb_columns(source: DuckDBSource) -> dict[str, list[tuple[str, str]]]:
     """Read all DuckDB table/view columns in one query rather than N round-trips."""
-    conn = getattr(source, 'connection', None)
-    if conn is None:
+    if getattr(source, 'connection', None) is None:
         return {}
     try:
-        with conn.cursor() as cur:
-            rows = cur.execute(
-                '''SELECT table_name, column_name, data_type
-                   FROM information_schema.columns
-                   WHERE table_schema = current_schema()
-                   ORDER BY table_name, ordinal_position'''
-            ).fetchall()
-    except Exception:
+        df = source.execute(
+            '''SELECT table_name, column_name, data_type
+               FROM information_schema.columns
+               WHERE table_schema = current_schema()
+               ORDER BY table_name, ordinal_position'''
+        )
+    except Exception:  # cleanup: ignore[blind-except] Fall back to per-table metadata/schema on driver errors.
         return {}
     result: dict[str, list[tuple[str, str]]] = {}
-    for tbl, col, dtype in rows:
+    for tbl, col, dtype in df.itertuples(index=False, name=None):
         result.setdefault(str(tbl), []).append((str(col), str(dtype)))
     return result
 
@@ -306,7 +317,7 @@ def _sample_rows_for_table(source: BaseSQLSource, table: str, limit: int = 3) ->
     try:
         sql_expr = source.get_sql_expr(table)
         df = source.execute(f'SELECT * FROM ({sql_expr}) AS _lumen_card_sample LIMIT {int(limit)}')
-    except Exception:
+    except Exception:  # cleanup: ignore[blind-except] Sampling is best-effort across arbitrary SQL backends.
         return {}
     out: dict[str, list[str]] = {}
     for col in df.columns:
@@ -380,7 +391,7 @@ def build_source_table_cards(
             fetched = source.get_metadata(table_list)
             if isinstance(fetched, Mapping):
                 raw_meta_map = {str(k): dict(v) for k, v in fetched.items() if isinstance(v, Mapping)}
-        except Exception:
+        except Exception:  # cleanup: ignore[blind-except] Fall back to declared metadata on driver errors.
             src_meta = getattr(source, 'metadata', None) or {}
             src_desc = getattr(source, 'descriptions', None) or {}
             for t in table_list:
@@ -395,7 +406,7 @@ def build_source_table_cards(
         tmeta = raw_meta_map.get(table) or {}
         try:
             tstats = stats_store.get(source, table)
-        except Exception:
+        except Exception:  # cleanup: ignore[blind-except] Cached stats lookup is best-effort.
             tstats = None
 
         schema: Mapping[str, Any] = {}
@@ -404,7 +415,7 @@ def build_source_table_cards(
                 got = source.get_schema(table)
                 if isinstance(got, Mapping):
                     schema = got
-            except Exception:
+            except Exception:  # cleanup: ignore[blind-except] Schema fallback is best-effort across backends.
                 schema = {}
 
         meta_cols = tmeta.get('columns') if isinstance(tmeta.get('columns'), Mapping) else {}
@@ -511,23 +522,10 @@ def _source_version_token(source: Source, tables: Sequence[str], context: Mappin
     upload_sig = ''
     if uploads is not None:
         upload_sig = f'{len(getattr(uploads, "uploads", ()))}:{len(getattr(uploads, "connections", ()))}'
-    schema_cols_sig = ''
-    if isinstance(source, DuckDBSource) and len(tables) <= _BULK_THRESHOLD:
-        conn = getattr(source, 'connection', None)
-        if conn is not None:
-            try:
-                with conn.cursor() as cur:
-                    rows = cur.execute(
-                        'SELECT table_name, column_name, data_type FROM information_schema.columns '
-                        'WHERE table_schema = current_schema() ORDER BY table_name, ordinal_position'
-                    ).fetchall()
-                schema_cols_sig = hashlib.sha256(repr(rows).encode()).hexdigest()[:16]
-            except Exception:
-                pass
     raw = (
         f'{id(source)}|{getattr(source, "_metadata_revision", 0)}|'
-        f'{getattr(source, "_schema_generation", 0)}|{_dirty_revision(source)}|'
-        f'{upload_sig}|{schema_cols_sig}|{sharing.share}|{sharing.mask_pii}|'
+        f'{getattr(source, "_schema_generation", 0)}|{getattr(source, "_cache_generation", 0)}|'
+        f'{_dirty_revision(source)}|{upload_sig}|{sharing.share}|{sharing.mask_pii}|'
         + '\0'.join(tables)
     )
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
@@ -543,13 +541,55 @@ def _document_publication_allowed(store, publication, *, assistant: bool) -> boo
         return False
 
 
+def _kick_service_backfill(service: Any) -> None:
+    """Ask ``ProjectDocuments``' running event loop to backfill table-card vectors asynchronously."""
+    loop = getattr(service, '_loop', None)
+    semantic = getattr(service, '_semantic', None)
+    store = getattr(service, '_store', None)
+    if loop is None or semantic is None or store is None or getattr(service, '_closed', False):
+        return
+    if not loop.is_running():
+        return
+
+    def _start() -> None:
+        if getattr(service, '_closed', False):
+            return
+        current = getattr(service, '_backfill', None)
+        if current is None or current.done():
+            service._backfill = asyncio.create_task(asyncio.to_thread(semantic.backfill, store))
+
+    try:
+        loop.call_soon_threadsafe(_start)
+    except RuntimeError:
+        pass
+
+
+def project_table_cards(context: dict[str, Any]) -> ProjectTableCards:
+    """Return the ``ProjectTableCards`` bound to ``context``, sharing the project's document store if present."""
+    existing = context.get(TABLE_CARDS_KEY)
+    if isinstance(existing, ProjectTableCards):
+        return existing
+    doc_service = context.get(DOCUMENT_SERVICE)
+    doc_session = context.get(DOCUMENT_SESSION)
+    service = doc_service if doc_service is not None else (
+        getattr(doc_session, '_service', None) if doc_session is not None else None
+    )
+    store = getattr(service, '_store', None) if service is not None else None
+    semantic = getattr(service, '_semantic', None) if service is not None else None
+    kick = partial(_kick_service_backfill, service) if service is not None else None
+    manager = ProjectTableCards(TableCardIndex(store, semantic=semantic), kick_backfill=kick)
+    context[TABLE_CARDS_KEY] = manager
+    return manager
+
+
 class ProjectTableCards:
     """Project-scoped manager that keeps ``TableCardIndex`` synchronized and enforces live per-user access."""
 
-    def __init__(self, index: TableCardIndex):
+    def __init__(self, index: TableCardIndex, *, kick_backfill: Callable[[], None] | None = None):
         self.index = index
         self._versions: dict[str, str] = {}
         self._lock = threading.RLock()
+        self._kick_backfill = kick_backfill
 
     def close(self) -> None:
         self.index.close()
@@ -575,16 +615,19 @@ class ProjectTableCards:
         include_documents: bool = True,
     ) -> tuple[int, int, int]:
         """Incrementally refresh cards for any source whose schema, metadata or publications changed."""
+        from .nodes import SOURCES_KEY
+
         with self._lock:
             added = updated = removed = 0
             active_refs: set[str] = set()
             live_sources = self._sources_in_context(context, sources)
+            all_bound_refs = set((context.get(SOURCES_KEY) or {}).keys())
 
             for ref, src in live_sources.items():
                 active_refs.add(ref)
                 try:
                     tables = list(listed_tables(src))
-                except Exception:
+                except Exception:  # cleanup: ignore[blind-except] Skip unreadable sources during incremental sync.
                     continue
                 token = _source_version_token(src, tables, context)
                 if not force and self._versions.get(ref) == token:
@@ -600,9 +643,12 @@ class ProjectTableCards:
             doc_session = context.get(DOCUMENT_SESSION) if include_documents else None
             if doc_session is not None and hasattr(doc_session, 'tables'):
                 try:
+                    if hasattr(doc_session, '_check'):
+                        doc_session._check()
                     pubs = doc_session.tables.available()
                 except (DocumentError, sqlite3.Error):
                     pubs = ()
+                mask_fn = looks_like_pii if sharing.mask_pii else None
                 for pub in pubs:
                     active_refs.add(pub.ref)
                     token = f'doc:{pub.version}:{pub.candidate_id}:{pub.revision}:{sharing.share}:{sharing.mask_pii}'
@@ -615,6 +661,7 @@ class ProjectTableCards:
                             publications=doc_session.tables._publications,
                             source_ref=pub.ref,
                             include_samples=shares_values(),
+                            mask_column=mask_fn,
                         )
                     except (DocumentError, sqlite3.Error):
                         continue
@@ -624,18 +671,24 @@ class ProjectTableCards:
                     removed += r
                     self._versions[pub.ref] = token
 
-            # Remove cards for unbound regular sources (never drop other users' document cards from a shared store).
+            # Only drop a non-document source when it is no longer bound in the editor's
+            # full SOURCES_KEY (never simply because it was absent from one user's subset).
+            keep_refs = active_refs | all_bound_refs
             for old_ref in list(self._versions):
-                if old_ref not in active_refs and not old_ref.startswith('document_'):
+                if old_ref not in keep_refs and not old_ref.startswith('document_'):
                     removed += self.index.remove_source(old_ref)
                     del self._versions[old_ref]
 
-            if (added or updated or removed) and self.index.semantic is not None:
-                # Keep vectors current if the semantic index is already active.
-                if self.index.semantic.status == 'ready':
-                    self.index.backfill_vectors()
+        if (added or updated or removed) and self.index.semantic is not None:
+            if self._kick_backfill is not None:
+                self._kick_backfill()
+            elif (
+                self.index.semantic.status == 'ready'
+                and 0 < (added + updated) <= _INLINE_BACKFILL_MAX
+            ):
+                self.index.backfill_vectors(timeout=_INLINE_BACKFILL_TIMEOUT)
 
-            return added, updated, removed
+        return added, updated, removed
 
     def allowed_cards_for(
         self,
@@ -646,6 +699,7 @@ class ProjectTableCards:
         source_filter: str | None = None,
         assistant: bool = True,
         include_documents: bool = True,
+        assistant_model: str | None = None,
     ) -> list[str]:
         """Compute the exact list of ``card_id``s the current session is authorized to read."""
         allowed: list[str] = []
@@ -668,7 +722,7 @@ class ProjectTableCards:
                 continue
             try:
                 tables = assistant_tables(src, context) if assistant else authorized_tables(src, context)
-            except Exception:
+            except Exception:  # cleanup: ignore[blind-except] Fail closed on sources that cannot be listed.
                 continue
             if scope is not None:
                 tables = scope.filter(src, tables)
@@ -677,27 +731,66 @@ class ProjectTableCards:
 
         doc_session = context.get(DOCUMENT_SESSION) if include_documents else None
         if doc_session is not None and hasattr(doc_session, 'tables'):
-            identity = session_identity(context)
-            session_ident = getattr(getattr(doc_session, '_rights', None), 'identity', None)
-            if session_ident is None or identity == session_ident:
-                try:
-                    pubs = doc_session.tables.available()
-                except (DocumentError, sqlite3.Error):
-                    pubs = ()
-                bound = getattr(doc_session.tables, '_bound', {})
-                for pub in pubs:
-                    if source_filter is not None and pub.ref != source_filter:
-                        continue
-                    if not _document_publication_allowed(doc_session._store, pub, assistant=assistant):
-                        continue
-                    doc_src = bound.get(pub.ref)
-                    if doc_src is not None:
-                        if not doc_src._read.allows(context, identity):
-                            continue
-                        if not can_access_table(doc_src, pub.table, context):
-                            continue
-                    allowed.append(make_card_id(pub.ref, pub.table))
+            allowed.extend(self._allowed_document_cards(
+                doc_session,
+                context,
+                scope=scope,
+                source_filter=source_filter,
+                assistant=assistant,
+                assistant_model=assistant_model,
+            ))
 
+        return allowed
+
+    @staticmethod
+    def _allowed_document_cards(
+        doc_session: Any,
+        context: Mapping[str, Any],
+        *,
+        scope: Any | None,
+        source_filter: str | None,
+        assistant: bool,
+        assistant_model: str | None,
+    ) -> list[str]:
+        """Authorize DX33 published document tables fail-closed against session, catalog, and scope."""
+        try:
+            if hasattr(doc_session, '_check'):
+                doc_session._check()
+        except (DocumentError, sqlite3.Error):
+            return []
+        rights = getattr(doc_session, '_rights', None)
+        if rights is None:
+            return []
+        if assistant:
+            if not getattr(rights, 'assistant', False):
+                return []
+            if assistant_model is not None and assistant_model not in rights.settings.models:
+                return []
+        identity = session_identity(context)
+        if identity is None or identity != getattr(rights, 'identity', None):
+            return []
+        try:
+            pubs = doc_session.tables.available()
+        except (DocumentError, sqlite3.Error):
+            return []
+        bound = getattr(doc_session.tables, '_bound', {})
+        allowed: list[str] = []
+        for pub in pubs:
+            if source_filter is not None and pub.ref != source_filter:
+                continue
+            doc_src = bound.get(pub.ref)
+            if doc_src is None:
+                # Fail closed when a catalog rule or alias prevented binding this publication.
+                continue
+            if not doc_src._read.allows(context, identity):
+                continue
+            if not can_access_table(doc_src, pub.table, context):
+                continue
+            if scope is not None and (not scope.allows_source(doc_src) or not scope.allows_table(doc_src, pub.table)):
+                continue
+            if not _document_publication_allowed(doc_session._store, pub, assistant=assistant):
+                continue
+            allowed.append(make_card_id(pub.ref, pub.table))
         return allowed
 
     def search(
@@ -711,6 +804,7 @@ class ProjectTableCards:
         limit: int = 8,
         assistant: bool = True,
         include_documents: bool = True,
+        assistant_model: str | None = None,
         sync: bool = True,
     ) -> TableSearchResult:
         """Sync changed schemas, search strictly within the caller's authorized cards, and recheck before delivery."""
@@ -723,6 +817,7 @@ class ProjectTableCards:
             source_filter=source_filter,
             assistant=assistant,
             include_documents=include_documents,
+            assistant_model=assistant_model,
         )
         result = self.index.search(query, allowed_cards=allowed, limit=limit)
         if not result.hits:
@@ -735,6 +830,7 @@ class ProjectTableCards:
             source_filter=source_filter,
             assistant=assistant,
             include_documents=include_documents,
+            assistant_model=assistant_model,
         ))
         checked = tuple(hit for hit in result.hits if hit.card.card_id in still_allowed)
         return TableSearchResult(
@@ -744,24 +840,3 @@ class ProjectTableCards:
             total_scoped=result.total_scoped,
             truncated=result.truncated,
         )
-
-
-def project_table_cards(context: dict[str, Any]) -> ProjectTableCards:
-    """Return the ``ProjectTableCards`` bound to ``context``, sharing the project's document store if present."""
-    existing = context.get(TABLE_CARDS_KEY)
-    if isinstance(existing, ProjectTableCards):
-        return existing
-    doc_service = context.get(DOCUMENT_SERVICE)
-    doc_session = context.get(DOCUMENT_SESSION)
-    store = None
-    semantic = None
-    if doc_service is not None:
-        store = getattr(doc_service, '_store', None)
-        semantic = getattr(doc_service, '_semantic', None)
-    elif doc_session is not None:
-        service = getattr(doc_session, '_service', None)
-        store = getattr(doc_session, '_store', None)
-        semantic = getattr(service, '_semantic', None) if service is not None else None
-    manager = ProjectTableCards(TableCardIndex(store, semantic=semantic))
-    context[TABLE_CARDS_KEY] = manager
-    return manager
