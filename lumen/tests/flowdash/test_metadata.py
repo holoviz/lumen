@@ -455,6 +455,46 @@ def test_drawer_revalidates_awaited_unbound_stats_after_table_replacement(tmp_pa
         source.close()
 
 
+def test_drawer_reawaits_slow_recompute_after_table_replacement(tmp_path, monkeypatch):
+    source = DuckDBSource(uri=":memory:", name="shop")
+    source._connection.execute(f"CREATE TABLE orders AS {TABLES['orders']}")
+    source.tables = {"orders": "SELECT * FROM orders"}
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
+    try:
+        store = get_stats_store()
+        drawer = _Drawer(project, monkeypatch)
+        drawer.view.open_table("shop", "orders")
+        drawer.run(0)
+        assert drawer.view._detail.rows == 4 and drawer.view._detail.stats is None
+        pending = drawer.view._detail.stats_pending
+        drawer.release.set()
+        assert pending.result(10).rows == 4
+
+        # Replace the physical table without invalidating the stats store and hold the
+        # recompute past the drawer's timeout so _await_stats receives a new pending future.
+        source._connection.execute("CREATE OR REPLACE TABLE orders AS SELECT * FROM orders WHERE order_id <= 2")
+        source.clear_cache()
+        assert len(store._memory) == 1
+
+        drawer.release.clear()
+        drawer.run(0)
+        assert drawer.view._detail.rows == 2
+        assert drawer.view._detail.stats is None
+        assert drawer.view._detail.stats_pending is not None
+        assert drawer.view._detail.stats_pending is not pending
+        assert len(drawer.queued) == 1
+
+        drawer.finish()
+        assert drawer.view._detail.stats is not None
+        assert drawer.view._detail.stats.rows == 2
+        assert drawer.view._detail.stats_pending is None
+        assert drawer.queued == []
+        assert drawer.profiles == ["orders", "orders"]
+    finally:
+        source.close()
+
+
 def test_drawer_refresh_supersedes_an_unfinished_opening(project, source, monkeypatch):
     drawer = _Drawer(project, monkeypatch)
     drawer.view.open_table("shop", "orders")

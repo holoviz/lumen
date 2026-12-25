@@ -1456,9 +1456,13 @@ class CatalogSettings(Viewer):
             if not current():
                 return
             # Cacheable queries go through the store's normal validated lookup
-            # so modification checks still run; bound queries are not cached,
-            # so their awaited result is shown directly.
-            supplied = stats if getattr(pending, "bound", False) else None
+            # so modification checks still run; bound queries (and empty
+            # failed profiles that were not cached) are passed directly.
+            supplied = (
+                stats
+                if (getattr(pending, "bound", False) or (stats is not None and not stats.columns))
+                else None
+            )
             result.append(table_detail(source, table, visible=visible, ref=ref, stats=supplied, include_sample=False))
 
         def done():
@@ -1467,6 +1471,8 @@ class CatalogSettings(Viewer):
                     result[0], sample=self._detail.sample, sample_error=self._detail.sample_error,
                 )
                 self._render_detail()
+                if self._detail.stats_pending is not None and self._detail.stats_pending is not pending:
+                    self._await_stats(ref, table, source, self._detail.stats_pending, visible)
 
         self._schedule(work, done)
 

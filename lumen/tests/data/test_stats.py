@@ -1692,30 +1692,45 @@ async def test_cancelling_schedule_before_yielding_releases_flight():
         source.close()
 
 
-async def test_cancelling_one_scheduled_owner_keeps_flight_for_other_owner():
+async def test_cancelling_one_scheduled_owner_keeps_flight_for_other_owner(monkeypatch):
     source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i"})
     store = TableStatsStore(cache_dir=None)
+    main_loop = asyncio.get_running_loop()
+    first_queued = asyncio.Event()
+    slots: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+    slots_lock = threading.Lock()
+
+    def blocked_slot(_identity: str) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with slots_lock:
+            sem = slots.setdefault(loop, asyncio.Semaphore(0))
+        if loop is main_loop:
+            first_queued.set()
+        return sem
+
+    monkeypatch.setattr(store, "_async_slot", blocked_slot)
+    second_started = threading.Event()
+    second_done = threading.Event()
+    second_loop_ref: list[asyncio.AbstractEventLoop] = []
+    second_result: list = []
+    thread: threading.Thread | None = None
     try:
-        # First owner schedules on the current loop and cancels before yielding.
+        # First owner schedules on the current loop and queues on its blocked slot.
         first = store.schedule(source, ["t"])
         assert len(store._flights) == 1
         flight = next(iter(store._flights.values()))
 
-        # A second loop schedules the same table before the first claims it,
-        # sharing the unclaimed flight reservation.
-        second_started = threading.Event()
-        second_release = threading.Event()
-        second_done = threading.Event()
-        second_result: list = []
-
+        # A second loop schedules the same table while the flight is unclaimed.
         def run_other_loop():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
                 async def body():
+                    with slots_lock:
+                        slots[loop] = asyncio.Semaphore(0)
+                    second_loop_ref.append(loop)
                     other = store.schedule(source, ["t"])
                     second_started.set()
-                    await asyncio.to_thread(second_release.wait, 10)
                     second_result.extend(await asyncio.gather(*other))
 
                 loop.run_until_complete(body())
@@ -1726,19 +1741,34 @@ async def test_cancelling_one_scheduled_owner_keeps_flight_for_other_owner():
         thread = threading.Thread(target=run_other_loop)
         thread.start()
         assert await asyncio.to_thread(second_started.wait, 10)
+        await asyncio.wait_for(first_queued.wait(), 10)
+        assert flight.claimed is False
 
-        # Cancelling the first task must NOT release the shared unclaimed flight
-        # while the second owner still holds it.
+        # Cancelling the first task while queued must NOT release the shared
+        # unclaimed flight while the second owner still holds it.
         for task in first:
             task.cancel()
         await asyncio.gather(*first, return_exceptions=True)
         assert flight in store._flights.values()
+        assert flight.claimed is False
 
-        # Once the second owner runs and finishes, the flight is released.
-        second_release.set()
+        # Release the second loop's slot so the remaining owner claims and finishes it.
+        second_loop = second_loop_ref[0]
+        with slots_lock:
+            second_sem = slots[second_loop]
+        second_loop.call_soon_threadsafe(second_sem.release)
         assert await asyncio.to_thread(second_done.wait, 10)
         thread.join(10)
         assert len(second_result) == 1 and second_result[0].rows == 1
         assert store._flights == {}
     finally:
+        if thread is not None and second_loop_ref and not second_done.is_set():
+            with slots_lock:
+                sem = slots.get(second_loop_ref[0])
+            if sem is not None:
+                try:
+                    second_loop_ref[0].call_soon_threadsafe(sem.release)
+                except RuntimeError:
+                    pass
+            thread.join(10)
         source.close()

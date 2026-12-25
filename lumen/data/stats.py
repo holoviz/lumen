@@ -134,6 +134,10 @@ def _canonical_binding(value: Any, _seen: set[int] | None = None) -> Any:
     A type-tagged, hashable canonical form of `value` for exact binding
     comparison, preserving IEEE-754 float bits, Decimal scale/sign and
     NumPy scalar types, or `_UNVERIFIABLE` for unsupported types or cycles.
+    Only stdlib `datetime.timezone` and `zoneinfo.ZoneInfo` timezones are
+    verified; third-party `tzinfo` implementations (such as `pytz` or
+    `dateutil`, which pandas 2.x produces for string timezones) return
+    `_UNVERIFIABLE` by design so unverifiable bindings fail safe.
     """
     cls = type(value)
     if cls is type(None):
@@ -2959,30 +2963,31 @@ class TableStatsStore(param.Parameterized):
         self, loop: asyncio.AbstractEventLoop, source: Source, table: str, snapshot: _Snapshot, key: tuple
     ) -> asyncio.Future:
         """Reserve a flight and start `_run` on `loop`, releasing if cancelled before starting."""
-        flight = self._flight(key)
-        flight.owners += 1
-        released = False
+        with self._lock:
+            flight = self._flight(key)
+            flight.owners += 1
+            released = False
 
-        def release_owner(done_task: asyncio.Future | None = None) -> None:
-            nonlocal released
-            with self._lock:
-                if done_task is not None and self._tasks.get(key) is done_task:
-                    self._tasks.pop(key, None)
-                if released:
-                    return
-                released = True
-                flight.owners -= 1
-                if not flight.claimed and flight.owners == 0:
-                    self._release(key, flight)
+            def release_owner(done_task: asyncio.Future | None = None) -> None:
+                nonlocal released
+                with self._lock:
+                    if done_task is not None and self._tasks.get(key) is done_task:
+                        self._tasks.pop(key, None)
+                    if released:
+                        return
+                    released = True
+                    flight.owners -= 1
+                    if not flight.claimed and flight.owners == 0:
+                        self._release(key, flight)
 
-        try:
-            task = loop.create_task(self._run(source, table, snapshot, key, flight, release_owner))
-        except BaseException:
-            release_owner()
-            raise
-        self._tasks[key] = task
-        task.add_done_callback(release_owner)
-        return task
+            try:
+                task = loop.create_task(self._run(source, table, snapshot, key, flight, release_owner))
+            except BaseException:
+                release_owner()
+                raise
+            self._tasks[key] = task
+            task.add_done_callback(release_owner)
+            return task
 
     async def _run(self, source, table, snapshot, key, flight=None, release_owner=None):
         """
