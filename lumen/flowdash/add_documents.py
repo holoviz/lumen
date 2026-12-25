@@ -70,7 +70,7 @@ class AddRemote:
             self.providers = {
                 key: PROVIDERS[key] for key in snapshot.providers
                 if key in PROVIDERS and (
-                    key != 's3' or any(f.name == 'endpoint' and f.options for f in PROVIDERS[key].fields)
+                    key == 'http' or any(f.name == 'endpoint' and f.options for f in PROVIDERS[key].fields)
                 )
             }
         self.button.visible = bool(self.providers)
@@ -137,7 +137,7 @@ class AddRemote:
                 control = pn.ui.PasswordInput if field.secret or field.name == 'endpoint' else pn.ui.TextInput
                 widget = _keep_out_of_log(control(
                     **options, disabled=fixed, placeholder='Saved destination' if fixed else field.placeholder,
-                    max_length=8192,
+                    max_length=16384 if field.secret else 8192,
                 ))
                 widget.param.watch(self._reset, 'value_input')
             self._fields[field.name] = widget
@@ -169,7 +169,13 @@ class AddRemote:
         except TransientError:
             message = 'Server busy or unreachable. Try again later.'
         except DocumentError as exc:
-            if self.provider.value == 's3':
+            if self.provider.value == 'azure':
+                message = {
+                    'limit': 'Object too large. Check the size limit.',
+                    'missing': 'Container or directory not found. Check the account, container and directory.',
+                    'missing_extra': 'Install lumen[docs-cloud] to connect S3 and cloud object stores.',
+                }.get(exc.code, 'Check the account, container, directory, filters and credentials.')
+            elif self.provider.value in ('s3', 'gcs'):
                 message = {
                     'limit': 'Object too large. Check the size limit.',
                     'missing': 'Bucket or prefix not found. Check the bucket and prefix.',

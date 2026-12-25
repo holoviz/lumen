@@ -394,6 +394,43 @@ Choose **Save and sync** to create a private collection with assistant access of
 
 Repeat sync compares ETag (including multipart ETags), version ID and byte size rather than treating an ETag as a content hash, skipping unchanged objects without downloading bytes. Conditional reads (`If-Match` and version ID when available) catch objects modified during download. Deletions are inferred only after a complete listing; a failed page preserves existing publications. A 401 or 403 response suspends the connection and hides its publications until a successful sync. Editing the endpoint profile, bucket, prefix, filters or size limit requires entering credentials again.
 
+#### Sync Azure Blob, ADLS Gen2 and GCS collections
+
+With `lumen[docs-cloud]` installed and `FLOWDASH_SECRET_KEY` set, configure operator-approved HTTPS profiles in `LUMEN_DOCUMENT_AZURE_PROFILES` and `LUMEN_DOCUMENT_GCS_PROFILES`:
+
+```bash
+export LUMEN_DOCUMENT_AZURE_PROFILES='{
+  "corp-blob": {
+    "label": "Azure Blob (contoso)",
+    "endpoint": "https://contosostorage.blob.core.windows.net",
+    "namespace": "blob"
+  },
+  "corp-adls": {
+    "label": "ADLS Gen2 (contoso)",
+    "endpoint": "https://contosostorage.dfs.core.windows.net",
+    "namespace": "adls"
+  }
+}'
+export LUMEN_DOCUMENT_GCS_PROFILES='{
+  "gcp-main": {
+    "label": "Google Cloud Storage",
+    "endpoint": "https://storage.googleapis.com"
+  }
+}'
+```
+
+Azure Blob profiles use `obstore`'s `AzureStore` with explicit credentials (`bearer_token`, `sas_token` or `account_key`). ADLS Gen2 profiles (`"namespace": "adls"`) use a guarded DFS REST adapter that normalizes hierarchical directory markers, enforces directory path boundaries, resumes via `x-ms-continuation` tokens and treats per-file POSIX ACL 403 responses separately from account-level denials. GCS profiles use a guarded JSON API adapter with `nextPageToken` pagination, explicit OAuth2 access tokens or service account JSON keys (minted only against the profile's approved `token_uri`), and generation-pinned conditional reads.
+
+Lumen never reads ambient `AZURE_*`, `GOOGLE_*` or proxy environment variables as a credential or endpoint fallback, and never displays SAS tokens or credentials in URLs, labels, checkpoints or logs. Editing the endpoint profile, storage account, container/filesystem, GCP project, bucket, prefix, filters or size limit invalidates saved credentials and requires entering them again.
+
+As a named admin, open **Data > Documents > Connect remote** and choose **Azure Blob / ADLS Gen2** or **Google Cloud Storage**. Use **Test connection** to estimate matching files and bytes without downloading object bodies, then **Save and sync** to run background indexing through the shared queue and remediation cards.
+
+![Azure ADLS Gen2 directory configuration with masked SAS field](../assets/configuration/azure-directory-config.png)
+
+![Azure and GCS collection status with masked connection edit fields](../assets/configuration/gcs-collection-status.png)
+
+Same-name objects in different directories stay separate documents. Repeat sync validates ETag, version or generation and size, skipping unchanged objects. A failed listing page preserves existing publications and resumes from the saved continuation token. Per-file 403 denials hide only the denied file without implying deletion of other files; confirmed 401 or listing denials suspend the collection and hide stale previews until a successful sync.
+
 #### Upload private documents
 
 Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
