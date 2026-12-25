@@ -1,3 +1,4 @@
+import importlib.metadata
 import json
 import os
 import subprocess
@@ -12,7 +13,33 @@ import pytest
 from lumen.tests import free_threading
 
 
-def test_no_known_gil_packages():
+@pytest.mark.parametrize(("installed", "listed"), [
+    ("6.2.1", True),
+    ("6.2.0", True),
+    ("7.0.0b1", False),
+    ("7.0.0b2", False),
+    ("7.0.0", False),
+    (None, False),
+])
+def test_lxml_known_gil_entry_depends_on_installed_version(monkeypatch, installed, listed):
+    def fake_version(name: str) -> str:
+        if installed is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(free_threading.importlib.metadata, "version", fake_version)
+
+    known = free_threading._needs_the_gil()
+
+    if listed:
+        assert "lxml" in known
+        assert installed in known["lxml"]
+    else:
+        assert "lxml" not in known
+
+
+@pytest.mark.skipif(not free_threading.FREE_THREADED, reason="Needs a free-threaded Python build.")
+def test_no_known_gil_packages_on_free_threaded():
     assert free_threading.NEEDS_THE_GIL == {}
 
 
@@ -27,12 +54,19 @@ def test_lumen_features_keep_the_gil_off_without_python_gil_env():
     # support flips sys._is_gil_enabled() back to True.
     env = {k: v for k, v in os.environ.items() if k != "PYTHON_GIL"}
     code = textwrap.dedent("""
+        import importlib.metadata
         import io
         import sys
 
+        import lxml
+        import lxml.etree
+        import lxml.html
         import pandas as pd
 
+        from packaging.version import Version
+
         assert not sys._is_gil_enabled(), "Interpreter started with GIL enabled"
+        assert Version(importlib.metadata.version("lxml")).major >= 7
 
         import lumen
         import lumen.documents
@@ -71,10 +105,11 @@ def test_lumen_features_keep_the_gil_off_without_python_gil_env():
         assert "SELECT 1" in parsed_yaml["sql"]
 
         try:
-            import openpyxl  # noqa: F401
+            import openpyxl
         except ImportError:
             pass
         else:
+            assert openpyxl.LXML, "Expected openpyxl to use lxml 7"
             buf = io.BytesIO()
             pd.DataFrame({"a": [1, 2], "b": ["x", "y"]}).to_excel(buf, index=False)
             assert pd.ExcelFile(io.BytesIO(buf.getvalue())).sheet_names == ["Sheet1"]
@@ -82,7 +117,8 @@ def test_lumen_features_keep_the_gil_off_without_python_gil_env():
             parsed = read_file_to_dataframes(buf, "xlsx", alias="sheet")
             assert list(parsed.tables["sheet"]["a"]) == [1, 2]
 
-        forbidden = {"lxml", "lxml.etree", "_ruamel_yaml", "ruamel.yaml.clib"}
+        assert "lxml.etree" in sys.modules
+        forbidden = {"_ruamel_yaml", "ruamel.yaml.clib"}
         loaded = forbidden & sys.modules.keys()
         assert not loaded, f"Loaded GIL-requiring modules: {sorted(loaded)}"
         assert not sys._is_gil_enabled(), "GIL was re-enabled during Lumen feature execution"

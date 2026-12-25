@@ -59,6 +59,8 @@ tqdm = "*"
 # so pixi ignores its mcp extra. The mcp extra of panel-flowdash brings panel-agents[pydantic-ai].
 [feature.flowdash.dependencies]
 fastmcp = ">=3.3.0,<4.2.6"
+# Normal envs take lxml from conda-forge; py314t installs lxml >=7.0.0b1 from PyPI for free-threading support.
+lxml = "*"
 # Building panel-flowdash from git below compiles its component bundles with esbuild.
 # On Windows, uv's build step does not add conda's Library/bin to PATH, so CI installs
 # esbuild globally via npm before pixi-install (ESBUILD_VERSION in .github/workflows/test.yaml,
@@ -114,10 +116,13 @@ COVERAGE_CORE = "sysmon"
 [feature.py314t.dependencies]
 python-freethreading = "3.14.*"
 
+[feature.py314t.pypi-dependencies]
+# lxml 7 declares free-threading support (Py_MOD_GIL_NOT_USED); conda-forge only has 6.x.
+lxml = ">=7.0.0b1"
+
 [feature.py314t.activation.env]
 COVERAGE_CORE = "sysmon"
 PYTHON_GIL = "0"
-OPENPYXL_LXML = "False"
 
 [feature.ai.dependencies]
 chardet = "*"

@@ -32,9 +32,9 @@ def test_panel_flowdash_with_its_agent_extra_is_a_core_dependency():
     assert flowdash[0].extras == {"agent"}
 
 
-def test_core_dependencies_omit_lxml_and_require_pure_ruamel_yaml():
+def test_core_dependencies_keep_lxml_and_require_pure_ruamel_yaml():
     requirements = {Requirement(r).name.lower(): Requirement(r) for r in _requirements()}
-    assert "lxml" not in requirements
+    assert "lxml" in requirements
     assert "ruamel.yaml" in requirements
     assert "0.18.10" not in requirements["ruamel.yaml"].specifier
     assert "0.19.0" in requirements["ruamel.yaml"].specifier

@@ -29,6 +29,7 @@ dependencies = [
     "bokeh >=3.9.0",
     "chardet",
     "duckdb >=1.2.0",
+    "lxml",
     "h11 >=0.16",
     "holoviews >=1.17.0",
     "httpx",
@@ -75,7 +76,7 @@ docs = ['panel-pdf>=0.1.0', 'pypdfium2>=5', 'pypdf>=6.8']
 docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
 docs-embed = ['lumen[docs]', 'model2vec>=0.7,<0.8', 'tokenizers>=0.20,<1']
 docs-onnx = ['lumen[docs]', 'onnxruntime>=1.20', 'tokenizers>=0.20,<1']
-tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'polars']
+tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
 dev = [
     'lumen[tests,sql,ai-openai,xarray,geo,evals]',
 ]

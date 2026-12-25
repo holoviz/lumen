@@ -220,7 +220,7 @@ class SyncJob:
         if launcher is not None:
             base = self._text_base = launcher.profile
         else:
-            self._text_base = f"local:html-v1:markdown-it-{package_version('markdown-it-py')}"
+            self._text_base = f"local:lxml-{package_version('lxml')}:markdown-it-{package_version('markdown-it-py')}"
             try:
                 base = DocumentLibrary.parser_profile()
             except DocumentError as exc:
