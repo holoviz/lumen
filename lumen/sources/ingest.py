@@ -4,15 +4,217 @@ geospatial formats) into DataFrames for a DuckDB source.
 """
 from __future__ import annotations
 
+import csv
 import io
 import json
+import re
 import zipfile
 
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 
 import pandas as pd
 
 from ..util import detect_file_encoding, normalize_table_name
+
+_DISPLAY_NONE_RE = re.compile(r"display\s*:\s*none", re.IGNORECASE)
+_MAX_HTML_COLSPAN = 256
+_MAX_HTML_CELLS = 100_000
+
+
+def _is_hidden_attrs(attrs: dict[str, str]) -> bool:
+    if "hidden" in attrs:
+        return True
+    style = attrs.get("style", "")
+    return bool(style and _DISPLAY_NONE_RE.search(style))
+
+
+def _parse_span(value: str | None, limit: int) -> int:
+    if not value:
+        return 1
+    digits = value.strip().lstrip("0")
+    if not digits.isascii() or not digits.isdecimal():
+        return 1
+    return limit if len(digits) > len(str(limit)) else min(int(digits), limit)
+
+
+class _HTMLTableParser(HTMLParser):
+    """Pure-Python HTML table extractor compatible with pandas.read_html."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: list[dict[str, list[list[tuple[str, str, int, int]]]]] = []
+        self._stack: list[dict] = []
+        self._skip_depth = 0
+        self._skip_tags: list[str] = []
+
+    def _finish_cell(self, table: dict) -> None:
+        cell = table["cell"]
+        if cell is None:
+            return
+        text = " ".join("".join(cell["parts"]).split())
+        table["row"].append((cell["tag"], text, cell["rowspan"], cell["colspan"]))
+        table["cell"] = None
+
+    def _finish_row(self, table: dict) -> None:
+        self._finish_cell(table)
+        row = table["row"]
+        if row is not None:
+            if row:
+                table[table["section"]].append(row)
+            table["row"] = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attrib: dict[str, str] = {}
+        for k, v in attrs:
+            attrib.setdefault(k, "" if v is None else v)
+        if self._skip_depth:
+            if tag not in ("br", "hr", "img", "meta", "link", "input", "col", "area", "base", "embed", "param", "source", "track", "wbr"):
+                self._skip_depth += 1
+                self._skip_tags.append(tag)
+            return
+        if tag in ("style", "script") or _is_hidden_attrs(attrib):
+            if tag not in ("br", "hr", "img", "meta", "link", "input", "col", "area", "base", "embed", "param", "source", "track", "wbr"):
+                self._skip_depth = 1
+                self._skip_tags = [tag]
+            return
+        if tag == "table":
+            table = {
+                "thead": [],
+                "tbody": [],
+                "tfoot": [],
+                "section": "tbody",
+                "row": None,
+                "cell": None,
+            }
+            self.tables.append(table)
+            self._stack.append(table)
+            return
+        if not self._stack:
+            return
+        table = self._stack[-1]
+        if tag in ("thead", "tbody", "tfoot"):
+            self._finish_row(table)
+            table["section"] = tag
+        elif tag == "tr":
+            self._finish_row(table)
+            table["row"] = []
+        elif tag in ("td", "th"):
+            if table["row"] is None:
+                table["row"] = []
+            self._finish_cell(table)
+            table["cell"] = {
+                "tag": tag,
+                "parts": [],
+                "rowspan": _parse_span(attrib.get("rowspan"), _MAX_HTML_CELLS),
+                "colspan": _parse_span(attrib.get("colspan"), _MAX_HTML_COLSPAN),
+            }
+        elif tag == "br" and table["cell"] is not None:
+            table["cell"]["parts"].append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "br" and not self._skip_depth and self._stack and self._stack[-1]["cell"] is not None:
+            self._stack[-1]["cell"]["parts"].append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._skip_depth:
+            if tag in self._skip_tags:
+                while self._skip_tags:
+                    popped = self._skip_tags.pop()
+                    self._skip_depth -= 1
+                    if popped == tag:
+                        break
+            return
+        if not self._stack:
+            return
+        table = self._stack[-1]
+        if tag == "table":
+            self._finish_row(table)
+            self._stack.pop()
+        elif tag in ("thead", "tbody", "tfoot"):
+            self._finish_row(table)
+            table["section"] = "tbody"
+        elif tag == "tr":
+            self._finish_row(table)
+        elif tag in ("td", "th") and table["cell"] is not None:
+            self._finish_cell(table)
+
+    def close(self) -> None:
+        super().close()
+        while self._stack:
+            self._finish_row(self._stack.pop())
+        self.tables = [t for t in self.tables if t["thead"] or t["tbody"] or t["tfoot"]]
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth or not self._stack:
+            return
+        cell = self._stack[-1]["cell"]
+        if cell is not None:
+            cell["parts"].append(data)
+
+
+def _expand_html_rows(rows: list[list[tuple[str, str, int, int]]]) -> list[list[str]]:
+    if not rows:
+        return []
+    grid: list[list[str]] = [[] for _ in rows]
+    occupied: dict[tuple[int, int], str] = {}
+    n_rows = len(rows)
+    total_cells = 0
+    for r, row in enumerate(rows):
+        c = 0
+        for _tag, text, rowspan, colspan in row:
+            while (r, c) in occupied:
+                grid[r].append(occupied.pop((r, c)))
+                c += 1
+            height = min(rowspan, n_rows - r)
+            width = min(colspan, _MAX_HTML_COLSPAN)
+            total_cells += height * width
+            if total_cells > _MAX_HTML_CELLS:
+                raise ValueError("HTML table exceeds cell limit")
+            for dr in range(height):
+                for dc in range(width):
+                    if dr == 0:
+                        grid[r].append(text)
+                    else:
+                        occupied[(r + dr, c + dc)] = text
+            c += width
+        while (r, c) in occupied:
+            grid[r].append(occupied.pop((r, c)))
+            c += 1
+    return grid
+
+
+def _html_table_to_dataframe(table: dict[str, list[list[tuple[str, str, int, int]]]]) -> pd.DataFrame:
+    thead = table["thead"]
+    tbody = table["tbody"]
+    tfoot = table["tfoot"]
+    if not thead and tbody:
+        split = 0
+        while split < len(tbody) and all(cell[0] == "th" for cell in tbody[split]):
+            split += 1
+        if split:
+            thead = tbody[:split]
+            tbody = tbody[split:]
+    head = _expand_html_rows(thead)
+    body = _expand_html_rows(tbody)
+    foot = _expand_html_rows(tfoot)
+    all_rows = head + body + foot
+    if not all_rows:
+        return pd.DataFrame()
+    width = max(len(r) for r in all_rows)
+    padded = [r + [""] * (width - len(r)) for r in all_rows]
+    header: int | list[int] | None = None
+    if head:
+        if len(head) == 1:
+            header = 0
+        else:
+            non_empty = [i for i, r in enumerate(head) if any(cell for cell in r)]
+            header = non_empty or 0
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerows(padded)
+    buf.seek(0)
+    return pd.read_csv(buf, header=header, skip_blank_lines=False)
 
 
 def read_html_tables(content: str | bytes, base_alias: str) -> dict[str, pd.DataFrame]:
@@ -39,7 +241,10 @@ def read_html_tables(content: str | bytes, base_alias: str) -> dict[str, pd.Data
     """
     if isinstance(content, bytes):
         content = content.decode(detect_file_encoding(content))
-    tables = pd.read_html(io.StringIO(content))
+    parser = _HTMLTableParser()
+    parser.feed(content)
+    parser.close()
+    tables = [_html_table_to_dataframe(t) for t in parser.tables]
     if not tables:
         raise ValueError("No HTML tables found")
     if len(tables) == 1:

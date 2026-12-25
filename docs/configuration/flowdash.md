@@ -229,7 +229,7 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 ```bash
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
-RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5' markdown-it-py lxml
+RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5' markdown-it-py
 # Optional for English OCR. Install other language packs here as needed.
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
 COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py extractors/text.py /opt/parser/

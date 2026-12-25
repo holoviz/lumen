@@ -29,9 +29,7 @@ _WORKER_KEY = "lumen_extension_modules"
 
 # Packages known to need the GIL, with why; the check reports them without
 # failing. Remove an entry once a release declares free-threading support.
-NEEDS_THE_GIL = {
-    "lxml": "a required dependency; no lxml release declares free-threading support yet (6.2.1)",
-}
+NEEDS_THE_GIL: dict[str, str] = {}
 
 # Imports the modules named in argv one by one and prints, as JSON, the
 # module the first GIL warning named and the index of the import that

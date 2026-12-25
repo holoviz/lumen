@@ -36,7 +36,6 @@ httpx = "*"
 hvplot = "*"
 jinja2 = ">3.0"
 jsonschema = "*"
-lxml = "*"
 markdown-it-py = "*"
 narwhals = ">=2"
 numpy = "*"
@@ -76,6 +75,8 @@ esbuild = "==0.28.1"
 # scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
+# PyPI ruamel.yaml >=0.19 is pure Python (clib is an optional extra); conda-forge still pulls ruamel.yaml.clib.
+ruamel-yaml = ">=0.19"
 
 # fastmcp's dependencies (caio) have no free-threaded build, so the 3.14t env installs
 # panel-flowdash without the mcp extra. test_import.py checks the rev matches the flowdash feature.
@@ -84,6 +85,7 @@ esbuild = "==0.28.1"
 
 [feature.flowdash-314t.pypi-dependencies]
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent"] }
+ruamel-yaml = ">=0.19"
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -115,6 +117,7 @@ python-freethreading = "3.14.*"
 [feature.py314t.activation.env]
 COVERAGE_CORE = "sysmon"
 PYTHON_GIL = "0"
+OPENPYXL_LXML = "False"
 
 [feature.ai.dependencies]
 chardet = "*"
@@ -194,6 +197,9 @@ test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup --durati
 [feature.test-314t.dependencies]
 cryptography = "*"
 sqlalchemy = "*"
+
+[feature.test-314t.pypi-dependencies]
+openpyxl = "*"
 
 [feature.test.tasks]
 eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'

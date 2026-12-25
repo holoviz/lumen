@@ -1,5 +1,8 @@
 import json
+import os
 import subprocess
+import sys
+import textwrap
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -9,9 +12,83 @@ import pytest
 from lumen.tests import free_threading
 
 
+def test_no_known_gil_packages():
+    assert free_threading.NEEDS_THE_GIL == {}
+
+
 @pytest.mark.skipif(not free_threading.FREE_THREADED, reason="Needs a free-threaded Python build.")
 def test_extension_modules_with_free_threading_support_keep_the_gil_off():
     assert free_threading.modules_enabling_the_gil({"_json", "numpy._core._multiarray_umath"}) == {}
+
+
+@pytest.mark.skipif(not free_threading.FREE_THREADED, reason="Needs a free-threaded Python build.")
+def test_lumen_features_keep_the_gil_off_without_python_gil_env():
+    # Without PYTHON_GIL=0, importing any C extension that lacks free-threading
+    # support flips sys._is_gil_enabled() back to True.
+    env = {k: v for k, v in os.environ.items() if k != "PYTHON_GIL"}
+    code = textwrap.dedent("""
+        import io
+        import sys
+
+        import pandas as pd
+
+        assert not sys._is_gil_enabled(), "Interpreter started with GIL enabled"
+
+        import lumen
+        import lumen.documents
+        import lumen.documents.sync
+        import lumen.flowdash
+        from panel_flowdash.project import parse_project_data
+        from ruamel.yaml import YAML
+        from ruamel.yaml.scalarstring import LiteralScalarString
+
+        from lumen.documents.extractors.text import extract
+        from lumen.sources.ingest import read_file_to_dataframes, read_html_tables
+
+        html = (
+            b"<!doctype html><html><head><title>x</title></head><body>"
+            b"<h1>Report</h1><p>Alpha &amp; Beta</p>"
+            b"<table><caption>T</caption><tr><th>A</th><th>B</th></tr>"
+            b"<tr><td>1</td><td>2</td></tr></table></body></html>"
+        )
+        res = extract(html, "html")
+        assert len(res["sections"]) == 4
+
+        md = extract(b"# Title\\n\\nBody text\\n", "markdown")
+        assert len(md["sections"]) == 2
+
+        tables = read_html_tables(html, "data")
+        assert list(tables["data"]["A"]) == [1]
+
+        # Exercise the exact ruamel.yaml paths metrics_admin and metrics_edit use.
+        rt = YAML()
+        buf_yaml = io.StringIO()
+        rt.dump({"sql": LiteralScalarString("SELECT 1\\nFROM sales\\n")}, buf_yaml)
+        yaml_text = buf_yaml.getvalue()
+        assert "SELECT 1" in yaml_text
+        assert YAML(typ="safe", pure=True).compose(yaml_text) is not None
+        parsed_yaml, _ = parse_project_data(yaml_text, None)
+        assert "SELECT 1" in parsed_yaml["sql"]
+
+        try:
+            import openpyxl  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            buf = io.BytesIO()
+            pd.DataFrame({"a": [1, 2], "b": ["x", "y"]}).to_excel(buf, index=False)
+            assert pd.ExcelFile(io.BytesIO(buf.getvalue())).sheet_names == ["Sheet1"]
+            buf.seek(0)
+            parsed = read_file_to_dataframes(buf, "xlsx", alias="sheet")
+            assert list(parsed.tables["sheet"]["a"]) == [1, 2]
+
+        forbidden = {"lxml", "lxml.etree", "_ruamel_yaml", "ruamel.yaml.clib"}
+        loaded = forbidden & sys.modules.keys()
+        assert not loaded, f"Loaded GIL-requiring modules: {sorted(loaded)}"
+        assert not sys._is_gil_enabled(), "GIL was re-enabled during Lumen feature execution"
+    """)
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False, timeout=90)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
 
 
 def test_the_probe_resumes_after_each_module_that_turns_the_gil_on(monkeypatch):

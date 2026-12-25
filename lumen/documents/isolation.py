@@ -253,7 +253,7 @@ class PodmanLauncher:
         if tables and result == b'missing_extra':
             raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
         if result in (_PROBE, b'missing_text'):
-            raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader, lxml and markdown-it-py.')
+            raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader and markdown-it-py.')
         if result != _READY:
             raise DocumentError('containment_required', message)
 
