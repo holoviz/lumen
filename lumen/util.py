@@ -483,8 +483,9 @@ _period_regex = re.compile(r'((?P<weeks>\d+?)w)?((?P<days>\d+?)d)?((?P<hours>\d+
 
 
 def parse_timedelta(time_str):
-    parts = _period_regex.match(time_str)
-    if not parts:
+    # Every unit is optional, so the regex on its own matches any string.
+    parts = _period_regex.fullmatch(time_str)
+    if not parts or not time_str:
         return
     parts = parts.groupdict()
     time_params = {}
