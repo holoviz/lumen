@@ -15,6 +15,7 @@ import param
 
 from ..transforms.sql import SQLFilter
 from ..util import try_import_xarray
+from . import _duckdb_threads as duckdb_threads
 from .base import BaseSQLSource, cached
 from .duckdb import DuckDBSource
 
@@ -214,7 +215,7 @@ class XArraySQLSource(BaseSQLSource):
             if duckdb:
                 # A view, not xarray_sql.register: register binds the table to
                 # this connection only, and DuckDBSource queries through cursors
-                self._ctx._connection.from_arrow(arrow_dataset(var_ds, var_chunks)).to_view(var_name)
+                duckdb_threads.expose(self._ctx._connection, var_name, arrow_dataset(var_ds, var_chunks))
             else:
                 self._ctx.from_dataset(var_name, var_ds, chunks=var_chunks)
             self._registered_tables.add(var_name)

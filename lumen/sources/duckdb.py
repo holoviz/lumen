@@ -32,6 +32,7 @@ from ..util import (
     as_pandas, detect_file_encoding, geometry_columns, log,
     normalize_table_name, try_import,
 )
+from . import _duckdb_threads as duckdb_threads
 from .base import (
     BaseSQLSource, QueryTimeoutError, Source, cached,
 )
@@ -90,6 +91,11 @@ _running_lock = threading.Lock()
 _CONNECTION_BUSY = getattr(duckdb, 'ResourceInUseException', ())
 
 
+def _on_cursor(connection, cursor=None):
+    """``cursor``, or a new cursor of ``connection`` closed after use when it is None."""
+    return nullcontext(cursor) if cursor is not None else duckdb_threads.cursor(connection)
+
+
 @contextmanager
 def _running_on(connection, cursor):
     with _running_lock:
@@ -123,7 +129,7 @@ def _close(connection, timeout: float = 2) -> None:
     deadline = time.monotonic() + timeout
     while True:
         try:
-            connection.close()
+            duckdb_threads.close(connection)
             return
         except _CONNECTION_BUSY:
             if time.monotonic() >= deadline:
@@ -704,7 +710,7 @@ class DuckDBSource(BaseSQLSource):
             for path in (os.path.normpath(directory), os.path.abspath(directory), os.path.realpath(directory)):
                 allowed[path.rstrip(os.sep) + os.sep] = None
         listed = ", ".join("'{}'".format(path.replace("'", "''")) for path in allowed)
-        with self._connection.cursor() as cursor:
+        with duckdb_threads.cursor(self._connection) as cursor:
             for statement in (
                 "SET autoinstall_known_extensions = false",
                 "SET autoload_known_extensions = false",
@@ -736,7 +742,7 @@ class DuckDBSource(BaseSQLSource):
                 if (previous := created.get(key)) == body:
                     self._published[key] = body
                     return quoted
-                with self._connection.cursor() as cursor:
+                with duckdb_threads.cursor(self._connection) as cursor:
                     # Counted as a write unless the view is provably new: another source,
                     # connection or library may have made the one this replaces
                     try:
@@ -808,10 +814,11 @@ class DuckDBSource(BaseSQLSource):
         # and snapshots are bound on one this source keeps open rather than one per statement
         with self._reader_lock:
             if self._reader is None:
-                self._reader = self._connection.cursor()
+                self._reader = duckdb_threads.cursor(self._connection)
             bound = self._bind_definitions(self._reader, sql, reused=True)
             if not snapshots and not bound:
-                return self._connection.query(sql)
+                with duckdb_threads.lock(self._connection):
+                    return self._connection.query(sql)
             for name, table in snapshots:
                 self._reader.register(name, table)
             return self._reader.query(sql)
@@ -820,7 +827,7 @@ class DuckDBSource(BaseSQLSource):
     def _statement(self, sql: str):
         """A cursor of its own for ``sql``, as it runs on the connection, with the snapshots it reads."""
         sql, snapshots = self._resolve(sql)
-        with self._connection.cursor() as cursor, _running_on(self._connection, cursor):
+        with duckdb_threads.cursor(self._connection) as cursor, _running_on(self._connection, cursor):
             self._bind_definitions(cursor, sql)
             for name, table in snapshots:
                 cursor.register(name, table)
@@ -1012,7 +1019,7 @@ class DuckDBSource(BaseSQLSource):
         geom_cols = geometry_columns(df)
         if not geom_cols:
             self._drop_relation('TABLE', name)
-            self._connection.from_df(df).to_view(name)
+            duckdb_threads.expose(self._connection, name, df)
             return
         gpd = try_import("geopandas")
         wkb, crs = pd.DataFrame(df).copy(), {}
@@ -1031,21 +1038,25 @@ class DuckDBSource(BaseSQLSource):
             geom_expr(c) if c in geom_cols else _quote_ident(c)
             for c in df.columns
         )
-        self._connection.execute('INSTALL spatial;\nLOAD spatial;')
-        self._set_axis_order()
-        self._connection.register(f'{name}__wkb', wkb)
-        try:
-            self._drop_relation('VIEW', name)
-            # Materialized as a real table: a view over the registered frame
-            # would be invisible to the cursors queries run on.
-            self._connection.execute(
-                f'CREATE OR REPLACE TABLE {_quote_ident(name)} AS '
-                f'SELECT {selected} FROM {_quote_ident(name + "__wkb")}'
-            )
-        finally:
-            self._connection.unregister(f'{name}__wkb')
+        # On a cursor of its own, so other queries on the source don't wait for
+        # the extension install or the copy; the extension, the setting and
+        # the table are database-wide, so every cursor sees them.
+        with duckdb_threads.cursor(self._connection) as cursor, _running_on(self._connection, cursor):
+            cursor.execute('INSTALL spatial;\nLOAD spatial;')
+            self._set_axis_order(cursor)
+            cursor.register(f'{name}__wkb', duckdb_threads.own(wkb))
+            try:
+                self._drop_relation('VIEW', name, cursor)
+                # Materialized as a real table: a view over the registered frame
+                # would be invisible to the cursors queries run on.
+                cursor.execute(
+                    f'CREATE OR REPLACE TABLE {_quote_ident(name)} AS '
+                    f'SELECT {selected} FROM {_quote_ident(name + "__wkb")}'
+                )
+            finally:
+                cursor.unregister(f'{name}__wkb')
 
-    def _drop_relation(self, kind: str, name: str):
+    def _drop_relation(self, kind: str, name: str, cursor=None):
         """Drop a leftover `kind` under `name` so a re-ingest can flip between
         view (plain frame) and table (geometry frame), e.g. a mirrored
         Pipeline whose update gains or loses geometry columns: CREATE OR
@@ -1054,11 +1065,12 @@ class DuckDBSource(BaseSQLSource):
         then the name holds the kind CREATE OR REPLACE replaces anyway.
         """
         try:
-            self._connection.execute(f'DROP {kind} IF EXISTS {_quote_ident(name)}')
+            with _on_cursor(self._connection, cursor) as on:
+                on.execute(f'DROP {kind} IF EXISTS {_quote_ident(name)}')
         except duckdb.CatalogException:
             pass
 
-    def _set_axis_order(self) -> None:
+    def _set_axis_order(self, cursor=None) -> None:
         """
         Keep the spatial extension's pre-2.0 axis order, (latitude, longitude)
         for the sphere and spheroid functions, whatever the DuckDB version.
@@ -1067,7 +1079,8 @@ class DuckDBSource(BaseSQLSource):
         queries Lumen advises wrong without an error. Global, so cursors see it.
         """
         try:
-            self._connection.execute('SET GLOBAL geometry_always_xy = false')
+            with _on_cursor(self._connection, cursor) as on:
+                on.execute('SET GLOBAL geometry_always_xy = false')
         except duckdb.Error:
             # Versions before 2.0 have no such setting
             pass
@@ -1075,7 +1088,7 @@ class DuckDBSource(BaseSQLSource):
     def _run_initializer(self, init: str) -> None:
         try:
             # Counted as a write whatever it says: an initializer can change any setting or table
-            with self._connection.cursor() as cursor, self._writing():
+            with duckdb_threads.cursor(self._connection) as cursor, self._writing():
                 cursor.execute(init)
             if re.search(r'\bLOAD\s+spatial\b', init, re.IGNORECASE):
                 self._set_axis_order()
@@ -1092,7 +1105,7 @@ class DuckDBSource(BaseSQLSource):
                 # DuckDB extension installs can hit transient file locking on Windows.
                 # If the extension is already present, LOAD succeeds and we can continue.
                 extension = match.group(1)
-                with self._connection.cursor() as cursor:
+                with duckdb_threads.cursor(self._connection) as cursor:
                     cursor.execute(f"LOAD {extension};")
                 if extension.lower() == 'spatial':
                     self._set_axis_order()
@@ -1231,7 +1244,7 @@ class DuckDBSource(BaseSQLSource):
             if isinstance(df, pd.DataFrame):
                 source._ingest_table(name, _object_strings(df))
             else:
-                source._connection.from_arrow(df).to_view(name)
+                duckdb_threads.expose(source._connection, name, df)
             table_defs[name] = source.sql_expr.format(table=name)
         source.tables = table_defs
         return source
@@ -1272,7 +1285,7 @@ class DuckDBSource(BaseSQLSource):
             for col in df.select_dtypes(include=['string']).columns:
                 df[col] = df[col].astype(object)
             try:
-                source._connection.from_df(df).to_view(t)
+                duckdb_threads.expose(source._connection, t, df)
             except duckdb.ParserException:
                 continue
             new_tables[t] = source.sql_expr.format(table=t)
@@ -1464,7 +1477,7 @@ class DuckDBSource(BaseSQLSource):
         if self.geometry_crs:
             return self.geometry_crs
         # Its own cursor: the caller's cursor still holds the result being fetched
-        with self._connection.cursor() as meta:
+        with duckdb_threads.cursor(self._connection) as meta:
             types = meta.execute(
                 "SELECT DISTINCT data_type FROM information_schema.columns WHERE data_type LIKE 'GEOMETRY(%'"
             ).fetchall()
@@ -1496,7 +1509,7 @@ class DuckDBSource(BaseSQLSource):
         if isinstance(self.tables, dict | list):
             return [t for t in list(self.tables) if not self._is_table_excluded(t)]
 
-        with self._connection.cursor() as cursor:
+        with duckdb_threads.cursor(self._connection) as cursor:
             cursor.execute('SHOW TABLES')
             return [
                 t[0] for t in cursor.fetchall()
@@ -1566,12 +1579,13 @@ class DuckDBSource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up server-side resources.
         """
-        if self._reader is not None:
-            try:
-                self._reader.close()
-            except duckdb.Error:
-                pass
-            self._reader = None
+        with self._reader_lock:
+            if self._reader is not None:
+                try:
+                    self._reader.close()
+                except duckdb.Error:
+                    pass
+                self._reader = None
         if self._connection is not None and self._owns_connection:
             # Every mirror on the connection ends with it, whichever source still reads it
             lock, exposed = self._views

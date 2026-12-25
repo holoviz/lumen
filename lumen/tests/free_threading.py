@@ -31,6 +31,8 @@ _WORKER_KEY = "lumen_extension_modules"
 # failing. Remove an entry once a release declares free-threading support.
 NEEDS_THE_GIL = {
     "lxml": "a required dependency; no lxml release declares free-threading support yet (6.2.1)",
+    # duckdb's binding
+    "_duckdb": "guarded by lumen.sources._duckdb_threads with panel_flowdash.duckdb_guard, see holoviz/lumen#2735",
 }
 
 # Imports the modules named in argv one by one and prints, as JSON, the
