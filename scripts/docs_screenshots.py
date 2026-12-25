@@ -436,7 +436,13 @@ def _capture_local_documents(browser: Browser, cfg: CaptureConfig, section_dir: 
 
 
 @contextmanager
-def _hosted_document_demo(cfg: CaptureConfig):
+def _hosted_document_demo(
+    cfg: CaptureConfig,
+    *,
+    user: str = "bob",
+    access: dict | None = None,
+    with_agent: bool = True,
+):
     """Serve a temporary signed-in document project populated with ``examples/documents/``.
 
     Private scaffolding lives in this one helper because hosted ``ProjectDocuments``
@@ -518,8 +524,8 @@ def _hosted_document_demo(cfg: CaptureConfig):
                 "project_id": "usgs-minerals",
                 "storage": str(tmp_path / "private"),
                 "image": hashlib.sha256(b"docs-screenshots").hexdigest(),
-                "access": {"allow_users": ["alice", "bob"]},
-                "assistant_models": [cfg.model],
+                "access": access or {"allow_users": ["alice", "bob"]},
+                "assistant_models": [cfg.model] if with_agent else [],
             },
         }), encoding="utf-8")
 
@@ -529,7 +535,7 @@ def _hosted_document_demo(cfg: CaptureConfig):
             routes, project = build_project_routes(
                 project=project_yaml,
                 project_dir=tmp_path,
-                agent_model=cfg.model,
+                agent_model=cfg.model if with_agent else None,
                 db_path=tmp_path / "chat.db",
                 url_prefix=prefix,
             )
@@ -564,7 +570,7 @@ def _hosted_document_demo(cfg: CaptureConfig):
                 websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
             )
             wait_for_server(f"{base}/")
-            yield base, _login_cookies("bob", secret)
+            yield base, _login_cookies(user, secret)
         finally:
             if server is not None:
                 server.stop()
@@ -654,12 +660,116 @@ def capture_get_started(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+def _capture_access_views(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Share: Analyst (ana) vs viewer (victor) Data > Tables views on nyc_flights."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "dashboards.db"
+        subprocess.run(
+            [sys.executable, "seed.py", "--db", str(db_path)],
+            cwd=NYC_FLIGHTS, check=True, stdout=subprocess.DEVNULL,
+        )
+        env = dict(os.environ)
+        env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_MCP_STDIO_COMMANDS"] = f"{sys.executable} mcp_server.py"
+        cmd = [
+            _lumen_bin(), "serve", "data/flights", "data/weather.db",
+            "--project", "flowdash.yaml",
+            "--db-path", str(db_path),
+            "--basic-auth", "demo_users.json",
+            "--cookie-secret", secrets.token_urlsafe(32),
+            "--port", str(port),
+            "--address", "127.0.0.1",
+        ]
+        with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env):
+            for persona, username, password in (
+                ("analyst", "ana", "ana-demo"),
+                ("viewer", "victor", "victor-demo"),
+            ):
+                login_ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+                )
+                login_page = login_ctx.new_page()
+                _login_basic_auth(login_page, base, username, password)
+                cookies = login_ctx.cookies()
+                login_ctx.close()
+
+                for scheme in ("light", "dark"):
+                    ctx = browser.new_context(
+                        viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                    )
+                    ctx.add_cookies(cookies)
+                    page = ctx.new_page()
+                    page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
+                    page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
+                    page.wait_for_timeout(4000)
+                    _apply_scheme(page, scheme)
+                    written.append(
+                        save_webp(page, section_dir / f"access-{persona}-{scheme}.webp", cfg.quality)
+                    )
+                    ctx.close()
+    return written
+
+
+def _capture_collection_access(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Share: Collection access editor in Data > Documents for a signed-in admin."""
+    written: list[Path] = []
+    with _hosted_document_demo(
+        cfg,
+        user="alice",
+        access={"allow_users": ["alice", "bob"], "allow_groups": ["finance"]},
+        with_agent=False,
+    ) as (base, cookies):
+        for scheme in ("light", "dark"):
+            ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+            )
+            ctx.add_cookies(cookies)
+            page = ctx.new_page()
+            page.goto(f"{base}/data/documents", wait_until="domcontentloaded")
+            doc_btn = page.get_by_role("button", name="usgs-mcs2025-rare-earths.pdf").first
+            doc_btn.wait_for(state="visible", timeout=45_000)
+            doc_btn.click()
+            access_btn = page.get_by_role("button", name="Collection access").first
+            access_btn.wait_for(state="visible", timeout=30_000)
+            access_btn.click()
+            expect(page.get_by_role("textbox", name="Reader IDs")).to_be_visible(timeout=20_000)
+            page.wait_for_timeout(1500)
+            _apply_scheme(page, scheme)
+            written.append(
+                save_webp(page, section_dir / f"collection-access-{scheme}.webp", cfg.quality)
+            )
+            ctx.close()
+    return written
+
+
+def capture_share(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Share, permissions and deploy how-to guides."""
+    section_dir = cfg.out_dir / "share"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("access"):
+                written.extend(_capture_access_views(browser, cfg, section_dir))
+            if cfg.want("collection-access"):
+                written.extend(_capture_collection_access(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "share": capture_share,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "share": frozenset({"access", "collection-access"}),
 }
 
 
