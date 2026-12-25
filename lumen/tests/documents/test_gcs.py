@@ -7,27 +7,30 @@ import json
 import logging
 import os
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import format_datetime
 from importlib.util import find_spec
 from types import SimpleNamespace
-from unittest.mock import Mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
-from lumen.documents import DocumentError, worker
+from lumen.documents import DocumentError
+from lumen.documents.connectors import gcs as gcs_mod
 from lumen.documents.connectors.base import ConnectionDenied, RemoteConnection
 from lumen.documents.connectors.gcs import (
-    GCSConnector, GCSJSONBackend, GCSProfile, gcs_egress, load_gcs_profiles,
-    validate_gcp_project, validate_gcs_bucket, validate_gcs_credentials,
+    DEFAULT_TOKEN_URI, GCSConnector, GCSJSONBackend, GCSProfile, gcs_egress,
+    load_gcs_profiles, validate_gcp_project, validate_gcs_bucket,
+    validate_gcs_credentials,
 )
 from lumen.documents.connectors.object_store import (
     CLOUD_HINT, obstore_available,
 )
 from lumen.documents.connectors.transport import OutboundPolicy
 from lumen.documents.index import PassageIndex
-from lumen.documents.jobs import JobQueue
+from lumen.documents.jobs import JobQueue, TransientError
 from lumen.documents.policy import Policy
 from lumen.documents.strategy import ReadPolicy
 from lumen.documents.sync import SyncJob
@@ -49,7 +52,7 @@ ALT_GCS_ORIGIN = 'https://gcs.example.org'
 PROJECT = 'acme-analytics-prod'
 BUCKET = 'acme-reports-bucket'
 GCS_PROFILE = GCSProfile('gcp-main', 'Google Cloud Storage', GCS_ORIGIN)
-ALT_PROFILE = GCSProfile('gcp-alt', 'Corp GCS Proxy', ALT_GCS_ORIGIN)
+ALT_PROFILE = GCSProfile('gcp-alt', 'Corp GCS Proxy', ALT_GCS_ORIGIN, token_uri='https://auth.example.org/token')
 ACCESS_TOKEN = 'ya29.canary-gcs-oauth-access-token'
 
 BASE_GCS_VALUES = {
@@ -81,6 +84,7 @@ class FakeGCSServer:
         self.objects: dict[str, StoredGCSObject] = {}
         self.requests: list[tuple[str, str, dict[str, str]]] = []
         self.token_exchanges = 0
+        self.token_response_body: bytes | None = None
         self.list_calls = 0
         self.get_calls = 0
         self.stat_calls = 0
@@ -89,13 +93,14 @@ class FakeGCSServer:
         self.redirect_next = False
         self.deny_keys: dict[str, tuple[int, str]] = {}
         self.mutate_on_get: dict[str, StoredGCSObject] = {}
+        self.override_get_etag: dict[str, str] = {}
         self.short_read_keys: set[str] = set()
         self._server = None
         self.url = ''
 
     def put(self, name: str, body: bytes, *, etag: str, generation: str,
             content_type: str = 'application/pdf'):
-        self.objects[name] = StoredGCSObject(name, body, etag, generation, content_type=content_type)
+        self.objects[name] = StoredGCSObject(name, body, etag.strip('"'), generation, content_type=content_type)
 
     def delete(self, name: str):
         self.objects.pop(name, None)
@@ -154,8 +159,10 @@ class FakeGCSServer:
                 form = parse_qs(body.decode('utf-8'))
                 assert form.get('grant_type') == ['urn:ietf:params:oauth:grant-type:jwt-bearer']
                 assert len(form.get('assertion', [''])[0].split('.')) == 3
-                await self._send(writer, '200 OK', {'Content-Type': 'application/json'},
-                                 json.dumps({'access_token': 'ya29.minted-from-sa-jwt', 'expires_in': 3600}).encode())
+                payload = self.token_response_body or json.dumps({
+                    'access_token': 'ya29.minted-from-sa-jwt', 'expires_in': 3600,
+                }).encode()
+                await self._send(writer, '200 OK', {'Content-Type': 'application/json'}, payload)
                 return
             if self.redirect_next:
                 self.redirect_next = False
@@ -195,7 +202,8 @@ class FakeGCSServer:
         return {
             'name': obj.name,
             'size': str(len(obj.body)),
-            'etag': obj.etag,
+            # Real GCS JSON API v1 emits unquoted etag strings in JSON metadata.
+            'etag': obj.etag.strip('"'),
             'generation': obj.generation,
             'metageneration': '1',
             'updated': dt,
@@ -227,8 +235,11 @@ class FakeGCSServer:
             self.stat_calls += 1
         if denied := self.deny_keys.get(key):
             status, reason = denied
-            err = {'error': {'code': status, 'errors': [{'reason': reason}]}}
-            await self._send(writer, f'{status} Error', {'Content-Type': 'application/json'}, json.dumps(err).encode())
+            if reason:
+                err = {'error': {'code': status, 'errors': [{'reason': reason}]}}
+                await self._send(writer, f'{status} Error', {'Content-Type': 'application/json'}, json.dumps(err).encode())
+            else:
+                await self._send(writer, f'{status} Error', {'Content-Type': 'text/plain'}, b'Proxy denied')
             return
         if is_media and key in self.mutate_on_get:
             self.objects[key] = self.mutate_on_get.pop(key)
@@ -246,12 +257,16 @@ class FakeGCSServer:
         if (req_gen is not None and obj.generation != req_gen) or (if_gen is not None and obj.generation != if_gen):
             await self._send(writer, '412 Precondition Failed', {'Content-Type': 'application/json'})
             return
+        quoted_etag = f'"{obj.etag.strip(chr(34))}"'
         if_match = headers.get('if-match')
-        if if_match is not None and if_match != obj.etag:
+        if if_match is not None and if_match != quoted_etag:
             await self._send(writer, '412 Precondition Failed', {'Content-Type': 'application/json'})
             return
+        resp_etag = self.override_get_etag.get(key, obj.etag)
         resp_headers = {
-            'ETag': obj.etag,
+            # Real GCS emits RFC 9110 quoted ETag and RFC 7231 Last-Modified headers on alt=media.
+            'ETag': f'"{resp_etag.strip(chr(34))}"',
+            'Last-Modified': format_datetime(datetime.fromtimestamp(obj.updated, UTC), usegmt=True),
             'x-goog-generation': obj.generation,
             'Content-Type': obj.content_type,
         }
@@ -282,12 +297,12 @@ def _service(setup, policy, profiles=(GCS_PROFILE, ALT_PROFILE), *, identity=Non
 async def test_gcs_sync_continuation_siblings_markers_generation_change_range_and_redaction(setup, indexing, caplog):
     caplog.set_level(logging.DEBUG)
     async with FakeGCSServer(page_limit=2) as srv:
-        srv.put('reports-archive/sibling.pdf', b'Sibling excluded', etag='"sib"', generation='100')
-        srv.put('reports/', b'', etag='"dir0"', generation='101')
-        srv.put('reports/sub/', b'', etag='"dir1"', generation='102')
-        srv.put('reports/q1/summary.pdf', b'GCS Q1 revenue 500', etag='"etag-q1"', generation='1700000001')
-        srv.put('reports/q2/summary.pdf', b'GCS Q2 revenue 600', etag='"etag-q2"', generation='1700000002')
-        srv.put('reports/notes.txt', b'Filtered out', etag='"etag-txt"', generation='1700000003')
+        srv.put('reports-archive/sibling.pdf', b'Sibling excluded', etag='sib', generation='100')
+        srv.put('reports/', b'', etag='dir0', generation='101')
+        srv.put('reports/sub/', b'', etag='dir1', generation='102')
+        srv.put('reports/q1/summary.pdf', b'GCS Q1 revenue 500', etag='CJqN+t2s+oIDEAE=', generation='1700000001')
+        srv.put('reports/q2/summary.pdf', b'GCS Q2 revenue 600', etag='etag-q2', generation='1700000002')
+        srv.put('reports/notes.txt', b'Filtered out', etag='etag-txt', generation='1700000003')
 
         policy = OutboundPolicy(https=[GCS_ORIGIN], sdk_egress={GCS_ORIGIN: srv.egress()})
         service = _service(setup, policy)
@@ -301,9 +316,14 @@ async def test_gcs_sync_continuation_siblings_markers_generation_change_range_an
         assert len(docs) == 2 and [d.title for d in docs] == ['summary.pdf', 'summary.pdf']
         assert len({d.document_id for d in docs}) == 2
 
-        # Conditional range read over GCS JSON API.
+        # Conditional range read over GCS JSON API (verifies normalized quoted If-Match + ETag).
         p1 = await bound.list_page(None, 2)
         assert b''.join([c async for c in bound.read_range(p1.items[0], 7, 14)]) == b'revenue'
+
+        # Truncated media download raises retryable TransientError, not DocumentError('changed').
+        srv.short_read_keys.add('reports/q1/summary.pdf')
+        with pytest.raises(TransientError):
+            [c async for c in bound.stream(p1.items[0], 1024)]
 
         # Repeat sync skips unchanged objects without downloading bytes.
         gets_before = srv.get_calls
@@ -311,15 +331,15 @@ async def test_gcs_sync_continuation_siblings_markers_generation_change_range_an
         assert rerun.state == 'complete' and rerun.unchanged == 2 and srv.get_calls == gets_before
 
         # Generation change (even with SAME ETag and size!) triggers conditional re-download.
-        srv.put('reports/q1/summary.pdf', b'GCS Q1 revenue 999', etag='"etag-q1"', generation='1700000099')
+        srv.put('reports/q1/summary.pdf', b'GCS Q1 revenue 999', etag='CJqN+t2s+oIDEAE=', generation='1700000099')
         gen_sync = await job.run()
         assert gen_sync.state == 'complete' and gen_sync.ready == 1 and gen_sync.unchanged == 1
         assert srv.get_calls == gets_before + 1
 
         # In-flight generation change caught by ifGenerationMatch -> 412 -> DocumentError('changed').
-        srv.put('reports/q1/summary.pdf', b'GCS Q1 v3 content!', etag='"etag-q1-v3"', generation='1700000100')
+        srv.put('reports/q1/summary.pdf', b'GCS Q1 v3 content!', etag='etag-q1-v3', generation='1700000100')
         srv.mutate_on_get['reports/q1/summary.pdf'] = StoredGCSObject(
-            'reports/q1/summary.pdf', b'GCS Q1 v4 content!', '"etag-q1-v4"', '1700000101',
+            'reports/q1/summary.pdf', b'GCS Q1 v4 content!', 'etag-q1-v4', '1700000101',
         )
         changed = await job.run()
         assert changed.state == 'failed' and changed.failed == 1
@@ -336,17 +356,18 @@ async def test_gcs_sync_continuation_siblings_markers_generation_change_range_an
 @pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
 async def test_gcs_failed_page_per_file_denial_and_connection_suspension(setup, indexing):
     async with FakeGCSServer(page_limit=2) as srv:
-        srv.put('reports/a.pdf', b'Alpha public report', etag='"e1"', generation='1')
-        srv.put('reports/b.pdf', b'Beta restricted secret', etag='"e2"', generation='2')
-        srv.put('reports/c.pdf', b'Gamma report', etag='"e3"', generation='3')
-        srv.put('reports/d.pdf', b'Delta report', etag='"e4"', generation='4')
+        srv.put('reports/a.pdf', b'Alpha public report', etag='e1', generation='1')
+        srv.put('reports/b.pdf', b'Beta restricted secret', etag='e2', generation='2')
+        srv.put('reports/c.pdf', b'Gamma report', etag='e3', generation='3')
+        srv.put('reports/d.pdf', b'Delta report', etag='e4', generation='4')
 
         policy = OutboundPolicy(https=[GCS_ORIGIN], sdk_egress={GCS_ORIGIN: srv.egress()})
         service = _service(setup, policy)
         ref = service.save(setup.collection, BASE_GCS_VALUES)
+        bound = service.bind(setup.collection, ref)
         clock = 0
         job = SyncJob(JobQueue(setup.store, clock=lambda: clock), setup.collection,
-                      service.bind(setup.collection, ref), trusted=True, page_size=2)
+                      bound, trusted=True, page_size=2)
         assert (await job.run()).ready == 4
         setup.store.set_policy(setup.collection, Policy(assistant=True))
 
@@ -367,6 +388,14 @@ async def test_gcs_failed_page_per_file_denial_and_connection_suspension(setup, 
         assert sorted(d.title for d in setup.store.list()) == ['a.pdf', 'c.pdf']
         assert not PassageIndex(setup.store).search('restricted').hits
         assert len(PassageIndex(setup.store).search('Alpha').hits) == 1
+
+        # Connection-level 403 reasons and untyped non-JSON 403 fail closed as ConnectionDenied.
+        a_item = (await bound.list_page(None, 5)).items[0]
+        for reason in ('insufficientPermissions', 'billingNotEnabled', 'vpcServiceControls', ''):
+            srv.deny_keys['reports/a.pdf'] = (403, reason)
+            with pytest.raises(ConnectionDenied):
+                await bound.stat(a_item)
+        srv.deny_keys.pop('reports/a.pdf', None)
 
         # Connection-level 401 suspends all publications immediately.
         srv.auth_error = (401, 'authError')
@@ -397,7 +426,7 @@ async def test_gcs_service_account_jwt_no_env_fallback_and_project_bucket_edit(s
     ).decode('ascii')
 
     async with FakeGCSServer(page_limit=10) as srv:
-        srv.put('reports/sa.pdf', b'Service account document', etag='"e1"', generation='50')
+        srv.put('reports/sa.pdf', b'Service account document', etag='e1', generation='50')
         sa_json = json.dumps({
             'type': 'service_account',
             'client_email': 'lumen-sync@acme-analytics-prod.iam.gserviceaccount.com',
@@ -419,6 +448,23 @@ async def test_gcs_service_account_jwt_no_env_fallback_and_project_bucket_edit(s
         assert srv.token_exchanges == 1
         assert any(h.get('authorization') == 'Bearer ya29.minted-from-sa-jwt' for _, _, h in srv.requests)
         assert all('ya29.env-forbidden' not in h.get('authorization', '') for _, _, h in srv.requests)
+
+        # Non-finite, non-positive or boolean expires_in in OAuth token response is refused.
+        sa_cred = validate_gcs_credentials({'service_account_key': sa_json})
+        for bad_body in (
+            b'{"access_token": "ya29.ok", "expires_in": Infinity}',
+            b'{"access_token": "ya29.ok", "expires_in": NaN}',
+            b'{"access_token": "ya29.ok", "expires_in": 0}',
+            b'{"access_token": "ya29.ok", "expires_in": -10}',
+            b'{"access_token": "ya29.ok", "expires_in": true}',
+        ):
+            srv.token_response_body = bad_body
+            backend = GCSJSONBackend(
+                srv.url, PROJECT, BUCKET, sa_cred, token_uri=f'{srv.url}/oauth2/token', allow_http=True,
+            )
+            with pytest.raises(ConnectionDenied):
+                await backend.list_page_token('reports/')
+        srv.token_response_body = None
 
         # Project, bucket, prefix, filters or endpoint edits invalidate credentials.
         col2 = setup.store.create_collection()
@@ -442,6 +488,51 @@ async def test_gcs_service_account_jwt_no_env_fallback_and_project_bucket_edit(s
         with pytest.raises(DocumentError) as redir:
             await service.bind(setup.collection, ref).list_page(None, 2)
         assert redir.value.code == 'redirect'
+
+
+async def test_gcs_get_last_modified_socket_cleanup_and_max_bytes(monkeypatch):
+    async with FakeGCSServer(page_limit=5) as srv:
+        srv.put('reports/doc.pdf', b'hello gcs world', etag='etag-1', generation='10')
+        backend = GCSJSONBackend(srv.url, PROJECT, BUCKET, ('access_token', ACCESS_TOKEN), allow_http=True)
+
+        # HTTP Last-Modified (RFC 7231) is parsed cleanly on get().
+        entry, chunks = await backend.get('reports/doc.pdf')
+        assert entry.last_modified == 1735689600.0
+        assert entry.etag == '"etag-1"'
+        assert b''.join([c async for c in chunks]) == b'hello gcs world'
+
+        # Unstarted stream on pre-iteration ETag mismatch still closes _silent_http context manager.
+        srv.override_get_etag['reports/doc.pdf'] = 'etag-2'
+        exits = 0
+        real_silent_http = gcs_mod._silent_http
+
+        @asynccontextmanager
+        async def tracked_http(*args, **kwargs):
+            nonlocal exits
+            async with real_silent_http(*args, **kwargs) as res:
+                try:
+                    yield res
+                finally:
+                    exits += 1
+
+        monkeypatch.setattr(gcs_mod, '_silent_http', tracked_http)
+        policy = OutboundPolicy(https=[GCS_ORIGIN], sdk_egress={GCS_ORIGIN: srv.egress()})
+        conn = GCSConnector(RemoteConnection(
+            'gcs-close', BASE_GCS_VALUES, lambda: {'access_token': ACCESS_TOKEN},
+            lambda: policy.transport(GCS_ORIGIN),
+        ))
+        item = (await conn.list_page(None, 5)).items[0]
+        exits_before = exits
+        with pytest.raises(DocumentError) as changed:
+            [c async for c in conn.stream(item, 1024)]
+        assert changed.value.code == 'changed' and exits == exits_before + 1
+
+        # Early max_bytes enforcement inside GCSJSONBackend.get.
+        srv.override_get_etag.clear()
+        capped = GCSJSONBackend(srv.url, PROJECT, BUCKET, ('access_token', ACCESS_TOKEN), max_bytes=4, allow_http=True)
+        with pytest.raises(DocumentError) as limit_err:
+            await capped.get('reports/doc.pdf')
+        assert limit_err.value.code == 'limit'
 
 
 def test_gcs_profiles_and_credential_validation(monkeypatch):
@@ -479,6 +570,27 @@ def test_gcs_profiles_and_credential_validation(monkeypatch):
         with pytest.raises(ConnectionDenied):
             validate_gcs_credentials({'service_account_key': bad_sa}, allowed_token_uri='https://oauth2.googleapis.com/token')
 
+    if obstore_available():
+        policy = OutboundPolicy(https=[GCS_ORIGIN, ALT_GCS_ORIGIN], sdk_egress={
+            GCS_ORIGIN: gcs_egress(GCS_PROFILE),
+            ALT_GCS_ORIGIN: gcs_egress(ALT_PROFILE),
+        })
+        opener = policy.transport(GCS_ORIGIN).sdk({'access_token': ACCESS_TOKEN})
+        backend = opener(PROJECT, BUCKET)
+        assert isinstance(backend, GCSJSONBackend)
+        assert backend._endpoint == GCS_ORIGIN and backend._token_uri == DEFAULT_TOKEN_URI
+        assert backend._allow_http is False
+
+        alt_opener = policy.transport(ALT_GCS_ORIGIN).sdk({'access_token': ACCESS_TOKEN})
+        alt_backend = alt_opener(PROJECT, BUCKET)
+        assert alt_backend._token_uri == 'https://auth.example.org/token'
+        bad_sa = json.dumps({
+            'type': 'service_account', 'client_email': 'a@b', 'private_key': '-----BEGIN KEY-----',
+            'token_uri': DEFAULT_TOKEN_URI,
+        })
+        with pytest.raises(ConnectionDenied):
+            policy.transport(ALT_GCS_ORIGIN).sdk({'service_account_key': bad_sa})
+
     import builtins
     real_import = builtins.__import__
     monkeypatch.setattr(builtins, '__import__', lambda n, *a, **kw: (_ for _ in ()).throw(ImportError()) if n == 'obstore' or n.startswith('obstore.') else real_import(n, *a, **kw))
@@ -496,7 +608,7 @@ async def test_gcs_remote_setup_preflight_caps_and_missing_bucket(project, setup
 
     async with FakeGCSServer(page_limit=2) as srv:
         for i in range(1, 5):
-            srv.put(f'reports/doc{i}.pdf', f'GCS body {i}'.encode(), etag=f'"e{i}"', generation=str(i))
+            srv.put(f'reports/doc{i}.pdf', f'GCS body {i}'.encode(), etag=f'e{i}', generation=str(i))
         monkeypatch.setenv('LUMEN_DOCUMENT_GCS_PROFILES', json.dumps({
             'gcs': {'label': 'Google Cloud Storage', 'endpoint': GCS_ORIGIN},
         }))

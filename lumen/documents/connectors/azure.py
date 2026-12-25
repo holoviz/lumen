@@ -19,7 +19,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from email.utils import format_datetime, parsedate_to_datetime
+from email.utils import format_datetime
 from urllib.parse import (
     parse_qsl, quote, urlencode, urlsplit,
 )
@@ -28,9 +28,10 @@ from ..jobs import TransientError
 from ..models import DocumentError
 from .base import ConnectionDenied
 from .object_store import (
-    _PROFILE_NAME_RE, ObjectEntry, ObjectStoreConnector, ObstoreBackend,
-    _check_unique_profiles, _load_profile_specs, _read_bounded,
-    _require_obstore, _silent_http, _timestamp, normalize_prefix,
+    _PROFILE_NAME_RE, _TOKEN_RE, ObjectEntry, ObjectStoreConnector,
+    ObstoreBackend, _check_unique_profiles, _load_profile_specs,
+    _ManagedByteStream, _normalize_etag, _parse_time, _read_bounded,
+    _require_obstore, _silent_http, _validate_download_size, normalize_prefix,
     parse_filters,
 )
 from .transport import _origins
@@ -38,8 +39,14 @@ from .transport import _origins
 _ACCOUNT_RE = re.compile(r'^[a-z0-9]{3,24}$')
 _CONTAINER_RE = re.compile(r'^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$')
 _AZURE_CORE_HOST_RE = re.compile(r'^([a-z0-9]{3,24})\.(?:blob|dfs)\.core\.')
-_TOKEN_RE = re.compile(r'^[!-~]{1,8192}$')
 _CREDENTIAL_KEYS = frozenset(('bearer_token', 'sas_token', 'account_key'))
+_SAS_PARAM_KEYS = frozenset((
+    'sv', 'ss', 'srt', 'sp', 'se', 'st', 'spr', 'sip', 'sig',
+    'sr', 'si', 'sdd',
+    'skoid', 'sktid', 'skt', 'ske', 'sks', 'skv',
+    'saoid', 'suoid', 'scid', 'ses',
+    'rscc', 'rscd', 'rsce', 'rscl', 'rsct',
+))
 _API_VERSION = '2023-11-03'
 _AUTH_ERROR_CODES = frozenset((
     'authenticationfailed', 'invalidauthenticationinfo', 'authorizationfailure',
@@ -47,7 +54,6 @@ _AUTH_ERROR_CODES = frozenset((
     'authorizationservicemismatch', 'authorizationresourcetypemismatch',
     'accountisdisabled', 'insufficientaccountpermissions',
 ))
-_CONTENT_RANGE_RE = re.compile(r'^bytes (\d+)-(\d+)/(\d+)$')
 
 
 def validate_azure_account(account: str) -> str:
@@ -75,7 +81,9 @@ def validate_sas_token(token: str) -> str:
         pairs = parse_qsl(cleaned, keep_blank_values=False, strict_parsing=True)
     except ValueError:
         raise ConnectionDenied() from None
-    if not pairs or not any(key == 'sig' and val for key, val in pairs):
+    if (not pairs or any(key not in _SAS_PARAM_KEYS for key, _ in pairs) or
+            len({key for key, _ in pairs}) != len(pairs) or
+            not any(key == 'sig' and val for key, val in pairs)):
         raise ConnectionDenied()
     return cleaned
 
@@ -104,26 +112,6 @@ def validate_azure_credentials(credentials: Mapping[str, str]) -> tuple[str, str
     return kind, cleaned
 
 
-@dataclass(frozen=True, slots=True)
-class AzureProfile:
-    """Operator-approved Azure Blob or ADLS Gen2 HTTPS endpoint profile."""
-
-    name: str
-    label: str
-    endpoint: str
-    namespace: str = 'blob'
-
-    def __post_init__(self):
-        if not isinstance(self.name, str) or not _PROFILE_NAME_RE.fullmatch(self.name):
-            raise ConnectionDenied()
-        if (not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128 or
-                any(not c.isprintable() for c in self.label)):
-            raise ConnectionDenied()
-        if self.namespace not in ('blob', 'adls'):
-            raise ConnectionDenied()
-        _origins([self.endpoint], 'https')
-
-
 def load_azure_profiles(raw: str | None = None) -> tuple[AzureProfile, ...]:
     """Parse operator-approved Azure Blob / ADLS Gen2 profiles from JSON."""
     entries = _load_profile_specs(raw, 'LUMEN_DOCUMENT_AZURE_PROFILES')
@@ -145,28 +133,6 @@ def _check_account_host(host: str, account: str) -> None:
     match = _AZURE_CORE_HOST_RE.match(host.lower())
     if match and match.group(1) != account:
         raise ConnectionDenied()
-
-
-def _normalize_etag(etag: str | None) -> str | None:
-    if not isinstance(etag, str) or not etag.strip():
-        return None
-    cleaned = etag.strip()
-    if cleaned.startswith(('W/"', '"')) and cleaned.endswith('"'):
-        return cleaned
-    return f'"{cleaned.strip(chr(34))}"'
-
-
-def _parse_time(value: str | None) -> float | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return _timestamp(parsedate_to_datetime(value))
-    except (ValueError, TypeError, OverflowError):
-        pass
-    try:
-        return _timestamp(datetime.fromisoformat(value.replace('Z', '+00:00')))
-    except ValueError:
-        return None
 
 
 def _normalize_adls_path(path: str) -> str:
@@ -200,7 +166,7 @@ def _shared_key_header(
     canon_resource = f'/{account}{path}{canon_query}'
     string_to_sign = '\n'.join((
         method.upper(), '', '', content_length, '', headers.get('Content-Type', ''),
-        '', '', '', headers.get('If-Match', ''), '', headers.get('Range', ''),
+        '', '', headers.get('If-Match', ''), '', '', headers.get('Range', ''),
         ms_headers, canon_resource,
     ))
     digest = hmac.new(base64.b64decode(key_b64), string_to_sign.encode('utf-8'), hashlib.sha256).digest()
@@ -222,7 +188,7 @@ def _adls_error(
     if status == 401 or code in _AUTH_ERROR_CODES:
         return ConnectionDenied()
     if status == 403:
-        if for_item:
+        if for_item and code == 'authorizationpermissionmismatch':
             return PermissionError('Document access denied.')
         return ConnectionDenied()
     if status == 412 or code in ('conditionnotmet', 'preconditionfailed'):
@@ -239,6 +205,79 @@ def _adls_error(
         delay = headers.get('retry-after', '')
         return TransientError(int(delay) if delay.isdecimal() and len(delay) <= 6 else 0)
     return DocumentError('unavailable', 'Object store unavailable.')
+
+
+def azure_egress(profile: AzureProfile) -> Callable[..., Callable[[str, str], ObstoreBackend | ADLSBackend]]:
+    """Build an OutboundPolicy sdk_egress factory bound strictly to one AzureProfile."""
+    obstore = _require_obstore()
+    parsed = urlsplit(profile.endpoint)
+    host = parsed.hostname
+    if not host:
+        raise ConnectionDenied()
+
+    def open_sdk(credentials: Mapping[str, str], *, timeout: float, max_bytes: int, before_request: Callable[[], None]):
+        cred_kind, cred_value = validate_azure_credentials(credentials)
+
+        def open_target(account: str, container: str):
+            checked_account = validate_azure_account(account)
+            checked_container = validate_azure_container(container)
+            _check_account_host(host, checked_account)
+            if profile.namespace == 'adls':
+                return ADLSBackend(
+                    profile.endpoint, checked_account, checked_container, (cred_kind, cred_value),
+                    timeout=timeout, max_bytes=max_bytes, before_request=before_request, allow_http=False,
+                )
+
+            def credential_provider():
+                if cred_kind == 'bearer_token':
+                    return {'token': cred_value, 'expires_at': None}
+                if cred_kind == 'sas_token':
+                    return {'sas_token': cred_value, 'expires_at': None}
+                return {'access_key': cred_value, 'expires_at': None}
+
+            client_options = {
+                'allow_http': False,
+                'timeout': timedelta(seconds=float(timeout)),
+                'connect_timeout': timedelta(seconds=min(float(timeout), 10.0)),
+                'proxy_url': 'http://127.0.0.1:1',
+                'proxy_excludes': host,
+            }
+            store = obstore.store.AzureStore(
+                checked_container,
+                account_name=checked_account,
+                endpoint=profile.endpoint,
+                use_emulator=False,
+                use_azure_cli=False,
+                skip_signature=False,
+                credential_provider=credential_provider,
+                client_options=client_options,
+                retry_config={'max_retries': 0},
+            )
+            return ObstoreBackend(store, before_request=before_request, allow_item_denial=True)
+
+        return open_target
+
+    return open_sdk
+
+
+@dataclass(frozen=True, slots=True)
+class AzureProfile:
+    """Operator-approved Azure Blob or ADLS Gen2 HTTPS endpoint profile."""
+
+    name: str
+    label: str
+    endpoint: str
+    namespace: str = 'blob'
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not _PROFILE_NAME_RE.fullmatch(self.name):
+            raise ConnectionDenied()
+        if (not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128 or
+                any(not c.isprintable() for c in self.label)):
+            raise ConnectionDenied()
+        if self.namespace not in ('blob', 'adls'):
+            raise ConnectionDenied()
+        _origins([self.endpoint], 'https')
 
 
 class ADLSBackend:
@@ -319,19 +358,24 @@ class ADLSBackend:
                 raise DocumentError('unavailable', 'ADLS returned invalid path metadata.')
             key = _normalize_adls_path(item['name'])
             is_dir = item.get('isDirectory') in (True, 'true', 'True')
-            raw_size = item.get('contentLength', 0)
-            try:
-                size = int(raw_size)
-            except (ValueError, TypeError):
-                raise DocumentError('unavailable', 'ADLS returned an invalid file size.') from None
-            if size < 0:
-                raise DocumentError('unavailable', 'ADLS returned a negative file size.')
+            if is_dir:
+                size = 0
+            else:
+                raw_size = item.get('contentLength', 0)
+                if type(raw_size) is bool:
+                    raise DocumentError('unavailable', 'ADLS returned an invalid file size.')
+                try:
+                    size = int(raw_size)
+                except (ValueError, TypeError):
+                    raise DocumentError('unavailable', 'ADLS returned an invalid file size.') from None
+                if size < 0:
+                    raise DocumentError('unavailable', 'ADLS returned a negative file size.')
             version = item.get('versionId')
             if version is not None and (not isinstance(version, str) or not version.strip()):
                 version = None
             entries.append(ObjectEntry(
                 key=key,
-                size=0 if is_dir else size,
+                size=size,
                 etag=_normalize_etag(item.get('etag')),
                 version=version,
                 last_modified=_parse_time(item.get('lastModified')),
@@ -385,108 +429,35 @@ class ADLSBackend:
         url, headers = self._build_request('GET', path, query, extra)
         stream_cm = _silent_http('GET', url, headers=headers, timeout=self._timeout, allow_http=self._allow_http)
         status, resp_headers, body_iter = await stream_cm.__aenter__()
+        try:
+            expected_status = 206 if byte_range is not None else 200
+            if status != expected_status:
+                try:
+                    body = await _read_bounded(body_iter, 65_536)
+                except (DocumentError, TransientError, OSError):  # cleanup: ignore[silent-except]
+                    body = b''
+                if status == 200 and byte_range is not None:
+                    raise DocumentError('changed', 'Server ignored byte range request.')
+                raise _adls_error(status, resp_headers, body, for_item=True)
 
-        expected_status = 206 if byte_range is not None else 200
-        if status != expected_status:
-            try:
-                body = await _read_bounded(body_iter, 65_536)
-            except Exception:
-                body = b''
-            finally:
-                await stream_cm.__aexit__(None, None, None)
-            if status == 200 and byte_range is not None:
-                raise DocumentError('changed', 'Server ignored byte range request.')
-            raise _adls_error(status, resp_headers, body, for_item=True)
+            if resp_headers.get('x-ms-resource-type', '').lower() == 'directory':
+                raise DocumentError('changed', 'Path is a directory.')
 
-        if resp_headers.get('x-ms-resource-type', '').lower() == 'directory':
-            await stream_cm.__aexit__(None, None, None)
-            raise DocumentError('changed', 'Path is a directory.')
-
-        if byte_range is not None:
-            match = _CONTENT_RANGE_RE.fullmatch(resp_headers.get('content-range', ''))
-            if not match or int(match.group(1)) != byte_range[0] or int(match.group(2)) != byte_range[1] - 1:
-                await stream_cm.__aexit__(None, None, None)
-                raise DocumentError('changed', 'ADLS returned an unexpected byte range.')
-            total_size = int(match.group(3))
-        else:
-            raw_len = resp_headers.get('content-length', '')
-            if not raw_len.isdecimal():
-                await stream_cm.__aexit__(None, None, None)
-                raise DocumentError('unavailable', 'ADLS returned an invalid content length.')
-            total_size = int(raw_len)
-
-        resp_version = resp_headers.get('x-ms-version-id', '').strip() or None
-        entry = ObjectEntry(
-            key=checked,
-            size=total_size,
-            etag=_normalize_etag(resp_headers.get('etag')),
-            version=resp_version,
-            last_modified=_parse_time(resp_headers.get('last-modified')),
-            content_type=resp_headers.get('content-type', ''),
-            content_hash=None,
-        )
-
-        async def _chunks() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in body_iter:
-                    yield chunk
-            finally:
-                await stream_cm.__aexit__(None, None, None)
-
-        return entry, _chunks()
-
-
-def azure_egress(profile: AzureProfile) -> Callable[..., Callable[[str, str], ObstoreBackend | ADLSBackend]]:
-    """Build an OutboundPolicy sdk_egress factory bound strictly to one AzureProfile."""
-    obstore = _require_obstore()
-    parsed = urlsplit(profile.endpoint)
-    host = parsed.hostname
-    if not host:
-        raise ConnectionDenied()
-
-    def open_sdk(credentials: Mapping[str, str], *, timeout: float, max_bytes: int, before_request: Callable[[], None]):
-        cred_kind, cred_value = validate_azure_credentials(credentials)
-
-        def open_target(account: str, container: str):
-            checked_account = validate_azure_account(account)
-            checked_container = validate_azure_container(container)
-            _check_account_host(host, checked_account)
-            if profile.namespace == 'adls':
-                return ADLSBackend(
-                    profile.endpoint, checked_account, checked_container, (cred_kind, cred_value),
-                    timeout=timeout, max_bytes=max_bytes, before_request=before_request, allow_http=False,
-                )
-
-            def credential_provider():
-                if cred_kind == 'bearer_token':
-                    return {'token': cred_value, 'expires_at': None}
-                if cred_kind == 'sas_token':
-                    return {'sas_token': cred_value, 'expires_at': None}
-                return {'access_key': cred_value, 'expires_at': None}
-
-            client_options = {
-                'allow_http': False,
-                'timeout': timedelta(seconds=float(timeout)),
-                'connect_timeout': timedelta(seconds=min(float(timeout), 10.0)),
-                'proxy_url': 'http://127.0.0.1:1',
-                'proxy_excludes': host,
-            }
-            store = obstore.store.AzureStore(
-                checked_container,
-                account_name=checked_account,
-                endpoint=profile.endpoint,
-                use_emulator=False,
-                use_azure_cli=False,
-                skip_signature=False,
-                credential_provider=credential_provider,
-                client_options=client_options,
-                retry_config={'max_retries': 0},
+            total_size = _validate_download_size(resp_headers, byte_range, self._max_bytes, 'ADLS')
+            resp_version = resp_headers.get('x-ms-version-id', '').strip() or None
+            entry = ObjectEntry(
+                key=checked,
+                size=total_size,
+                etag=_normalize_etag(resp_headers.get('etag')),
+                version=resp_version,
+                last_modified=_parse_time(resp_headers.get('last-modified')),
+                content_type=resp_headers.get('content-type', ''),
+                content_hash=None,
             )
-            return ObstoreBackend(store, before_request=before_request, allow_item_denial=True)
-
-        return open_target
-
-    return open_sdk
+            return entry, _ManagedByteStream(body_iter, stream_cm)
+        except BaseException:
+            await stream_cm.__aexit__(None, None, None)
+            raise
 
 
 class AzureConnector(ObjectStoreConnector):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import time
 
@@ -17,17 +18,16 @@ from collections.abc import (
     AsyncIterator, Callable, Mapping, Sequence,
 )
 from dataclasses import dataclass
-from datetime import datetime
 from urllib.parse import quote, urlencode, urlsplit
 
 from ..jobs import TransientError
 from ..models import DocumentError
 from .base import ConnectionDenied
 from .object_store import (
-    _PROFILE_NAME_RE, ObjectEntry, ObjectStoreConnector,
-    _check_unique_profiles, _load_profile_specs, _read_bounded,
-    _require_obstore, _silent_http, _timestamp, normalize_prefix,
-    parse_filters,
+    _PROFILE_NAME_RE, _TOKEN_RE, ObjectEntry, ObjectStoreConnector,
+    _check_unique_profiles, _load_profile_specs, _ManagedByteStream,
+    _normalize_etag, _parse_time, _read_bounded, _require_obstore,
+    _silent_http, _validate_download_size, normalize_prefix, parse_filters,
 )
 from .transport import _origins, _url
 
@@ -37,10 +37,11 @@ GCS_READONLY_SCOPE = 'https://www.googleapis.com/auth/devstorage.read_only'
 _PROJECT_RE = re.compile(r'^[a-z][a-z0-9-]{4,28}[a-z0-9]$')
 _GCS_BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$')
 _IPV4_RE = re.compile(r'^\d+\.\d+\.\d+\.\d+$')
-_TOKEN_RE = re.compile(r'^[!-~]{1,8192}$')
 _CREDENTIAL_KEYS = frozenset(('access_token', 'service_account_key'))
-_AUTH_REASONS = frozenset(('autherror', 'accountdisabled', 'unauthorized', 'invalidcredentials'))
-_CONTENT_RANGE_RE = re.compile(r'^bytes (\d+)-(\d+)/(\d+)$')
+_AUTH_REASONS = frozenset((
+    'autherror', 'accountdisabled', 'unauthorized', 'invalidcredentials',
+    'insufficientpermissions', 'billingnotenabled', 'vpcservicecontrols',
+))
 
 
 def validate_gcp_project(project: str) -> str:
@@ -103,27 +104,6 @@ def validate_gcs_credentials(
     return kind, {'client_email': email, 'private_key': private_key, 'token_uri': expected_uri}
 
 
-@dataclass(frozen=True, slots=True)
-class GCSProfile:
-    """Operator-approved Google Cloud Storage HTTPS endpoint profile."""
-
-    name: str
-    label: str
-    endpoint: str
-    token_uri: str = DEFAULT_TOKEN_URI
-
-    def __post_init__(self):
-        if not isinstance(self.name, str) or not _PROFILE_NAME_RE.fullmatch(self.name):
-            raise ConnectionDenied()
-        if (not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128 or
-                any(not c.isprintable() for c in self.label)):
-            raise ConnectionDenied()
-        _origins([self.endpoint], 'https')
-        parsed_token = _url(self.token_uri)
-        if parsed_token.scheme != 'https':
-            raise ConnectionDenied()
-
-
 def load_gcs_profiles(raw: str | None = None) -> tuple[GCSProfile, ...]:
     """Parse operator-approved GCS endpoint profiles from JSON."""
     entries = _load_profile_specs(raw, 'LUMEN_DOCUMENT_GCS_PROFILES')
@@ -167,19 +147,10 @@ def _mint_jwt(client_email: str, private_key_pem: str, token_uri: str) -> str:
     return f'{header}.{claims}.{_b64url(signature)}'
 
 
-def _parse_rfc3339(value: str | None) -> float | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return _timestamp(datetime.fromisoformat(value.replace('Z', '+00:00')))
-    except ValueError:
-        return None
-
-
 def _item_to_entry(item: Mapping) -> ObjectEntry:
     name = item.get('name')
     raw_size = item.get('size')
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not name or type(raw_size) is bool:
         raise DocumentError('unavailable', 'GCS returned invalid object metadata.')
     try:
         size = int(raw_size)
@@ -187,18 +158,15 @@ def _item_to_entry(item: Mapping) -> ObjectEntry:
         raise DocumentError('unavailable', 'GCS returned an invalid object size.') from None
     if size < 0:
         raise DocumentError('unavailable', 'GCS returned a negative object size.')
-    etag = item.get('etag')
-    if etag is not None and (not isinstance(etag, str) or not etag.strip()):
-        etag = None
     generation = item.get('generation')
     version = str(generation).strip() if generation is not None and str(generation).strip() else None
     content_type = item.get('contentType', '')
     return ObjectEntry(
         key=name,
         size=size,
-        etag=etag,
+        etag=_normalize_etag(item.get('etag')),
         version=version,
-        last_modified=_parse_rfc3339(item.get('updated')),
+        last_modified=_parse_time(item.get('updated')),
         content_type=content_type if isinstance(content_type, str) else '',
         content_hash=None,
     )
@@ -210,6 +178,7 @@ def _gcs_error(
 ) -> Exception:
     reasons: set[str] = set()
     err_status = ''
+    parsed_error = False
     if body:
         try:
             payload = json.loads(body[:4096])
@@ -219,12 +188,13 @@ def _gcs_error(
                 for detail in err.get('errors', ()) or ():
                     if isinstance(detail, dict) and isinstance(detail.get('reason'), str):
                         reasons.add(detail['reason'].strip().lower())
+                parsed_error = bool(reasons or err_status == 'PERMISSION_DENIED')
         except (ValueError, UnicodeDecodeError):
             pass
     if status == 401 or err_status == 'UNAUTHENTICATED' or reasons & _AUTH_REASONS:
         return ConnectionDenied()
     if status == 403:
-        if for_item:
+        if for_item and parsed_error:
             return PermissionError('Document access denied.')
         return ConnectionDenied()
     if status == 412:
@@ -243,6 +213,49 @@ def _gcs_error(
     return DocumentError('unavailable', 'Object store unavailable.')
 
 
+def gcs_egress(profile: GCSProfile) -> Callable[..., Callable[[str, str], GCSJSONBackend]]:
+    """Build an OutboundPolicy sdk_egress factory bound strictly to one GCSProfile."""
+    # Gate GCS behind the optional lumen[docs-cloud] extra consistently with S3 and Azure.
+    _require_obstore()
+    parsed = urlsplit(profile.endpoint)
+    if not parsed.hostname:
+        raise ConnectionDenied()
+
+    def open_sdk(credentials: Mapping[str, str], *, timeout: float, max_bytes: int, before_request: Callable[[], None]):
+        cred = validate_gcs_credentials(credentials, allowed_token_uri=profile.token_uri)
+
+        def open_target(project: str, bucket: str) -> GCSJSONBackend:
+            return GCSJSONBackend(
+                profile.endpoint, project, bucket, cred, token_uri=profile.token_uri,
+                timeout=timeout, max_bytes=max_bytes, before_request=before_request, allow_http=False,
+            )
+
+        return open_target
+
+    return open_sdk
+
+
+@dataclass(frozen=True, slots=True)
+class GCSProfile:
+    """Operator-approved Google Cloud Storage HTTPS endpoint profile."""
+
+    name: str
+    label: str
+    endpoint: str
+    token_uri: str = DEFAULT_TOKEN_URI
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not _PROFILE_NAME_RE.fullmatch(self.name):
+            raise ConnectionDenied()
+        if (not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128 or
+                any(not c.isprintable() for c in self.label)):
+            raise ConnectionDenied()
+        _origins([self.endpoint], 'https')
+        parsed_token = _url(self.token_uri)
+        if parsed_token.scheme != 'https':
+            raise ConnectionDenied()
+
+
 class GCSJSONBackend:
     """Guarded GCS JSON API v1 adapter with generation validators and continuation tokens."""
 
@@ -259,9 +272,9 @@ class GCSJSONBackend:
         tok_parts = urlsplit(token_uri)
         if not tok_parts.hostname or (tok_parts.scheme != 'https' and not (allow_http and tok_parts.scheme == 'http')):
             raise ConnectionDenied()
+        validate_gcp_project(project)
         self._endpoint = endpoint.rstrip('/')
         self._token_uri = token_uri
-        self._project = validate_gcp_project(project)
         self._bucket = validate_gcs_bucket(bucket)
         self._cred_kind, self._cred_value = credential
         self._timeout = float(timeout)
@@ -305,10 +318,13 @@ class GCSJSONBackend:
         try:
             payload = json.loads(body)
             token = payload['access_token']
-            expires_in = float(payload.get('expires_in', 3600))
+            raw_expires = payload.get('expires_in', 3600)
+            if type(raw_expires) is bool:
+                raise ConnectionDenied()
+            expires_in = float(raw_expires)
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             raise ConnectionDenied() from None
-        if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token):
+        if not isinstance(token, str) or not _TOKEN_RE.fullmatch(token) or not math.isfinite(expires_in) or expires_in <= 0:
             raise ConnectionDenied()
         self._cached_token = (token, time.monotonic() + max(0.0, expires_in - 60.0))
         return token
@@ -388,73 +404,32 @@ class GCSJSONBackend:
         )
         stream_cm = _silent_http('GET', url, headers=headers, timeout=self._timeout, allow_http=self._allow_http)
         status, resp_headers, body_iter = await stream_cm.__aenter__()
+        try:
+            expected_status = 206 if byte_range is not None else 200
+            if status != expected_status:
+                try:
+                    body = await _read_bounded(body_iter, 65_536)
+                except (DocumentError, TransientError, OSError):  # cleanup: ignore[silent-except]
+                    body = b''
+                if status == 200 and byte_range is not None:
+                    raise DocumentError('changed', 'Server ignored byte range request.')
+                raise _gcs_error(status, resp_headers, body, for_item=True)
 
-        expected_status = 206 if byte_range is not None else 200
-        if status != expected_status:
-            try:
-                body = await _read_bounded(body_iter, 65_536)
-            except Exception:
-                body = b''
-            finally:
-                await stream_cm.__aexit__(None, None, None)
-            if status == 200 and byte_range is not None:
-                raise DocumentError('changed', 'Server ignored byte range request.')
-            raise _gcs_error(status, resp_headers, body, for_item=True)
-
-        if byte_range is not None:
-            match = _CONTENT_RANGE_RE.fullmatch(resp_headers.get('content-range', ''))
-            if not match or int(match.group(1)) != byte_range[0] or int(match.group(2)) != byte_range[1] - 1:
-                await stream_cm.__aexit__(None, None, None)
-                raise DocumentError('changed', 'GCS returned an unexpected byte range.')
-            total_size = int(match.group(3))
-        else:
-            raw_len = resp_headers.get('content-length', '')
-            if not raw_len.isdecimal():
-                await stream_cm.__aexit__(None, None, None)
-                raise DocumentError('unavailable', 'GCS returned an invalid content length.')
-            total_size = int(raw_len)
-
-        resp_gen = resp_headers.get('x-goog-generation', '').strip() or None
-        resp_etag = resp_headers.get('etag', '').strip() or None
-        entry = ObjectEntry(
-            key=key,
-            size=total_size,
-            etag=resp_etag,
-            version=resp_gen,
-            last_modified=_parse_rfc3339(resp_headers.get('last-modified')),
-            content_type=resp_headers.get('content-type', ''),
-            content_hash=None,
-        )
-
-        async def _chunks() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in body_iter:
-                    yield chunk
-            finally:
-                await stream_cm.__aexit__(None, None, None)
-
-        return entry, _chunks()
-
-
-def gcs_egress(profile: GCSProfile) -> Callable[..., Callable[[str, str], GCSJSONBackend]]:
-    """Build an OutboundPolicy sdk_egress factory bound strictly to one GCSProfile."""
-    _require_obstore()
-    parsed = urlsplit(profile.endpoint)
-    if not parsed.hostname:
-        raise ConnectionDenied()
-
-    def open_sdk(credentials: Mapping[str, str], *, timeout: float, max_bytes: int, before_request: Callable[[], None]):
-        cred = validate_gcs_credentials(credentials, allowed_token_uri=profile.token_uri)
-
-        def open_target(project: str, bucket: str) -> GCSJSONBackend:
-            return GCSJSONBackend(
-                profile.endpoint, project, bucket, cred, token_uri=profile.token_uri,
-                timeout=timeout, max_bytes=max_bytes, before_request=before_request, allow_http=False,
+            total_size = _validate_download_size(resp_headers, byte_range, self._max_bytes, 'GCS')
+            resp_gen = resp_headers.get('x-goog-generation', '').strip() or None
+            entry = ObjectEntry(
+                key=key,
+                size=total_size,
+                etag=_normalize_etag(resp_headers.get('etag')),
+                version=resp_gen,
+                last_modified=_parse_time(resp_headers.get('last-modified')),
+                content_type=resp_headers.get('content-type', ''),
+                content_hash=None,
             )
-
-        return open_target
-
-    return open_sdk
+            return entry, _ManagedByteStream(body_iter, stream_cm)
+        except BaseException:
+            await stream_cm.__aexit__(None, None, None)
+            raise
 
 
 class GCSConnector(ObjectStoreConnector):

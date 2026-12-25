@@ -21,12 +21,14 @@ from collections.abc import (
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from fnmatch import fnmatchcase
 from importlib.util import find_spec
 from typing import Protocol
 from urllib.parse import urlsplit
 
 import h11
+import httpx
 
 from .. import strategy
 from ..extractors.base import mime_type
@@ -42,11 +44,14 @@ MAX_PREFIX_LENGTH = 1024
 MAX_FILTERS_LENGTH = 256
 _MAX_ESTIMATE_SCANNED = 50_000
 _MAX_PINNED_VERSIONS = 1024
+_MAX_TOKEN_PAGES = 16
 
 _BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
 _IPV4_RE = re.compile(r'^\d+\.\d+\.\d+\.\d+$')
 _PROFILE_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 _REGION_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$')
+_TOKEN_RE = re.compile(r'^[!-~]{1,8192}$')
+_CONTENT_RANGE_RE = re.compile(r'^bytes (\d+)-(\d+)/(\d+)$')
 _CREDENTIAL_KEYS = frozenset(('access_key_id', 'secret_access_key', 'session_token'))
 _URI_FIELD_RE = re.compile(r'\b(?:uri:\s*Some\([^)]*\)|path:\s*"[^"]*")', re.DOTALL)
 _REQ_TARGET_RE = re.compile(r'\bError performing [A-Z]+ \S+ in [0-9.]+(?:ns|µs|us|ms|s)\b')
@@ -149,68 +154,6 @@ def validate_s3_credentials(credentials: Mapping[str, str]) -> tuple[str, str, s
     return values['access_key_id'], values['secret_access_key'], values.get('session_token')
 
 
-@dataclass(frozen=True, slots=True)
-class S3Profile:
-    """Operator-approved S3 or S3-compatible endpoint profile with secure egress."""
-
-    name: str
-    label: str
-    endpoint: str
-    region: str
-    virtual_hosted_style: bool = False
-
-    def __post_init__(self):
-        if not isinstance(self.name, str) or not _PROFILE_NAME_RE.fullmatch(self.name):
-            raise ConnectionDenied()
-        if (not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128 or
-                any(not c.isprintable() for c in self.label)):
-            raise ConnectionDenied()
-        if not isinstance(self.region, str) or not _REGION_RE.fullmatch(self.region):
-            raise ConnectionDenied()
-        if type(self.virtual_hosted_style) is not bool:
-            raise ConnectionDenied()
-        _origins([self.endpoint], 'https')
-        if self.virtual_hosted_style:
-            host = urlsplit(self.endpoint).hostname or ''
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                pass
-            else:
-                raise ConnectionDenied()
-
-
-@dataclass(frozen=True, slots=True)
-class ObjectEntry:
-    """Normalized provider object metadata. Never set content_hash from an ETag."""
-
-    key: str
-    size: int
-    etag: str | None = None
-    version: str | None = None
-    last_modified: float | None = None
-    content_type: str = ''
-    content_hash: str | None = None
-    is_directory: bool = False
-
-
-class ObjectBackend(Protocol):
-    """Minimal async object-store surface shared across S3, Azure and GCS backends."""
-
-    supports_offset: bool
-
-    def list_chunks(
-        self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000, for_estimate: bool = False,
-    ) -> AsyncIterator[Sequence[ObjectEntry]]: ...
-
-    async def head(self, key: str) -> ObjectEntry: ...
-
-    async def get(
-        self, key: str, *, if_match: str | None = None, version: str | None = None,
-        byte_range: tuple[int, int] | None = None,
-    ) -> tuple[ObjectEntry, AsyncIterator[bytes]]: ...
-
-
 def _timestamp(value) -> float | None:
     if value is None:
         return None
@@ -224,6 +167,51 @@ def _timestamp(value) -> float | None:
         return None
     # S3 ListObjectsV2 reports milliseconds while HeadObject uses 1-second HTTP dates.
     return float(int(ts))
+
+
+def _parse_time(value: str | None) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return _timestamp(parsedate_to_datetime(value))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    try:
+        return _timestamp(datetime.fromisoformat(value.replace('Z', '+00:00')))
+    except ValueError:
+        return None
+
+
+def _normalize_etag(etag: str | None) -> str | None:
+    if not isinstance(etag, str):
+        return None
+    cleaned = etag.strip()
+    if not cleaned or not cleaned.isascii() or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return None
+    if cleaned.startswith(('W/"', '"')) and cleaned.endswith('"'):
+        min_len = 5 if cleaned.startswith('W/"') else 3
+        return cleaned if len(cleaned) >= min_len else None
+    inner = cleaned.strip('"')
+    return f'"{inner}"' if inner else None
+
+
+def _validate_download_size(
+    headers: Mapping[str, str], byte_range: tuple[int, int] | None, max_bytes: int, provider: str,
+) -> int:
+    if byte_range is not None:
+        match = _CONTENT_RANGE_RE.fullmatch(headers.get('content-range', ''))
+        if not match or int(match.group(1)) != byte_range[0] or int(match.group(2)) != byte_range[1] - 1:
+            raise DocumentError('changed', f'{provider} returned an unexpected byte range.')
+        if (byte_range[1] - byte_range[0]) > max_bytes:
+            raise DocumentError('limit', 'Object exceeds the transfer policy.')
+        return int(match.group(3))
+    raw_len = headers.get('content-length', '')
+    if not raw_len.isdecimal():
+        raise DocumentError('unavailable', f'{provider} returned an invalid content length.')
+    total_size = int(raw_len)
+    if total_size > max_bytes:
+        raise DocumentError('limit', 'Object exceeds the transfer policy.')
+    return total_size
 
 
 def _meta_to_entry(meta: Mapping, *, content_type: str = '') -> ObjectEntry:
@@ -260,7 +248,7 @@ def _translate_obstore_error(
     if isinstance(exc, errors.UnauthenticatedError) or 401 in status_codes or s3_codes & _DENIED_CODES:
         return ConnectionDenied()
     if isinstance(exc, errors.PermissionDeniedError) or 403 in status_codes or s3_codes & _ITEM_DENIED_CODES:
-        if for_item and allow_item_denial:
+        if for_item and allow_item_denial and (s3_codes & _ITEM_DENIED_CODES):
             return PermissionError('Document access denied.')
         return ConnectionDenied()
     if isinstance(exc, (errors.PreconditionError, errors.NotModifiedError)):
@@ -291,103 +279,6 @@ def _translate_obstore_error(
             any(phrase in lowered for phrase in _TRANSIENT_PHRASES)):
         return TransientError()
     return DocumentError('unavailable', 'Object store unavailable.')
-
-
-class _OffsetUnsupported(Exception):
-    """Internal signal that the backend cannot resume from a key offset."""
-
-
-class ObstoreBackend:
-    """Async adapter over an obstore ObjectStore (S3Store, AzureStore, GCSStore)."""
-
-    supports_offset = True
-
-    def __init__(self, store, *, before_request: Callable[[], None] | None = None, allow_item_denial: bool = False):
-        self._obstore = _require_obstore()
-        self._store = store
-        self._before_request = before_request
-        self._allow_item_denial = allow_item_denial
-
-    def _charge(self):
-        if self._before_request is not None:
-            self._before_request()
-
-    async def list_chunks(
-        self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000, for_estimate: bool = False,
-    ) -> AsyncIterator[Sequence[ObjectEntry]]:
-        self._charge()
-        kwargs = {'chunk_size': chunk_size}
-        if offset is not None:
-            kwargs['offset'] = offset
-        try:
-            stream = self._obstore.list(self._store, prefix=prefix or None, **kwargs)
-            first = True
-            async for batch in stream:
-                if not first:
-                    self._charge()
-                first = False
-                yield tuple(_meta_to_entry(meta) for meta in batch)
-        except self._obstore.exceptions.NotSupportedError:
-            if offset is not None:
-                raise _OffsetUnsupported() from None
-            raise DocumentError('unavailable', 'Object listing unsupported.') from None
-        except (ConnectionDenied, TransientError, DocumentError):
-            raise
-        except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
-            raise _translate_obstore_error(exc, self._obstore, for_list=True, for_estimate=for_estimate) from None
-
-    async def head(self, key: str) -> ObjectEntry:
-        self._charge()
-        try:
-            meta = await self._obstore.head_async(self._store, key)
-        except (ConnectionDenied, PermissionError, TransientError, DocumentError):
-            raise
-        except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
-            raise _translate_obstore_error(
-                exc, self._obstore, for_item=True, allow_item_denial=self._allow_item_denial,
-            ) from None
-        return _meta_to_entry(meta)
-
-    async def get(
-        self, key: str, *, if_match: str | None = None, version: str | None = None,
-        byte_range: tuple[int, int] | None = None,
-    ) -> tuple[ObjectEntry, AsyncIterator[bytes]]:
-        self._charge()
-        options = {}
-        if if_match:
-            options['if_match'] = if_match
-        if version:
-            options['version'] = version
-        if byte_range is not None:
-            options['range'] = byte_range
-        try:
-            result = await self._obstore.get_async(self._store, key, options=options or None)
-        except (ConnectionDenied, PermissionError, TransientError, DocumentError):
-            raise
-        except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
-            raise _translate_obstore_error(
-                exc, self._obstore, for_item=True, allow_item_denial=self._allow_item_denial,
-            ) from None
-        attrs = dict(getattr(result, 'attributes', {}) or {})
-        content_type = ''
-        for attr_key, attr_val in attrs.items():
-            if str(attr_key).lower() == 'content-type':
-                content_type = str(attr_val)
-                break
-        entry = _meta_to_entry(result.meta, content_type=content_type)
-
-        async def _stream() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in result.stream(min_chunk_size=65_536):
-                    yield bytes(chunk)
-            except (ConnectionDenied, PermissionError, TransientError, DocumentError):
-                raise
-            except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
-                raise _translate_obstore_error(
-                    exc, self._obstore, for_item=True, allow_item_denial=self._allow_item_denial,
-                ) from None
-
-        return entry, _stream()
 
 
 def s3_egress(profile: S3Profile) -> Callable[..., Callable[[str], ObstoreBackend]]:
@@ -535,23 +426,26 @@ async def _silent_http(
         wire = h11.Connection(h11.CLIENT)
         target = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
         host_header = f'{host}:{port}' if parts.port else host
-        req_headers = [
-            (b'host', host_header.encode('ascii')),
-            (b'accept-encoding', b'identity'),
-            (b'connection', b'close'),
-        ]
-        if body:
-            req_headers.append((b'content-length', str(len(body)).encode('ascii')))
-        for k, v in (headers or {}).items():
-            if k.lower() in ('host', 'accept-encoding', 'connection', 'content-length'):
-                continue
-            req_headers.append((k.encode('latin-1'), v.encode('latin-1')))
-        writer.write(wire.send(h11.Request(
-            method=method.encode('ascii'), target=target.encode('ascii'), headers=req_headers,
-        )))
-        if body:
-            writer.write(wire.send(h11.Data(data=body)))
-        writer.write(wire.send(h11.EndOfMessage()))
+        try:
+            req_headers = [
+                (b'host', host_header.encode('ascii')),
+                (b'accept-encoding', b'identity'),
+                (b'connection', b'close'),
+            ]
+            if body:
+                req_headers.append((b'content-length', str(len(body)).encode('ascii')))
+            for k, v in (headers or {}).items():
+                if k.lower() in ('host', 'accept-encoding', 'connection', 'content-length'):
+                    continue
+                req_headers.append((k.encode('latin-1'), v.encode('latin-1')))
+            writer.write(wire.send(h11.Request(
+                method=method.encode('ascii'), target=target.encode('ascii'), headers=req_headers,
+            )))
+            if body:
+                writer.write(wire.send(h11.Data(data=body)))
+            writer.write(wire.send(h11.EndOfMessage()))
+        except (UnicodeEncodeError, h11.LocalProtocolError):
+            raise DocumentError('unavailable', 'Invalid object store request.') from None
         async with asyncio.timeout_at(deadline):
             await writer.drain()
 
@@ -569,8 +463,13 @@ async def _silent_http(
             reply = await next_event()
         if not isinstance(reply, h11.Response):
             raise DocumentError('unavailable', 'Unexpected object store response.')
-        resp_headers = {k.decode('latin-1').lower(): v.decode('latin-1') for k, v in reply.headers}
-        if resp_headers.get('content-encoding', 'identity').lower() != 'identity':
+        resp_headers = httpx.Headers(reply.headers)
+        encodings = [
+            enc.strip().lower()
+            for enc in resp_headers.get_list('content-encoding', split_commas=True)
+            if enc.strip()
+        ]
+        if any(enc != 'identity' for enc in encodings):
             raise DocumentError('limit', 'Compressed object store response refused.')
 
         async def chunks() -> AsyncIterator[bytes]:
@@ -582,7 +481,7 @@ async def _silent_http(
                 if not isinstance(ev, h11.EndOfMessage):
                     raise TransientError()
             except h11.RemoteProtocolError:
-                return
+                raise TransientError() from None
             except (ConnectionDenied, PermissionError, TransientError, DocumentError):
                 raise
             except (TimeoutError, OSError):
@@ -641,6 +540,192 @@ def _decode_cursor(cursor: str) -> dict:
             not isinstance(parsed.get('h'), str) or len(parsed['h']) != 64):
         raise DocumentError('incomplete', 'Invalid replay cursor.')
     return parsed
+
+
+@dataclass(frozen=True, slots=True)
+class S3Profile:
+    """Operator-approved S3 or S3-compatible endpoint profile with secure egress."""
+
+    name: str
+    label: str
+    endpoint: str
+    region: str
+    virtual_hosted_style: bool = False
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not _PROFILE_NAME_RE.fullmatch(self.name):
+            raise ConnectionDenied()
+        if (not isinstance(self.label, str) or not self.label.strip() or len(self.label) > 128 or
+                any(not c.isprintable() for c in self.label)):
+            raise ConnectionDenied()
+        if not isinstance(self.region, str) or not _REGION_RE.fullmatch(self.region):
+            raise ConnectionDenied()
+        if type(self.virtual_hosted_style) is not bool:
+            raise ConnectionDenied()
+        _origins([self.endpoint], 'https')
+        if self.virtual_hosted_style:
+            host = urlsplit(self.endpoint).hostname or ''
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                raise ConnectionDenied()
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectEntry:
+    """Normalized provider object metadata. Never set content_hash from an ETag."""
+
+    key: str
+    size: int
+    etag: str | None = None
+    version: str | None = None
+    last_modified: float | None = None
+    content_type: str = ''
+    content_hash: str | None = None
+    is_directory: bool = False
+
+
+class ObjectBackend(Protocol):
+    """Minimal async object-store surface shared across S3, Azure and GCS backends."""
+
+    supports_offset: bool
+
+    def list_chunks(
+        self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000, for_estimate: bool = False,
+    ) -> AsyncIterator[Sequence[ObjectEntry]]: ...
+
+    async def head(self, key: str) -> ObjectEntry: ...
+
+    async def get(
+        self, key: str, *, if_match: str | None = None, version: str | None = None,
+        byte_range: tuple[int, int] | None = None,
+    ) -> tuple[ObjectEntry, AsyncIterator[bytes]]: ...
+
+
+class _OffsetUnsupported(Exception):
+    """Internal signal that the backend cannot resume from a key offset."""
+
+
+class _ManagedByteStream:
+    """Closeable async byte stream that exits its context manager even if never iterated."""
+
+    def __init__(self, body_iter: AsyncIterator[bytes], cm):
+        self._iter = body_iter
+        self._cm = cm
+        self._closed = False
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._iter.__anext__()
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._cm.__aexit__(None, None, None)
+
+
+class ObstoreBackend:
+    """Async adapter over an obstore ObjectStore (S3Store, AzureStore, GCSStore)."""
+
+    supports_offset = True
+
+    def __init__(self, store, *, before_request: Callable[[], None] | None = None, allow_item_denial: bool = False):
+        self._obstore = _require_obstore()
+        self._store = store
+        self._before_request = before_request
+        self._allow_item_denial = allow_item_denial
+
+    def _charge(self):
+        if self._before_request is not None:
+            self._before_request()
+
+    async def list_chunks(
+        self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000, for_estimate: bool = False,
+    ) -> AsyncIterator[Sequence[ObjectEntry]]:
+        self._charge()
+        kwargs = {'chunk_size': chunk_size}
+        if offset is not None:
+            kwargs['offset'] = offset
+        try:
+            stream = self._obstore.list(self._store, prefix=prefix or None, **kwargs)
+            first = True
+            async for batch in stream:
+                if not first:
+                    self._charge()
+                first = False
+                yield tuple(_meta_to_entry(meta) for meta in batch)
+        except self._obstore.exceptions.NotSupportedError:
+            if offset is not None:
+                raise _OffsetUnsupported() from None
+            raise DocumentError('unavailable', 'Object listing unsupported.') from None
+        except (ConnectionDenied, TransientError, DocumentError):
+            raise
+        except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
+            raise _translate_obstore_error(exc, self._obstore, for_list=True, for_estimate=for_estimate) from None
+
+    async def head(self, key: str) -> ObjectEntry:
+        self._charge()
+        try:
+            meta = await self._obstore.head_async(self._store, key)
+        except (ConnectionDenied, PermissionError, TransientError, DocumentError):
+            raise
+        except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
+            raise _translate_obstore_error(
+                exc, self._obstore, for_item=True, allow_item_denial=self._allow_item_denial,
+            ) from None
+        return _meta_to_entry(meta)
+
+    async def get(
+        self, key: str, *, if_match: str | None = None, version: str | None = None,
+        byte_range: tuple[int, int] | None = None,
+    ) -> tuple[ObjectEntry, AsyncIterator[bytes]]:
+        self._charge()
+        options = {}
+        if if_match:
+            options['if_match'] = if_match
+        if version:
+            options['version'] = version
+        if byte_range is not None:
+            options['range'] = byte_range
+        try:
+            result = await self._obstore.get_async(self._store, key, options=options or None)
+        except (ConnectionDenied, PermissionError, TransientError, DocumentError):
+            raise
+        except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
+            raise _translate_obstore_error(
+                exc, self._obstore, for_item=True, allow_item_denial=self._allow_item_denial,
+            ) from None
+        attrs = dict(getattr(result, 'attributes', {}) or {})
+        content_type = ''
+        for attr_key, attr_val in attrs.items():
+            if str(attr_key).lower() == 'content-type':
+                content_type = str(attr_val)
+                break
+        entry = _meta_to_entry(result.meta, content_type=content_type)
+
+        async def _stream() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in result.stream(min_chunk_size=65_536):
+                    yield bytes(chunk)
+            except (ConnectionDenied, PermissionError, TransientError, DocumentError):
+                raise
+            except Exception as exc:  # cleanup: ignore[blind-except] Never leak obstore URLs or headers.
+                raise _translate_obstore_error(
+                    exc, self._obstore, for_item=True, allow_item_denial=self._allow_item_denial,
+                ) from None
+
+        return entry, _stream()
 
 
 class ObjectStoreConnector:
@@ -752,15 +837,27 @@ class ObjectStoreConnector:
     async def _list_offset(self, backend: ObjectBackend, start_after: str | None, limit: int, *, for_estimate: bool):
         matched, seen_keys = [], set()
         digest = hashlib.sha256()
-        seen_count, prev_key, last_key, ordered, stopped = 0, start_after, start_after, True, False
+        seen_count, scanned, prev_key, last_key, ordered, stopped = 0, 0, start_after, start_after, True, False
         scan_budget = 1000 if for_estimate else max(limit * 4, 1000)
 
         async with aclosing(backend.list_chunks(
             self._prefix, offset=start_after, chunk_size=min(limit, 1000), for_estimate=for_estimate,
         )) as chunks:
             async for chunk in chunks:
+                if not chunk:
+                    scanned += 1
+                    if scanned >= scan_budget:
+                        stopped = True
+                        break
+                    continue
                 for entry in chunk:
+                    scanned += 1
                     if not self._check_entry(entry, seen_keys):
+                        if ordered and entry.key.startswith(self._prefix) and (prev_key is None or entry.key > prev_key):
+                            prev_key = last_key = entry.key
+                        if scanned >= scan_budget:
+                            stopped = True
+                            break
                         continue
                     if prev_key is not None and entry.key <= prev_key:
                         if start_after is not None:
@@ -773,7 +870,7 @@ class ObjectStoreConnector:
                     digest.update(f'{entry.key}\0'.encode())
                     if item := self._entry_to_item(entry):
                         matched.append(item)
-                    if len(matched) == limit or seen_count >= scan_budget:
+                    if len(matched) == limit or scanned >= scan_budget:
                         stopped = True
                         break
                 if stopped:
@@ -781,23 +878,46 @@ class ObjectStoreConnector:
 
         if not stopped:
             return Listing(tuple(matched), cursor=None, complete=True)
-        cursor = (_encode_cursor('offset', k=last_key) if ordered and last_key is not None
-                  else _encode_cursor('replay', n=seen_count, h=digest.hexdigest()))
-        return Listing(tuple(matched), cursor=cursor, complete=False)
+        if ordered and last_key is not None and last_key != start_after:
+            return Listing(tuple(matched), cursor=_encode_cursor('offset', k=last_key), complete=False)
+        if seen_count > 0:
+            return Listing(tuple(matched), cursor=_encode_cursor('replay', n=seen_count, h=digest.hexdigest()), complete=False)
+        raise DocumentError('incomplete', 'Object listing made no forward progress.')
 
     async def _list_replay(self, backend: ObjectBackend, target_n: int, target_h: str | None, limit: int, *, for_estimate: bool):
         matched, seen_keys = [], set()
         digest = hashlib.sha256()
-        seen_count = scanned_after = 0
+        seen_count = scanned_after = skipped_before = 0
         scan_budget = 1000 if for_estimate else max(limit * 4, 1000)
+        before_budget = max(scan_budget, target_n * 4)
         stopped = False
 
         async with aclosing(backend.list_chunks(
             self._prefix, offset=None, chunk_size=min(limit, 1000), for_estimate=for_estimate,
         )) as chunks:
             async for chunk in chunks:
+                if not chunk:
+                    if seen_count >= target_n:
+                        scanned_after += 1
+                        if scanned_after >= scan_budget:
+                            stopped = True
+                            break
+                    else:
+                        skipped_before += 1
+                        if skipped_before >= before_budget:
+                            raise DocumentError('incomplete', 'Object listing made no forward progress.')
+                    continue
                 for entry in chunk:
                     if not self._check_entry(entry, seen_keys):
+                        if seen_count >= target_n:
+                            scanned_after += 1
+                            if scanned_after >= scan_budget:
+                                stopped = True
+                                break
+                        else:
+                            skipped_before += 1
+                            if skipped_before >= before_budget:
+                                raise DocumentError('incomplete', 'Object listing made no forward progress.')
                         continue
                     seen_count += 1
                     digest.update(f'{entry.key}\0'.encode())
@@ -820,6 +940,8 @@ class ObjectStoreConnector:
             raise DocumentError('changed', 'Bucket listing shrank since the checkpoint.')
         if not stopped:
             return Listing(tuple(matched), cursor=None, complete=True)
+        if seen_count <= target_n:
+            raise DocumentError('incomplete', 'Object listing made no forward progress.')
         return Listing(tuple(matched), cursor=_encode_cursor('replay', n=seen_count, h=digest.hexdigest()), complete=False)
 
     async def _list_token(self, backend, token: str | None, limit: int, *, for_estimate: bool):
@@ -827,28 +949,31 @@ class ObjectStoreConnector:
         if token is not None:
             seen_tokens.add(token)
         scan_budget = 1000 if for_estimate else max(limit * 4, 1000)
-        scanned = 0
+        scanned = pages = 0
         current = token
         while True:
             entries, next_token = await backend.list_page_token(
                 self._prefix, token=current, limit=min(limit, 1000), for_estimate=for_estimate,
             )
+            pages += 1
             next_token = next_token or None
             if next_token is not None:
                 if next_token in seen_tokens:
                     raise DocumentError('incomplete', 'Repeated continuation token in object listing.')
                 seen_tokens.add(next_token)
+            if not entries:
+                scanned += 1
             for entry in entries:
+                scanned += 1
                 if not self._check_entry(entry, seen_keys):
                     continue
-                scanned += 1
                 if item := self._entry_to_item(entry):
                     matched.append(item)
             if len(matched) > limit:
                 raise DocumentError('incomplete', 'Object listing exceeded the requested page size.')
             if next_token is None:
                 return Listing(tuple(matched), cursor=None, complete=True)
-            if matched or scanned >= scan_budget:
+            if matched or scanned >= scan_budget or pages >= _MAX_TOKEN_PAGES:
                 return Listing(tuple(matched), cursor=_encode_cursor('token', t=next_token), complete=False)
             current = next_token
 
