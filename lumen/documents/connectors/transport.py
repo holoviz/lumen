@@ -92,8 +92,14 @@ async def _event(wire, reader):
     return event
 
 
+class _UnauthorizedResponse(ConnectionDenied):
+    """HTTP 401 from an approved origin, distinct from 403 or local policy denials."""
+
+
 def _check_response(status, fields, method, limit):
-    if status in (401, 403):
+    if status == 401:
+        raise _UnauthorizedResponse()
+    if status == 403:
         raise ConnectionDenied()
     if status in (408, 429) or status >= 500:
         delay = fields.get('retry-after', '')
@@ -231,7 +237,7 @@ class Transport:
         raise TransientError()
 
     @asynccontextmanager
-    async def _exchange(self, method, url, headers):
+    async def _exchange(self, method, url, headers, body: bytes | None = None):
         policy = self._policy
         policy._check(url)
         policy._charge()
@@ -256,10 +262,13 @@ class Transport:
         try:
             # No client pool, environment proxies, cookie jar or debug traces of response headers.
             wire = h11.Connection(h11.CLIENT)
-            request = httpx.Request(method, url, headers={
-                'Accept-Encoding': 'identity', 'Connection': 'close', **headers,
-            })
+            request_headers = {'Accept-Encoding': 'identity', 'Connection': 'close', **headers}
+            if body is not None:
+                request_headers['Content-Length'] = str(len(body))
+            request = httpx.Request(method, url, headers=request_headers)
             writer.write(wire.send(h11.Request(method=method, target=url.raw_path, headers=request.headers.raw)))
+            if body:
+                writer.write(wire.send(h11.Data(data=body)))
             writer.write(wire.send(h11.EndOfMessage()))
             await writer.drain()
             reply = await _event(wire, reader)
@@ -272,6 +281,50 @@ class Transport:
             yield reply.status_code, httpx.Headers(reply.headers), wire, reader
         finally:
             writer.close()
+
+    async def post(
+        self, url: str, body: bytes, *, headers: Mapping[str, str] | None = None,
+        content_type: str = 'application/x-www-form-urlencoded', max_bytes: int | None = None,
+        allow_error_status: bool = False,
+    ) -> tuple[int, httpx.Headers, bytes]:
+        """Send one bounded HTTPS POST with zero redirects. Never log requests or replies."""
+        if not isinstance(body, (bytes, bytearray)) or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0)):
+            raise ConnectionDenied()
+        parsed = _url(url)
+        if parsed.scheme != 'https' or _origin(parsed) != self._origin:
+            raise ConnectionDenied()
+        extra = dict(headers or {})
+        if any(name.lower() in ('host', 'connection', 'content-length', 'transfer-encoding', 'accept-encoding',
+                                'content-type', 'upgrade', 'te') or name.lower().startswith('proxy-') for name in extra):
+            raise ConnectionDenied()
+        extra['Content-Type'] = content_type
+        limit = min(self._policy.max_bytes, 1 << 20 if max_bytes is None else max_bytes)
+        deadline = asyncio.get_running_loop().time() + self._policy.timeout
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with self._exchange('POST', parsed, extra, bytes(body)) as (status, fields, wire, reader):
+                    if status in (301, 302, 303, 307, 308):
+                        raise DocumentError('redirect', 'Document redirect refused.')
+                    if allow_error_status and status in (200, 400, 401, 403):
+                        if fields.get('content-encoding', 'identity').lower() != 'identity' or (
+                            int(fields.get('content-length', 0)) > limit
+                        ):
+                            raise DocumentError('limit', 'Document exceeds the transfer policy.')
+                    else:
+                        _check_response(status, fields, 'POST', limit)
+                    data = bytearray()
+                    while isinstance(chunk := await _event(wire, reader), h11.Data):
+                        if len(data) + len(chunk.data) > limit:
+                            raise DocumentError('limit', 'Document exceeds the transfer policy.')
+                        data.extend(chunk.data)
+                    if not isinstance(chunk, h11.EndOfMessage):
+                        raise TransientError()
+                    return status, fields, bytes(data)
+        except (ConnectionDenied, TransientError, DocumentError):
+            raise
+        except Exception:  # cleanup: ignore[blind-except] Never chain a resolver, TLS or HTTP exception.
+            error = TransientError()
+        raise error
 
     async def _request(self, method, text, headers, limit):
         policy = self._policy
