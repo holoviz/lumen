@@ -366,10 +366,13 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
     expect(reader.locator('.pdf-ocr').get_by_text('Glacier', exact=True)).to_be_visible(timeout=15000)
     assert requested == [2]
 
-    # Select OCR words on rotated page 2 before zoom.
+    # Select OCR words on rotated page 2 before zoom, then switch selection so post-zoom
+    # re-selection must round-trip to the server rather than matching stale pre-zoom DOM.
     _select_ocr_words(page, 'Glacier', '28.4')
     expect(page.get_by_text('Page 2 · “Glacier 28.4”', exact=True)).to_be_visible(timeout=10000)
     expect(page.get_by_text('OCR · lowest word confidence 63/100. Check the original.', exact=True)).to_be_visible()
+    _select_ocr_words(page, 'Estimate', 'Estimate')
+    expect(page.get_by_text('Page 2 · “Estimate”', exact=True)).to_be_visible(timeout=10000)
 
     # Zooming in keeps page 2's OCR layer without re-fetching and cites the exact same words.
     reader.get_by_role('button', name='Zoom in').click()
@@ -423,20 +426,42 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
     assert all(len(pages) <= 1 for pages in seen_layers)
     assert 4 not in requested
 
+    # Opening in Data > Documents also serves rotated OCR words across page turns during live refresh.
+    page.get_by_role('button', name='Open in Data').click()
+    expect(page.get_by_role('button', name='Back to documents')).to_be_visible(timeout=15000)
+    expect(reader.locator('.pdf-ocr').get_by_text('Glacier', exact=True)).to_be_visible(timeout=15000)
+    reader.get_by_role('button', name='Next page').click()
+    expect(reader.locator('.pdf-ocr').get_by_text('South', exact=True)).to_be_visible(timeout=15000)
+
 
 def test_switch_source_during_ocr_fetch_cancels_stale_response(page, ocr_chat, monkeypatch):
     pytest.importorskip('panel_pdf')
+    from lumen.flowdash.answers import CitationAnswer
+
     serve, _, _, mixed, _, _ = ocr_chat
-    started, release = Event(), Event()
+    started, release, read_finished, coroutine_done = Event(), Event(), Event(), Event()
     original = PassageIndex.read
+    original_ocr = CitationAnswer._ocr_requested
 
     def gated_read(self, document_id, locator=1):
         if document_id == mixed.document_id and locator == 2:
             started.set()
             assert release.wait(15)
+            try:
+                return original(self, document_id, locator)
+            finally:
+                read_finished.set()
         return original(self, document_id, locator)
 
+    async def tracked_ocr(self, number, reader, page_num, generation):
+        try:
+            return await original_ocr(self, number, reader, page_num, generation)
+        finally:
+            if page_num == 2:
+                coroutine_done.set()
+
     try:
+        monkeypatch.setattr(CitationAnswer, '_ocr_requested', tracked_ocr)
         serve(page, 'Please cite both files.')
         monkeypatch.setattr(PassageIndex, 'read', gated_read)
         page.get_by_role('button', name='Inspect source 1').click()
@@ -450,6 +475,12 @@ def test_switch_source_during_ocr_fetch_cancels_stale_response(page, ocr_chat, m
     finally:
         release.set()
 
+    # Wait for both the background read and cancelled coroutine to finish, then synchronize with the server.
+    wait_until(lambda: read_finished.is_set() and coroutine_done.is_set(), page, timeout=15000)
+    badge2 = page.get_by_role('button', name='Inspect source 2')
+    badge2.focus()
+    expect(page.get_by_role('tooltip').filter(has_text='Baseline reading 19.2')).to_be_visible(timeout=10000)
+
     # After the stale fetch finishes, Source 2 stays intact with zero OCR words from Source 1.
     expect(reader.get_by_role('button', name='Citation 2')).to_be_visible()
     expect(reader.locator('.pdf-ocr')).to_have_count(0)
@@ -458,16 +489,33 @@ def test_switch_source_during_ocr_fetch_cancels_stale_response(page, ocr_chat, m
 
 def test_revoke_clears_ocr_selection_and_blocks_further_delivery(page, ocr_chat, monkeypatch):
     pytest.importorskip('panel_pdf')
+    from lumen.flowdash.answers import CitationAnswer
+
     serve, owner, key, mixed, _, _ = ocr_chat
-    started, release = Event(), Event()
+    started, release, read_finished, coroutine_done = Event(), Event(), Event(), Event()
+    frames = []
+    page.on('websocket', lambda socket: socket.on('framereceived', frames.append))
     original = PassageIndex.read
+    original_ocr = CitationAnswer._ocr_requested
 
     def gated_page3(self, document_id, locator=1):
         if document_id == mixed.document_id and locator == 3:
             started.set()
             assert release.wait(15)
+            try:
+                return original(self, document_id, locator)
+            finally:
+                read_finished.set()
         return original(self, document_id, locator)
 
+    async def tracked_ocr(self, number, reader, page_num, generation):
+        try:
+            return await original_ocr(self, number, reader, page_num, generation)
+        finally:
+            if page_num == 3:
+                coroutine_done.set()
+
+    monkeypatch.setattr(CitationAnswer, '_ocr_requested', tracked_ocr)
     draft = serve(page, 'Read the scanned page.')
     draft.fill('Private follow-up draft')
     page.get_by_role('button', name='Inspect source 1').click()
@@ -487,10 +535,15 @@ def test_revoke_clears_ocr_selection_and_blocks_further_delivery(page, ocr_chat,
     finally:
         release.set()
 
+    wait_until(lambda: read_finished.is_set() and coroutine_done.is_set(), page, timeout=15000)
     expect(page.locator('.pdf-reader')).to_have_count(0, timeout=10000)
     expect(page.get_by_text('p. 2 · Glacier 28.4', exact=True)).to_have_count(0)
     expect(page.get_by_text('South', exact=True)).to_have_count(0)
     expect(draft).to_have_value('')
+    wire = repr(frames)
+    assert 'South' not in wire
+    assert 'basin' not in wire
+    assert '31.7' not in wire
 
 
 def test_stale_selection_is_rejected_on_ask_about_selection(page, ocr_chat):

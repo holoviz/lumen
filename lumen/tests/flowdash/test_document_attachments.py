@@ -1,8 +1,10 @@
 """Private chat attachments and server-side checks on PDF selection hints."""
 
 import asyncio
+import os
 
 from dataclasses import dataclass, replace
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -443,11 +445,15 @@ def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
     doc = SimpleNamespace(document_id='doc', title='Survey.pdf', version='v1', revision=1)
     citation = SimpleNamespace(document_id='doc', version='v1', extraction_id='ext1')
     reader = SimpleNamespace(page=2, zoom=1.25, rotation=0, document_generation=0)
-    answer = Mock(choice=pn.ui.Column(), preview=SimpleNamespace(_reader=reader))
+    choice = pn.ui.Column()
+    writes = []
+    choice.param.watch(lambda event: writes.append(len(event.new)), 'objects')
+    answer = Mock(choice=choice, preview=SimpleNamespace(_reader=reader))
     answer._authorize.return_value = (citation, doc)
     answer.selection.chat.session._store = Mock()
 
     CitationAnswer._selected(answer, 1, reader, detail)
+    assert len(writes) == 1
     assert any('OCR · lowest word confidence 63/100' in getattr(obj, 'object', '') for obj in answer.choice)
     ask = next(obj for obj in answer.choice if isinstance(obj, pn.ui.Button))
     ask.clicks += 1
@@ -455,30 +461,97 @@ def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
     answer.selection.chat.attachments.confirm.assert_not_called()
     assert 'Select a short, distinct line again' in answer.choice[0].object
 
+    # DocumentError during confirm while still authorized clears the stale Ask button.
+    def read_or_fail(doc_id, num):
+        if reads:
+            return reads.pop(0)
+        raise DocumentError('changed', 'Page changed')
 
-async def test_documents_view_ocr_request_fails_closed_on_policy_change():
+    reads.append(scanned)
+    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=read_or_fail))
+    CitationAnswer._selected(answer, 1, reader, detail)
+    ask = next(obj for obj in answer.choice if isinstance(obj, pn.ui.Button))
+    ask.clicks += 1
+    answer.selection.chat.attachments.confirm.assert_not_called()
+    assert not any(isinstance(obj, pn.ui.Button) for obj in answer.choice)
+    assert 'Select a short, distinct line again' in answer.choice[0].object
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX')
+async def test_documents_view_ocr_request_real_store_refresh_and_fail_closed(tmp_path, monkeypatch):
+    from lumen.documents.index import PassageIndex, _read as index_read
+    from lumen.documents.policy import Access, Policy
+    from lumen.documents.store import SQLiteStore
+    from lumen.flowdash.documents import LibraryFile
     from lumen.flowdash.documents_ui import DocumentsView
+
+    store = SQLiteStore(tmp_path, 'reports', lambda *args: Access('alice', write=True))
+    collection = store.create_collection(Policy(assistant=True))
+    passages = PassageIndex(store)
+    if not passages.available:
+        pytest.skip('SQLite lacks FTS5')
+
+    def extract_rotated(stream, version):
+        first = page(version, 'Native page 1')
+        yield replace(first, page=1, page_count=2)
+        scanned = _rotated_ocr_page(90)
+        yield replace(
+            scanned, document_id=version.document_id, version=version.version,
+            extraction_id=version.extraction_id, page=2, page_count=2,
+        )
+
+    published = passages.publish(
+        store.prepare(collection, 'survey.pdf'), BytesIO(b'%PDF-1.4\n'),
+        title='Survey.pdf', parser_profile='profile', extract=extract_rotated,
+    )
+    with store.transaction() as db:
+        revision = store._current(db, published.document_id)['policy_revision']
+
+    def make_item(version=published.version, rev=revision):
+        return LibraryFile(
+            key=published.document_id, title='Survey.pdf', collection=collection,
+            size=10, status='Ready', version=version, revision=rev,
+        )
 
     reader = SimpleNamespace(page=2, document_generation=0)
     view = Mock(_active=True)
+    view.session._store = store
     view.detail = SimpleNamespace(
-        item=SimpleNamespace(key='doc', version='v1', revision=1),
-        _extraction_id='ext1',
+        item=make_item(),
+        _extraction_id=published.extraction_id,
         preview=SimpleNamespace(_reader=reader),
     )
 
-    class _Tx:
-        def __enter__(self):
-            return self
+    # Simulate a concurrent library refresh replacing detail.item with a new equal-valued LibraryFile
+    # while _read executes on the worker thread.
+    def refreshing_read(db, build, page_num):
+        view.detail.item = make_item()
+        return index_read(db, build, page_num)
 
-        def __exit__(self, *args):
-            return False
+    monkeypatch.setattr('lumen.flowdash.documents_ui._read', refreshing_read)
+    words = await DocumentsView._ocr_requested(view, None, reader, 2, 0)
+    assert [w['text'] for w in words] == ['Estimate', '28.4', 'Glacier', '28.4']
+    assert [w['confidence'] for w in words] == [0.95, 0.92, 0.94, 0.63]
+    view._unavailable.assert_not_called()
 
-    store = Mock()
-    store.transaction.return_value = _Tx()
-    store._current.return_value = {'version': 'v1', 'policy_revision': 2}
-    view.session._store = store
+    # Invalid page returns empty words without marking the view unavailable.
+    reader.page = 99
+    assert await DocumentsView._ocr_requested(view, None, reader, 99, 0) == []
+    view._unavailable.assert_not_called()
 
-    result = await DocumentsView._ocr_requested(view, None, reader, 2, 0)
-    assert result is None
-    view._unavailable.assert_called_once()
+    # Policy change fails closed.
+    reader.page = 2
+    store.set_policy(collection, Policy(assistant=False))
+    assert await DocumentsView._ocr_requested(view, None, reader, 2, 0) is None
+    assert view._unavailable.call_count == 1
+
+    # Version change fails closed even when policy revision matches the new snapshot.
+    with store.transaction() as db:
+        new_revision = store._current(db, published.document_id)['policy_revision']
+    view.detail.item = make_item(version=published.version, rev=new_revision)
+    passages.publish(
+        store.prepare(collection, 'survey.pdf'), BytesIO(b'%PDF-1.4\nupdated'),
+        title='Survey.pdf', parser_profile='profile', extract=extract_rotated,
+    )
+    assert await DocumentsView._ocr_requested(view, None, reader, 2, 0) is None
+    assert view._unavailable.call_count == 2

@@ -485,11 +485,13 @@ class DocumentsView(pn.viewable.Viewer):
                 return []
             self._unavailable()
             return None
+        current_item = self.detail.item
         if (not self._active or
                 self.detail.preview._reader is not reader or
                 reader.document_generation != generation or
                 reader.page != page_num or
-                self.detail.item is not item or
+                current_item is None or
+                (current_item.key, current_item.version, current_item.revision) != (item.key, item.version, item.revision) or
                 self.detail._extraction_id != extraction_id):
             return None
         try:

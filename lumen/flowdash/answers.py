@@ -436,20 +436,21 @@ class CitationAnswer:
 
         if not (source := self._authorize(number)):
             return
+        retry = 'Select a short, distinct line again on the current page.'
         self.choice.visible = True
-        self.choice[:] = [plain_text('Select a short, distinct line again on the current page.')]
-        if (not isinstance(detail, dict) or detail.get('page') != reader.page or
-                not 1 <= reader.page <= 2**31 - 1):
-            return
         citation, doc = source
-        if isinstance(citation, TextEvidence):
-            return
-        try:
-            page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
-        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
-            return
-        if (not isinstance(page, Page) or page.version != doc.version or page.extraction_id != citation.extraction_id
-                or not (anchor := selected_anchor(page, detail))):
+        page = anchor = None
+        if (isinstance(detail, dict) and detail.get('page') == reader.page and
+                1 <= reader.page <= 2**31 - 1 and not isinstance(citation, TextEvidence)):
+            try:
+                page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
+            except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
+                page = None
+            if (isinstance(page, Page) and page.version == doc.version and
+                    page.extraction_id == citation.extraction_id):
+                anchor = selected_anchor(page, detail)
+        if anchor is None:
+            self.choice[:] = [plain_text(retry)]
             return
         selected = Citation.from_anchor(anchor, doc.title)
         generation = getattr(reader, 'document_generation', None)
@@ -469,13 +470,14 @@ class CitationAnswer:
             try:
                 live_page = PassageIndex(self.selection.chat.session._store).read(cur_doc.document_id, selected.page)
             except (DocumentError, sqlite3.Error):
-                self._authorize(number)
+                if self._authorize(number):
+                    self.choice[:] = [plain_text(retry)]
                 return
             if (not isinstance(live_page, Page) or
                     live_page.version != cur_doc.version or
                     live_page.extraction_id != cur_citation.extraction_id or
                     (resolved := selected.resolve_on(live_page)) is None):
-                self.choice[:] = [plain_text('Select a short, distinct line again on the current page.')]
+                self.choice[:] = [plain_text(retry)]
                 return
             short = _chip_text(resolved.quote, 32)
             chip = pn.ui.Chip(label=f'p. {resolved.page} · {short}', description='Remove selected passage',

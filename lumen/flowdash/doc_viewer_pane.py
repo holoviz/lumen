@@ -3,6 +3,7 @@
 import asyncio
 import re
 
+from bisect import bisect_right
 from math import isfinite
 
 import panel as pn
@@ -137,6 +138,14 @@ def selected_anchor(page, detail):
         xs, ys = zip(*points, strict=True)
         regions.append((points, (sum(xs) / 4, sum(ys) / 4)))
 
+    ocr_starts, ocr_ends = [], []
+    for w in sorted(page.ocr_words, key=lambda word: (word.start, word.end)):
+        if ocr_ends and w.start <= ocr_ends[-1]:
+            ocr_ends[-1] = max(ocr_ends[-1], w.end)
+        else:
+            ocr_starts.append(w.start)
+            ocr_ends.append(w.end)
+
     def matches(start, end):
         used = set()
         for i in range(start, end):
@@ -147,7 +156,8 @@ def selected_anchor(page, detail):
                 return False
             xs, ys = zip(*glyph, strict=True)
             gx, gy = sum(xs) / 4, sum(ys) / 4
-            ocr_char = any(w.start <= i < w.end for w in page.ocr_words)
+            pos = bisect_right(ocr_starts, i) - 1
+            ocr_char = pos >= 0 and i < ocr_ends[pos]
             for idx, (points, (sx, sy)) in enumerate(regions):
                 if _point_in_quad(gx, gy, points) or (ocr_char and _point_in_quad(sx, sy, glyph)):
                     used.add(idx)
