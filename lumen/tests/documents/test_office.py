@@ -6,6 +6,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import zipfile
 
@@ -18,6 +19,7 @@ import pytest
 from lumen.documents import DocumentError
 from lumen.documents.connectors.local import LocalConnector
 from lumen.documents.connectors.upload import UploadPolicy, UploadQueue, sniff
+from lumen.documents.extractors import office as office_extractor
 from lumen.documents.extractors.archives import (
     ArchiveError, ArchiveLimits, validate_ooxml,
 )
@@ -546,3 +548,25 @@ async def test_upload_uses_contained_office_reader_and_rejects_cleanly(queue, mo
     assert [d.title for d in docs] == ['deck.pptx']
     assert queue.store.resolve(docs[0].document_id).parser_profile == launcher.profile + ':office-v1:pptx'
     assert queue.progress(r_bad.job).state == 'failed'
+
+
+@posix
+def test_office_helper_skips_optional_numpy_and_pandas_imports():
+    data = make_xlsx(include_merged=False, include_uncached_formula=False)
+    driver = (
+        'import runpy, sys\n'
+        'class _Forbid:\n'
+        '    def find_spec(self, name, path=None, target=None):\n'
+        '        if name in ("numpy", "pandas") or name.startswith(("numpy.", "pandas.")):\n'
+        '            raise SystemExit(99)\n'
+        'sys.meta_path.insert(0, _Forbid())\n'
+        'sys.argv = [sys.argv[1], "office", "xlsx", str(512 * 1024**2), "60"]\n'
+        'runpy.run_path(sys.argv[0], run_name="__main__")\n'
+    )
+    proc = subprocess.run(
+        [sys.executable, '-I', '-c', driver, office_extractor.__file__],
+        input=data, capture_output=True, check=False, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr.decode('utf-8', 'replace')
+    payload = json.loads(proc.stdout.decode('utf-8'))
+    assert any(section[0] == 'xlsx:Summary!A1:C3' for section in payload['sections'])

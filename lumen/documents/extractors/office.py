@@ -603,6 +603,10 @@ def extract(data: bytes, kind: str, limits: archives.ArchiveLimits | None = None
 if __name__ == '__main__':
     import resource
 
+    # Prevent optional numerical imports (openpyxl -> numpy -> OpenBLAS) from
+    # spawning threads inside the isolated helper where Linux sets RLIMIT_NPROC=0.
+    sys.modules.setdefault('numpy', None)
+    sys.modules.setdefault('pandas', None)
     pdf = runpy.run_path(str(Path(__file__).with_name('pdf.py')))
     rss, seconds = int(sys.argv[3]), int(sys.argv[4])
     pdf['limit_resources'](resource, rss, seconds)
