@@ -63,7 +63,9 @@ class AddRemote:
         return not scan.running and not scan.state.startswith('held_')
 
     def update(self, snapshot):
-        self.providers = {key: PROVIDERS[key] for key in snapshot.providers}
+        configured = getattr(getattr(getattr(self.view.session, '_service', None), '_remotes', None), 'providers', None)
+        registry = configured or PROVIDERS
+        self.providers = {key: registry.get(key, PROVIDERS[key]) for key in snapshot.providers if key in registry or key in PROVIDERS}
         self.button.visible = bool(self.providers)
         if self.dialog.open and (not self.providers or (self._scan and not any(
             s.collection == self._scan.collection and s.remote == self._scan.remote and self.editable(s)
@@ -75,7 +77,7 @@ class AddRemote:
         if not event.new and self.dialog.objects:
             with pn.io.hold():
                 for widget in self._fields.values():
-                    if isinstance(widget, pn.ui.PasswordInput):
+                    if isinstance(widget, (pn.ui.PasswordInput, pn.ui.TextInput)):
                         AddDataDialog._set(widget, '')
                 self.fields.objects = self.dialog.objects = []
             self._draft = self._scan = None
@@ -88,13 +90,13 @@ class AddRemote:
         self.provider = pn.ui.Select(
             label='Provider', options={spec.label: key for key, spec in self.providers.items()},
             value=scan.remote.kind if scan else next(iter(self.providers)), disabled=bool(scan) or len(self.providers) == 1,
-            sizing_mode='stretch_width', margin=0,
+            sizing_mode='stretch_width', size='small', margin=0,
         )
-        self.fields = pn.ui.Column(sizing_mode='stretch_width', sx={'gap': 2})
+        self.fields = pn.ui.Column(sizing_mode='stretch_width', sx={'gap': 1})
         self.schedule = pn.ui.Select(label='Sync schedule', options=SCHEDULE, value=scan.remote.seconds if scan else 0,
-                                     sizing_mode='stretch_width', margin=0)
+                                     sizing_mode='stretch_width', size='small', margin=0)
         self.assistant = pn.ui.Switch(label='Allow assistant access', visible=not scan, margin=0)
-        policy = ('Leave credentials blank to keep them. To change the URL or size limit, create a new connection. '
+        policy = ('Leave credentials blank to keep them. To change the destination or limits, create a new connection. '
                   'Manage access on the collection.' if scan else
                   'Private to you. You can invite readers in collection access after sync.')
         self.notice = pn.ui.Typography('', variant='body2', margin=0)
@@ -110,14 +112,14 @@ class AddRemote:
                 self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
                 self.assistant, self.notice,
                 pn.ui.FlexBox(self.test, self.submit, sx={'gap': 1}, sizing_mode='stretch_width'),
-                sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1},
+                sizing_mode='stretch_width', sx={'gap': 1, 'pt': 1, 'px': 1},
             )]
             self.dialog.open = True
 
     def _build(self, event=None):
         self._fields = {}
         for field in self.providers[self.provider.value].fields:
-            options = dict(label=field.label, sizing_mode='stretch_width', margin=0)
+            options = dict(label=field.label, sizing_mode='stretch_width', size='small', margin=0)
             if field.options:
                 if self._scan:
                     continue
@@ -125,7 +127,8 @@ class AddRemote:
                 widget.param.watch(self._reset, 'value')
             else:
                 fixed = bool(self._scan and not field.secret)
-                widget = _keep_out_of_log(pn.ui.PasswordInput(
+                control = pn.ui.PasswordInput if field.secret or field.name == 'endpoint' else pn.ui.TextInput
+                widget = _keep_out_of_log(control(
                     **options, disabled=fixed, placeholder='Saved destination' if fixed else field.placeholder,
                     max_length=8192,
                 ))
@@ -159,17 +162,28 @@ class AddRemote:
         except TransientError:
             message = 'Server busy or unreachable. Try again later.'
         except DocumentError as exc:
-            message = {
-                'limit': 'File too large. Check the size limit.',
-                'missing': 'Document not found. Check the URL.',
-            }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
+            if self.provider.value == 's3':
+                message = {
+                    'limit': 'Object too large. Check the size limit.',
+                    'missing': 'Bucket or prefix not found. Check the bucket and prefix.',
+                    'missing_extra': 'Install lumen[docs-cloud] to connect S3 and cloud object stores.',
+                }.get(exc.code, 'Check the bucket, prefix, filters and credentials.')
+            else:
+                message = {
+                    'limit': 'File too large. Check the size limit.',
+                    'missing': 'Document not found. Check the URL.',
+                }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
         else:
             if self._draft is draft:
                 amount = 'size unknown' if size is None else f'{size:,} bytes'
-                files = '1 PDF' if count == 1 else f'{count:,} PDFs'
+                if self.provider.value == 'http':
+                    files = '1 PDF' if count == 1 else f'{count:,} PDFs'
+                else:
+                    files = '1 file' if count == 1 else f'{count:,} files'
+                suffix = ' or more. Sync will pause for confirmation.' if draft.over else '.'
                 with pn.io.hold():
                     self.notice.param.update(
-                        object=escape_markdown(f'Estimated transfer: {files} · {amount}. No model calls.'),
+                        object=escape_markdown(f'Estimated transfer: {files} · {amount}{suffix} No model calls.'),
                         color='success',
                     )
                     self.submit.disabled = self.test.disabled = False

@@ -117,10 +117,13 @@ class _ScanCard:
         self.progress.value = round(100 * done / max(scan.files, 1))
         problems = [f"{count} failed: {_REMEDY.get(code, 'Check the PDF and retry.')}" for code, count in scan.errors.items()]
         if state == "paused":
-            problems.append("This folder exceeds the discovery limit. Confirm to continue, or cancel and narrow the folder.")
+            if scan.remote:
+                problems.append("This prefix exceeds the discovery limit. Confirm to continue, or cancel and narrow the prefix or filters.")
+            else:
+                problems.append("This folder exceeds the discovery limit. Confirm to continue, or cancel and narrow the folder.")
         elif state == "failed" and not problems:
             if scan.remote:
-                problems.append("Check the destination, credentials, PDF type and size limit, then sync again.")
+                problems.append("Check the destination, credentials, document type and size limit, then sync again.")
             else:
                 problems.append("Discovery stopped. Check the mount and folder access, then sync again.")
         self.problems.object = "\n\n".join(map(escape_markdown, problems))
