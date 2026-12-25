@@ -79,6 +79,25 @@ def find_tables(args: Mapping[str, Any], _result: Any) -> StepText:
     )
 
 
+def suggest_joins(args: Mapping[str, Any], _result: Any) -> StepText:
+    tables = [t for t in args.get("tables") or [] if isinstance(t, str)]
+    detail = ", ".join(tables)
+    return StepText(
+        "Checked join suggestions", detail, "checked join suggestions",
+        running="Checking join suggestions", failed="Couldn't check join suggestions",
+    )
+
+
+def match_values(args: Mapping[str, Any], _result: Any) -> StepText:
+    column = _name(args.get("column"), "a column")
+    where = f" in {args['table']}" if args.get("table") else ""
+    detail = f"for {args['query']!r}" if args.get("query") else ""
+    return StepText(
+        f"Matched values of {column}{where}", detail, "matched values",
+        running=f"Matching values of {column}", failed=f"Couldn't match values of {column}",
+    )
+
+
 def describe_table(args: Mapping[str, Any], _result: Any) -> StepText:
     table = _name(args.get("table"), "a table")
     columns = [c for c in args.get("columns") or [] if isinstance(c, str)]
@@ -259,8 +278,10 @@ STEP_TEXT = {
     **DOCUMENT_STEPS,
     "list_tables": list_tables,
     "find_tables": find_tables,
+    "suggest_joins": suggest_joins,
     "describe_table": describe_table,
     "distinct_values": distinct_values,
+    "match_values": match_values,
     "run_sql": run_sql,
     "check_data": check_data,
     "add_sql": add_sql,

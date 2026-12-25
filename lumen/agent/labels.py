@@ -16,10 +16,17 @@ def _node(args: dict) -> str:
 TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "list_tables": lambda a: f"Look at {a['node']}" if a.get("node") else "Look at the tables",
     "find_tables": lambda a: f"Search tables for {a['query']}" if a.get("query") else "Search tables",
+    "suggest_joins": lambda a: (
+        f"Suggest joins for {', '.join(a['tables'])}" if a.get("tables") else "Suggest joins across tables"
+    ),
     "describe_table": lambda a: f"Describe {_quoted(a.get('table'), 'a table')}",
     "distinct_values": lambda a: (
         f"Look up the values of {_quoted(a.get('column'), 'a column')}"
         + (f" in {a['table']}" if a.get("table") else "")
+    ),
+    "match_values": lambda a: (
+        f"Match {a['query']!r} in {_quoted(a.get('column'), 'a column')}"
+        if a.get("query") else f"Match values of {_quoted(a.get('column'), 'a column')}"
     ),
     "run_sql": "Check the data with a query",
     "add_sql": lambda a: f"Query {_node(a)}",

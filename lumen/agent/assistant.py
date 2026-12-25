@@ -27,8 +27,12 @@ from pydantic_ai.messages import (
 from . import _graph, documents
 from .authoring import CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
-from .data import TableSearchCapability, WithheldDashboard, data_toolset
+from .data import (
+    TableSearchCapability, WithheldDashboard, _stats_of, data_toolset,
+    node_shown,
+)
 from .edits import KeepTileSlots, add_dashboard_state
+from .facts import find_value_mismatches
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
@@ -56,9 +60,11 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
   a line chart" changes sales_chart; "it" and "this" then mean that node.
 - Look before you write SQL: list_tables names the sources, their SQL dialect, the
   nodes already on the dashboard with their SQL, and the tables with column stats;
-  describe_table gives the full detail of the columns you use, and distinct_values the
-  stored form of each text value you filter on. run_sql is for checks of your own; the
-  user does not see its result.
+  describe_table gives the full detail of the columns you use, suggest_joins suggests
+  joins, unions and unit mismatches across tables (confirm them with run_sql before
+  relying on them), and distinct_values or match_values gives the stored form of each
+  text value you filter on. run_sql is for checks of your own; the user does not see its
+  result.
 - When a metric in list_tables answers the question, place it with add_metric instead of
   writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
 - When an analysis in list_tables fits the request, run it on a data node with add_analysis.
@@ -126,7 +132,8 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
 - Use CTEs only when necessary, and no inline comments.
 - Before placing a query, check what the listing does not settle: the stored form of each
   text value you filter on, unless the listing shows that value, and which column holds a
-  concept when more than one could.
+  concept when more than one could. When you filter or retry using a matched value
+  different from what the user wrote, say which stored value you matched.
 
 ## SQL dialects
 Use the dialect list_tables names for the source.
@@ -364,9 +371,12 @@ UNPLACED = ("The user only sees nodes on the dashboard, not run_sql results. Pla
 PLACING_TOOLS = frozenset({*authoring_toolset().tools, *kpi_toolset().tools, *controls_toolset().tools, "add_node", "set_config"})
 
 
+VALUE_MISMATCH_RETRY_MARK = "The placed query returned an empty result because of a value mismatch"
+
+
 def _feedback(part: UserPromptPart) -> bool:
     return isinstance(part.content, str) and any(
-        text in part.content for text in (CUT_OFF, UNPLACED, SHAPE_CHECK, REVIEW_MARK))
+        text in part.content for text in (CUT_OFF, UNPLACED, SHAPE_CHECK, REVIEW_MARK, VALUE_MISMATCH_RETRY_MARK))
 
 
 def current_run(messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -406,6 +416,66 @@ def needs_shape_check(messages: list[ModelMessage]) -> bool:
     run = current_run(messages)
     asked = any(SHAPE_CHECK in str(getattr(p, "content", "")) for m in run if isinstance(m, ModelRequest) for p in m.parts)
     return bool(_calls(run) & {"add_sql", "set_config"}) and not asked
+
+
+async def value_mismatch_retry(ops: Any, messages: list[ModelMessage]) -> str | None:
+    """When the last placed SQL node returned an empty/zero result due to a categorical value mismatch,
+    ask the model once to retry it with the matched stored value and report the match in its answer.
+    """
+    run = current_run(messages)
+    if any(VALUE_MISMATCH_RETRY_MARK in str(getattr(p, "content", "")) for m in run if isinstance(m, ModelRequest) for p in m.parts):
+        return None
+    names = [
+        part.args_as_dict().get("name") for m in run if isinstance(m, ModelResponse)
+        for part in m.parts if isinstance(part, ToolCallPart) and part.tool_name in ("add_sql", "set_config")
+    ]
+    names = [n for n in names if isinstance(n, str) and n]
+    if not names:
+        return None
+    node = names[-1]
+    try:
+        frame = _graph.output(ops, node, "data")
+        pipeline = _graph.output(ops, node, "pipeline")
+        sql = _graph.config_of(ops, node).get("sql")
+    except Exception:
+        return None
+    if frame is None or pipeline is None or not sql:
+        return None
+    shown = node_shown(ops, node, frame)
+    if not (shown.labels and shown.values):
+        return None
+    from ..flowdash.results import expand
+
+    try:
+        root, statement = expand(str(sql), pipeline.source)
+    except Exception:
+        root, statement = pipeline.source, str(sql)
+    mismatches = await find_value_mismatches(
+        root, statement, frame, _stats_of(root), shown, context=ops.editor.context,
+    )
+    if not mismatches:
+        return None
+    unambiguous = [m for m in mismatches if m.matched_value is not None]
+    if unambiguous:
+        details = "; ".join(
+            f"{m.table}.{m.column} = {m.query_value!r} matched {m.matched_value!r} ({m.reason}, {m.count} rows)"
+            for m in unambiguous
+        )
+        matched_pairs = ", ".join(f"{m.query_value!r} to {m.matched_value!r}" for m in unambiguous)
+        return (
+            f"{VALUE_MISMATCH_RETRY_MARK} on {node!r}: {details}. "
+            f"Retry {node!r} with the matched stored value(s) using add_sql or set_config, "
+            f"and tell the user in your answer that you matched {matched_pairs}."
+        )
+    options = "; ".join(
+        f"{m.table}.{m.column} = {m.query_value!r} -> closest: "
+        + ", ".join(f"{v!r} ({n} rows)" for v, n in m.candidates[:4])
+        for m in mismatches
+    )
+    return (
+        f"{VALUE_MISMATCH_RETRY_MARK} on {node!r}: {options}. "
+        f"Check the intended stored value(s) and retry {node!r} or clarify with the user."
+    )
 
 
 def single_value(ops: Any, messages: list[ModelMessage]) -> bool:
@@ -651,12 +721,14 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     # A tool call cut off at the output limit fails its argument validation and is retried by
     # pydantic-ai; a cut-off final answer would otherwise pass as complete.
     @agent.output_validator
-    def complete(ctx: RunContext[FlowDashDeps], output: str) -> str:
+    async def complete(ctx: RunContext[FlowDashDeps], output: str) -> str:
         last = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
         if last is not None and last.finish_reason == "length":
             raise ModelRetry(CUT_OFF)
         if answered_from_run_sql(ctx.messages):
             raise ModelRetry(UNPLACED)
+        if (mismatch := await value_mismatch_retry(ctx.deps.ops, ctx.messages)) is not None:
+            raise ModelRetry(mismatch)
         if shape_check and needs_shape_check(ctx.messages) and not single_value(ctx.deps.ops, ctx.messages):
             raise ModelRetry(SHAPE_CHECK)
         if (message := guard.review(ctx)) is not None:

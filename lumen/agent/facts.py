@@ -15,7 +15,7 @@ import math
 import re
 import weakref
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -34,6 +34,7 @@ from ..data.stats import (
     EXACT, ColumnStats, TableStats, format_name, format_value, get_adapter,
     get_stats_store, quote_identifier,
 )
+from ..documents.value_index import match_value_candidates
 from ..sources.base import Source
 from ..util import as_pandas
 
@@ -653,25 +654,25 @@ def _abbreviates(short: str, long: str) -> bool:
 
 
 def closest(text: str, values: list[str], n: int = CLOSEST_SHOWN) -> list[str]:
-    """The stored values ``text`` most likely means: the same ignoring case, an abbreviation either way, a part of it or a near spelling."""
+    """The stored values ``text`` most likely means: exact, alias, abbreviation, locality, part or near spelling."""
     text = text.strip()
-    low = text.lower()
-    if not low:
+    if not text or not values:
         return []
-    picked: list[str] = []
-    stripped = [(v, v.strip(), v.strip().lower()) for v in values]
-    tiers = (
-        [v for v, _, s in stripped if s == low],
-        [v for v, s, _ in stripped if _abbreviates(s, text) or _abbreviates(text, s)],
-        [v for v, _, s in stripped if low in s or (len(s) > 2 and s in low)],
-        [lowered for lowered in difflib.get_close_matches(low, [s for _, _, s in stripped], n=n, cutoff=0.75)],
-    )
-    by_lower = {s: v for v, _, s in reversed(stripped)}
-    for i, tier in enumerate(tiers):
-        for value in tier:
-            value = by_lower[value] if i == 3 else value
-            if value not in picked:
-                picked.append(value)
+    result = match_value_candidates(text, values, limit=n)
+    picked = [m.value for m in result.matches]
+    if len(picked) < n:
+        low = text.lower()
+        stripped = [(v, v.strip(), v.strip().lower()) for v in values]
+        by_lower = {s: v for v, _, s in reversed(stripped)}
+        for candidate in (
+            *[v for v, s, _ in stripped if _abbreviates(s, text) or _abbreviates(text, s)],
+            *[v for v, _, s in stripped if low in s or (len(s) > 2 and s in low)],
+            *[by_lower[m] for m in difflib.get_close_matches(low, [s for _, _, s in stripped], n=n, cutoff=0.75)],
+        ):
+            if candidate not in picked:
+                picked.append(candidate)
+                if len(picked) >= n:
+                    break
     return picked[:n]
 
 
@@ -806,17 +807,173 @@ async def stored_values(source: Source, table: str, column: ColumnStats,
     return cache[key]
 
 
+@dataclass(frozen=True)
+class MissedValueMatch:
+    """A text filter value that matched no rows, along with matched real stored value(s)."""
+
+    table: str
+    column: str
+    query_value: str
+    matched_value: str | None
+    reason: str
+    count: int
+    candidates: tuple[tuple[str, int], ...] = ()
+
+
+def _indexed_values(
+    source: Source,
+    table: str,
+    column: str,
+    context: Mapping[str, Any] | None,
+) -> tuple[list[tuple[str, int]], bool, Any] | None:
+    """Look up indexed categorical values from the project ValueIndex if present in ``context``."""
+    if not context:
+        return None
+    from ..flowdash.nodes import SOURCES_KEY
+    from ..flowdash.table_cards import TABLE_CARDS_KEY, ProjectTableCards
+
+    manager = context.get(TABLE_CARDS_KEY)
+    if not isinstance(manager, ProjectTableCards):
+        return None
+    sources = context.get(SOURCES_KEY) or {}
+    source_ref = next((ref for ref, src in sources.items() if src is source), None)
+    if source_ref is None:
+        return None
+    entry = manager.values.get_values(source_ref, table, column)
+    if entry is None:
+        return None
+    values, complete, _ = entry
+    return values, complete, manager.index.semantic
+
+
+def _fallback_table_stats(source: Source, table: str) -> TableStats | None:
+    """Minimal schema-only ``TableStats`` so text filters are still checked before ``metaset`` runs."""
+    try:
+        schema = source.get_schema(table)
+    except Exception:
+        return None
+    if not isinstance(schema, Mapping):
+        return None
+    cols = []
+    for name, spec in schema.items():
+        if name == "__len__" or not isinstance(spec, Mapping):
+            continue
+        raw_type = str(spec.get("type") or "")
+        low = raw_type.lower()
+        kind = (
+            "string" if low in ("string", "enum", "object", "category") or any(h in low for h in ("char", "text"))
+            else "numeric" if low in ("integer", "number") or any(h in low for h in ("int", "float", "double", "dec"))
+            else "other"
+        )
+        cols.append(ColumnStats(name=str(name), kind=kind, type=raw_type))
+    return TableStats(table=table, method=EXACT, columns=cols) if cols else None
+
+
+async def find_value_mismatches(
+    source: Source,
+    sql: str,
+    frame: Any,
+    stats_of: Callable[[str], TableStats | None],
+    shown: Disclosure | None = None,
+    *,
+    context: Mapping[str, Any] | None = None,
+) -> list[MissedValueMatch]:
+    """Identify text filter mismatches on an empty/zero result and match them to stored values."""
+    if not shares_values() or (shown is not None and not (shown.labels and shown.values)):
+        return []
+    if not answer_notes(frame, shown):
+        return []
+    dialect = getattr(source, "dialect", None)
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except Exception:
+        return []
+    if tree is None:
+        return []
+    listed = _listed(source) if getattr(source, "_thread_bound", False) else await asyncio.to_thread(_listed, source)
+    tables = _read_tables(tree, listed)
+    stats: dict[str, TableStats] = {}
+    for table in set(tables.values()):
+        found = stats_of(table)
+        if found is None:
+            found = _fallback_table_stats(source, table)
+        if found is not None:
+            stats[table] = found
+    if not stats:
+        return []
+    lineage = Lineage(tree, source, stats, dialect, tables=tables)
+    by_column: dict[tuple[str, str], list[TextFilter]] = {}
+    for found in text_filters(tree, lineage, dialect):
+        if found.op in ("=", "LIKE", "ILIKE") and shares_values(found.column.name):
+            by_column.setdefault((found.table, found.column.name), []).append(found)
+
+    mismatches: list[MissedValueMatch] = []
+    for (table, col_name), filters in list(by_column.items())[:FILTERED_COLUMNS]:
+        semantic = None
+        indexed = _indexed_values(source, table, col_name, context)
+        if indexed is not None:
+            values, complete, semantic = indexed
+        else:
+            loaded = await stored_values(source, table, filters[0].column, stats.get(table))
+            if loaded is None:
+                continue
+            values, complete = loaded
+        if not values or not shares_values(col_name, [v for v, _ in values]):
+            continue
+        counts = dict(values)
+        for found in filters:
+            if any(_matches(found)(v) for v in counts):
+                continue
+            query_text = found.text.strip("%_") if found.op != "=" else found.text
+            if not query_text.strip():
+                continue
+            res = match_value_candidates(query_text, values, limit=CLOSEST_SHOWN, semantic=semantic, complete=complete)
+            if not res.matches:
+                continue
+            best = res.best
+            candidates = tuple((m.value, m.count) for m in res.matches)
+            mismatches.append(MissedValueMatch(
+                table=table,
+                column=col_name,
+                query_value=found.text,
+                matched_value=best.value if best is not None else None,
+                reason=best.reason if best is not None else res.matches[0].reason,
+                count=best.count if best is not None else res.matches[0].count,
+                candidates=candidates,
+            ))
+    return mismatches
+
+
+def rewrite_sql_values(
+    sql: str,
+    replacements: Mapping[str, str],
+    dialect: str | None = None,
+) -> str:
+    """Replace exact string literals in ``sql`` via the sqlglot AST without touching identifiers."""
+    if not replacements:
+        return sql
+    read = None if dialect in (None, "any") else dialect
+    tree = sqlglot.parse_one(sql, read=read)
+    changed = False
+    for node in tree.find_all(exp.Literal):
+        if node.is_string and node.this in replacements:
+            node.set("this", replacements[node.this])
+            changed = True
+    return tree.sql(dialect=read) if changed else sql
+
+
 async def query_notes(source: Source, sql: str, frame: Any,
-                      stats_of: Callable[[str], TableStats | None], shown: Disclosure | None = None) -> list[str]:
+                      stats_of: Callable[[str], TableStats | None], shown: Disclosure | None = None,
+                      *, context: Mapping[str, Any] | None = None) -> list[str]:
     """
     The facts a query's result is reported with, beyond ``answer_notes``:
     where the dates it reads end, when it reads today's date, and which of
     its text filters miss stored values. Text filters are checked on tables
-    small enough to have exact statistics, on at most ``FILTERED_COLUMNS``
-    columns, with at most one cached query each. Every note quotes values,
-    so while ``shown`` or data sharing withholds them the query is neither
-    parsed nor its source asked for its tables, which it lists off the
-    event loop.
+    small enough to have exact statistics or indexed categorical values, on
+    at most ``FILTERED_COLUMNS`` columns, with at most one cached query each.
+    Every note quotes values, so while ``shown`` or data sharing withholds
+    them the query is neither parsed nor its source asked for its tables,
+    which it lists off the event loop.
     """
     if not shares_values() or (shown is not None and not (shown.labels and shown.values)):
         return []
@@ -827,8 +984,17 @@ async def query_notes(source: Source, sql: str, frame: Any,
         return []
     if tree is None:
         return []
-    tables = _read_tables(tree, await asyncio.to_thread(_listed, source))
-    stats = {table: found for table in set(tables.values()) if (found := stats_of(table)) is not None}
+    listed = _listed(source) if getattr(source, "_thread_bound", False) else await asyncio.to_thread(_listed, source)
+    tables = _read_tables(tree, listed)
+    stats: dict[str, TableStats] = {}
+    has_profile: set[str] = set()
+    for table in set(tables.values()):
+        found = stats_of(table)
+        if found is not None:
+            stats[table] = found
+            has_profile.add(table)
+        elif context is not None and (fallback := _fallback_table_stats(source, table)) is not None:
+            stats[table] = fallback
     lineage = Lineage(tree, source, stats, dialect, tables=tables)
     notes = []
     notes += relative_date_notes(tree, lineage)
@@ -836,10 +1002,17 @@ async def query_notes(source: Source, sql: str, frame: Any,
         notes += span_notes(lineage)
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
     for found in text_filters(tree, lineage, dialect):
-        if stats[found.table].method == EXACT and shares_values(found.column.name):
+        tstats = stats[found.table]
+        if not shares_values(found.column.name):
+            continue
+        if (found.table in has_profile and tstats.method == EXACT) or _indexed_values(source, found.table, found.column.name, context) is not None:
             by_column.setdefault((found.table, found.column.name), []).append(found)
-    for (table, _), filters in list(by_column.items())[:FILTERED_COLUMNS]:
-        values = await stored_values(source, table, filters[0].column, stats[table])
+    for (table, col_name), filters in list(by_column.items())[:FILTERED_COLUMNS]:
+        indexed = _indexed_values(source, table, col_name, context)
+        if indexed is not None:
+            values = (indexed[0], indexed[1])
+        else:
+            values = await stored_values(source, table, filters[0].column, stats[table])
         if values is None:
             continue
         covered = _any_of([_matches(found) for found in filters])
