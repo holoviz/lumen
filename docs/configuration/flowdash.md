@@ -330,7 +330,7 @@ Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tor
 
 When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Use `create_collection(delegated=True)` for delegated credentials. These collections always stay owner-only. Use `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` with `lumen.documents.policy.Policy` to invite a reader to an ordinary collection. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
 
-Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. With the optional viewer and [PDF range endpoint](#serve-pdf-ranges-to-a-viewer), Data also shows the original PDF. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
+Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. With the optional viewer and [PDF range endpoint](../how-to/extend/embed.md#serve-pdf-ranges-to-a-viewer), Data also shows the original PDF. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
 
 As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching files and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
 
@@ -517,31 +517,9 @@ If you embed the app, pass all static directories as `static_roots` to `build_pr
 
 In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
 
-To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
+To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the [PDF range endpoint](../how-to/extend/embed.md#serve-pdf-ranges-to-a-viewer). If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
 
 In Explore, select a short line in the PDF, check the quoted text and choose **Ask about selection**. Lumen matches up to 512 characters against the indexed page and the position of the text. If it can't identify one occurrence, select a more distinctive phrase. The chip previews the passage without pasting it into your draft or submitting a question. Click the chip to drop it. You can attach another PDF to compare before sending the question. After a cited answer, **Return to selected passage** reopens the highlight at the same zoom and rotation.
-
-#### Serve PDF ranges to a viewer
-
-`lumen serve` registers a same-origin PDF endpoint for hosted document projects. It requires a version of panel-flowdash with `RequestIdentityResolver`, Panel OAuth with a cookie secret unique to the deployment, and a live app session for that browser login. Use signed Bokeh sessions. Basic auth, admin links and custom authorization callbacks cannot grant access to this endpoint.
-
-If you embed the app, register the handler separately from the page routes, before opening any sessions:
-
-```python
-from lumen.flowdash.app import build_project_routes
-from lumen.flowdash.documents_routes import document_patterns
-
-prefix = "/team"
-routes, project = build_project_routes(project="flowdash.yaml", url_prefix=prefix)
-service = project.context["lumen.document_service"]
-patterns = document_patterns(service)
-```
-
-Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. To serve the app below the prefix, for example next to other FlowDash apps in the same server, pass `mount="/a"` to `build_project_routes`: each project's PDF route is then admitted by the sign-in of its own mount, and the content URL becomes `/team/a/lumen/documents/...`. A loaded documents project can be served on one mount only. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
-
-Call `content_url(document_id, version)` on the document session and give the viewer the returned URL, which looks like `/team/lumen/documents/<id>/versions/<version>/content`. If you omit `version`, Lumen selects the current publication. Keep the text preview if the method returns `None` or the viewer cannot load the PDF. Never mount the blob directory as static files.
-
-`HEAD` returns the full length. `GET` accepts one byte range (`206`), including suffix and open-ended ranges. Invalid, multiple or unsatisfiable ranges return `416`. The URL grants no access: missing, replaced, deleted and unauthorized versions all return `404`. The server rechecks access between 256 KiB chunks and closes an interrupted stream. Revocation cannot recall bytes already delivered.
 
 ### Connect a remote document worker
 
@@ -663,32 +641,6 @@ SQL nodes accept one read-only `SELECT` or `WITH` query, checked in steps:
 
 A query placed before its source is connected is checked against the source when the node runs; the node reports what the engine refused, and validating the dashboard lists it.
 
-## In your own app
-
-The nodes are a FlowDash component library, so any FlowDash app can offer them:
-
-``` python
-from lumen.flowdash.app import build_routes
-import panel as pn
-
-pn.serve(build_routes(["penguins.csv"], db_path="dashboards.db"))
-```
-
-In a `flowdash serve` project, set `component_libraries = ["lumen.flowdash"]` in its `__init__.py` (or pass `--component-library lumen.flowdash`) and give the editor its sources under the `lumen.sources` key of its context:
-
-``` python
-from lumen.sources.duckdb import DuckDBSource
-
-component_libraries = ["lumen.flowdash"]
-editor_options = {"context": {"lumen.sources": {"data": DuckDBSource(uri="warehouse.duckdb")}}}
-```
-
-Each session's editor copies the `lumen.sources` dict, so adding or removing a source in one session does not reach another; the source objects themselves are shared. Without sources, a source node says how to provide them.
-
-Lumen's agent reads every source the app provides by its ref, also on a dashboard with no source node yet, and its `add_sql` places a source node for a source when no node shows it. Placing or re-pointing a source or table node with the dashboard tools (`add_node`, `set_config`) needs no approval, since a `ref` can only name a source the app already lets the agent read. A project that wants approval for them can still list them in `agent_sensitive_components`.
-
-The agent's `list_tables` lists the app's metrics with their descriptions, formats and parameters, and `add_metric` places a metric node, which needs no approval since it only names a metric the app defines. The agent prefers a metric that answers the question to writing SQL. A project sets the metrics under the `lumen.metrics` key of the context, e.g. `read_metrics(load_project("flowdash.yaml", context={"lumen.sources": sources}))` from `lumen.flowdash.metrics` and `lumen.flowdash.project`, which checks them against `sources`; `build_routes(project=...)` does that for you.
-
 ## What's removed in 2.0
 
 Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is no converter for 1.x YAML specs: rebuild a dashboard in the FlowDash editor, or with Lumen's agent. The Python data APIs (`Source`, `Pipeline`, the SQL transforms, `ConstantFilter`, `WidgetFilter`, `ParamFilter`, `Columns`, `Iloc`, `Range` and the views) stay. The Lumen AI explorer and its `lumen-ai serve` command are removed too: ask questions in the FlowDash app's Ask or with the notebook API.
@@ -703,7 +655,7 @@ Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is 
 | `$variables` references and the `Constant`, `Widget`, `Parameter` and `EnvVariable` variables | FlowDash parameters and widget nodes wired to the nodes that use them, and `${NAME}` environment expansion in the project file. |
 | The `URLQuery`, `Cookie`, `Header` and `UserInfo` session variables | None. |
 | `DateFilter`, `DatetimeFilter`, `BinFilter` and `FacetFilter` | Filter nodes and the dashboard's global filters (select, range and date range). There is no facet expansion. |
-| The pandas transforms `Aggregate`, `Astype`, `Compute`, `Corr`, `Count`, `DropNA`, `Eval`, `HistoryTransform`, `Melt`, `Pivot`, `PivotTable`, `Query`, `Rename`, `RenameAxis`, `ResetIndex`, `Sample`, `SetIndex`, `Sort`, `Stack`, `Sum`, `Unstack` and `project_lnglat` | FlowDash's Select, Sort, Aggregate, Derive and Filter transform nodes, SQL nodes, or an [analysis](analyses.md) for the rest. |
+| The pandas transforms `Aggregate`, `Astype`, `Compute`, `Corr`, `Count`, `DropNA`, `Eval`, `HistoryTransform`, `Melt`, `Pivot`, `PivotTable`, `Query`, `Rename`, `RenameAxis`, `ResetIndex`, `Sample`, `SetIndex`, `Sort`, `Stack`, `Sum`, `Unstack` and `project_lnglat` | FlowDash's Select, Sort, Aggregate, Derive and Filter transform nodes, SQL nodes, or an [analysis](../how-to/extend/analyses.md) for the rest. |
 | `Pipeline.precache` | None. Source caching (`cache_dir`, `cache_per_query`) stays. |
 | Full-table downloads in a dashboard (`Download` in a layout, CSV, JSON, XLSX and Parquet) | A node's data preview downloads its rows as CSV; reports export to HTML, PDF, DOCX, Markdown and notebooks. |
 | The REST provider (`panel serve --rest-provider lumen`, `lumen.rest.publish`) | None. |

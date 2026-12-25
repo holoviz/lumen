@@ -98,9 +98,13 @@ SECTIONS = {
         ),
         "configuration/cli.md": ("Command line", "lumen serve options, including --documents"),
     },
-    ("Customize and extend", "Add analyses and packaged components."): {
-        "extending.md": ("Extending Lumen", "where custom components plug in"),
-        "configuration/analyses.md": ("Analyses", "custom deterministic analyses the LLM can call"),
+    ("Customize and extend", "Add analyses, sources, tools, custom agents, components and embedded servers."): {
+        "how-to/extend/analyses.md": ("Write an analysis", "Analysis subclasses, --analysis, Lumen/analysis nodes and access rules"),
+        "how-to/extend/sources.md": ("Add a source type", "Source and BaseSQLSource subclasses, admin connectors and upload handlers"),
+        "how-to/extend/tools.md": ("Give the assistant tools", "MCP servers, Data Integrations, Tool nodes, approvals and agent_toolsets"),
+        "how-to/extend/assistant.md": ("Customize the assistant", "agent_instructions, create_agent, dashboard_tools, Explore agent and AgentSession"),
+        "how-to/extend/components.md": ("Add your own components", "component_libraries, __flowdash_agent_tools__ and the extension Copier template"),
+        "how-to/extend/embed.md": ("Embed Lumen in your app", "build_routes, build_project_routes, url_prefix, mount and hosted PDF range routes"),
     },
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),

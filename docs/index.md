@@ -225,7 +225,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-puzzle-outline:</span>Extend</p>
 <p markdown>Analyses in Python, new sources, tools through MCP, your own components.</p>
-<p class="lumen-card__links" markdown>[Write an analysis](configuration/analyses.md) [Embed](configuration/flowdash.md#in-your-own-app)</p>
+<p class="lumen-card__links" markdown>[Write an analysis](how-to/extend/analyses.md) [Embed](how-to/extend/embed.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
