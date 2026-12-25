@@ -112,7 +112,7 @@ Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and uses `
     ollama pull gpt-oss:20b
     ```
 
-    Model string: `ollama:gpt-oss:20b` (no API key needed; see [Run on local models](../configuration/local_models.md))
+    Model string: `ollama:gpt-oss:20b` (no API key needed; see [Run on local models](../how-to/models/local-models.md))
 
 Repeat `--agent-model` to show a model picker under the chat input, using `id=label` to give each entry a short name (the first one is the default). Leave `--agent-model` out to serve dashboards and the Data views without an assistant.
 
@@ -174,7 +174,7 @@ lumen serve postgresql://user:pass@localhost:5432/mydb --agent-model openai:gpt-
 - [Set up a project for your team](project-setup.md): define shared metrics, catalog access rules and personas in `flowdash.yaml`.
 - [Ask questions in a notebook](notebook.md): query data and inspect answers directly in Jupyter or Python.
 - [Chat with a folder of PDFs](documents.md): ask questions about local PDFs with verified citations.
-- [Choose models and providers](../configuration/llm_providers.md): configure multiple models, provider options and local servers.
+- [Choose models and providers](../how-to/models/providers.md): configure multiple models, provider options and local servers.
 
 !!! flowdash "In FlowDash's docs"
     Lumen runs on FlowDash for its app shell, editor and server options. See [Quickstart](https://panel-extensions.github.io/panel-flowdash/quickstart/) and [Serve a Project](https://panel-extensions.github.io/panel-flowdash/how-to/serve-project/).

@@ -654,12 +654,80 @@ def capture_get_started(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+def _capture_model_picker(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Models: Ask home with the multi-model picker open (enabled, local and disabled entries)."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ)
+        # No request is sent to the provider; a placeholder key lets the picker list
+        # the OpenRouter default as available while leaving Anthropic unavailable.
+        env.setdefault("OPENROUTER_API_KEY", "sk-or-placeholder")
+        env.pop("ANTHROPIC_API_KEY", None)
+        cmd = [
+            _lumen_bin(), "serve", PENGUINS_URL,
+            "--agent-model", f"{cfg.model}=Luna",
+            "--agent-model", "ollama:gpt-oss:20b=Local",
+            "--agent-model", "anthropic:claude-sonnet-5-5=Sonnet",
+            "--port", str(port),
+            "--address", "127.0.0.1",
+            "--db-path", str(Path(tmp) / "dashboards.db"),
+        ]
+        with launch_server(cmd, cwd=Path(tmp), url=f"{base}/", env=env):
+            # Trigger background table stats on a throwaway load so both light and dark
+            # captures show the row and column counts consistently.
+            warm_ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE)
+            warm_page = warm_ctx.new_page()
+            warm_page.goto(f"{base}/", wait_until="domcontentloaded")
+            warm_page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+            warm_page.wait_for_timeout(3000)
+            warm_ctx.close()
+
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                )
+                page = ctx.new_page()
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(2000)
+                _apply_scheme(page, scheme)
+                picker = page.get_by_role("button", name=re.compile(r"^Model:", re.I)).first
+                picker.wait_for(state="visible", timeout=30_000)
+                picker.click()
+                page.get_by_role("listbox", name=re.compile("Model", re.I)).first.wait_for(
+                    state="visible", timeout=15_000,
+                )
+                page.wait_for_timeout(800)
+                written.append(save_webp(page, section_dir / f"model-picker-{scheme}.webp", cfg.quality))
+                ctx.close()
+    return written
+
+
+def capture_models(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Configure models how-to guides."""
+    section_dir = cfg.out_dir / "models"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("model-picker"):
+                written.extend(_capture_model_picker(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "models": capture_models,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "models": frozenset({"model-picker"}),
 }
 
 

@@ -85,8 +85,17 @@ SECTIONS = {
         ),
     },
     ("Set up", "Pick an LLM and connect your data sources."): {
-        "configuration/llm_providers.md": (
-            "LLM providers", "OpenAI, Anthropic, Google, Mistral, Ollama, Llama.cpp, keyless Kilo and others, and choosing models",
+        "how-to/models/providers.md": (
+            "Choose models and providers",
+            "configure pydantic-ai models with --agent-model, the model picker, flowdash.yaml ai: and Python",
+        ),
+        "how-to/models/local-models.md": (
+            "Run on local models",
+            "run Lumen's assistant on Ollama, configure context length and review local model benchmarks",
+        ),
+        "how-to/models/evaluate.md": (
+            "Evaluate the assistant",
+            "replay dashboard scenarios, run SQL eval suites and check offline document retrieval and citations",
         ),
         "configuration/sources.md": (
             "Data sources", "what lumen.read and the app take: files, URLs, DataFrames, xarray, databases, remote Parquet and Zarr",

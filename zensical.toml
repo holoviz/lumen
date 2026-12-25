@@ -36,8 +36,9 @@ nav = [
       {"Deploy to a cloud host" = "how-to/share/deploy.md"}
     ]},
     {"Models" = [
-      {"Choose models and providers" = "configuration/llm_providers.md"},
-      {"Run on local models" = "configuration/local_models.md"}
+      {"Choose models and providers" = "how-to/models/providers.md"},
+      {"Run on local models" = "how-to/models/local-models.md"},
+      {"Evaluate the assistant" = "how-to/models/evaluate.md"}
     ]},
     {"Extend" = [
       {"Write an analysis" = "configuration/analyses.md"},
