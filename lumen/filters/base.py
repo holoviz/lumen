@@ -464,14 +464,13 @@ class SemanticFilter(BaseWidgetFilter):
     @property
     def panel(self) -> Viewable:
         widget = super().panel
-        return Column(widget, self._status, sizing_mode='stretch_width')
+        status = self._status.clone()
+        self._status.link(status, value='value', visible='visible')
+        return Column(widget, status, sizing_mode='stretch_width')
 
     @property
     def query(self) -> Any:
-        resolved, note = self._resolve(self.widget.value)
-        self.matched_note = note
-        self._status.value = note
-        self._status.visible = bool(note)
+        resolved, _ = self._resolve(self.widget.value)
         return resolved
 
 

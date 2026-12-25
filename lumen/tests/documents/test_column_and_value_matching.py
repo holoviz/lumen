@@ -65,6 +65,7 @@ class FakeColumnEncoder:
     ('kg', 'lb', True, 'mass'),
     ('MW', 'MWh', True, 'power/energy'),
     ('s', 'ms', True, 'time'),
+    ('kt', 'knots', True, 'mass/speed'),
 ])
 def test_detect_unit_mismatch_matrix(unit_a, unit_b, should_flag, dim):
     card_a = TableCard(
@@ -321,3 +322,141 @@ def test_value_index_bounds_eviction_scoping_and_semantic_fallback():
         assert idx.get_values('s', 'cities', 'city') is None
     finally:
         idx.close()
+
+
+def test_value_index_refresh_at_capacity_does_not_evict_sibling():
+    idx = ValueIndex(max_values_per_column=5, max_total_values=5)
+    try:
+        idx.upsert_column('s', 't1', 'c1', [('a', 3), ('b', 2), ('c', 1)])
+        idx.upsert_column('s', 't2', 'c2', [('x', 2), ('y', 1)])
+        assert idx.stats() == {'columns': 2, 'values': 5}
+
+        # Updating t1.c1 in place keeps total values == 5 and must not evict t2.c2.
+        idx.upsert_column('s', 't1', 'c1', [('a', 4), ('b', 2), ('d', 1)])
+        assert idx.stats() == {'columns': 2, 'values': 5}
+        assert idx.get_values('s', 't2', 'c2') is not None
+    finally:
+        idx.close()
+
+
+@pytest.mark.parametrize(('query', 'candidates'), [
+    ('No', ['North', 'South', 'East', 'West']),
+    ('Denver', ['DE', 'FR', 'UK']),
+    ('Mars', ['MA', 'NY', 'TX', 'CA']),
+    ('Carbon', ['CA', 'TX', 'NY']),
+    ('Go', ['Gold', 'Silver', 'Bronze']),
+    ('N/A', ['North America', 'Europe', 'Asia']),
+    ('NA', ['North America', 'Europe', 'Asia']),
+    ('null', ['North America', 'Null Island']),
+])
+def test_value_matching_rejects_false_positive_subsequences_and_sentinels(query, candidates):
+    res = match_value_candidates(query, candidates)
+    assert res.best is None, f'Unexpected auto-match for {query!r} against {candidates}: {res.best}'
+
+
+def test_column_card_suggest_respects_withheld_samples_and_cross_source_mismatches():
+    col_index = ColumnCardIndex()
+    try:
+        t1 = TableCard(
+            make_card_id('pub', 'orders'), 'pub', 'orders',
+            columns=(
+                ColumnCard('email', 'VARCHAR', '', 'Contact', ('alice@example.com', 'bob@example.com')),
+                ColumnCard('revenue_usd', 'DOUBLE', 'USD', 'Revenue'),
+            ),
+        )
+        t2 = TableCard(
+            make_card_id('sec', 'orders'), 'sec', 'orders',
+            columns=(
+                ColumnCard('email', 'VARCHAR', '', 'Contact', ('alice@example.com', 'bob@example.com')),
+                ColumnCard('revenue_eur', 'DOUBLE', 'EUR', 'Revenue'),
+            ),
+        )
+        col_index.sync_source('pub', [t1])
+        col_index.sync_source('sec', [t2])
+        allowed = [t1.card_id, t2.card_id]
+
+        # When include_samples=False, rec.samples must never be used to compute overlap.
+        res_schema = col_index.suggest(allowed_cards=allowed, include_samples=False)
+        assert res_schema.joins
+        assert all(j.overlap.match_mode == 'unmeasured' for j in res_schema.joins)
+        assert all(not j.overlap.sample_matches for j in res_schema.joins)
+
+        # When allow_column_values withholds email, no email samples leak even if include_samples=True.
+        res_pii = col_index.suggest(
+            allowed_cards=allowed,
+            allow_column_values=lambda rec: rec.name != 'email',
+            include_samples=True,
+        )
+        assert all(j.overlap.match_mode == 'unmeasured' and not j.overlap.sample_matches for j in res_pii.joins)
+
+        # Cross-source unit mismatches carry source refs and source-prefixed messages.
+        assert res_schema.unit_mismatches
+        mm = res_schema.unit_mismatches[0]
+        assert {mm.left_source, mm.right_source} == {'pub', 'sec'}
+        assert 'pub:orders' in mm.message and 'sec:orders' in mm.message
+    finally:
+        col_index.close()
+
+
+def test_column_card_suggest_scales_to_100_tables_fast():
+    import time
+
+    col_index = ColumnCardIndex()
+    try:
+        cards = [
+            TableCard(
+                make_card_id('wh', f'tbl_{i:03d}'), 'wh', f'tbl_{i:03d}',
+                columns=(
+                    ColumnCard(f'id_{i:03d}', 'INTEGER'),
+                    ColumnCard('region_code' if i < 2 else f'dim_{i:03d}', 'VARCHAR', '', '', ('US', 'DE')),
+                    *(ColumnCard(f'metric_{i:03d}_{j}', 'DOUBLE') for j in range(8)),
+                ),
+            )
+            for i in range(100)
+        ]
+        col_index.sync_source('wh', cards)
+        allowed = [c.card_id for c in cards]
+
+        t0 = time.monotonic()
+        res_capped = col_index.suggest(allowed_cards=allowed, limit=5)
+        elapsed_capped = time.monotonic() - t0
+        assert elapsed_capped < 2.0
+        assert res_capped.truncated is True
+        assert res_capped.total_tables == 100
+        assert res_capped.tables_considered == 80
+        assert 'pass tables=[...]' in format_column_suggestions(res_capped)
+
+        t1 = time.monotonic()
+        res_full = col_index.suggest(allowed_cards=allowed, limit=5, max_unscoped_tables=100)
+        elapsed_full = time.monotonic() - t1
+        assert elapsed_full < 2.0
+        assert res_full.truncated is False
+        assert any({j.left_table, j.right_table} == {'tbl_000', 'tbl_001'} for j in res_full.joins)
+    finally:
+        col_index.close()
+
+
+def test_semantic_backfill_degrades_column_cards_on_memory_error():
+    encoder = FakeColumnEncoder()
+    # Set max_bytes small enough to allow 2 table cards (2*5*4=40B) but reject 6 column cards (6*5*4=120B).
+    semantic = SemanticIndex(encoder, max_bytes=80)
+    table_index = TableCardIndex(semantic=semantic)
+    col_index = ColumnCardIndex(table_index._db, semantic=semantic)
+    try:
+        cards = [
+            TableCard(
+                make_card_id('s', f't{i}'), 's', f't{i}',
+                columns=tuple(ColumnCard(f'c{j}', 'VARCHAR') for j in range(3)),
+            )
+            for i in range(2)
+        ]
+        table_index.sync_source('s', cards)
+        col_index.sync_source('s', cards)
+
+        # Backfill must stay 'ready' for table cards even when column cards exceed max_bytes.
+        assert semantic.backfill(table_index._db) == 'ready'
+        assert semantic.status == 'ready'
+        res = col_index.suggest(allowed_cards=[c.card_id for c in cards])
+        assert res.strategy == 'lexical'
+    finally:
+        table_index.close()

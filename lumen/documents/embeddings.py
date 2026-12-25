@@ -557,29 +557,39 @@ class SemanticIndex:
             ids = np.asarray([r['id'] for r in rows], dtype='<i8')
             yield build, int(ids[0]), ids.tobytes(), vectors.tobytes()
 
-    def _backfill_table_cards(self, store, fingerprint: str, deadline: float) -> bool:
-        """Backfill dense vectors for any table_cards rows missing embeddings under ``fingerprint``."""
+    def _backfill_cards(
+        self,
+        store,
+        fingerprint: str,
+        deadline: float,
+        *,
+        cards_table: str,
+        dense_table: str,
+        vectors_table: str,
+        fk_column: str,
+    ) -> bool:
+        """Backfill dense vectors for any card rows missing embeddings under ``fingerprint``."""
         with store.transaction() as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='table_cards'").fetchone():
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (cards_table,)).fetchone():
                 return False
-            total = db.execute('SELECT count(*) FROM table_cards').fetchone()[0]
+            total = db.execute(f'SELECT count(*) FROM {cards_table}').fetchone()[0]
             if not total:
                 return False
             self._check_size(total)
             card_head = (None, None)
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='table_card_dense'").fetchone():
-                row = db.execute('SELECT generation, profile FROM table_card_dense').fetchone()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (dense_table,)).fetchone():
+                row = db.execute(f'SELECT generation, profile FROM {dense_table}').fetchone()
                 card_head = tuple(row) if row else (None, None)
             if card_head[1] == fingerprint:
-                rows = db.execute('''
-                    SELECT c.id, c.fingerprint, c.literal FROM table_cards c
-                    LEFT JOIN table_card_vectors v ON v.card_row_id = c.id
-                    WHERE v.card_row_id IS NULL ORDER BY c.id
+                rows = db.execute(f'''
+                    SELECT c.id, c.fingerprint, c.literal FROM {cards_table} c
+                    LEFT JOIN {vectors_table} v ON v.{fk_column} = c.id
+                    WHERE v.{fk_column} IS NULL ORDER BY c.id
                 ''').fetchall()
                 if not rows:
                     return True
             else:
-                rows = db.execute('SELECT id, fingerprint, literal FROM table_cards ORDER BY id').fetchall()
+                rows = db.execute(f'SELECT id, fingerprint, literal FROM {cards_table} ORDER BY id').fetchall()
         profile = self.encoder.profile
         encoded: list[tuple[int, str, bytes]] = []
         for i in range(0, len(rows), self.batch_size):
@@ -592,111 +602,59 @@ class SemanticIndex:
             for row, vec in zip(chunk, unit, strict=True):
                 encoded.append((int(row['id']), str(row['fingerprint']), vec.tobytes()))
         with store.transaction(write=True) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS table_card_dense (generation TEXT PRIMARY KEY, profile TEXT)')
-            db.execute('''CREATE TABLE IF NOT EXISTS table_card_vectors (
-                card_row_id INTEGER PRIMARY KEY REFERENCES table_cards(id) ON DELETE CASCADE,
+            db.execute(f'CREATE TABLE IF NOT EXISTS {dense_table} (generation TEXT PRIMARY KEY, profile TEXT)')
+            db.execute(f'''CREATE TABLE IF NOT EXISTS {vectors_table} (
+                {fk_column} INTEGER PRIMARY KEY REFERENCES {cards_table}(id) ON DELETE CASCADE,
                 vector BLOB NOT NULL
             )''')
             if self._closed:
                 return False
-            cur_row = db.execute('SELECT generation, profile FROM table_card_dense').fetchone()
+            cur_row = db.execute(f'SELECT generation, profile FROM {dense_table}').fetchone()
             cur_head = tuple(cur_row) if cur_row else (None, None)
             if cur_head != card_head:
                 return False
             if card_head[1] != fingerprint:
-                db.execute('DELETE FROM table_card_vectors')
+                db.execute(f'DELETE FROM {vectors_table}')
             # Only write vectors whose card row still has the exact encoded fingerprint.
-            existing = dict(db.execute('SELECT id, fingerprint FROM table_cards'))
+            existing = dict(db.execute(f'SELECT id, fingerprint FROM {cards_table}'))
             fresh = [(cid, blob) for cid, card_fp, blob in encoded if existing.get(cid) == card_fp]
             stale_or_missing = len(fresh) != len(encoded)
             if fresh:
                 db.executemany(
-                    'INSERT OR REPLACE INTO table_card_vectors(card_row_id, vector) VALUES (?, ?)',
+                    f'INSERT OR REPLACE INTO {vectors_table}({fk_column}, vector) VALUES (?, ?)',
                     fresh,
                 )
             if fresh or card_head[1] != fingerprint:
-                db.execute('DELETE FROM table_card_dense')
-                db.execute('INSERT INTO table_card_dense VALUES (?, ?)', (uuid4().hex, fingerprint))
+                db.execute(f'DELETE FROM {dense_table}')
+                db.execute(f'INSERT INTO {dense_table} VALUES (?, ?)', (uuid4().hex, fingerprint))
             if stale_or_missing:
                 return False
-            missing_after = db.execute('''
-                SELECT 1 FROM table_cards c
-                LEFT JOIN table_card_vectors v ON v.card_row_id = c.id
-                WHERE v.card_row_id IS NULL LIMIT 1
+            missing_after = db.execute(f'''
+                SELECT 1 FROM {cards_table} c
+                LEFT JOIN {vectors_table} v ON v.{fk_column} = c.id
+                WHERE v.{fk_column} IS NULL LIMIT 1
             ''').fetchone()
             if missing_after is not None:
                 return False
         return True
 
+    def _backfill_table_cards(self, store, fingerprint: str, deadline: float) -> bool:
+        return self._backfill_cards(
+            store, fingerprint, deadline,
+            cards_table='table_cards',
+            dense_table='table_card_dense',
+            vectors_table='table_card_vectors',
+            fk_column='card_row_id',
+        )
+
     def _backfill_column_cards(self, store, fingerprint: str, deadline: float) -> bool:
-        """Backfill dense vectors for any column_cards rows missing embeddings under ``fingerprint``."""
-        with store.transaction() as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='column_cards'").fetchone():
-                return False
-            total = db.execute('SELECT count(*) FROM column_cards').fetchone()[0]
-            if not total:
-                return False
-            self._check_size(total)
-            col_head = (None, None)
-            if db.execute("SELECT 1 FROM sqlite_master WHERE name='column_card_dense'").fetchone():
-                row = db.execute('SELECT generation, profile FROM column_card_dense').fetchone()
-                col_head = tuple(row) if row else (None, None)
-            if col_head[1] == fingerprint:
-                rows = db.execute('''
-                    SELECT c.id, c.fingerprint, c.literal FROM column_cards c
-                    LEFT JOIN column_card_vectors v ON v.col_row_id = c.id
-                    WHERE v.col_row_id IS NULL ORDER BY c.id
-                ''').fetchall()
-                if not rows:
-                    return True
-            else:
-                rows = db.execute('SELECT id, fingerprint, literal FROM column_cards ORDER BY id').fetchall()
-        profile = self.encoder.profile
-        encoded: list[tuple[int, str, bytes]] = []
-        for i in range(0, len(rows), self.batch_size):
-            if self._closed or time.monotonic() >= deadline:
-                raise TimeoutError
-            chunk = rows[i:i + self.batch_size]
-            texts = [profile.passage_prefix + r['literal'] for r in chunk]
-            batch = self.encoder.encode(texts, fingerprint, 10)
-            unit = _unit(batch, len(chunk), profile.dimensions)
-            for row, vec in zip(chunk, unit, strict=True):
-                encoded.append((int(row['id']), str(row['fingerprint']), vec.tobytes()))
-        with store.transaction(write=True) as db:
-            db.execute('CREATE TABLE IF NOT EXISTS column_card_dense (generation TEXT PRIMARY KEY, profile TEXT)')
-            db.execute('''CREATE TABLE IF NOT EXISTS column_card_vectors (
-                col_row_id INTEGER PRIMARY KEY REFERENCES column_cards(id) ON DELETE CASCADE,
-                vector BLOB NOT NULL
-            )''')
-            if self._closed:
-                return False
-            cur_row = db.execute('SELECT generation, profile FROM column_card_dense').fetchone()
-            cur_head = tuple(cur_row) if cur_row else (None, None)
-            if cur_head != col_head:
-                return False
-            if col_head[1] != fingerprint:
-                db.execute('DELETE FROM column_card_vectors')
-            existing = dict(db.execute('SELECT id, fingerprint FROM column_cards'))
-            fresh = [(cid, blob) for cid, col_fp, blob in encoded if existing.get(cid) == col_fp]
-            stale_or_missing = len(fresh) != len(encoded)
-            if fresh:
-                db.executemany(
-                    'INSERT OR REPLACE INTO column_card_vectors(col_row_id, vector) VALUES (?, ?)',
-                    fresh,
-                )
-            if fresh or col_head[1] != fingerprint:
-                db.execute('DELETE FROM column_card_dense')
-                db.execute('INSERT INTO column_card_dense VALUES (?, ?)', (uuid4().hex, fingerprint))
-            if stale_or_missing:
-                return False
-            missing_after = db.execute('''
-                SELECT 1 FROM column_cards c
-                LEFT JOIN column_card_vectors v ON v.col_row_id = c.id
-                WHERE v.col_row_id IS NULL LIMIT 1
-            ''').fetchone()
-            if missing_after is not None:
-                return False
-        return True
+        return self._backfill_cards(
+            store, fingerprint, deadline,
+            cards_table='column_cards',
+            dense_table='column_card_dense',
+            vectors_table='column_card_vectors',
+            fk_column='col_row_id',
+        )
 
     def _backfill(self, store, *, timeout: float = 1800):
         with store.transaction() as db:
@@ -753,8 +711,13 @@ class SemanticIndex:
                     db.execute('INSERT INTO passage_dense VALUES (?, ?)', (uuid4().hex, fingerprint))
         if has_cards and not self._backfill_table_cards(store, fingerprint, deadline):
             return 'superseded'
-        if has_col_cards and not self._backfill_column_cards(store, fingerprint, deadline):
-            return 'superseded'
+        if has_col_cards:
+            try:
+                if not self._backfill_column_cards(store, fingerprint, deadline):
+                    return 'superseded'
+            except MemoryError:
+                # Degrade column-card matching to lexical mode without disabling passage/table-card semantic search.
+                logger.warning('Column card vectors exceed memory budget; using lexical column matching.')
         return 'ready'
 
     def backfill(self, store: SQLiteStore, *, timeout: float = 1800) -> str:

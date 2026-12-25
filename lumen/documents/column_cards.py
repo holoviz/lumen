@@ -1,10 +1,10 @@
 """Column cards, unit-mismatch checks, and join/union suggestions across tables.
 
 Builds one ``ColumnCardRecord`` per column of each ``TableCard`` (capturing name,
-description, sample values, type, unit, and parent table context), indexes them
-in SQLite FTS5 alongside ``TableCardIndex`` with optional DX47 dense embeddings
-via ``SemanticIndex``, and suggests cross-table joins and unions with measured
-value overlap and explicit unit-mismatch warnings.
+description, sample values, type, unit, and parent table context), stores them
+in SQLite alongside ``TableCardIndex`` with optional DX47 dense embeddings via
+``SemanticIndex``, and suggests cross-table joins and unions with measured value
+overlap and explicit unit-mismatch warnings.
 
 Every suggestion is presented to the agent as a hypothesis it must confirm with
 a query (cardinality, fan-out, unmatched keys, and units) before relying on it.
@@ -29,8 +29,6 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 from .chunking import fold
-from .index import _fts5, _terms
-from .models import DocumentError
 from .table_cards import (
     TableCard, _StandaloneDB, _tokenize, extract_unit,
 )
@@ -39,6 +37,12 @@ from .value_index import canonical_entity_keys, normalize_text
 if TYPE_CHECKING:
     from .embeddings import SemanticIndex
     from .store import SQLiteStore
+
+# Maximum tables scanned when ``suggest()`` is called without ``focus_cards``.
+MAX_UNSCOPED_TABLES = 80
+# Maximum dense neighbors retrieved per column when prefiltering with embeddings.
+_DENSE_TOP_K = 24
+_CANDIDATE_MIN_SIM = 0.45
 
 _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS column_cards (
@@ -51,32 +55,10 @@ _SCHEMA = (
         fingerprint TEXT NOT NULL,
         updated_at REAL NOT NULL,
         card_json TEXT NOT NULL,
-        literal TEXT NOT NULL,
-        name_terms TEXT NOT NULL,
-        meta_terms TEXT NOT NULL,
-        sample_terms TEXT NOT NULL,
-        tokens INTEGER NOT NULL
+        literal TEXT NOT NULL
     )''',
     'CREATE INDEX IF NOT EXISTS column_cards_by_source ON column_cards(source_ref)',
     'CREATE INDEX IF NOT EXISTS column_cards_by_card ON column_cards(card_id)',
-    '''CREATE VIRTUAL TABLE IF NOT EXISTS column_card_fts USING fts5(
-        name_terms, meta_terms, sample_terms,
-        content='column_cards', content_rowid='id', tokenize='ascii'
-    )''',
-    '''CREATE TRIGGER IF NOT EXISTS column_card_insert AFTER INSERT ON column_cards BEGIN
-        INSERT INTO column_card_fts(rowid, name_terms, meta_terms, sample_terms)
-        VALUES (new.id, new.name_terms, new.meta_terms, new.sample_terms);
-    END''',
-    '''CREATE TRIGGER IF NOT EXISTS column_card_delete AFTER DELETE ON column_cards BEGIN
-        INSERT INTO column_card_fts(column_card_fts, rowid, name_terms, meta_terms, sample_terms)
-        VALUES ('delete', old.id, old.name_terms, old.meta_terms, old.sample_terms);
-    END''',
-    '''CREATE TRIGGER IF NOT EXISTS column_card_update AFTER UPDATE OF name_terms, meta_terms, sample_terms ON column_cards BEGIN
-        INSERT INTO column_card_fts(column_card_fts, rowid, name_terms, meta_terms, sample_terms)
-        VALUES ('delete', old.id, old.name_terms, old.meta_terms, old.sample_terms);
-        INSERT INTO column_card_fts(rowid, name_terms, meta_terms, sample_terms)
-        VALUES (new.id, new.name_terms, new.meta_terms, new.sample_terms);
-    END''',
 )
 
 # ---------------------------------------------------------------------------
@@ -127,7 +109,8 @@ _CANONICAL_UNITS: Mapping[str, tuple[str, str]] = {
     'month': ('time', 'months'), 'months': ('time', 'months'),
     'yr': ('time', 'years'), 'year': ('time', 'years'), 'years': ('time', 'years'),
     # Speed
-    'mph': ('speed', 'mph'), 'km/h': ('speed', 'km/h'), 'kph': ('speed', 'km/h'), 'knots': ('speed', 'kt'), 'm/s': ('speed', 'm/s'),
+    'mph': ('speed', 'mph'), 'km/h': ('speed', 'km/h'), 'kph': ('speed', 'km/h'),
+    'kn': ('speed', 'kn'), 'knots': ('speed', 'kn'), 'm/s': ('speed', 'm/s'),
     # Area
     'sq ft': ('area', 'sq ft'), 'sqft': ('area', 'sq ft'),
     'sq m': ('area', 'sq m'), 'sqm': ('area', 'sq m'), 'm2': ('area', 'sq m'),
@@ -186,7 +169,7 @@ _CONCEPT_FAMILIES: Mapping[str, frozenset[str]] = {
 _UNIT_SUFFIX_STRIP = frozenset({
     'usd', 'eur', 'gbp', 'jpy', 'cad', 'aud', 'chf', 'cents',
     'mw', 'kw', 'gw', 'kwh', 'mwh', 'gwh', 'ms', 'sec', 'min', 'hr', 'hrs', 'hours', 'days',
-    'pct', 'percent', 'bps', 'ppm', 'ppb', 'kg', 'mg', 'g', 'lb', 'lbs', 'tonnes', 'tons',
+    'pct', 'percent', 'bps', 'ppm', 'ppb', 'kg', 'mg', 'g', 'lb', 'lbs', 'tonnes', 'tons', 'kt', 'kn',
     'km', 'mi', 'miles', 'm', 'cm', 'mm', 'ft', 'c', 'f', 'k', 'celsius', 'fahrenheit', 'kelvin',
     'mb', 'gb', 'tb', 'kb', 'bytes', 'hz', 'khz', 'mhz', 'mph', 'kph', 'l', 'ml', 'gal',
 })
@@ -249,113 +232,6 @@ def types_compatible(type_a: str, type_b: str, *, for_join: bool = False) -> boo
     return False
 
 
-@dataclass(frozen=True, slots=True)
-class ColumnCardRecord:
-    col_id: str
-    card_id: str
-    source_ref: str
-    table_name: str
-    name: str
-    type: str = ''
-    unit: str = ''
-    description: str = ''
-    samples: tuple[str, ...] = ()
-    stats: str = ''
-    table_caption: str = ''
-    fingerprint: str = ''
-
-    def with_fingerprint(self) -> ColumnCardRecord:
-        if self.fingerprint:
-            return self
-        payload = asdict(self)
-        payload.pop('fingerprint', None)
-        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')
-        return replace(self, fingerprint=hashlib.sha256(raw).hexdigest())
-
-    @property
-    def effective_unit(self) -> str:
-        return self.unit or extract_unit(self.name, self.description)
-
-
-@dataclass(frozen=True, slots=True)
-class UnitMismatch:
-    left_table: str
-    left_column: str
-    left_unit: str
-    right_table: str
-    right_column: str
-    right_unit: str
-    dimension: str
-    message: str
-
-
-@dataclass(frozen=True, slots=True)
-class OverlapStats:
-    left_distinct: int = 0
-    right_distinct: int = 0
-    exact_matches: int = 0
-    exact_ratio: float = 0.0
-    normalized_matches: int = 0
-    normalized_ratio: float = 0.0
-    canonical_matches: int = 0
-    canonical_ratio: float = 0.0
-    match_mode: Literal['exact', 'case_insensitive', 'mapped_codes', 'low_overlap', 'unmeasured'] = 'unmeasured'
-    sample_matches: tuple[tuple[str, str], ...] = ()
-    needs_normalization: bool = False
-
-    @property
-    def best_ratio(self) -> float:
-        return max(self.exact_ratio, self.normalized_ratio, self.canonical_ratio)
-
-
-@dataclass(frozen=True, slots=True)
-class JoinSuggestion:
-    left_source: str
-    left_table: str
-    left_column: str
-    right_source: str
-    right_table: str
-    right_column: str
-    score: float
-    similarity: float
-    overlap: OverlapStats
-    strategy: str = 'lexical'
-    unit_mismatches: tuple[UnitMismatch, ...] = ()
-    reason: str = ''
-
-
-@dataclass(frozen=True, slots=True)
-class ColumnAlignment:
-    left_column: str
-    right_column: str
-    similarity: float
-    type_compatible: bool
-    unit_mismatch: UnitMismatch | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class UnionSuggestion:
-    left_source: str
-    left_table: str
-    right_source: str
-    right_table: str
-    score: float
-    coverage: float
-    alignments: tuple[ColumnAlignment, ...]
-    unmatched_left: tuple[str, ...] = ()
-    unmatched_right: tuple[str, ...] = ()
-    unit_mismatches: tuple[UnitMismatch, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class ColumnSuggestionsResult:
-    joins: tuple[JoinSuggestion, ...] = ()
-    unions: tuple[UnionSuggestion, ...] = ()
-    unit_mismatches: tuple[UnitMismatch, ...] = ()
-    strategy: str = 'lexical'
-    tables_considered: int = 0
-
-
 def column_cards_from_table(card: TableCard) -> list[ColumnCardRecord]:
     """Expand a ``TableCard`` into one ``ColumnCardRecord`` per column."""
     records: list[ColumnCardRecord] = []
@@ -394,9 +270,8 @@ def column_record_from_dict(data: Mapping[str, Any]) -> ColumnCardRecord:
     )
 
 
-def column_search_fields(col: ColumnCardRecord) -> tuple[str, str, str, str, int]:
-    """Build ``(literal, name_terms, meta_terms, sample_terms, token_count)`` for FTS5 and embeddings."""
-    name_parts = [col.name]
+def column_card_literal(col: ColumnCardRecord) -> str:
+    """Build the text representation of ``col`` embedded by DX47 ``SemanticIndex``."""
     meta_parts = []
     if col.description:
         meta_parts.append(col.description)
@@ -411,25 +286,12 @@ def column_search_fields(col: ColumnCardRecord) -> tuple[str, str, str, str, int
     if col.stats:
         meta_parts.append(col.stats)
     sample_text = ', '.join(col.samples[:8]) if col.samples else ''
-
-    name_text = ' '.join(name_parts)
     meta_text = ' | '.join(p for p in meta_parts if p)
-    name_tokens = _tokenize(name_text)
-    meta_tokens = _tokenize(meta_text)
-    sample_tokens = _tokenize(sample_text)
-    token_count = max(1, len(name_tokens) + len(meta_tokens) + len(sample_tokens))
-
     literal_parts = [f'{col.table_name}.{col.name}', meta_text]
     if sample_text:
         literal_parts.append(f'samples: {sample_text}')
     literal = fold(' | '.join(p for p in literal_parts if p)).replace('\r\n', ' ').replace('\n', ' ')
-    return (
-        literal[:1200],
-        _terms(name_tokens),
-        _terms(meta_tokens),
-        _terms(sample_tokens),
-        token_count,
-    )
+    return literal[:1200]
 
 
 def detect_unit_mismatch(col_a: ColumnCardRecord, col_b: ColumnCardRecord) -> UnitMismatch | None:
@@ -444,17 +306,22 @@ def detect_unit_mismatch(col_a: ColumnCardRecord, col_b: ColumnCardRecord) -> Un
         return None
     dim_a, sym_a = ca
     dim_b, sym_b = cb
-    if sym_a.lower() == sym_b.lower():
+    if dim_a == dim_b and sym_a.lower() == sym_b.lower():
         return None
+    cross_source = col_a.source_ref != col_b.source_ref
+    left_ref = f'{col_a.source_ref}:{col_a.table_name}.{col_a.name}' if cross_source else f'{col_a.table_name}.{col_a.name}'
+    right_ref = f'{col_b.source_ref}:{col_b.table_name}.{col_b.name}' if cross_source else f'{col_b.table_name}.{col_b.name}'
     if dim_a == dim_b and dim_a != 'custom':
         msg = (
-            f'{dim_a} unit mismatch: {col_a.table_name}.{col_a.name} ({sym_a}) vs '
-            f'{col_b.table_name}.{col_b.name} ({sym_b}); convert units before combining or comparing'
+            f'{dim_a} unit mismatch: {left_ref} ({sym_a}) vs '
+            f'{right_ref} ({sym_b}); convert units before combining or comparing'
         )
         return UnitMismatch(
+            left_source=col_a.source_ref,
             left_table=col_a.table_name,
             left_column=col_a.name,
             left_unit=sym_a,
+            right_source=col_b.source_ref,
             right_table=col_b.table_name,
             right_column=col_b.name,
             right_unit=sym_b,
@@ -462,13 +329,15 @@ def detect_unit_mismatch(col_a: ColumnCardRecord, col_b: ColumnCardRecord) -> Un
             message=msg,
         )
     msg = (
-        f'incompatible units: {col_a.table_name}.{col_a.name} ({sym_a}, {dim_a}) vs '
-        f'{col_b.table_name}.{col_b.name} ({sym_b}, {dim_b})'
+        f'incompatible units: {left_ref} ({sym_a}, {dim_a}) vs '
+        f'{right_ref} ({sym_b}, {dim_b})'
     )
     return UnitMismatch(
+        left_source=col_a.source_ref,
         left_table=col_a.table_name,
         left_column=col_a.name,
         left_unit=sym_a,
+        right_source=col_b.source_ref,
         right_table=col_b.table_name,
         right_column=col_b.name,
         right_unit=sym_b,
@@ -477,8 +346,8 @@ def detect_unit_mismatch(col_a: ColumnCardRecord, col_b: ColumnCardRecord) -> Un
     )
 
 
-def _column_concept_tags(col: ColumnCardRecord) -> set[str]:
-    """Infer coarse semantic concept families from column name, description, and sample values."""
+def _column_concept_tags(col: ColumnCardRecord, *, use_samples: bool = True) -> frozenset[str]:
+    """Infer coarse semantic concept families from column name, description, and optional sample values."""
     tags: set[str] = set()
     name_norm = normalize_text(col.name)
     name_tokens = set(_tokenize(col.name, include_stems=True))
@@ -490,7 +359,7 @@ def _column_concept_tags(col: ColumnCardRecord) -> set[str]:
         if all_tokens & vocab:
             tags.add(family)
     # Inspect sample values for geographic entity signals (ISO codes, country/state/city names).
-    if col.samples:
+    if use_samples and col.samples:
         sample_prefixes: dict[str, int] = {}
         for sample in col.samples[:8]:
             for key in canonical_entity_keys(sample):
@@ -503,58 +372,85 @@ def _column_concept_tags(col: ColumnCardRecord) -> set[str]:
             tags.add('state')
         if sample_prefixes.get('city', 0) >= threshold:
             tags.add('city')
-    return tags
+    return frozenset(tags)
 
 
-def _lexical_column_similarity(col_a: ColumnCardRecord, col_b: ColumnCardRecord) -> float:
-    """Deterministic semantic similarity between two columns using names, descriptions, units, samples, and concepts."""
-    na = normalize_text(col_a.name)
-    nb = normalize_text(col_b.name)
-    if na and na == nb:
+def _build_column_features(col: ColumnCardRecord, *, use_samples: bool = True) -> _ColumnFeatures:
+    """Precompute lexical, concept, unit and sample features once per column."""
+    norm_name = normalize_text(col.name)
+    name_tokens = _tokenize(col.name, include_stems=True)
+    core_tokens = frozenset(t for t in name_tokens if t not in _UNIT_SUFFIX_STRIP)
+    desc_tokens = core_tokens | frozenset(_tokenize(col.description, include_stems=True))
+    concepts = _column_concept_tags(col, use_samples=use_samples)
+    unit = canonical_unit(col.effective_unit)
+    if use_samples and col.samples:
+        sample_norms = frozenset(s for raw in col.samples if (s := normalize_text(raw)))
+        sample_canon = frozenset(k for raw in col.samples for k in canonical_entity_keys(raw))
+    else:
+        sample_norms = frozenset()
+        sample_canon = frozenset()
+    return _ColumnFeatures(
+        norm_name=norm_name,
+        core_tokens=core_tokens,
+        desc_tokens=desc_tokens,
+        concepts=concepts,
+        unit=unit,
+        sample_norms=sample_norms,
+        sample_canon=sample_canon,
+    )
+
+
+def _feature_similarity(fa: _ColumnFeatures, fb: _ColumnFeatures) -> float:
+    """Fast deterministic semantic similarity between two precomputed ``_ColumnFeatures``."""
+    if fa.norm_name and fa.norm_name == fb.norm_name:
         return 1.0
-
-    # Compare base names with unit suffixes stripped (e.g. revenue_usd vs revenue_eur -> 'revenue').
-    ta_core = {t for t in _tokenize(col_a.name, include_stems=True) if t not in _UNIT_SUFFIX_STRIP}
-    tb_core = {t for t in _tokenize(col_b.name, include_stems=True) if t not in _UNIT_SUFFIX_STRIP}
-    if ta_core and tb_core and ta_core == tb_core:
+    if fa.core_tokens and fb.core_tokens and fa.core_tokens == fb.core_tokens:
         return 0.94
 
-    name_jac = len(ta_core & tb_core) / len(ta_core | tb_core) if (ta_core and tb_core) else 0.0
+    name_jac = (
+        len(fa.core_tokens & fb.core_tokens) / len(fa.core_tokens | fb.core_tokens)
+        if (fa.core_tokens and fb.core_tokens)
+        else 0.0
+    )
+    desc_jac = (
+        len(fa.desc_tokens & fb.desc_tokens) / len(fa.desc_tokens | fb.desc_tokens)
+        if (fa.desc_tokens and fb.desc_tokens)
+        else 0.0
+    )
 
-    # Description + name token overlap.
-    da = ta_core | set(_tokenize(col_a.description, include_stems=True))
-    db = tb_core | set(_tokenize(col_b.description, include_stems=True))
-    desc_jac = len(da & db) / len(da | db) if (da and db) else 0.0
-
-    # Concept family overlap (catches country <-> iso3 <-> nation, revenue <-> sales, capacity <-> power).
-    ca = _column_concept_tags(col_a)
-    cb = _column_concept_tags(col_b)
     concept_score = 0.0
-    if ca and cb and (ca & cb):
-        concept_score = 0.78 + 0.14 * (len(ca & cb) / len(ca | cb))
+    if fa.concepts and fb.concepts:
+        shared = fa.concepts & fb.concepts
+        if shared:
+            concept_score = 0.78 + 0.14 * (len(shared) / len(fa.concepts | fb.concepts))
 
-    # Same physical unit dimension on numeric columns (e.g. temp_c vs temperature_f, weight_kg vs mass_lb).
     unit_score = 0.0
-    ua = canonical_unit(col_a.effective_unit)
-    ub = canonical_unit(col_b.effective_unit)
-    if ua and ub and ua[0] == ub[0] and ua[0] != 'custom':
-        unit_score = 0.62 if ua[1] != ub[1] else 0.68
+    if fa.unit and fb.unit and fa.unit[0] == fb.unit[0] and fa.unit[0] != 'custom':
+        unit_score = 0.62 if fa.unit[1] != fb.unit[1] else 0.68
 
-    # Sample value overlap (including canonical entity keys like USA <-> United States).
     sample_score = 0.0
-    if col_a.samples and col_b.samples:
-        sa_norm = {normalize_text(s) for s in col_a.samples if normalize_text(s)}
-        sb_norm = {normalize_text(s) for s in col_b.samples if normalize_text(s)}
-        if sa_norm and sb_norm:
-            direct = len(sa_norm & sb_norm) / min(len(sa_norm), len(sb_norm))
-            sample_score = max(sample_score, 0.85 * direct)
-        sa_keys = {k for s in col_a.samples for k in canonical_entity_keys(s)}
-        sb_keys = {k for s in col_b.samples for k in canonical_entity_keys(s)}
-        if sa_keys and sb_keys:
-            canon = len(sa_keys & sb_keys) / min(len(sa_keys), len(sb_keys))
-            sample_score = max(sample_score, 0.82 * canon)
+    if fa.sample_norms and fb.sample_norms:
+        direct = len(fa.sample_norms & fb.sample_norms) / min(len(fa.sample_norms), len(fb.sample_norms))
+        sample_score = max(sample_score, 0.85 * direct)
+    if fa.sample_canon and fb.sample_canon:
+        canon = len(fa.sample_canon & fb.sample_canon) / min(len(fa.sample_canon), len(fb.sample_canon))
+        sample_score = max(sample_score, 0.82 * canon)
 
     return min(1.0, max(name_jac * 0.92, desc_jac * 0.82, concept_score, unit_score, sample_score))
+
+
+def _lexical_column_similarity(
+    col_a: ColumnCardRecord,
+    col_b: ColumnCardRecord,
+    *,
+    use_samples_a: bool = True,
+    use_samples_b: bool = True,
+) -> float:
+    """Deterministic semantic similarity between two columns using names, descriptions, units, samples, and concepts."""
+    return _feature_similarity(
+        _build_column_features(col_a, use_samples=use_samples_a),
+        _build_column_features(col_b, use_samples=use_samples_b),
+    )
 
 
 def measure_key_overlap(
@@ -656,11 +552,222 @@ def _is_join_key_candidate(col: ColumnCardRecord) -> bool:
 
 
 def _installed(db: sqlite3.Connection) -> bool:
-    return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'column_card_fts'").fetchone() is not None
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'column_cards'").fetchone() is not None
+
+
+def format_column_suggestions(
+    result: ColumnSuggestionsResult,
+    *,
+    include_samples: bool = True,
+) -> str:
+    """Render join/union suggestions and unit warnings for the agent, emphasizing verification."""
+    missing_note = ''
+    if result.missing_tables:
+        missing_note = (
+            'Requested table(s) not found or not accessible: '
+            + ', '.join(repr(t) for t in result.missing_tables)
+            + '.'
+        )
+
+    if not result.joins and not result.unions and not result.unit_mismatches:
+        base = (
+            f'No join or union suggestions found across {result.tables_considered} accessible table(s). '
+            'Check column descriptions with describe_table or inspect keys directly with run_sql.'
+        )
+        return f'{missing_note}\n{base}' if missing_note else base
+
+    lines: list[str] = [
+        f'Suggested cross-table relationships ({result.strategy}, {result.tables_considered} table(s)):',
+        'These are suggestions only: confirm join cardinality, unmatched rows, and units with run_sql before relying on them.',
+    ]
+    if missing_note:
+        lines.append(missing_note)
+    if result.truncated and result.total_tables > result.tables_considered:
+        lines.append(
+            f'Note: scanned {result.tables_considered} of {result.total_tables} accessible tables; '
+            'pass tables=[...] to focus on specific tables.'
+        )
+    if result.joins:
+        lines.append('\nSuggested joins:')
+        for j in result.joins:
+            left_ref = f'{j.left_table}.{j.left_column}'
+            right_ref = f'{j.right_table}.{j.right_column}'
+            if j.left_source != j.right_source:
+                left_ref = f'{j.left_source}:{left_ref}'
+                right_ref = f'{j.right_source}:{right_ref}'
+            line = f'- {left_ref} <-> {right_ref} (score={j.score:.2f}; {j.reason})'
+            lines.append(line)
+            if include_samples and j.overlap.sample_matches:
+                pairs_txt = ', '.join(
+                    f'{a!r} = {b!r}' if a == b else f'{a!r} <-> {b!r}'
+                    for a, b in j.overlap.sample_matches[:4]
+                )
+                lines.append(f'  sample key matches: {pairs_txt}')
+            if j.overlap.needs_normalization:
+                lines.append('  warning: key formats differ; normalize/map values before joining and verify with run_sql.')
+            for mm in j.unit_mismatches:
+                lines.append(f'  unit mismatch: {mm.message}')
+
+    if result.unions:
+        lines.append('\nSuggested unions (stackable tables):')
+        for u in result.unions:
+            left_ref = f'{u.left_source}:{u.left_table}' if u.left_source != u.right_source else u.left_table
+            right_ref = f'{u.right_source}:{u.right_table}' if u.left_source != u.right_source else u.right_table
+            lines.append(
+                f'- {left_ref} UNION ALL {right_ref} (score={u.score:.2f}, {len(u.alignments)} aligned columns, '
+                f'{u.coverage:.0%} schema coverage)'
+            )
+            col_map = ', '.join(
+                f'{a.left_column} <-> {a.right_column}' + (
+                    f' [UNIT MISMATCH: {a.unit_mismatch.left_unit} vs {a.unit_mismatch.right_unit}]'
+                    if a.unit_mismatch else ''
+                )
+                for a in u.alignments
+            )
+            lines.append(f'  column alignment: {col_map}')
+            if u.unmatched_left or u.unmatched_right:
+                extra = []
+                if u.unmatched_left:
+                    extra.append(f'{u.left_table} only: {", ".join(u.unmatched_left)}')
+                if u.unmatched_right:
+                    extra.append(f'{u.right_table} only: {", ".join(u.unmatched_right)}')
+                lines.append(f'  unmatched columns: {"; ".join(extra)}')
+            for mm in u.unit_mismatches:
+                lines.append(f'  unit mismatch: {mm.message}')
+
+    if result.unit_mismatches and not (result.joins or result.unions):
+        lines.append('\nUnit mismatches flagged:')
+        for mm in result.unit_mismatches:
+            lines.append(f'- {mm.message}')
+
+    return '\n'.join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class _ColumnFeatures:
+    norm_name: str
+    core_tokens: frozenset[str]
+    desc_tokens: frozenset[str]
+    concepts: frozenset[str]
+    unit: tuple[str, str] | None
+    sample_norms: frozenset[str]
+    sample_canon: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnCardRecord:
+    col_id: str
+    card_id: str
+    source_ref: str
+    table_name: str
+    name: str
+    type: str = ''
+    unit: str = ''
+    description: str = ''
+    samples: tuple[str, ...] = ()
+    stats: str = ''
+    table_caption: str = ''
+    fingerprint: str = ''
+
+    def with_fingerprint(self) -> ColumnCardRecord:
+        if self.fingerprint:
+            return self
+        payload = asdict(self)
+        payload.pop('fingerprint', None)
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode('utf-8')
+        return replace(self, fingerprint=hashlib.sha256(raw).hexdigest())
+
+    @property
+    def effective_unit(self) -> str:
+        return self.unit or extract_unit(self.name, self.description)
+
+
+@dataclass(frozen=True, slots=True)
+class UnitMismatch:
+    left_source: str
+    left_table: str
+    left_column: str
+    left_unit: str
+    right_source: str
+    right_table: str
+    right_column: str
+    right_unit: str
+    dimension: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class OverlapStats:
+    left_distinct: int = 0
+    right_distinct: int = 0
+    exact_matches: int = 0
+    exact_ratio: float = 0.0
+    normalized_matches: int = 0
+    normalized_ratio: float = 0.0
+    canonical_matches: int = 0
+    canonical_ratio: float = 0.0
+    match_mode: Literal['exact', 'case_insensitive', 'mapped_codes', 'low_overlap', 'unmeasured'] = 'unmeasured'
+    sample_matches: tuple[tuple[str, str], ...] = ()
+    needs_normalization: bool = False
+
+    @property
+    def best_ratio(self) -> float:
+        return max(self.exact_ratio, self.normalized_ratio, self.canonical_ratio)
+
+
+@dataclass(frozen=True, slots=True)
+class JoinSuggestion:
+    left_source: str
+    left_table: str
+    left_column: str
+    right_source: str
+    right_table: str
+    right_column: str
+    score: float
+    similarity: float
+    overlap: OverlapStats
+    strategy: str = 'lexical'
+    unit_mismatches: tuple[UnitMismatch, ...] = ()
+    reason: str = ''
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnAlignment:
+    left_column: str
+    right_column: str
+    similarity: float
+    type_compatible: bool
+    unit_mismatch: UnitMismatch | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UnionSuggestion:
+    left_source: str
+    left_table: str
+    right_source: str
+    right_table: str
+    score: float
+    coverage: float
+    alignments: tuple[ColumnAlignment, ...]
+    unmatched_left: tuple[str, ...] = ()
+    unmatched_right: tuple[str, ...] = ()
+    unit_mismatches: tuple[UnitMismatch, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnSuggestionsResult:
+    joins: tuple[JoinSuggestion, ...] = ()
+    unions: tuple[UnionSuggestion, ...] = ()
+    unit_mismatches: tuple[UnitMismatch, ...] = ()
+    strategy: str = 'lexical'
+    tables_considered: int = 0
+    total_tables: int = 0
+    truncated: bool = False
+    missing_tables: tuple[str, ...] = ()
 
 
 class ColumnCardIndex:
-    """FTS5 + optional DX47 dense vector index over ``ColumnCardRecord``s."""
+    """SQLite + optional DX47 dense vector index over ``ColumnCardRecord``s."""
 
     def __init__(
         self,
@@ -671,9 +778,9 @@ class ColumnCardIndex:
         self._owns_db = not hasattr(store, 'transaction')
         self._db: Any = _StandaloneDB(store) if self._owns_db else store
         self.semantic = semantic
+        self.available = True
         with self._db.transaction() as db:
-            self.available = _fts5(db)
-            if not self.available or _installed(db):
+            if _installed(db):
                 return
         self.initialize()
 
@@ -682,18 +789,11 @@ class ColumnCardIndex:
             self._db.close()
 
     def initialize(self) -> None:
-        if not self.available:
-            raise DocumentError('index_unavailable', 'SQLite FTS5 is unavailable.')
         with self._db.transaction(write=True) as db:
             for statement in _SCHEMA:
                 db.execute(statement)
 
-    def _require(self) -> None:
-        if not self.available:
-            raise DocumentError('index_unavailable', 'SQLite FTS5 is unavailable.')
-
     def upsert(self, records: Iterable[ColumnCardRecord]) -> tuple[int, int]:
-        self._require()
         prepared = [rec.with_fingerprint() for rec in records]
         if not prepared:
             return 0, 0
@@ -718,19 +818,19 @@ class ColumnCardIndex:
                 prev = existing.get(rec.col_id)
                 if prev is not None and prev[1] == rec.fingerprint:
                     continue
-                literal, name_t, meta_t, sample_t, tokens = column_search_fields(rec)
+                literal = column_card_literal(rec)
                 blob = json.dumps(asdict(rec), ensure_ascii=False)
                 if prev is None:
                     inserts.append((
                         rec.col_id, rec.card_id, rec.source_ref, rec.table_name, rec.name,
-                        rec.fingerprint, now, blob, literal, name_t, meta_t, sample_t, tokens,
+                        rec.fingerprint, now, blob, literal,
                     ))
                     added += 1
                 else:
                     row_id = prev[0]
                     updates.append((
                         rec.card_id, rec.source_ref, rec.table_name, rec.name,
-                        rec.fingerprint, now, blob, literal, name_t, meta_t, sample_t, tokens, row_id,
+                        rec.fingerprint, now, blob, literal, row_id,
                     ))
                     stale_vector_ids.append((row_id,))
                     updated += 1
@@ -738,15 +838,15 @@ class ColumnCardIndex:
                 db.executemany(
                     '''INSERT INTO column_cards(
                         col_id, card_id, source_ref, table_name, column_name, fingerprint, updated_at,
-                        card_json, literal, name_terms, meta_terms, sample_terms, tokens
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                        card_json, literal
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                     inserts,
                 )
             if updates:
                 db.executemany(
                     '''UPDATE column_cards SET
                         card_id=?, source_ref=?, table_name=?, column_name=?, fingerprint=?, updated_at=?,
-                        card_json=?, literal=?, name_terms=?, meta_terms=?, sample_terms=?, tokens=?
+                        card_json=?, literal=?
                     WHERE id=?''',
                     updates,
                 )
@@ -756,7 +856,6 @@ class ColumnCardIndex:
 
     def sync_source(self, source_ref: str, cards: Iterable[TableCard]) -> tuple[int, int, int]:
         """Reconcile all column cards for ``source_ref`` from its ``TableCard``s."""
-        self._require()
         records = [rec for card in cards for rec in column_cards_from_table(card)]
         keep = {r.col_id for r in records}
         added, updated = self.upsert(records)
@@ -776,7 +875,6 @@ class ColumnCardIndex:
         return added, updated, removed
 
     def remove_source(self, source_ref: str) -> int:
-        self._require()
         with self._db.transaction(write=True) as db:
             if not _installed(db):
                 return 0
@@ -834,17 +932,31 @@ class ColumnCardIndex:
         focus_cards: Collection[str] | None = None,
         kind: Literal['all', 'join', 'union'] = 'all',
         value_provider: Callable[[str, str, str], Sequence[str] | None] | None = None,
+        allow_column_values: Callable[[ColumnCardRecord], bool] | None = None,
         include_samples: bool = True,
         limit: int = 8,
+        max_unscoped_tables: int = MAX_UNSCOPED_TABLES,
     ) -> ColumnSuggestionsResult:
         """Suggest cross-table joins, unions, and unit mismatches strictly within ``allowed_cards``."""
         allowed = list(dict.fromkeys(allowed_cards))
         if not allowed:
             return ColumnSuggestionsResult()
+        focus = set(focus_cards) if focus_cards else None
+
+        # Cap unscoped scans before loading column cards so large projects stay fast.
+        total_tables = len(allowed)
+        truncated = False
+        if focus is None and max_unscoped_tables > 0 and len(allowed) > max_unscoped_tables:
+            allowed = allowed[:max_unscoped_tables]
+            truncated = True
+        elif focus is not None and len(focus) >= 2:
+            # When comparing >=2 named focus tables, only those tables can participate.
+            allowed = [cid for cid in allowed if cid in focus]
+
         with self._db.transaction() as db:
             records, vectors, strategy = self._load_scoped(db, allowed)
         if not records:
-            return ColumnSuggestionsResult(strategy=strategy)
+            return ColumnSuggestionsResult(strategy=strategy, total_tables=total_tables, truncated=truncated)
 
         by_table: dict[str, list[tuple[int, ColumnCardRecord]]] = {}
         for row_id, rec in records:
@@ -852,87 +964,208 @@ class ColumnCardIndex:
 
         table_ids = list(by_table)
         if len(table_ids) < 2:
-            return ColumnSuggestionsResult(strategy=strategy, tables_considered=len(table_ids))
+            return ColumnSuggestionsResult(
+                strategy=strategy,
+                tables_considered=len(table_ids),
+                total_tables=total_tables,
+                truncated=truncated,
+            )
 
-        focus = set(focus_cards) if focus_cards else None
-        # Generate unique table pairs where at least one side is in focus (if focus has 1 table)
-        # or both sides are in focus (if focus has >= 2 tables).
-        pairs: list[tuple[str, str]] = []
-        for i, tid_a in enumerate(table_ids):
-            for tid_b in table_ids[i + 1:]:
-                if focus is not None:
-                    if len(focus) == 1:
-                        if tid_a not in focus and tid_b not in focus:
-                            continue
-                    elif tid_a not in focus or tid_b not in focus:
-                        continue
-                pairs.append((tid_a, tid_b))
+        # Precompute per-column value permission and lexical features once: O(T * C).
+        col_items: list[tuple[int, ColumnCardRecord]] = []
+        col_allow_vals: list[bool] = []
+        col_features: list[_ColumnFeatures] = []
+        col_table_idx: list[int] = []
+        table_index_map = {tid: idx for idx, tid in enumerate(table_ids)}
+        for tid in table_ids:
+            t_idx = table_index_map[tid]
+            for item in by_table[tid]:
+                rec = item[1]
+                allowed_vals = bool(include_samples) and (
+                    allow_column_values is None or bool(allow_column_values(rec))
+                )
+                col_items.append(item)
+                col_allow_vals.append(allowed_vals)
+                col_features.append(_build_column_features(rec, use_samples=allowed_vals))
+                col_table_idx.append(t_idx)
 
-        def pair_similarity(a: tuple[int, ColumnCardRecord], b: tuple[int, ColumnCardRecord]) -> float:
-            id_a, rec_a = a
-            id_b, rec_b = b
-            lex = _lexical_column_similarity(rec_a, rec_b)
-            if id_a in vectors and id_b in vectors:
-                cos = float(np.dot(vectors[id_a], vectors[id_b]))
-                if math.isfinite(cos) and cos > 0:
-                    # Fuse dense cosine with lexical/concept/sample cues.
-                    return min(1.0, max(lex, 0.55 * cos + 0.45 * lex, cos * 0.92))
-            return lex
+        focus_t_indices: set[int] | None = (
+            {table_index_map[tid] for tid in focus if tid in table_index_map}
+            if focus is not None
+            else None
+        )
+
+        # Inverted posting indices prefilter candidate cross-table column pairs in near-linear time.
+        postings: dict[tuple[str, str], list[int]] = {}
+        for idx, feat in enumerate(col_features):
+            if feat.norm_name:
+                postings.setdefault(('n', feat.norm_name), []).append(idx)
+            for tok in feat.desc_tokens:
+                postings.setdefault(('t', tok), []).append(idx)
+            for concept in feat.concepts:
+                postings.setdefault(('c', concept), []).append(idx)
+            if feat.unit and feat.unit[0] != 'custom':
+                postings.setdefault(('u', feat.unit[0]), []).append(idx)
+            for sn in feat.sample_norms:
+                postings.setdefault(('sn', sn), []).append(idx)
+            for sc in feat.sample_canon:
+                postings.setdefault(('sc', sc), []).append(idx)
+
+        def pair_allowed(ia: int, ib: int) -> bool:
+            ta, tb = col_table_idx[ia], col_table_idx[ib]
+            if ta == tb:
+                return False
+            if focus_t_indices is not None:
+                if len(focus_t_indices) == 1:
+                    if ta not in focus_t_indices and tb not in focus_t_indices:
+                        return False
+                elif ta not in focus_t_indices or tb not in focus_t_indices:
+                    return False
+            return True
+
+        candidate_pairs: set[tuple[int, int]] = set()
+        for bucket in postings.values():
+            if len(bucket) < 2:
+                continue
+            if focus_t_indices is not None and len(focus_t_indices) == 1:
+                focus_bucket = [i for i in bucket if col_table_idx[i] in focus_t_indices]
+                if not focus_bucket:
+                    continue
+                for ia in focus_bucket:
+                    ta = col_table_idx[ia]
+                    for ib in bucket:
+                        if col_table_idx[ib] != ta:
+                            candidate_pairs.add((ia, ib) if ia < ib else (ib, ia))
+            else:
+                for pos, ia in enumerate(bucket):
+                    ta = col_table_idx[ia]
+                    for ib in bucket[pos + 1:]:
+                        if col_table_idx[ib] != ta and pair_allowed(ia, ib):
+                            candidate_pairs.add((ia, ib))
+
+        # Batched dense vector candidate generation when embeddings are available.
+        dense_cos: dict[tuple[int, int], float] = {}
+        if vectors:
+            vec_indices = [i for i, (row_id, _) in enumerate(col_items) if row_id in vectors]
+            if len(vec_indices) >= 2:
+                mat = np.stack([vectors[col_items[i][0]] for i in vec_indices], axis=0)
+                if focus_t_indices is not None and len(focus_t_indices) == 1:
+                    q_pos = [p for p, i in enumerate(vec_indices) if col_table_idx[i] in focus_t_indices]
+                    if q_pos:
+                        sims = mat[q_pos] @ mat.T
+                        for row_idx, qp in enumerate(q_pos):
+                            ia = vec_indices[qp]
+                            row_sims = sims[row_idx]
+                            hits = np.flatnonzero(row_sims >= _CANDIDATE_MIN_SIM)
+                            if len(hits) > _DENSE_TOP_K:
+                                top_idx = np.argpartition(row_sims[hits], -_DENSE_TOP_K)[-_DENSE_TOP_K:]
+                                hits = hits[top_idx]
+                            for hp in hits:
+                                ib = vec_indices[int(hp)]
+                                if pair_allowed(ia, ib):
+                                    key = (ia, ib) if ia < ib else (ib, ia)
+                                    val = float(row_sims[int(hp)])
+                                    if math.isfinite(val):
+                                        dense_cos[key] = val
+                                        candidate_pairs.add(key)
+                else:
+                    sims = mat @ mat.T
+                    n_vec = len(vec_indices)
+                    for qp in range(n_vec):
+                        ia = vec_indices[qp]
+                        row_sims = sims[qp, qp + 1:]
+                        hits = np.flatnonzero(row_sims >= _CANDIDATE_MIN_SIM)
+                        if len(hits) > _DENSE_TOP_K:
+                            top_idx = np.argpartition(row_sims[hits], -_DENSE_TOP_K)[-_DENSE_TOP_K:]
+                            hits = hits[top_idx]
+                        for rel in hits:
+                            ib = vec_indices[qp + 1 + int(rel)]
+                            if pair_allowed(ia, ib):
+                                key = (ia, ib)
+                                val = float(row_sims[int(rel)])
+                                if math.isfinite(val):
+                                    dense_cos[key] = val
+                                    candidate_pairs.add(key)
+
+        # Score only candidate cross-table column pairs and group by table pair.
+        by_table_pair: dict[tuple[str, str], list[tuple[float, int, int]]] = {}
+        for ia, ib in candidate_pairs:
+            ta, tb = col_table_idx[ia], col_table_idx[ib]
+            if ta > tb:
+                ia, ib = ib, ia
+                ta, tb = tb, ta
+            lex = _feature_similarity(col_features[ia], col_features[ib])
+            sim = lex
+            cos = dense_cos.get((ia, ib) if ia < ib else (ib, ia))
+            if cos is None:
+                id_a, id_b = col_items[ia][0], col_items[ib][0]
+                if id_a in vectors and id_b in vectors:
+                    raw_cos = float(np.dot(vectors[id_a], vectors[id_b]))
+                    if math.isfinite(raw_cos) and raw_cos > 0:
+                        cos = raw_cos
+            if cos is not None and cos > 0:
+                sim = min(1.0, max(lex, 0.55 * cos + 0.45 * lex, cos * 0.92))
+            if sim < _CANDIDATE_MIN_SIM:
+                continue
+            tpair = (table_ids[ta], table_ids[tb])
+            by_table_pair.setdefault(tpair, []).append((sim, ia, ib))
 
         value_cache: dict[tuple[str, str, str], list[str]] = {}
 
-        def values_for(rec: ColumnCardRecord) -> list[str]:
+        def values_for(idx: int) -> list[str]:
+            if not col_allow_vals[idx]:
+                return []
+            rec = col_items[idx][1]
             key = (rec.source_ref, rec.table_name, rec.name)
             if key in value_cache:
                 return value_cache[key]
             vals: list[str] = []
             if value_provider is not None:
                 provided = value_provider(rec.source_ref, rec.table_name, rec.name)
-                if provided:
+                if provided is not None:
                     vals = [str(v) for v in provided if v is not None and str(v).strip()]
-            if not vals and rec.samples:
+                # Never fall back to rec.samples when value_provider returned None (withheld/unavailable).
+            elif rec.samples:
                 vals = list(rec.samples)
             value_cache[key] = vals
             return vals
 
         joins: list[JoinSuggestion] = []
         unions: list[UnionSuggestion] = []
-        all_mismatches: dict[tuple[str, str, str, str], UnitMismatch] = {}
+        all_mismatches: dict[tuple[str, str, str, str, str, str], UnitMismatch] = {}
 
-        for tid_a, tid_b in pairs:
+        for (tid_a, tid_b), scored_pairs in by_table_pair.items():
             cols_a = by_table[tid_a]
             cols_b = by_table[tid_b]
-            # 1. Measure all cross-table column similarities and unit mismatches.
-            pair_scores: list[tuple[float, tuple[int, ColumnCardRecord], tuple[int, ColumnCardRecord]]] = []
+            scored_pairs.sort(key=lambda x: -x[0])
+
+            # 1. Detect unit mismatches across comparable columns of this table pair.
             table_mismatches: list[UnitMismatch] = []
-            for item_a in cols_a:
-                for item_b in cols_b:
-                    sim = pair_similarity(item_a, item_b)
-                    pair_scores.append((sim, item_a, item_b))
-                    if sim >= 0.55:
-                        if mm := detect_unit_mismatch(item_a[1], item_b[1]):
-                            table_mismatches.append(mm)
-                            mk = (mm.left_table, mm.left_column, mm.right_table, mm.right_column)
-                            all_mismatches.setdefault(mk, mm)
+            for sim, ia, ib in scored_pairs:
+                if sim < 0.55:
+                    break
+                rec_a, rec_b = col_items[ia][1], col_items[ib][1]
+                if mm := detect_unit_mismatch(rec_a, rec_b):
+                    table_mismatches.append(mm)
+                    mk = (mm.left_source, mm.left_table, mm.left_column, mm.right_source, mm.right_table, mm.right_column)
+                    all_mismatches.setdefault(mk, mm)
 
             # 2. Join candidates: compatible key types, strong semantic similarity or value overlap.
             if kind in ('all', 'join'):
-                for sim, (_, rec_a), (_, rec_b) in sorted(pair_scores, key=lambda x: -x[0]):
+                for sim, ia, ib in scored_pairs:
+                    rec_a, rec_b = col_items[ia][1], col_items[ib][1]
                     if not (_is_join_key_candidate(rec_a) and _is_join_key_candidate(rec_b)):
                         continue
                     if not types_compatible(rec_a.type, rec_b.type, for_join=True):
                         continue
-                    if sim < 0.45:
-                        continue
-                    vals_a = values_for(rec_a)
-                    vals_b = values_for(rec_b)
-                    overlap = measure_key_overlap(vals_a, vals_b, include_samples=include_samples)
-                    # Require meaningful semantic similarity or actual value overlap.
+                    vals_a = values_for(ia)
+                    vals_b = values_for(ib)
+                    pair_show_samples = include_samples and col_allow_vals[ia] and col_allow_vals[ib]
+                    overlap = measure_key_overlap(vals_a, vals_b, include_samples=pair_show_samples)
                     if overlap.match_mode == 'low_overlap' and sim < 0.72:
                         continue
                     if overlap.match_mode == 'unmeasured' and sim < 0.65:
                         continue
-                    # Compute combined join confidence score.
                     if overlap.match_mode == 'unmeasured':
                         score = sim * 0.75
                     elif overlap.match_mode == 'low_overlap':
@@ -975,14 +1208,15 @@ class ColumnCardIndex:
                     ))
 
             # 3. Union candidates: greedy 1-to-1 column alignment across both tables.
-            if kind in ('all', 'union') and len(cols_a) >= 2 and len(cols_b) >= 2:
+            if kind in ('all', 'union') and len(cols_a) >= 2 and len(cols_b) >= 2 and len(scored_pairs) >= 2:
                 used_a: set[str] = set()
                 used_b: set[str] = set()
                 alignments: list[ColumnAlignment] = []
                 union_mismatches: list[UnitMismatch] = []
-                for sim, (_, rec_a), (_, rec_b) in sorted(pair_scores, key=lambda x: -x[0]):
+                for sim, ia, ib in scored_pairs:
                     if sim < 0.55:
                         break
+                    rec_a, rec_b = col_items[ia][1], col_items[ib][1]
                     if rec_a.name in used_a or rec_b.name in used_b:
                         continue
                     compat = types_compatible(rec_a.type, rec_b.type, for_join=False)
@@ -993,7 +1227,7 @@ class ColumnCardIndex:
                     mm = detect_unit_mismatch(rec_a, rec_b)
                     if mm is not None:
                         union_mismatches.append(mm)
-                        mk = (mm.left_table, mm.left_column, mm.right_table, mm.right_column)
+                        mk = (mm.left_source, mm.left_table, mm.left_column, mm.right_source, mm.right_table, mm.right_column)
                         all_mismatches.setdefault(mk, mm)
                     alignments.append(ColumnAlignment(
                         left_column=rec_a.name,
@@ -1032,76 +1266,6 @@ class ColumnCardIndex:
             unit_mismatches=tuple(all_mismatches.values()),
             strategy=strategy,
             tables_considered=len(table_ids),
+            total_tables=total_tables,
+            truncated=truncated,
         )
-
-
-def format_column_suggestions(
-    result: ColumnSuggestionsResult,
-    *,
-    include_samples: bool = True,
-) -> str:
-    """Render join/union suggestions and unit warnings for the agent, emphasizing verification."""
-    if not result.joins and not result.unions and not result.unit_mismatches:
-        return (
-            f'No join or union suggestions found across {result.tables_considered} accessible table(s). '
-            'Check column descriptions with describe_table or inspect keys directly with run_sql.'
-        )
-
-    lines: list[str] = [
-        f'Suggested cross-table relationships ({result.strategy}, {result.tables_considered} table(s)):',
-        'These are suggestions only: confirm join cardinality, unmatched rows, and units with run_sql before relying on them.',
-    ]
-    if result.joins:
-        lines.append('\nSuggested joins:')
-        for j in result.joins:
-            left_ref = f'{j.left_table}.{j.left_column}'
-            right_ref = f'{j.right_table}.{j.right_column}'
-            if j.left_source != j.right_source:
-                left_ref = f'{j.left_source}:{left_ref}'
-                right_ref = f'{j.right_source}:{right_ref}'
-            line = f'- {left_ref} <-> {right_ref} (score={j.score:.2f}; {j.reason})'
-            lines.append(line)
-            if include_samples and j.overlap.sample_matches:
-                pairs_txt = ', '.join(
-                    f'{a!r} = {b!r}' if a == b else f'{a!r} <-> {b!r}'
-                    for a, b in j.overlap.sample_matches[:4]
-                )
-                lines.append(f'  sample key matches: {pairs_txt}')
-            if j.overlap.needs_normalization:
-                lines.append('  warning: key formats differ; normalize/map values before joining and verify with run_sql.')
-            for mm in j.unit_mismatches:
-                lines.append(f'  unit mismatch: {mm.message}')
-
-    if result.unions:
-        lines.append('\nSuggested unions (stackable tables):')
-        for u in result.unions:
-            left_ref = f'{u.left_source}:{u.left_table}' if u.left_source != u.right_source else u.left_table
-            right_ref = f'{u.right_source}:{u.right_table}' if u.left_source != u.right_source else u.right_table
-            lines.append(
-                f'- {left_ref} UNION ALL {right_ref} (score={u.score:.2f}, {len(u.alignments)} aligned columns, '
-                f'{u.coverage:.0%} schema coverage)'
-            )
-            col_map = ', '.join(
-                f'{a.left_column} <-> {a.right_column}' + (
-                    f' [UNIT MISMATCH: {a.unit_mismatch.left_unit} vs {a.unit_mismatch.right_unit}]'
-                    if a.unit_mismatch else ''
-                )
-                for a in u.alignments
-            )
-            lines.append(f'  column alignment: {col_map}')
-            if u.unmatched_left or u.unmatched_right:
-                extra = []
-                if u.unmatched_left:
-                    extra.append(f'{u.left_table} only: {", ".join(u.unmatched_left)}')
-                if u.unmatched_right:
-                    extra.append(f'{u.right_table} only: {", ".join(u.unmatched_right)}')
-                lines.append(f'  unmatched columns: {"; ".join(extra)}')
-            for mm in u.unit_mismatches:
-                lines.append(f'  unit mismatch: {mm.message}')
-
-    if result.unit_mismatches and not (result.joins or result.unions):
-        lines.append('\nUnit mismatches flagged:')
-        for mm in result.unit_mismatches:
-            lines.append(f'- {mm.message}')
-
-    return '\n'.join(lines)

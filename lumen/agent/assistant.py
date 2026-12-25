@@ -432,14 +432,25 @@ async def value_mismatch_retry(ops: Any, messages: list[ModelMessage]) -> str | 
     names = [n for n in names if isinstance(n, str) and n]
     if not names:
         return None
-    node = names[-1]
-    try:
-        frame = _graph.output(ops, node, "data")
-        pipeline = _graph.output(ops, node, "pipeline")
-        sql = _graph.config_of(ops, node).get("sql")
-    except Exception:
-        return None
-    if frame is None or pipeline is None or not sql:
+    node = None
+    frame = pipeline = sql = None
+    seen: set[str] = set()
+    for candidate in reversed(names):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            cand_sql = _graph.config_of(ops, candidate).get("sql")
+            if not cand_sql:
+                continue
+            cand_frame = _graph.output(ops, candidate, "data")
+            cand_pipeline = _graph.output(ops, candidate, "pipeline")
+        except Exception:
+            continue
+        if cand_frame is not None and cand_pipeline is not None:
+            node, frame, pipeline, sql = candidate, cand_frame, cand_pipeline, cand_sql
+            break
+    if node is None:
         return None
     shown = node_shown(ops, node, frame)
     if not (shown.labels and shown.values):

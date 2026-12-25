@@ -25,13 +25,13 @@ from lumen.agent.controls import add_filter_control
 from lumen.agent.data import (
     LOOKING_TOOLS, data_toolset, distinct_values, match_values, suggest_joins,
 )
-from lumen.agent.facts import rewrite_sql_values
+from lumen.agent.facts import find_value_mismatches
 from lumen.agent.history import LOOKUP_TOOLS
 from lumen.agent.labels import TOOL_LABELS
 from lumen.agent.notices import REFUSING_TOOLS
 from lumen.agent.step_text import STEP_TEXT
 from lumen.data.sharing import sharing
-from lumen.filters.base import SemanticFilter, WidgetFilter
+from lumen.filters.base import ConstantFilter, SemanticFilter, WidgetFilter
 from lumen.flowdash import (
     CATALOG_KEY, COMPONENTS, FILTER_ID, SOURCES_KEY, TABLE_ID, VIEW_ID,
     Catalog, bind_source,
@@ -40,6 +40,7 @@ from lumen.flowdash.access import IDENTITY_KEY
 from lumen.flowdash.choices import match_filter_value, suggest_filter_values
 from lumen.flowdash.home import chip_id
 from lumen.flowdash.table_cards import TABLE_CARDS_KEY, project_table_cards
+from lumen.pipeline import Pipeline
 from lumen.sources.duckdb import DuckDBSource
 
 
@@ -116,6 +117,11 @@ async def test_suggest_joins_finds_country_iso3_nation_joins_unions_and_unit_mis
         union_only = await suggest_joins(ctx, tables=['orders', 'eu_orders'], kind='union')
         assert 'UNION ALL' in union_only
         assert 'UNIT MISMATCH' in union_only
+
+        # Requesting a missing table alongside a real one reports the missing table instead of broadening.
+        missing = await suggest_joins(ctx, tables=['orders', 'nonexistent'])
+        assert "'nonexistent'" in missing and 'not found' in missing.lower()
+        assert 'Suggested joins:' not in missing
     finally:
         editor.dispose()
         source.close()
@@ -181,6 +187,31 @@ async def test_suggest_joins_and_match_values_enforce_access_scope_and_pii(monke
         email_msg = await match_values(_ctx_for(alice_ed), 'users', 'email', 'alice', source='pii')
         assert 'alice@example.com' not in email_msg
 
+        # Even with sync=False on pre-existing cards that stored samples when mask_pii=False,
+        # suggest_joins must not leak raw PII or compute overlap from rec.samples under share='schema'.
+        pii_src2 = DuckDBSource.from_df({
+            'contacts': pd.DataFrame({
+                'email': ['alice@example.com', 'bob@example.com'],
+                'city': ['New York, NY', 'Boston, MA'],
+            }),
+        })
+        bind_source(alice_ed, pii_src2, 'pii2')
+        monkeypatch.setattr(sharing, 'mask_pii', False)
+        shared.sync(alice_ed.context, force=True)
+        monkeypatch.setattr(sharing, 'mask_pii', True)
+        pii_joins = shared.suggest_joins(
+            alice_ed.context, sources={'pii': pii_src, 'pii2': pii_src2}, sync=False,
+        )
+        assert all(not j.overlap.sample_matches for j in pii_joins.joins if j.left_column == 'email')
+        assert all(j.overlap.match_mode == 'unmeasured' for j in pii_joins.joins if j.left_column == 'email')
+
+        monkeypatch.setattr(sharing, 'share', 'schema')
+        schema_joins = shared.suggest_joins(
+            alice_ed.context, sources={'public': public_src}, sync=False,
+        )
+        assert all(j.overlap.match_mode == 'unmeasured' for j in schema_joins.joins)
+        pii_src2.close()
+
         # share='none' hides all value matching.
         monkeypatch.setattr(sharing, 'share', 'none')
         hidden_msg = await match_values(_ctx_for(alice_ed), 'orders', 'city', 'NYC', source='public')
@@ -191,6 +222,105 @@ async def test_suggest_joins_and_match_values_enforce_access_scope_and_pii(monke
         public_src.close()
         secret_src.close()
         pii_src.close()
+
+
+def test_suggest_joins_and_match_values_fail_closed_on_mid_call_revocation():
+    pub_src = DuckDBSource.from_df({
+        'orders': pd.DataFrame({'country': ['US', 'DE'], 'revenue_usd': [100.0, 200.0]}),
+    })
+    sec_src = DuckDBSource.from_df({
+        'orders': pd.DataFrame({'country': ['US', 'DE'], 'revenue_eur': [90.0, 180.0]}),
+    })
+    ed = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bind_source(ed, pub_src, 'pub')
+    bind_source(ed, sec_src, 'sec')
+    try:
+        mgr = project_table_cards(ed.context)
+        mgr.sync(ed.context)
+        # Simulate revoking 'sec\0orders' between first and second allowed_cards_for calls while 'pub\0orders' stays allowed.
+        calls = {'n': 0}
+        orig_allowed = mgr.allowed_cards_for
+
+        def revoking_allowed(*args, **kwargs):
+            calls['n'] += 1
+            cards = orig_allowed(*args, **kwargs)
+            if calls['n'] >= 2:
+                return [c for c in cards if not c.startswith('sec\0')]
+            return cards
+
+        mgr.allowed_cards_for = revoking_allowed
+        res = mgr.suggest_joins(ed.context, sync=False)
+        assert res.joins == ()
+        assert res.unions == ()
+        assert res.unit_mismatches == ()
+
+        # Same mid-call revocation check for match_values.
+        calls['n'] = 0
+        assert mgr.match_values('sec', 'orders', 'country', 'United States', ed.context, sync=False) is None
+    finally:
+        ed.dispose()
+        pub_src.close()
+        sec_src.close()
+
+
+def test_filter_choices_enforce_acl_upstream_filters_and_freshness():
+    src = DuckDBSource.from_df({
+        'cities': pd.DataFrame({'city': ['New York, NY', 'Boston, MA', 'Chicago, IL']}),
+        'secret_tbl': pd.DataFrame({'city': ['Secret City, SC', 'Hidden Town, HT']}),
+    })
+    catalog = Catalog(table_access={'s': {'secret_tbl': Permission.from_spec(allow_users=['alice'])}})
+    alice = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bob = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    alice.context[CATALOG_KEY] = bob.context[CATALOG_KEY] = catalog
+    alice.context[IDENTITY_KEY] = Identity(user='alice')
+    bob.context[IDENTITY_KEY] = Identity(user='bob')
+    bind_source(alice, src, 's')
+    bind_source(bob, src, 's')
+    try:
+        shared = project_table_cards(alice.context)
+        shared.sync(alice.context)
+        # Seed ValueIndex directly as Alice so Bob's path exercises ValueIndex ACL checks.
+        shared.values.upsert_column('s', 'secret_tbl', 'city', [('Secret City, SC', 10), ('Hidden Town, HT', 5)])
+        shared.values.upsert_column('s', 'cities', 'city', [('New York, NY', 10), ('Boston, MA', 5), ('Chicago, IL', 3)])
+        bob.context[TABLE_CARDS_KEY] = shared
+
+        secret_pipe = Pipeline(source=src, table='secret_tbl')
+        assert suggest_filter_values(secret_pipe, 'city', 'Secret', context=bob.context).matches == ()
+        assert match_filter_value(secret_pipe, 'city', 'Secret', context=bob.context) == ('Secret', [])
+
+        # Alice can access secret_tbl.
+        assert suggest_filter_values(secret_pipe, 'city', 'Secret', context=alice.context).best.value == 'Secret City, SC'
+
+        # Upstream filter removing 'New York, NY' must not leak it from ValueIndex.
+        filtered_pipe = Pipeline(source=src, table='cities', filters=[ConstantFilter(field='city', value='Boston, MA')])
+        resolved, pairs = match_filter_value(filtered_pipe, 'city', 'NYC', context=alice.context)
+        assert resolved == 'NYC' and pairs == []
+        assert suggest_filter_values(filtered_pipe, 'city', 'NYC', context=alice.context).matches == ()
+    finally:
+        alice.dispose()
+        bob.dispose()
+        src.close()
+
+
+def test_project_table_cards_sync_runs_no_live_group_by_queries(monkeypatch):
+    src = _messy_sales_source()
+    ed = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bind_source(ed, src, 'analytics')
+    executed: list[str] = []
+    orig_execute = src.execute
+
+    def spy_execute(sql, *args, **kwargs):
+        executed.append(str(sql))
+        return orig_execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(src, 'execute', spy_execute)
+    try:
+        mgr = project_table_cards(ed.context)
+        mgr.sync(ed.context)
+        assert not any('GROUP BY' in q.upper() for q in executed)
+    finally:
+        ed.dispose()
+        src.close()
 
 
 async def test_match_values_and_distinct_values_fallback_and_source_refresh():
@@ -307,11 +437,106 @@ def test_add_filter_control_resolves_fuzzy_starting_value():
         source.close()
 
 
-def test_rewrite_sql_values_only_updates_string_literals():
-    sql = "SELECT city, SUM(revenue_usd) AS total FROM orders WHERE city = 'NYC' GROUP BY city"
-    rewritten = rewrite_sql_values(sql, {'NYC': 'New York, NY'}, dialect='duckdb')
-    assert "'New York, NY'" in rewritten and "'NYC'" not in rewritten
-    assert 'city' in rewritten
+async def test_find_value_mismatches_does_not_false_positive_on_incomplete_high_cardinality():
+    """On a >500-distinct-value column, real tail values must not be rewritten when another predicate yields 0 rows."""
+    cities = ['New York, NY', 'Springfield, IL'] + [f'City_{i:04d}' for i in range(596)] + ['Springfield, OH', 'New York, NJ']
+    rows = []
+    for idx, city in enumerate(cities):
+        # Give top-500 cities higher counts so 'Springfield, OH' and 'New York, NJ' fall outside top 500.
+        reps = 3 if idx < 500 else 1
+        for _ in range(reps):
+            rows.append((city, 2025, 100.0))
+    df = pd.DataFrame(rows, columns=['city', 'year', 'rev'])
+    src = DuckDBSource.from_df({'orders': df})
+    ed = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bind_source(ed, src, 'data')
+    try:
+        mgr = project_table_cards(ed.context)
+        mgr.sync(ed.context)
+        # Populate ValueIndex via match_values so ValueIndex holds capped 500 values with complete=False.
+        res = mgr.match_values('data', 'orders', 'city', 'NYC', ed.context)
+        assert res is not None and res.complete is False
+
+        empty = pd.DataFrame({'city': pd.Series(dtype='object'), 'rev': pd.Series(dtype='float64')})
+        # Real tail value 'Springfield, OH' combined with empty year=2030 must NOT be flagged as a mismatch!
+        mm_tail = await find_value_mismatches(
+            src,
+            "SELECT city, rev FROM orders WHERE city = 'Springfield, OH' AND year = 2030",
+            empty,
+            lambda _t: None,
+            context=ed.context,
+        )
+        assert mm_tail == []
+
+        mm_tail2 = await find_value_mismatches(
+            src,
+            "SELECT city, rev FROM orders WHERE city = 'New York, NJ' AND year = 2030",
+            empty,
+            lambda _t: None,
+            context=ed.context,
+        )
+        assert mm_tail2 == []
+
+        # Truly absent alias 'NYC' IS confirmed absent by the existence probe and matched to 'New York, NY'.
+        mm_absent = await find_value_mismatches(
+            src,
+            "SELECT city, rev FROM orders WHERE city = 'NYC'",
+            empty,
+            lambda _t: None,
+            context=ed.context,
+        )
+        assert len(mm_absent) == 1
+        assert mm_absent[0].matched_value == 'New York, NY'
+    finally:
+        ed.dispose()
+        src.close()
+
+
+async def test_value_mismatch_retry_finds_sql_node_even_after_non_sql_set_config():
+    source = _messy_sales_source()
+    step = {'n': 0}
+    validator_prompts: list[str] = []
+
+    def scripted_model(messages, info):
+        for msg in messages:
+            for part in getattr(msg, 'parts', ()):
+                if isinstance(part, (RetryPromptPart, UserPromptPart)) and VALUE_MISMATCH_RETRY_MARK in str(part.content):
+                    validator_prompts.append(str(part.content))
+        step['n'] += 1
+        if step['n'] == 1:
+            return ModelResponse([ToolCallPart('list_tables', {})])
+        if step['n'] == 2:
+            return ModelResponse([
+                ToolCallPart('add_sql', {
+                    'source': 'data',
+                    'name': 'nyc_q',
+                    'sql': "SELECT SUM(revenue_usd) AS total_usd FROM orders WHERE city = 'NYC'",
+                }),
+                ToolCallPart('set_config', {
+                    'name': 'nyc_chart',
+                    'config': {'spec': {'mark': 'bar'}},
+                }),
+            ])
+        if step['n'] == 3:
+            return ModelResponse([TextPart('No rows found for NYC.')])
+        if step['n'] == 4:
+            assert validator_prompts and 'New York, NY' in validator_prompts[-1]
+            return ModelResponse([ToolCallPart('add_sql', {
+                'source': 'data',
+                'name': 'nyc_q',
+                'sql': "SELECT SUM(revenue_usd) AS total_usd FROM orders WHERE city = 'New York, NY'",
+            })])
+        return ModelResponse([TextPart("Total revenue is $450 (matched 'NYC' to 'New York, NY').")])
+
+    session = AgentSession(source, FunctionModel(scripted_model))
+    try:
+        session.ops.add_node(VIEW_ID, {'spec': {'mark': 'text'}}, name='nyc_chart')
+        turn = await session.ask('Total revenue for NYC?')
+        assert '450' in (turn.output or '')
+        assert validator_prompts
+    finally:
+        session.close()
+        source.close()
 
 
 # -- Agent scenario tests: fuzzy value used to give an empty answer --------------------------------

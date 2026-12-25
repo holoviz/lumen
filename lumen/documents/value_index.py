@@ -44,7 +44,16 @@ DEFAULT_MATCH_MIN_SCORE = 0.62
 _WS_RE = re.compile(r'\s+')
 _PUNCT_RE = re.compile(r'[^a-z0-9\s]+')
 _TOKEN_RE = re.compile(r'[a-z0-9]+')
+_ACRONYM_RAW_RE = re.compile(r'^[A-Za-z](?:[.\s]?[A-Za-z]){1,4}\.?$')
 _STOP_INITIALS = frozenset({'of', 'the', 'and', 'for', 'in', 'de', 'la', 'le', 'du'})
+# Null/missing sentinels must only match exact/normalized forms, never fuzzy aliases or acronyms.
+_NULL_SENTINELS = frozenset({'na', 'n/a', 'n.a', 'n.a.', 'null', 'none', 'nan', 'nil'})
+# Common two-letter words that should not auto-match multi-word initialisms when written in lowercase/titlecase.
+_COMMON_TWO_LETTER_WORDS = frozenset({
+    'am', 'an', 'as', 'at', 'be', 'by', 'do', 'go', 'he', 'if',
+    'in', 'is', 'it', 'me', 'my', 'na', 'no', 'of', 'on', 'or',
+    'so', 'to', 'up', 'we',
+})
 
 _SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS categorical_columns (
@@ -72,28 +81,6 @@ _SCHEMA = (
     )''',
     'CREATE INDEX IF NOT EXISTS categorical_values_by_col ON categorical_values(col_row_id, row_count DESC)',
 )
-
-
-def make_value_col_key(source_ref: str, table_name: str, column_name: str) -> str:
-    return f'{source_ref}\0{table_name}\0{column_name}'
-
-
-def normalize_text(text: str) -> str:
-    """Accent-fold, lowercase, strip punctuation, and collapse whitespace."""
-    if not text:
-        return ''
-    decomposed = unicodedata.normalize('NFKD', text)
-    ascii_text = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
-    cleaned = _PUNCT_RE.sub(' ', ascii_text.lower())
-    return _WS_RE.sub(' ', cleaned).strip()
-
-
-def _primary_head(text: str) -> str:
-    """Leading locality/entity segment before a comma or parenthetical qualifier."""
-    head = text.split(',', 1)[0]
-    head = head.split('(', 1)[0]
-    return normalize_text(head)
-
 
 # ---------------------------------------------------------------------------
 # Compact canonical entity / alias tables (countries, US states, cities, orgs)
@@ -269,7 +256,7 @@ _DOMAIN_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('oct', ('oct', 'october')),
     ('nov', ('nov', 'november')),
     ('dec', ('dec', 'december')),
-    ('north_america', ('nam', 'na', 'n a', 'north america')),
+    ('north_america', ('nam', 'north america')),
     ('latin_america', ('latam', 'latin america')),
     ('europe', ('eu', 'eur', 'europe', 'european union')),
     ('emea', ('emea', 'europe middle east africa', 'europe middle east and africa')),
@@ -307,6 +294,27 @@ def _build_alias_lookup() -> dict[str, frozenset[str]]:
 _ALIAS_LOOKUP: dict[str, frozenset[str]] = _build_alias_lookup()
 
 
+def make_value_col_key(source_ref: str, table_name: str, column_name: str) -> str:
+    return f'{source_ref}\0{table_name}\0{column_name}'
+
+
+def normalize_text(text: str) -> str:
+    """Accent-fold, lowercase, strip punctuation, and collapse whitespace."""
+    if not text:
+        return ''
+    decomposed = unicodedata.normalize('NFKD', text)
+    ascii_text = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = _PUNCT_RE.sub(' ', ascii_text.lower())
+    return _WS_RE.sub(' ', cleaned).strip()
+
+
+def _primary_head(text: str) -> str:
+    """Leading locality/entity segment before a comma or parenthetical qualifier."""
+    head = text.split(',', 1)[0]
+    head = head.split('(', 1)[0]
+    return normalize_text(head)
+
+
 def canonical_entity_keys(text: str) -> frozenset[str]:
     """Return canonical entity keys for ``text`` (country, US state, city, domain aliases)."""
     norm = normalize_text(text)
@@ -323,30 +331,21 @@ def canonical_entity_keys(text: str) -> frozenset[str]:
     return frozenset(keys)
 
 
-def _abbreviates(short: str, long: str) -> bool:
-    """Whether ``short`` is an acronym or consonantal abbreviation of ``long``."""
-    short = normalize_text(short).replace(' ', '')
+def _abbreviates(short_raw: str, long_raw: str) -> bool:
+    """Whether ``short_raw`` is a multi-word initialism of ``long_raw`` (e.g. ``'GE' <-> 'General Electric'``)."""
+    raw = short_raw.strip()
+    if not raw or not _ACRONYM_RAW_RE.fullmatch(raw):
+        return False
+    short = normalize_text(raw).replace(' ', '')
     if not (2 <= len(short) <= 5 and short.isalpha()):
         return False
-    words = [w for w in _TOKEN_RE.findall(normalize_text(long)) if w.isalpha() and w not in _STOP_INITIALS]
-    if not words:
+    if len(short) == 2 and not raw.isupper() and short in _COMMON_TWO_LETTER_WORDS:
         return False
-    joined = ''.join(words)
-    if len(joined) <= len(short) or short[0] != words[0][0]:
+    words = [w for w in _TOKEN_RE.findall(normalize_text(long_raw)) if w.isalpha() and w not in _STOP_INITIALS]
+    if len(words) < 2:
         return False
-    if len(words) > 1:
-        initials = ''.join(w[0] for w in words)
-        if short == initials:
-            return True
-        # Also allow initials with first 2 letters of a trailing word or state code (e.g. NYC -> New York, NY).
-        if len(short) <= len(initials) + 1 and short.startswith(initials[:-1]):
-            if short == initials:
-                return True
-    if len(words) == 1 and len(short) <= 4:
-        it = iter(words[0])
-        if all(ch in it for ch in short):
-            return True
-    return False
+    initials = ''.join(w[0] for w in words)
+    return short == initials
 
 
 def _damerau_levenshtein(a: str, b: str) -> int:
@@ -415,6 +414,10 @@ def score_value_pair(query: str, candidate: str) -> tuple[float, str]:
         return 0.0, ''
     if q_norm == c_norm:
         return 0.98, 'normalized'
+
+    # Null/missing sentinels (e.g. 'N/A', 'None', 'null') must never fuzzy-match unrelated real values.
+    if q_strip.lower() in _NULL_SENTINELS or c_strip.lower() in _NULL_SENTINELS:
+        return 0.0, ''
 
     c_head = _primary_head(c_strip)
     q_head = _primary_head(q_strip)
@@ -489,43 +492,6 @@ def score_value_pair(query: str, candidate: str) -> tuple[float, str]:
     return 0.0, ''
 
 
-@dataclass(frozen=True, slots=True)
-class ValueMatch:
-    value: str
-    score: float
-    reason: str
-    count: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class ValueMatchResult:
-    query: str
-    matches: tuple[ValueMatch, ...] = ()
-    complete: bool = True
-    total_distinct: int = 0
-
-    @property
-    def best(self) -> ValueMatch | None:
-        """Top match when it is high-confidence and unambiguous; else None."""
-        if not self.matches:
-            return None
-        top = self.matches[0]
-        if top.score < AUTO_MATCH_MIN_SCORE:
-            return None
-        if len(self.matches) > 1:
-            second = self.matches[1]
-            if top.score - second.score < AUTO_MATCH_MARGIN and second.score >= AUTO_MATCH_MIN_SCORE:
-                return None
-        return top
-
-    @property
-    def ambiguous(self) -> bool:
-        if len(self.matches) < 2:
-            return False
-        top, second = self.matches[0], self.matches[1]
-        return top.score >= DEFAULT_MATCH_MIN_SCORE and (top.score - second.score) < AUTO_MATCH_MARGIN
-
-
 def _semantic_scores(
     query: str,
     candidates: Sequence[tuple[str, int]],
@@ -577,6 +543,7 @@ def match_value_candidates(
     if not query or not query.strip() or not pairs:
         return ValueMatchResult(query=query, matches=(), complete=complete, total_distinct=total)
 
+    counts = dict(pairs)
     scored: dict[str, tuple[float, str, int]] = {}
     for val, count in pairs:
         score, reason = score_value_pair(query, val)
@@ -585,12 +552,12 @@ def match_value_candidates(
 
     # Consult optional local semantic encoder when lexical/alias matching found no high-confidence hit.
     top_lexical = max((item[0] for item in scored.values()), default=0.0)
-    if semantic is not None and top_lexical < AUTO_MATCH_MIN_SCORE:
+    if semantic is not None and top_lexical < AUTO_MATCH_MIN_SCORE and query.strip().lower() not in _NULL_SENTINELS:
         for val, sim in _semantic_scores(query, pairs, semantic).items():
             # Map cosine similarity [0.55, 1.0] into [0.68, 0.90] so true semantic synonyms surface cleanly.
             sem_score = round(min(0.90, 0.68 + 0.48 * (sim - 0.55)), 4)
             prev = scored.get(val)
-            count = next((c for v, c in pairs if v == val), 1)
+            count = counts.get(val, 1)
             if prev is None or sem_score > prev[0]:
                 scored[val] = (sem_score, 'semantic', count)
 
@@ -608,6 +575,43 @@ def match_value_candidates(
 
 def _installed(db: sqlite3.Connection) -> bool:
     return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'categorical_columns'").fetchone() is not None
+
+
+@dataclass(frozen=True, slots=True)
+class ValueMatch:
+    value: str
+    score: float
+    reason: str
+    count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ValueMatchResult:
+    query: str
+    matches: tuple[ValueMatch, ...] = ()
+    complete: bool = True
+    total_distinct: int = 0
+
+    @property
+    def best(self) -> ValueMatch | None:
+        """Top match when it is high-confidence and unambiguous; else None."""
+        if not self.matches:
+            return None
+        top = self.matches[0]
+        if top.score < AUTO_MATCH_MIN_SCORE:
+            return None
+        if len(self.matches) > 1:
+            second = self.matches[1]
+            if top.score - second.score < AUTO_MATCH_MARGIN and second.score >= AUTO_MATCH_MIN_SCORE:
+                return None
+        return top
+
+    @property
+    def ambiguous(self) -> bool:
+        if len(self.matches) < 2:
+            return False
+        top, second = self.matches[0], self.matches[1]
+        return top.score >= DEFAULT_MATCH_MIN_SCORE and (top.score - second.score) < AUTO_MATCH_MARGIN
 
 
 class ValueIndex:
@@ -638,7 +642,14 @@ class ValueIndex:
                 db.execute(statement)
 
     def _evict_if_needed(self, db: sqlite3.Connection, incoming: int, protect_col_key: str) -> None:
-        current = db.execute('SELECT count(*) FROM categorical_values').fetchone()[0]
+        # Exclude the column being refreshed because its old rows are replaced in this transaction.
+        current = db.execute(
+            '''SELECT count(*)
+               FROM categorical_values v
+               JOIN categorical_columns c ON c.id = v.col_row_id
+               WHERE c.col_key != ?''',
+            (protect_col_key,),
+        ).fetchone()[0]
         if current + incoming <= self.max_total_values:
             return
         rows = db.execute(

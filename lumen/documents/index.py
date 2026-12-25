@@ -138,8 +138,7 @@ def cleanup_index(db: sqlite3.Connection, now: float) -> None:
               AND source_ref NOT IN (SELECT ref FROM document_tables)
         ''')
     if (
-        _fts5(db)
-        and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'column_cards'").fetchone()
+        db.execute("SELECT 1 FROM sqlite_master WHERE name = 'column_cards'").fetchone()
         and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'document_tables'").fetchone()
     ):
         db.execute('''

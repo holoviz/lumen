@@ -869,6 +869,31 @@ def _fallback_table_stats(source: Source, table: str) -> TableStats | None:
     return TableStats(table=table, method=EXACT, columns=cols) if cols else None
 
 
+async def _value_exists(source: Source, table: str, column: str, found: TextFilter) -> bool | None:
+    """Bounded existence probe for an equality filter when the indexed value list is incomplete.
+
+    Returns ``True`` if at least one row matches ``found``, ``False`` if confirmed absent,
+    or ``None`` if the probe cannot run (caller must fail safe and skip auto-retry).
+    """
+    if found.op != "=":
+        return None
+    adapter = _adapter(source)
+    dialect = None if adapter.dialect in (None, "any") else adapter.dialect
+    q = quote_identifier(column, adapter.dialect)
+    lit = exp.Literal.string(found.text).sql(dialect=dialect)
+    lhs = f"RTRIM({q})" if found.padded else q
+    rhs = f"RTRIM({lit})" if found.padded else lit
+    if found.caseless:
+        lhs = f"LOWER({lhs})"
+        rhs = f"LOWER({rhs})"
+    sql = adapter.limit(f"SELECT 1 FROM {adapter.relation(table)} WHERE {lhs} = {rhs}", 1)
+    try:
+        frame = await _run(adapter, sql, adapter.params(table))
+        return bool(frame is not None and len(frame) > 0)
+    except Exception:
+        return None
+
+
 async def find_value_mismatches(
     source: Source,
     sql: str,
@@ -890,13 +915,14 @@ async def find_value_mismatches(
         return []
     if tree is None:
         return []
-    listed = _listed(source) if getattr(source, "_thread_bound", False) else await asyncio.to_thread(_listed, source)
+    thread_bound = getattr(source, "_thread_bound", False)
+    listed = _listed(source) if thread_bound else await asyncio.to_thread(_listed, source)
     tables = _read_tables(tree, listed)
     stats: dict[str, TableStats] = {}
     for table in set(tables.values()):
         found = stats_of(table)
         if found is None:
-            found = _fallback_table_stats(source, table)
+            found = _fallback_table_stats(source, table) if thread_bound else await asyncio.to_thread(_fallback_table_stats, source, table)
         if found is not None:
             stats[table] = found
     if not stats:
@@ -910,7 +936,7 @@ async def find_value_mismatches(
     mismatches: list[MissedValueMatch] = []
     for (table, col_name), filters in list(by_column.items())[:FILTERED_COLUMNS]:
         semantic = None
-        indexed = _indexed_values(source, table, col_name, context)
+        indexed = await asyncio.to_thread(_indexed_values, source, table, col_name, context) if context else None
         if indexed is not None:
             values, complete, semantic = indexed
         else:
@@ -924,10 +950,23 @@ async def find_value_mismatches(
         for found in filters:
             if any(_matches(found)(v) for v in counts):
                 continue
+            if not complete:
+                # When the distinct-value list is capped (>500 values), verify the filtered value
+                # is truly absent in the table before suggesting a replacement.
+                exists = await _value_exists(source, table, col_name, found)
+                if exists is not False:
+                    continue
             query_text = found.text.strip("%_") if found.op != "=" else found.text
             if not query_text.strip():
                 continue
-            res = match_value_candidates(query_text, values, limit=CLOSEST_SHOWN, semantic=semantic, complete=complete)
+            res = await asyncio.to_thread(
+                match_value_candidates,
+                query_text,
+                values,
+                limit=CLOSEST_SHOWN,
+                semantic=semantic,
+                complete=complete,
+            )
             if not res.matches:
                 continue
             best = res.best
@@ -942,24 +981,6 @@ async def find_value_mismatches(
                 candidates=candidates,
             ))
     return mismatches
-
-
-def rewrite_sql_values(
-    sql: str,
-    replacements: Mapping[str, str],
-    dialect: str | None = None,
-) -> str:
-    """Replace exact string literals in ``sql`` via the sqlglot AST without touching identifiers."""
-    if not replacements:
-        return sql
-    read = None if dialect in (None, "any") else dialect
-    tree = sqlglot.parse_one(sql, read=read)
-    changed = False
-    for node in tree.find_all(exp.Literal):
-        if node.is_string and node.this in replacements:
-            node.set("this", replacements[node.this])
-            changed = True
-    return tree.sql(dialect=read) if changed else sql
 
 
 async def query_notes(source: Source, sql: str, frame: Any,
@@ -984,7 +1005,8 @@ async def query_notes(source: Source, sql: str, frame: Any,
         return []
     if tree is None:
         return []
-    listed = _listed(source) if getattr(source, "_thread_bound", False) else await asyncio.to_thread(_listed, source)
+    thread_bound = getattr(source, "_thread_bound", False)
+    listed = _listed(source) if thread_bound else await asyncio.to_thread(_listed, source)
     tables = _read_tables(tree, listed)
     stats: dict[str, TableStats] = {}
     has_profile: set[str] = set()
@@ -993,22 +1015,34 @@ async def query_notes(source: Source, sql: str, frame: Any,
         if found is not None:
             stats[table] = found
             has_profile.add(table)
-        elif context is not None and (fallback := _fallback_table_stats(source, table)) is not None:
-            stats[table] = fallback
+        elif context is not None:
+            fallback = _fallback_table_stats(source, table) if thread_bound else await asyncio.to_thread(_fallback_table_stats, source, table)
+            if fallback is not None:
+                stats[table] = fallback
     lineage = Lineage(tree, source, stats, dialect, tables=tables)
     notes = []
     notes += relative_date_notes(tree, lineage)
     if not notes and answer_notes(frame, shown):
         notes += span_notes(lineage)
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
+    indexed_cache: dict[tuple[str, str], tuple[list[tuple[str, int]], bool, Any] | None] = {}
     for found in text_filters(tree, lineage, dialect):
         tstats = stats[found.table]
         if not shares_values(found.column.name):
             continue
-        if (found.table in has_profile and tstats.method == EXACT) or _indexed_values(source, found.table, found.column.name, context) is not None:
-            by_column.setdefault((found.table, found.column.name), []).append(found)
+        col_key = (found.table, found.column.name)
+        if found.table in has_profile and tstats.method == EXACT:
+            by_column.setdefault(col_key, []).append(found)
+        elif context is not None:
+            if col_key not in indexed_cache:
+                indexed_cache[col_key] = await asyncio.to_thread(_indexed_values, source, found.table, found.column.name, context)
+            if indexed_cache[col_key] is not None:
+                by_column.setdefault(col_key, []).append(found)
     for (table, col_name), filters in list(by_column.items())[:FILTERED_COLUMNS]:
-        indexed = _indexed_values(source, table, col_name, context)
+        col_key = (table, col_name)
+        if col_key not in indexed_cache and context is not None:
+            indexed_cache[col_key] = await asyncio.to_thread(_indexed_values, source, table, col_name, context)
+        indexed = indexed_cache.get(col_key)
         if indexed is not None:
             values = (indexed[0], indexed[1])
         else:
