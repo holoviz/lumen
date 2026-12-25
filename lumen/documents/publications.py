@@ -17,7 +17,9 @@ import sqlglot
 
 from sqlglot import exp
 
-from .extractors.base import READERS, profile_for
+from .extractors.base import (
+    READERS, TEXT_READERS, office_matches, profile_for,
+)
 from .index import _installed, _table, geometry_path
 from .jobs import PDFTables
 from .models import DocumentError, TableCandidate
@@ -124,13 +126,16 @@ class Publications:
                     (SELECT current_version FROM documents WHERE collection_id=OLD.collection_id);
             END''')
 
-    def _build(self, db, parent):
-        profile = parent['parser_profile']
-        structural = any(
-            profile == profile_for(self.profile, mime)
-            for mime, reader in READERS.items() if reader != 'pdf'
+    def _matches_profile(self, parser_profile: str) -> bool:
+        if PDFTables.matches(parser_profile, self.profile) or office_matches(parser_profile, self.profile):
+            return True
+        return any(
+            parser_profile == profile_for(self.profile, mime)
+            for mime, reader in READERS.items() if reader in TEXT_READERS
         )
-        if (not PDFTables.matches(profile, self.profile) and not structural) or not _installed(db):
+
+    def _build(self, db, parent):
+        if not self._matches_profile(parent['parser_profile']) or not _installed(db):
             return None
         build = db.execute('SELECT build FROM passage_builds WHERE extraction_id=?',
                            (parent['extraction_id'],)).fetchone()

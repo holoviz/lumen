@@ -50,7 +50,7 @@ from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
 from ..documents.embeddings import SemanticIndex
 from ..documents.extractors import ocr
-from ..documents.extractors.base import mime_type, text_reader
+from ..documents.extractors.base import mime_type, structural_reader
 from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
@@ -1414,7 +1414,7 @@ class DocumentSession:
                     row["extraction_id"], row["generation"], row["policy_revision"], bool(row["build"]),
                     bool(row["partial"]) or row["state"] not in (None, "complete", "idle"),
                     folder.alias if folder and self._store._allowed(row, write=True) else None,
-                    bool(text_reader(row['parser_profile'])),
+                    bool(structural_reader(row['parser_profile'])),
                 ))
             return tuple(files)
 

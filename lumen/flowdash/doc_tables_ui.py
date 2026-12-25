@@ -42,6 +42,7 @@ _WARNING_TEXT = {
     "spaced_date": "Spaced characters detected in date.",
     "invalid_date": "Invalid calendar date value.",
     "ambiguous_number": "Ambiguous number format or locale separators (kept as text by default).",
+    "uncached_formula": "Formula cells without cached results are empty (formulas are never executed).",
 }
 _ERRORS = (DocumentError, OSError, sqlite3.Error, ValueError)
 

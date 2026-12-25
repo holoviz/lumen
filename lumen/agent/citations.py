@@ -10,6 +10,7 @@ from pydantic import (
 )
 
 from ..documents import Anchor, DocumentError, DocumentLibrary
+from ..documents.models import Page
 from ..documents.retrieval import NUMBER, cuts_number, exact_extract
 from ..documents.text import TextEvidence
 
@@ -30,13 +31,36 @@ class Citation(Anchor):
                    cell=anchor.cell, candidate_id=anchor.candidate_id,
                    ocr_confidence=anchor.ocr_confidence)
 
+    @property
+    def source_method(self) -> str:
+        """Human-readable provenance and uncertainty label for inspection UI."""
+        if self.ocr_confidence is not None:
+            return f'OCR · lowest word confidence {self.ocr_confidence:.0f}/100. Check the original.'
+        if self.cell:
+            return 'Table cell'
+        if self.figure:
+            return 'Figure'
+        return 'PDF text'
+
+    def resolve_on(self, page: Page) -> 'Citation | None':
+        """Re-resolve this citation against a live server page, refusing cut numbers or mismatches."""
+        if not isinstance(page, Page):
+            return None
+        try:
+            anchor = page.resolve(self.quote, start=self.start)
+        except ValueError:
+            return None
+        if cuts_number(page, anchor):
+            return None
+        resolved = type(self).from_anchor(anchor, self.title)
+        return resolved if resolved == self else None
+
     async def verify(self, library: DocumentLibrary) -> bool:
         try:
             page = await library.read(self.document_id, self.page)
-            anchor = page.resolve(self.quote, start=self.start)
-        except (DocumentError, ValueError):
+        except DocumentError:
             return False
-        return not cuts_number(page, anchor) and self == Citation.from_anchor(anchor, self.title)
+        return self.resolve_on(page) is not None
 
 
 type Evidence = Citation | TextEvidence
