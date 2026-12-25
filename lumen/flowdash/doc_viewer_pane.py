@@ -277,6 +277,7 @@ class PDFGuard(JSComponent):
     export function render({model, el}) {
       const controller = new AbortController()
       const reader = model.get_child('reader')
+      el.style.cssText = 'display:flex;flex-direction:column;width:100%;height:100%;min-height:0'
       el.appendChild(reader)
       const root = reader.shadowRoot || reader
       const observer = new MutationObserver(check)
@@ -303,19 +304,29 @@ class PDFGuard(JSComponent):
 class SourcePreview:
     """Keep the literal passage readable even without a range endpoint or viewer."""
 
-    def __init__(self, failed, page_changed=None, text_selected=None, ocr_requested=None):
+    def __init__(self, failed, page_changed=None, text_selected=None, ocr_requested=None,
+                 *, fill_height=False, hide_quote_with_pdf=False):
         self._text_selected = text_selected
         self._ocr_requested = ocr_requested
         self._failed = failed
         self._page_changed = page_changed
+        self._fill_height = fill_height
+        self._hide_quote_with_pdf = hide_quote_with_pdf
         self._reader = None
         self._key = None
         self._ocr_task = None
         self._ocr_token = 0
         self.text = plain_text()
-        self.layout = pn.ui.Column(
-            self.text, sizing_mode="stretch_width", min_width=0, sx={"gap": 1},
+        layout_kwargs = (
+            dict(sizing_mode="stretch_width", min_width=0, min_height=0, margin=0, sx={"gap": 1})
+            if fill_height
+            else dict(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
         )
+        self.layout = pn.ui.Column(self.text, **layout_kwargs)
+
+    @property
+    def showing_pdf(self) -> bool:
+        return self._reader is not None
 
     def _cancel_ocr(self):
         self._ocr_token += 1
@@ -338,12 +349,16 @@ class SourcePreview:
     def clear(self):
         self._key = None
         self._drop_reader()
+        self.layout.sizing_mode = "stretch_width"
         self.layout[:] = [self.text]
         self.text.object = ""
+        self.text.styles = {}
 
     def fallback(self):
         # Keep the key so a library refresh doesn't retry the same broken PDF.
         self._drop_reader()
+        self.layout.sizing_mode = "stretch_width"
+        self.text.styles = {}
         self.layout[:] = [self.text, plain_text("Couldn't display the PDF.")]
 
     def update_highlights(self, pdf, page, highlights, active_highlight):
@@ -381,6 +396,7 @@ class SourcePreview:
         params = dict(viewport or {})
         built = _build_highlights(Highlight, citation, number, highlights, active_highlight)
         if built is None:
+            self.text.styles = {}
             return
         regions, active = built
         if regions:
@@ -388,7 +404,12 @@ class SourcePreview:
         if citation:
             # Outlining every glyph separately obscures small type at fit width.
             params["stylesheets"] = [".pdf-highlight-layer g.active { stroke: none; }"]
-        reader = self._reader = PDFViewer(object=url, page=page, height=480, **params)
+        viewer_size = (
+            dict(sizing_mode="stretch_both", min_height=0, margin=0)
+            if self._fill_height
+            else dict(height=480)
+        )
+        reader = self._reader = PDFViewer(object=url, page=page, **viewer_size, **params)
         ocr_supported = bool(self._ocr_requested and supports_ocr_layers(reader))
 
         def failed(status):
@@ -450,11 +471,22 @@ class SourcePreview:
             reader.on_event('ocr_request', requested)
         if callable(on_error := getattr(reader, "on_load_error", None)):
             on_error(failed)
-            self.layout.append(reader)
+            viewer = reader
         else:
-            guard = PDFGuard(reader=reader, url=url, sizing_mode="stretch_width", height=480, margin=0)
+            guard_size = (
+                dict(sizing_mode="stretch_both", min_height=0, margin=0)
+                if self._fill_height
+                else dict(sizing_mode="stretch_width", height=480, margin=0)
+            )
+            guard = PDFGuard(reader=reader, url=url, **guard_size)
             guard.on_event("failed", lambda event: failed(event.data.get("detail")))
-            self.layout.append(guard)
+            viewer = guard
+        if self._fill_height:
+            self.layout.sizing_mode = "stretch_both"
+        if self._hide_quote_with_pdf and regions:
+            self.layout[:] = [viewer]
+        else:
+            self.layout.append(viewer)
 
 
 class DocumentDetail(pn.viewable.Viewer):

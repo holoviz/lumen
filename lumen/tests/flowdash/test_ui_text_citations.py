@@ -53,8 +53,12 @@ def test_ask_opens_the_second_identically_named_section(page, reports_chat):
     badge.click()
     quote = page.get_by_text('Revenue increased by 8%. <b>Verified</b>', exact=True)
     expect(quote).to_be_visible()
-    expect(page.get_by_text('section html:4', exact=False).filter(visible=True).first).to_be_visible()
+    meta = page.locator('.lumen-citation-meta-line').first
+    expect(meta).to_contain_text('Survey.html · Annual results')
+    expect(meta).not_to_contain_text('html:4')
     _shot(page, 'DX37-chat-section')
+    meta.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text('section html:4')
     page.get_by_role('button', name='Open in Data').click()
     expect(page).to_have_url(re.compile('/data/documents/[a-f0-9]{32}/[a-f0-9]{32}$'))
     expect(page.get_by_text('Section html:4 · Characters 0:', exact=False)).to_be_visible(timeout=15000)

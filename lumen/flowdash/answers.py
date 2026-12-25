@@ -27,6 +27,7 @@ import param
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
+from panel_flowdash.ui.text import text_typography
 
 from ..documents import DocumentError
 from ..documents.index import PassageIndex
@@ -52,10 +53,100 @@ _SENTENCE_END = re.compile(r"(?<=[^\s.])\.(\s|$)")
 _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 
 
-def _passage(citation, document):
+_ACTION_ICON_SX = {
+    "color": "text.secondary",
+    "width": "28px",
+    "height": "28px",
+    "p": 0,
+    "flexShrink": 0,
+}
+
+# pmui's Dialog wraps its content inside a direct div child of MuiDialogContent-root
+# that does not flex by default; stretching it lets the PDF viewer fill the 85vh paper.
+_DIALOG_PDF_SX = {
+    "& .MuiDialog-paper": {"height": "85vh"},
+    "& .MuiDialogContent-root": {
+        "display": "flex",
+        "flexDirection": "column",
+        "overflow": "hidden",
+        "p": 2,
+    },
+    "& .MuiDialogContent-root > div": {
+        "display": "flex",
+        "flexDirection": "column",
+        "flex": "1 1 auto",
+        "minHeight": 0,
+    },
+}
+
+_DIALOG_TEXT_SX = {
+    "& .MuiDialogContent-root": {
+        "display": "flex",
+        "flexDirection": "column",
+        "p": 2,
+    },
+}
+
+
+def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
+    return pn.ui.IconButton(
+        icon=icon,
+        description=label,
+        aria_label=label,
+        size="small",
+        icon_size="18px",
+        margin=0,
+        sx=_ACTION_ICON_SX,
+        **kwargs,
+    )
+
+
+def _inspector_meta(citation, document) -> str:
+    """One short provenance line with no hashes or internal IDs."""
+    parts = [document.title]
+    if alias := (document.alias or "").strip():
+        parts.append(alias)
     if isinstance(citation, TextEvidence):
-        return f"{document.title}\n{document.collection_label} · {citation.location}"
-    return f"{document.title}\n{document.collection_label} · Page {citation.page} · {citation.source_method}"
+        if citation.headings:
+            parts.append(" / ".join(citation.headings))
+        elif citation.position and ":" in citation.locator:
+            parts.append(f"section {citation.position}")
+        elif citation.locator:
+            parts.append(f"section {citation.locator}")
+        if citation.cell:
+            parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
+    else:
+        parts.append(f"p. {citation.page}")
+        if citation.cell:
+            parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
+        elif citation.figure:
+            parts.append("figure")
+        if citation.ocr_confidence is not None:
+            parts.append("OCR, check the original")
+    return " · ".join(parts)
+
+
+def _inspector_tooltip(citation, document) -> str:
+    """Full filename, collection and internal identifiers for the hover tooltip."""
+    lines = [document.title]
+    alias = (document.alias or "").strip()
+    collection = document.collection
+    if alias and collection:
+        lines.append(f"Collection: {alias} ({collection})")
+    elif collection:
+        lines.append(f"Collection: {collection}")
+    if isinstance(citation, TextEvidence):
+        lines.append(citation.location)
+    else:
+        lines.append(f"Page {citation.page} · {citation.source_method}")
+    if citation.cell:
+        cell_ref = f"r{citation.cell.row + 1}:c{citation.cell.column + 1}"
+        if citation.candidate_id:
+            cell_ref = f"{citation.candidate_id}:{cell_ref}"
+        lines.append(f"Cell: {cell_ref}")
+    if document.document_id and document.version:
+        lines.append(f"Document: {document.document_id} · Version: {document.version}")
+    return "\n".join(lines)
 
 
 def _label_from(entry: t.Any) -> str | None:
@@ -306,12 +397,17 @@ class CitationAnswer:
         self.feed = selection.chat.app.editor.explore_feed
         chat = self.feed.chat if selection.run.surface == "explore" else selection.chat.app.agent_session.drawer.chat
         self.composer = chat.feed.active_widget
-        self.choice = pn.ui.Column(sizing_mode='stretch_width', visible=False)
+        self.choice = pn.ui.Column(sizing_mode='stretch_width', min_width=0, margin=0, visible=False)
         choose = self._selected if selection.run.surface == 'explore' and selection.chat.attachments else None
         self.preview = SourcePreview(
-            self._pdf_failed, self._page_changed, text_selected=choose, ocr_requested=self._ocr_requested,
+            self._pdf_failed,
+            self._page_changed,
+            text_selected=choose,
+            ocr_requested=self._ocr_requested,
+            fill_height=True,
+            hide_quote_with_pdf=True,
         )
-        self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
+        self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, min_height=0, margin=0, sx={"gap": 1})
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
         self.closed = False
@@ -499,12 +595,33 @@ class CitationAnswer:
             self.unavailable()
         else:
             self.preview.fallback()
+            self.body.sizing_mode = "stretch_width"
+            if self.dialog is not None and self.dialog.open:
+                self.dialog.sx = _DIALOG_TEXT_SX
 
     def _preview(self, number, badge, event):
         request = event.data.get("detail")
         if type(request) is int and (source := self._authorize(number)):
-            badge._send_msg({"request": request, "text": f"{_passage(*source)}\n\n{source[0].quote}"})
+            badge._send_msg({"request": request, "text": f"{_inspector_meta(*source)}\n\n{source[0].quote}"})
 
+    def _action_buttons(self, number):
+        buttons = []
+        if len(self.citations) > 1:
+            for delta, icon, label in (
+                (-1, "chevron_left", "Previous source"),
+                (1, "chevron_right", "Next source"),
+            ):
+                enabled = 1 <= number + delta <= len(self.citations)
+                button = _icon_button(icon, label, disabled=not enabled)
+                if enabled:
+                    button.on_click(partial(self.open, number + delta))
+                buttons.append(button)
+        data = _icon_button("open_in_new", "Open in Data")
+        data.on_click(partial(self._data, number))
+        buttons.append(data)
+        return buttons
+
+    @pn.io.hold()
     def open(self, number, event):
         if not (source := self._authorize(number)):
             return
@@ -517,17 +634,6 @@ class CitationAnswer:
                 page = citation.page
         except (DocumentError, sqlite3.Error):
             return self.unavailable()
-        actions = pn.ui.FlexBox(sizing_mode="stretch_width", sx={"alignItems": "center"})
-        if len(self.citations) > 1:
-            for delta, label in ((-1, "Previous source"), (1, "Next source")):
-                enabled = 1 <= number + delta <= len(self.citations)
-                button = pn.ui.Button(label=label, size="small", disabled=not enabled)
-                if enabled:
-                    button.on_click(partial(self.open, number + delta))
-                actions.append(button)
-        data = pn.ui.Button(label="Open in Data", size="small", variant="outlined")
-        data.on_click(partial(self._data, number))
-        actions.append(data)
         self.choice.clear()
         self.choice.visible = False
         mention = self.selection.mention
@@ -536,19 +642,105 @@ class CitationAnswer:
             citation.quote, pdf, page, citation, number, viewport,
             extraction_id=None if isinstance(citation, TextEvidence) else citation.extraction_id,
         )
-        choice = [self.choice] if pdf and self.preview._text_selected else []
-        self.body[:] = [plain_text(_passage(citation, doc)), actions, *choice, self.preview.layout]
+        showing_pdf = self.preview.showing_pdf
+        self.body.sizing_mode = "stretch_both" if showing_pdf else "stretch_width"
+        choice = [self.choice] if showing_pdf and self.preview._text_selected else []
+        meta_line = text_typography(
+            _inspector_meta(citation, doc),
+            variant="body2",
+            color="text.secondary",
+            margin=0,
+            min_width=0,
+            sizing_mode="stretch_width",
+            css_classes=["lumen-citation-meta-line"],
+            styles={"flex": "1 1 0%", "min-width": "0", "width": "100%", "overflow": "hidden"},
+            sx={
+                "display": "block",
+                "whiteSpace": "nowrap",
+                "overflow": "hidden",
+                "textOverflow": "ellipsis",
+                "minWidth": 0,
+                "width": "100%",
+                # Key differs from "& p" because pmui's Typography appends its own "& p" after sx.
+                "& > p": {
+                    "m": 0,
+                    "whiteSpace": "nowrap",
+                    "overflow": "hidden",
+                    "textOverflow": "ellipsis",
+                },
+            },
+        )
+        meta = pn.ui.Tooltip(
+            meta_line,
+            title=_inspector_tooltip(citation, doc),
+            placement="bottom-start",
+            sizing_mode="stretch_width",
+            min_width=0,
+            margin=0,
+            align="center",
+            css_classes=["lumen-citation-meta"],
+            stylesheets=[":host { min-width: 0; overflow: hidden; } .MuiBox-root { min-width: 0; overflow: hidden; }"],
+            sx={"& .MuiTooltip-tooltip": {"whiteSpace": "pre-line"}},
+            styles={"flex": "1 1 0%", "min-width": "0", "overflow": "hidden"},
+        )
+        buttons = self._action_buttons(number)
         title = f"Source {number} of {len(self.citations)}"
         if self.selection.run.surface == "explore" and self.feed.inspector is not None and self.feed.shown:
+            bar = pn.ui.Row(
+                meta,
+                *buttons,
+                sizing_mode="stretch_width",
+                min_width=0,
+                margin=0,
+                css_classes=["lumen-citation-bar"],
+                styles={"align-items": "center", "gap": "4px", "flex-wrap": "nowrap"},
+            )
+            self.body[:] = [bar, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=title)
             if self.body in self.feed.inspector.body.objects:
                 return
         # The host split belongs to Explore, not the dashboard's drawer.
+        meta.styles = {"flex": "0 0 auto", "min-width": "0", "overflow": "hidden"}
+        close = _icon_button("close", "Close")
+        close.on_click(lambda _: self.close())
+        header = pn.ui.Row(
+            text_typography(
+                title,
+                variant="subtitle1",
+                margin=0,
+                align="center",
+                sizing_mode="stretch_width",
+                min_width=0,
+                sx={"fontWeight": 500},
+                styles={"flex": "1 1 auto", "min-width": "0"},
+            ),
+            *buttons,
+            close,
+            sizing_mode="stretch_width",
+            min_width=0,
+            margin=0,
+            css_classes=["lumen-citation-header"],
+            styles={"align-items": "center", "gap": "4px", "flex-wrap": "nowrap"},
+        )
+        self.body[:] = [header, meta, *choice, self.preview.layout]
         if self.dialog is None:
-            self.dialog = pn.ui.Dialog(self.body, show_close_button=True, close_on_escape=True, width_option="md")
+            self.dialog = pn.ui.Dialog(
+                self.body,
+                show_close_button=False,
+                close_on_escape=True,
+                initial_focus="paper",
+                width_option="md",
+                sizing_mode="stretch_both",
+                margin=0,
+            )
             self.dialog.param.watch(self._dialog_changed, "open")
             self.view.append(self.dialog)
-        self.dialog.param.update(title=title, open=True)
+        self.dialog.param.update(
+            title="",
+            label=title,
+            sx=_DIALOG_PDF_SX if showing_pdf else _DIALOG_TEXT_SX,
+            open=True,
+        )
 
     def _dialog_changed(self, event):
         if not event.new:
