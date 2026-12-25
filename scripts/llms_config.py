@@ -88,8 +88,26 @@ SECTIONS = {
         "configuration/llm_providers.md": (
             "LLM providers", "OpenAI, Anthropic, Google, Mistral, Ollama, Llama.cpp, keyless Kilo and others, and choosing models",
         ),
-        "configuration/sources.md": (
-            "Data sources", "what lumen.read and the app take: files, URLs, DataFrames, xarray, databases, remote Parquet and Zarr",
+        "how-to/data/files-and-folders.md": (
+            "Serve files and folders", "CSV, Parquet, JSON, folders, URLs, geospatial files, xarray grids, lumen.read and source/table naming",
+        ),
+        "how-to/data/sql-databases.md": (
+            "Connect a SQL database", "DuckDB, SQLite, PostgreSQL, MySQL, Snowflake, BigQuery, Databricks, DuckDB initializers and table statistics",
+        ),
+        "how-to/data/admin-sources.md": (
+            "Let admins connect sources in the app", "Admin > Sources connectors, encrypted credentials and outbound host/path rules",
+        ),
+        "how-to/data/catalog.md": (
+            "Choose what the assistant may read", "catalog: section, per-table assistant switches, descriptions and LLM enrichment",
+        ),
+        "how-to/data/metrics.md": (
+            "Define shared metrics", "metrics: section with measures, dimensions, grains, parameters, SQL metrics and startup checks",
+        ),
+        "how-to/data/dbt-metrics.md": (
+            "Use dbt Semantic Layer metrics", "metrics: dbt: configuration, compiled SQL vs structured metrics and caching",
+        ),
+        "how-to/data/uploads.md": (
+            "Let people upload tables", "uploads: section, --upload-dir, Add data dialog and custom upload handlers",
         ),
     },
     ("App and dashboards", "The FlowDash app that lumen serve opens."): {

@@ -14,7 +14,7 @@ The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connecti
 | Option | Meaning |
 | --- | --- |
 | `--db-path PATH` | The SQLite database dashboards are saved in; `dashboards.db` in the working directory by default. |
-| `--project FILE` | The project file whose sections configure the app, e.g. its [metrics](#metrics); the same as giving it as a YAML path. Without either, `flowdash.yaml` next to the data files, or else in the working directory, is read if there is one. |
+| `--project FILE` | The project file whose sections configure the app, e.g. its [metrics](../how-to/data/metrics.md); the same as giving it as a YAML path. Without either, `flowdash.yaml` next to the data files, or else in the working directory, is read if there is one. |
 | `--agent-model MODEL[=LABEL]` | A pydantic-ai model, e.g. `openai:gpt-6-luna`, for Lumen's FlowDash agent. Repeat it to let people pick the model below the chat's input; the first is the default and `=LABEL` names it in the picker. Without it, or models in the project file's `ai:` section, the app has no agent. |
 
 Ask can show a headline number as a KPI in a chat or in Explore. The card stays in the answer until you add it to a dashboard or report. In Edit, Ask puts KPIs in the dashboard's top bar or in the report as blocks. Filter controls are available only when editing a dashboard.
@@ -30,14 +30,6 @@ lumen serve penguins.csv \
 A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run Ask on a model on your own machine, see [Running with local models](local_models.md).
 
 The Lumen AI explorer of Lumen 1.x and its `lumen-ai serve` command are removed; `lumen serve` refuses their options (`--provider`, `--api-key`, `--model`, `--temperature` and the like). Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
-
-## Sources
-
-A dashboard cannot open connections of its own. The app hands the editor the data you served, and a node names a source by `ref`, the source's name. A **Lumen Table** node picks a source by `ref` and one of its tables, so reading a table takes one node; the component list offers each table of each source as an entry such as "turbines (local)" with both filled in. A **Lumen Source** node is for SQL nodes, which query a source, and for several table nodes that share one source node through its output; a table node with a source connected reads that source instead of its `ref`. All CSV, Parquet and JSON files, and those in a folder you serve, go into one DuckDB source named after the data: the file's stem for one file (`lumen serve turbines.csv` gives `turbines`), the folder's name for a folder (`lumen serve data/` gives `data`), and `local` for several files (`data` when some are URLs). Each file's table is its stem without the extension: `turbines.csv` gives `turbines`, in any directory. A database file or connection is named by its file or database name (`shop.db` gives `shop`).
-
-Names that clash get `_2`, `_3` and so on in the order you list the data, for tables and sources alike: `lumen serve 2025/sales.csv 2026/sales.csv` gives the tables `sales` and `sales_2`, and `shop.db shop.csv` the sources `shop` and `shop_2`. The first one listed keeps the name, so add new data at the end: a file added later never takes over a name a saved dashboard reads. Listing a file of the same name before one a dashboard already reads does renumber them, and that dashboard then reads the new file; `lumen serve` logs which file each numbered table reads (`sales: y/sales.csv, sales_2: x/sales.csv`) whenever file names clash. Each source `lumen serve` reads is named by its ref, so a source node shows the name a dashboard uses; a source passed to `build_routes` from Python keeps its own name, and its node shows the ref.
-
-Dashboards saved with earlier names keep working where the name is unambiguous. Refs: `data` names the first source and `data_2`, `data_3` and so on the next ones, in the order earlier releases read them (database files and connections first, then the data files), and `files`, `local`, the name of a served folder, each file's stem and the tagged names `shop_db` and `turbines_files` also resolve, so a dashboard saved on a folder keeps its source when files are served beside it. Tables: the earlier `turbines_csv` and the path as given (`x_sales_csv` for `x/sales.csv`) still work in queries, though only the new names are listed. A name two files or two sources had resolves to neither, so the query or source node reports it rather than reading the wrong data, and a source's own ref always wins over an earlier name.
 
 ## Ask about a PDF folder in Python
 
@@ -567,45 +559,6 @@ For a remote provider, set `RemoteItem.content_hash` to a stable content checksu
 
 When editing with `replaces=ref`, blank secrets retain their values only if every location field is unchanged. Once you have bound a sync job, use a new collection for a different destination. Raise `PermissionError` from `stat` or `stream` to hide just that item. A `ConnectionDenied` error, including an HTTP 401 or 403 from the transport, hides the whole collection until a successful resync. A timeout or rate limit keeps the previous authorized versions available for retry.
 
-## Metrics
-
-A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.
-
-``` yaml
-metrics:
-  capacity:
-    description: Installed wind capacity.
-    source: turbines                 # the source's ref
-    table: turbines
-    measures:
-      capacity_mw: {expr: "SUM(t_cap) / 1000.0", format: ",.1f", description: Rated capacity in MW}
-      turbines: "COUNT(*)"
-    dimensions:
-      state: {column: t_state, description: Two-letter state code}
-      online: {column: online, type: time, grains: [year, quarter, month]}
-    parameters:
-      since: {type: integer, default: 2005, column: p_year, op: ">="}
-
-  top_projects:
-    description: Projects ranked by installed capacity.
-    source: turbines
-    sql: SELECT p_name, SUM(t_cap) AS kw FROM turbines GROUP BY p_name ORDER BY kw DESC LIMIT :n
-    parameters:
-      n: {type: integer, default: 10, bounds: [1, 50]}
-```
-
-A metric with a `table` lets a **Lumen Metric** node pick its measures and the dimensions to group by, and truncate a time dimension to a `grain`. Its `limit` and `order_by` (columns, `-` first for descending) are parameters too, so a widget can set a top N; declare `limit: {type: integer, default: 10, bounds: [1, 50]}` to give them a default and bounds, and the node's config is the default otherwise. A metric with `sql` is one fixed read-only query, for rankings, windows and joins, whose `:name` placeholders are its parameters; each needs a `default` or `required: true`. Parameter types are `string`, `number`, `integer`, `boolean`, `date`, `datetime`, `list[<type>]` and `range[<type>]`, with an optional `default`, `required`, `bounds` and `options`. `options` and `bounds` check what a dashboard asks for; they are not access control, since anyone who can edit a dashboard can also write SQL on the same source. `format` is a [d3-format](https://d3js.org/d3-format) string, carried in the pipeline's schema with each description.
-
-The node's `parameters` input takes a mapping of parameter values set in the inspector, e.g. `{"since": 2010}`, or the outputs of **Lumen Parameter** nodes wired to it, any number of them. A Lumen Parameter node names a value, such as a slider's, as one parameter: wire the slider to its `value` and its `parameters` output to the metric. The mapping also filters a column dimension by its name, e.g. `{"state": ["TX", "CA"]}`, with the value converted to the column's type. Values are converted to the declared type and refused outside the bounds or options, and enter the query as SQL literals, never as text. A value of None, such as an empty widget, takes the parameter's default, and an empty list filters nothing. In a SQL metric that means its `IN` or `NOT IN` condition is dropped when it is ANDed into the `WHERE` or `HAVING` of the query's outer `SELECT` (or of a `UNION` branch), and other items of the same `IN` are kept; anywhere else, such as under `OR`, in a subquery, a CTE, `NOT EXISTS`, a join or an aggregate's `FILTER`, an empty list is refused, since dropping the condition there could filter everything.
-
-A filter node on a metric filters the rows before they are aggregated, so a filter on `t_state` feeds a chart of capacity by year; a filter on a measure filters the result. A date range on a time dimension that groups a `column` at a grain filters the rows' own times, so a weekly series filtered from a Wednesday keeps that week's rows from Wednesday on, and a global range filter on that dimension spans the rows' first and last times. A single date or a list of dates, such as a clicked bar, picks whole buckets, and so does a range brushed on a chart, which keeps the bars it highlights. A filter on a time dimension defined by an `expr` always picks whole buckets, and so does a range on a metric whose rows can't be read apart from the aggregation, such as one over a table that takes parameters. On a SQL metric, a filter on a column of a table the query's outer `FROM` or `JOIN` reads filters that table inside the query; tables read by a subquery or a CTE are left alone, so a share keeps its total.
-
-The file is checked when the app starts: each metric's columns, its query with the defaults and every grain must work on its source, and a problem is reported with its line and column, e.g. `flowdash.yaml:10:7: Unknown column 't_sate' in dimension 'state'. Did you mean 't_state'?`. A metric over a source the app does not serve is left out with a warning.
-
-A source node's preview lists its tables with their row and column counts and column names. Reading a table's schema counts its rows, so in the app a background worker reads each schema the source has not stored yet, for at most 20 tables, and the preview fills in when they are there. A schema read this way is remembered for two minutes. Headless use and agent tools see only what is already known and never query for it.
-
-Selecting a source node shows its spec as YAML, read only, in the code panel under the canvas (with a panel-flowdash that supports it). The spec is redacted by allowlist: it keeps its structure and shows only values known to be safe, such as `type`, `port`, `schema`, table names, locations rebuilt from their scheme, host, port and path (user info and query dropped), and SQL as written with every string literal hidden unless it is a file or URL and every `SET`, `PRAGMA` or `CREATE SECRET` statement reduced to its keyword. Everything else, any shown word that looks like a token, and anything matching an environment variable's value reads `***`. This errs on hiding too much, but treat it as a safeguard rather than a guarantee, and keep credentials in environment variables or secret stores rather than in source specs.
-
 ## Nodes
 
 | Node | Inputs | Config | Outputs |
@@ -617,6 +570,10 @@ Selecting a source node shows its spec as YAML, read only, in the code panel und
 | Lumen Data (`Lumen/data`) | `pipeline` | | `data` |
 | Lumen Metric (`Lumen/metric`) | `parameters` | `metric`, `measures`, `dimensions`, `grain`, `order_by`, `limit` | `result` |
 | Lumen Parameter (`Lumen/parameter`) | `value` | `parameter` | `parameters` |
+
+A source node's preview lists its tables with their row and column counts and column names. Reading a table's schema counts its rows, so in the app a background worker reads each schema the source has not stored yet, for at most 20 tables, and the preview fills in when they are there. A schema read this way is remembered for two minutes. Headless use and agent tools see only what is already known and never query for it.
+
+Selecting a source node shows its spec as YAML, read only, in the code panel under the canvas (with a panel-flowdash that supports it). The spec is redacted by allowlist: it keeps its structure and shows only values known to be safe, such as `type`, `port`, `schema`, table names, locations rebuilt from their scheme, host, port and path (user info and query dropped), and SQL as written with every string literal hidden unless it is a file or URL and every `SET`, `PRAGMA` or `CREATE SECRET` statement reduced to its keyword. Everything else, any shown word that looks like a token, and anything matching an environment variable's value reads `***`. This errs on hiding too much, but treat it as a safeguard rather than a guarantee, and keep credentials in environment variables or secret stores rather than in source specs.
 
 A SQL or metric node has one output, its `result`, and FlowDash converts it to what each input it feeds takes: a Lumen node gets the query as a pipeline, a component that takes a DataFrame gets its rows, one that takes a number, such as a KPI, gets the value of a result of one row of one number, and another SQL node's `source` gets the source plus the result as one more table. The node's output panel shows the result, with one line per connected input saying what it gets, e.g. *kpi gets 42*. Dashboards saved with the former outputs `pipeline`, `data` and `value` still load: their edges are read from `result`, converted to the form the old output had.
 

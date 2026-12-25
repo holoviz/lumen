@@ -215,11 +215,24 @@ def _capture_penguins_home(browser: Browser, cfg: CaptureConfig, section_dir: Pa
     return written
 
 
-def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
-    """T2 + T3: NYC Flight Operations home, answer, steps, dashboard, graph, Data tables and metrics."""
+def _basic_auth_cookies(browser: Browser, base: str, username: str, password: str) -> list[dict]:
+    """Sign in through Panel's basic-auth form and return the session cookies."""
+    ctx = browser.new_context(
+        viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+    )
+    try:
+        page = ctx.new_page()
+        _login_basic_auth(page, base, username, password)
+        return ctx.cookies()
+    finally:
+        ctx.close()
+
+
+@contextmanager
+def _nyc_flights_server(*, upload_dir: Path | None = None, agent_model: str | None = None):
+    """Serve ``examples/flowdash/nyc_flights`` on a free port with a fresh seeded DB."""
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    written: list[Path] = []
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "dashboards.db"
         subprocess.run(
@@ -228,6 +241,7 @@ def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path
         )
         env = dict(os.environ)
         env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_SECRET_KEY"] = secrets.token_urlsafe(32)
         env["FLOWDASH_MCP_STDIO_COMMANDS"] = f"{sys.executable} mcp_server.py"
         cmd = [
             _lumen_bin(), "serve", "data/flights", "data/weather.db",
@@ -235,99 +249,107 @@ def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path
             "--db-path", str(db_path),
             "--basic-auth", "demo_users.json",
             "--cookie-secret", secrets.token_urlsafe(32),
-            "--agent-model", cfg.model,
             "--port", str(port),
             "--address", "127.0.0.1",
         ]
+        if upload_dir is not None:
+            cmd.extend(["--upload-dir", str(upload_dir)])
+        if agent_model is not None:
+            cmd.extend(["--agent-model", agent_model])
         with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env):
-            # Sign in as Ana once, ask the T2 question so the chat is persisted in dashboards.db,
-            # capture the live expanded steps in light and dark (saved chats reload without the
-            # transient step trace), and keep her auth cookies for the remaining captures.
-            prep_ctx = browser.new_context(
-                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+            yield base
+
+
+def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T2 + T3: NYC Flight Operations home, answer, steps, dashboard, graph, Data tables and metrics."""
+    written: list[Path] = []
+    with _nyc_flights_server(agent_model=cfg.model) as base:
+        # Sign in as Ana once, ask the T2 question so the chat is persisted in dashboards.db,
+        # capture the live expanded steps in light and dark (saved chats reload without the
+        # transient step trace), and keep her auth cookies for the remaining captures.
+        cookies = _basic_auth_cookies(browser, base, "ana", "ana-demo")
+
+        def _new_ctx(scheme: str):
+            ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
             )
-            prep_page = prep_ctx.new_page()
-            _login_basic_auth(prep_page, base, "ana", "ana-demo")
-            box = prep_page.get_by_placeholder(re.compile("Ask a question", re.I)).first
-            box.wait_for(timeout=45_000)
-            box.fill(NYC_QUESTION)
-            box.press("Enter")
-            try:
-                prep_page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=180_000)
-            except PlaywrightTimeout as exc:
-                raise RuntimeError("Timed out waiting for NYC flights answer") from exc
-            prep_page.wait_for_timeout(4000)
-            chat_url = prep_page.url
+            ctx.add_cookies(cookies)
+            return ctx
 
-            # Expand the live steps list and capture light and dark directly on the live page.
-            step_btn = prep_page.locator(".pa-step-list-summary button").first
-            step_btn.wait_for(state="visible", timeout=15_000)
-            step_btn.click()
-            prep_page.wait_for_timeout(1500)
-            _apply_scheme(prep_page, "light")
-            written.append(save_webp(prep_page, section_dir / "nyc-steps-light.webp", cfg.quality))
-            _apply_scheme(prep_page, "dark")
-            written.append(save_webp(prep_page, section_dir / "nyc-steps-dark.webp", cfg.quality))
+        prep_ctx = _new_ctx("light")
+        prep_page = prep_ctx.new_page()
+        prep_page.goto(f"{base}/", wait_until="domcontentloaded")
+        box = prep_page.get_by_placeholder(re.compile("Ask a question", re.I)).first
+        box.wait_for(timeout=45_000)
+        box.fill(NYC_QUESTION)
+        box.press("Enter")
+        try:
+            prep_page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=180_000)
+        except PlaywrightTimeout as exc:
+            raise RuntimeError("Timed out waiting for NYC flights answer") from exc
+        prep_page.wait_for_timeout(4000)
+        chat_url = prep_page.url
 
-            cookies = prep_ctx.cookies()
-            prep_ctx.close()
+        # Expand the live steps list and capture light and dark directly on the live page.
+        step_btn = prep_page.locator(".pa-step-list-summary button").first
+        step_btn.wait_for(state="visible", timeout=15_000)
+        step_btn.click()
+        prep_page.wait_for_timeout(1500)
+        _apply_scheme(prep_page, "light")
+        written.append(save_webp(prep_page, section_dir / "nyc-steps-light.webp", cfg.quality))
+        _apply_scheme(prep_page, "dark")
+        written.append(save_webp(prep_page, section_dir / "nyc-steps-dark.webp", cfg.quality))
+        prep_ctx.close()
 
-            def _new_ctx(scheme: str):
-                ctx = browser.new_context(
-                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
-                )
-                ctx.add_cookies(cookies)
-                return ctx
+        for scheme in ("light", "dark"):
+            ctx = _new_ctx(scheme)
+            page = ctx.new_page()
 
-            for scheme in ("light", "dark"):
-                ctx = _new_ctx(scheme)
-                page = ctx.new_page()
+            # 1. Home
+            page.goto(f"{base}/", wait_until="domcontentloaded")
+            page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+            page.wait_for_timeout(4000)
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"nyc-home-{scheme}.webp", cfg.quality))
 
-                # 1. Home
-                page.goto(f"{base}/", wait_until="domcontentloaded")
-                page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
-                page.wait_for_timeout(4000)
-                _apply_scheme(page, scheme)
-                written.append(save_webp(page, section_dir / f"nyc-home-{scheme}.webp", cfg.quality))
+            # 2. Answer card in Chats
+            page.goto(chat_url, wait_until="domcontentloaded")
+            page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=45_000)
+            page.wait_for_timeout(4000)
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"nyc-answer-{scheme}.webp", cfg.quality))
 
-                # 2. Answer card in Chats
-                page.goto(chat_url, wait_until="domcontentloaded")
-                page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=45_000)
-                page.wait_for_timeout(4000)
-                _apply_scheme(page, scheme)
-                written.append(save_webp(page, section_dir / f"nyc-answer-{scheme}.webp", cfg.quality))
+            # 3. Airport operations dashboard
+            page.goto(f"{base}/asset/airport-operations", wait_until="domcontentloaded")
+            page.locator(".fd-kpi-value").first.wait_for(timeout=60_000)
+            page.wait_for_timeout(6000)
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"nyc-dashboard-{scheme}.webp", cfg.quality))
 
-                # 3. Airport operations dashboard
-                page.goto(f"{base}/asset/airport-operations", wait_until="domcontentloaded")
-                page.locator(".fd-kpi-value").first.wait_for(timeout=60_000)
-                page.wait_for_timeout(6000)
-                _apply_scheme(page, scheme)
-                written.append(save_webp(page, section_dir / f"nyc-dashboard-{scheme}.webp", cfg.quality))
+            # 4. Airport operations Dataflow graph
+            page.goto(f"{base}/asset/airport-operations?edit=true&view=dataflow", wait_until="domcontentloaded")
+            page.locator(".react-flow__controls-fitview").first.wait_for(timeout=60_000)
+            page.wait_for_timeout(3000)
+            _apply_scheme(page, scheme)
+            page.locator(".react-flow__controls-fitview").first.click()
+            page.wait_for_timeout(2000)
+            written.append(save_webp(page, section_dir / f"nyc-graph-{scheme}.webp", cfg.quality))
 
-                # 4. Airport operations Dataflow graph
-                page.goto(f"{base}/asset/airport-operations?edit=true&view=dataflow", wait_until="domcontentloaded")
-                page.locator(".react-flow__controls-fitview").first.wait_for(timeout=60_000)
-                page.wait_for_timeout(3000)
-                _apply_scheme(page, scheme)
-                page.locator(".react-flow__controls-fitview").first.click()
-                page.wait_for_timeout(2000)
-                written.append(save_webp(page, section_dir / f"nyc-graph-{scheme}.webp", cfg.quality))
+            # 5. Data > Tables (T3)
+            page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
+            page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
+            page.wait_for_timeout(4000)
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"nyc-data-tables-{scheme}.webp", cfg.quality))
 
-                # 5. Data > Tables (T3)
-                page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
-                page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
-                page.wait_for_timeout(4000)
-                _apply_scheme(page, scheme)
-                written.append(save_webp(page, section_dir / f"nyc-data-tables-{scheme}.webp", cfg.quality))
+            # 6. Data > Metrics (T3)
+            page.goto(f"{base}/data/metrics", wait_until="domcontentloaded")
+            page.get_by_text("departures", exact=False).first.wait_for(timeout=45_000)
+            page.wait_for_timeout(4000)
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"nyc-data-metrics-{scheme}.webp", cfg.quality))
 
-                # 6. Data > Metrics (T3)
-                page.goto(f"{base}/data/metrics", wait_until="domcontentloaded")
-                page.get_by_text("departures", exact=False).first.wait_for(timeout=45_000)
-                page.wait_for_timeout(4000)
-                _apply_scheme(page, scheme)
-                written.append(save_webp(page, section_dir / f"nyc-data-metrics-{scheme}.webp", cfg.quality))
-
-                ctx.close()
+            ctx.close()
     return written
 
 
@@ -654,12 +676,77 @@ def capture_get_started(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+def _capture_connect_data(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Capture Data tables, Metrics, Admin Sources and the Add data dialog on nyc_flights."""
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        with _nyc_flights_server(upload_dir=Path(tmp) / "uploads") as base:
+            cookies = _basic_auth_cookies(browser, base, "ana", "ana-demo")
+
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                )
+                ctx.add_cookies(cookies)
+                page = ctx.new_page()
+
+                if cfg.want("tables"):
+                    page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
+                    page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
+                    page.wait_for_timeout(4000)
+                    _apply_scheme(page, scheme)
+                    written.append(save_webp(page, section_dir / f"data-tables-{scheme}.webp", cfg.quality))
+
+                if cfg.want("metrics"):
+                    page.goto(f"{base}/data/metrics", wait_until="domcontentloaded")
+                    page.get_by_text("departures", exact=False).first.wait_for(timeout=45_000)
+                    page.wait_for_timeout(4000)
+                    _apply_scheme(page, scheme)
+                    written.append(save_webp(page, section_dir / f"data-metrics-{scheme}.webp", cfg.quality))
+
+                if cfg.want("admin-sources"):
+                    page.goto(f"{base}/admin/data_sources", wait_until="domcontentloaded")
+                    page.get_by_role("button", name=re.compile("Connect a source", re.I)).first.wait_for(
+                        timeout=45_000
+                    )
+                    page.wait_for_timeout(4000)
+                    _apply_scheme(page, scheme)
+                    written.append(save_webp(page, section_dir / f"admin-sources-{scheme}.webp", cfg.quality))
+
+                if cfg.want("add-data"):
+                    page.goto(f"{base}/data", wait_until="domcontentloaded")
+                    page.locator(".lumen-data-add button").first.wait_for(state="visible", timeout=45_000)
+                    page.wait_for_timeout(2000)
+                    _apply_scheme(page, scheme)
+                    page.locator(".lumen-data-add button").first.click()
+                    page.get_by_role("dialog").first.wait_for(state="visible", timeout=30_000)
+                    page.wait_for_timeout(2500)
+                    written.append(save_webp(page, section_dir / f"add-data-dialog-{scheme}.webp", cfg.quality))
+
+                ctx.close()
+    return written
+
+
+def capture_connect_data(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Connect data how-to guides."""
+    section_dir = cfg.out_dir / "connect-data"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            return _capture_connect_data(browser, cfg, section_dir)
+        finally:
+            browser.close()
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "connect-data": capture_connect_data,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "connect-data": frozenset({"tables", "metrics", "admin-sources", "add-data"}),
 }
 
 
@@ -673,11 +760,15 @@ def main(argv: list[str] | None = None) -> int:
         choices=[*SECTIONS, "all"],
         help="Section to capture (repeatable; defaults to all).",
     )
+    group_help = "; ".join(
+        f"{section}: {', '.join(sorted(groups))}"
+        for section, groups in SECTION_GROUPS.items()
+    )
     parser.add_argument(
         "--only",
         action="append",
         default=[],
-        help="Optional capture group filter within a section (e.g. penguins, nyc, notebook, docs-local, docs-citations).",
+        help=f"Optional capture group filter within a section ({group_help}).",
     )
     parser.add_argument("--list", action="store_true", help="List available sections and exit.")
     parser.add_argument("--model", default="openrouter:openai/gpt-6-luna", help="Agent model id.")
