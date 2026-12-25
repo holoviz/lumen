@@ -1,0 +1,683 @@
+"""Capture reproducible light and dark screenshots for the Lumen 2.0 docs.
+
+Uses headless bundled Chromium at 1440x900, device scale 2, and writes WebP
+files under ``docs/assets/images/<section>/``. Later docs PRs register one
+capture function per section in ``SECTIONS``.
+
+    export OPENROUTER_API_KEY=...
+    pixi run -e test-ui python scripts/docs_screenshots.py --section get-started
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image
+from playwright.sync_api import (
+    Browser, Page, TimeoutError as PlaywrightTimeout, expect, sync_playwright,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "docs" / "assets" / "images"
+NYC_FLIGHTS = ROOT / "examples" / "flowdash" / "nyc_flights"
+EXAMPLE_DOCS = ROOT / "examples" / "documents"
+PENGUINS_URL = "https://datasets.holoviz.org/penguins/v1/penguins.csv"
+
+VIEWPORT = {"width": 1440, "height": 900}
+DEVICE_SCALE = 2
+FORBIDDEN_PORTS = frozenset({5070, 5080, 5081, 5090, 5097})
+BROWSER_ARGS = [
+    "--use-angle=swiftshader",
+    "--enable-unsafe-swiftshader",
+    "--ignore-gpu-blocklist",
+]
+
+NYC_QUESTION = (
+    "Which airline had the worst on-time departure rate at LaGuardia in July 2013, "
+    "and how does that compare with its rate across the whole year?"
+)
+DOCS_QUESTION = (
+    "According to page 1 of usgs-mcs2025-rare-earths.pdf, what was U.S. domestic production "
+    "in 2024? Quote the exact sentence."
+)
+
+
+@dataclass(frozen=True)
+class CaptureConfig:
+    model: str
+    out_dir: Path
+    only: frozenset[str] = frozenset()
+    quality: int = 88
+
+    def want(self, group: str) -> bool:
+        return not self.only or group in self.only
+
+
+def free_port() -> int:
+    """Return an ephemeral loopback port that avoids the live demo ports."""
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if port not in FORBIDDEN_PORTS:
+            return port
+    raise RuntimeError("Could not allocate a free loopback port")
+
+
+def wait_for_server(url: str, proc: subprocess.Popen | None = None, timeout: float = 120.0) -> None:
+    """Wait until ``url`` responds with an HTTP status, or raise on exit/timeout."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            stderr = proc.stderr.read() if proc.stderr else ""
+            raise RuntimeError(f"Server exited early with code {proc.returncode}:\n{stderr}")
+        try:
+            with urllib.request.urlopen(url, timeout=2):
+                return
+        except urllib.error.HTTPError:
+            # A redirect or 401/302 login response still means the server is up.
+            return
+        except OSError:
+            time.sleep(0.5)
+    raise RuntimeError(f"Server did not become ready at {url} within {timeout:.0f}s")
+
+
+def save_webp(target, path: Path, quality: int = 88) -> Path:
+    """Capture a Playwright Page or Locator directly to a WebP file via Pillow."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = target.screenshot(type="png", animations="disabled", timeout=120_000)
+    with Image.open(io.BytesIO(raw)) as img:
+        img.save(path, format="WEBP", quality=quality, method=6)
+    sys.stdout.write(f"wrote {path.relative_to(ROOT)}\n")
+    sys.stdout.flush()
+    return path
+
+
+def _lumen_bin() -> str:
+    return shutil.which("lumen", path=str(Path(sys.executable).parent)) or "lumen"
+
+
+@contextmanager
+def launch_server(cmd: list[str], cwd: Path, url: str, env: dict[str, str] | None = None):
+    """Start a subprocess server, wait for it, and always terminate it cleanly."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_for_server(url, proc=proc)
+        yield proc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _apply_scheme(page: Page, scheme: str) -> None:
+    """Ensure the app matches ``scheme`` even if FlowDash defaults to light."""
+    page.emulate_media(color_scheme=scheme)
+    # Wait for the app shell to finish rendering, then toggle if the background
+    # does not match the requested color scheme.
+    page.wait_for_timeout(1200)
+    bg_luma = page.evaluate("""() => {
+        const bg = getComputedStyle(document.body).backgroundColor;
+        const m = bg.match(/\\d+/g);
+        if (!m) return 255;
+        return 0.2126 * Number(m[0]) + 0.7152 * Number(m[1]) + 0.0722 * Number(m[2]);
+    }""")
+    is_dark = bg_luma < 128
+    want_dark = scheme == "dark"
+    if is_dark != want_dark:
+        toggle = page.locator(
+            'button[aria-label*="theme" i], button[aria-label*="dark" i], '
+            'button[aria-label*="light" i], button[title*="theme" i], '
+            'button[title*="dark" i], button[title*="light" i]'
+        ).filter(visible=True).first
+        if toggle.count():
+            toggle.click()
+            page.wait_for_timeout(1200)
+
+
+def _login_basic_auth(page: Page, base: str, username: str, password: str) -> None:
+    """Sign in through Panel's basic-auth login form."""
+    page.goto(base, wait_until="domcontentloaded")
+    user_input = page.locator('input[name="username"], input[id="username"]').first
+    user_input.wait_for(state="visible", timeout=30_000)
+    user_input.fill(username)
+    page.locator('input[name="password"], input[id="password"]').first.fill(password)
+    page.locator('button[type="submit"], input[type="submit"]').first.click()
+    page.wait_for_url(re.compile(rf"^{re.escape(base)}/(?!login)"), timeout=30_000)
+    page.wait_for_timeout(3000)
+
+
+def _capture_penguins_home(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T1: Ask home over penguins.csv."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [
+            _lumen_bin(), "serve", PENGUINS_URL,
+            "--agent-model", cfg.model,
+            "--port", str(port),
+            "--address", "127.0.0.1",
+            "--db-path", str(Path(tmp) / "dashboards.db"),
+        ]
+        with launch_server(cmd, cwd=Path(tmp), url=f"{base}/"):
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                )
+                page = ctx.new_page()
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(4000)
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"ask-home-{scheme}.webp", cfg.quality))
+                ctx.close()
+    return written
+
+
+def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T2 + T3: NYC Flight Operations home, answer, steps, dashboard, graph, Data tables and metrics."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "dashboards.db"
+        subprocess.run(
+            [sys.executable, "seed.py", "--db", str(db_path)],
+            cwd=NYC_FLIGHTS, check=True, stdout=subprocess.DEVNULL,
+        )
+        env = dict(os.environ)
+        env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_MCP_STDIO_COMMANDS"] = f"{sys.executable} mcp_server.py"
+        cmd = [
+            _lumen_bin(), "serve", "data/flights", "data/weather.db",
+            "--project", "flowdash.yaml",
+            "--db-path", str(db_path),
+            "--basic-auth", "demo_users.json",
+            "--cookie-secret", secrets.token_urlsafe(32),
+            "--agent-model", cfg.model,
+            "--port", str(port),
+            "--address", "127.0.0.1",
+        ]
+        with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env):
+            # Sign in as Ana once, ask the T2 question so the chat is persisted in dashboards.db,
+            # capture the live expanded steps in light and dark (saved chats reload without the
+            # transient step trace), and keep her auth cookies for the remaining captures.
+            prep_ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+            )
+            prep_page = prep_ctx.new_page()
+            _login_basic_auth(prep_page, base, "ana", "ana-demo")
+            box = prep_page.get_by_placeholder(re.compile("Ask a question", re.I)).first
+            box.wait_for(timeout=45_000)
+            box.fill(NYC_QUESTION)
+            box.press("Enter")
+            try:
+                prep_page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=180_000)
+            except PlaywrightTimeout as exc:
+                raise RuntimeError("Timed out waiting for NYC flights answer") from exc
+            prep_page.wait_for_timeout(4000)
+            chat_url = prep_page.url
+
+            # Expand the live steps list and capture light and dark directly on the live page.
+            step_btn = prep_page.locator(".pa-step-list-summary button").first
+            step_btn.wait_for(state="visible", timeout=15_000)
+            step_btn.click()
+            prep_page.wait_for_timeout(1500)
+            _apply_scheme(prep_page, "light")
+            written.append(save_webp(prep_page, section_dir / "nyc-steps-light.webp", cfg.quality))
+            _apply_scheme(prep_page, "dark")
+            written.append(save_webp(prep_page, section_dir / "nyc-steps-dark.webp", cfg.quality))
+
+            cookies = prep_ctx.cookies()
+            prep_ctx.close()
+
+            def _new_ctx(scheme: str):
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                )
+                ctx.add_cookies(cookies)
+                return ctx
+
+            for scheme in ("light", "dark"):
+                ctx = _new_ctx(scheme)
+                page = ctx.new_page()
+
+                # 1. Home
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(4000)
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"nyc-home-{scheme}.webp", cfg.quality))
+
+                # 2. Answer card in Chats
+                page.goto(chat_url, wait_until="domcontentloaded")
+                page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(4000)
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"nyc-answer-{scheme}.webp", cfg.quality))
+
+                # 3. Airport operations dashboard
+                page.goto(f"{base}/asset/airport-operations", wait_until="domcontentloaded")
+                page.locator(".fd-kpi-value").first.wait_for(timeout=60_000)
+                page.wait_for_timeout(6000)
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"nyc-dashboard-{scheme}.webp", cfg.quality))
+
+                # 5. Airport operations Dataflow graph
+                page.goto(f"{base}/asset/airport-operations?edit=true&view=dataflow", wait_until="domcontentloaded")
+                page.locator(".react-flow__controls-fitview").first.wait_for(timeout=60_000)
+                page.wait_for_timeout(3000)
+                _apply_scheme(page, scheme)
+                page.locator(".react-flow__controls-fitview").first.click()
+                page.wait_for_timeout(2000)
+                written.append(save_webp(page, section_dir / f"nyc-graph-{scheme}.webp", cfg.quality))
+
+                # 6. Data > Tables (T3)
+                page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
+                page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(4000)
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"nyc-data-tables-{scheme}.webp", cfg.quality))
+
+                # 7. Data > Metrics (T3)
+                page.goto(f"{base}/data/metrics", wait_until="domcontentloaded")
+                page.get_by_text("departures", exact=False).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(4000)
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"nyc-data-metrics-{scheme}.webp", cfg.quality))
+
+                ctx.close()
+    return written
+
+
+def _capture_notebook_answer(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T4: Real rendered notebook Answer card over penguins.csv."""
+    import panel as pn
+
+    import lumen
+
+    source = lumen.read({"penguins": PENGUINS_URL})
+    answer = source.ask("Plot the average body mass per species as a bar chart", llm=cfg.model)
+    if answer.status != "success":
+        raise RuntimeError(f"Notebook ask failed: {answer.error}")
+
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+
+    def make_app(dark: bool):
+        def app():
+            card = answer.__panel__()
+            return pn.ui.Page(
+                title="Lumen",
+                dark_theme=dark,
+                theme_toggle=False,
+                site_url="",
+                main=[
+                    pn.ui.Container(
+                        pn.ui.Paper(card, elevation=1, sx={"p": 3}, sizing_mode="stretch_width"),
+                        width_option="md",
+                        margin=(24, 0),
+                    ),
+                ],
+            )
+
+        return app
+
+    server = pn.serve(
+        {"/light": make_app(False), "/dark": make_app(True)},
+        port=port, address="127.0.0.1", show=False, threaded=True,
+        websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
+    )
+    try:
+        wait_for_server(f"{base}/light")
+        for scheme in ("light", "dark"):
+            ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+            )
+            page = ctx.new_page()
+            page.goto(f"{base}/{scheme}", wait_until="domcontentloaded")
+            page.locator("canvas, svg").first.wait_for(timeout=45_000)
+            page.wait_for_timeout(3000)
+            # Expand the SQL accordion so the screenshot shows the chart and SQL together.
+            sql_btn = page.get_by_role("button", name="SQL").first
+            if sql_btn.count():
+                sql_btn.click()
+                page.wait_for_timeout(1000)
+            card = page.locator(".MuiPaper-root").filter(has=page.locator("canvas, svg")).first
+            written.append(save_webp(card, section_dir / f"notebook-answer-{scheme}.webp", cfg.quality))
+            ctx.close()
+    finally:
+        server.stop()
+    return written
+
+
+def _capture_local_documents(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T5a: Local ``lumen serve --documents examples/documents`` answer with Sources."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [
+            _lumen_bin(), "serve",
+            "--documents", str(EXAMPLE_DOCS.resolve()),
+            "--agent-model", cfg.model,
+            "--port", str(port),
+            "--address", "127.0.0.1",
+        ]
+        with launch_server(cmd, cwd=Path(tmp), url=f"{base}/"):
+            ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+            )
+            page = ctx.new_page()
+            page.goto(f"{base}/", wait_until="domcontentloaded")
+            enable = page.get_by_role("button", name="Enable document chat")
+            enable.wait_for(timeout=45_000)
+            enable.click()
+            composer = page.locator(".flowdash-explore textarea").first
+            composer.wait_for(timeout=30_000)
+            citation = page.get_by_text(re.compile(r"\[1\] usgs-mcs2025-")).first
+            for attempt in range(2):
+                composer.fill(DOCS_QUESTION)
+                composer.press("Enter")
+                # Wait for either a verified citation or a verification refusal.
+                page.get_by_text(re.compile(r"(\[1\] usgs-mcs2025-|could not verify)")).first.wait_for(timeout=90_000)
+                if citation.count():
+                    break
+                if attempt == 1:
+                    raise RuntimeError("Local documents model response did not produce a verified citation")
+            page.wait_for_timeout(2000)
+            for scheme in ("light", "dark"):
+                _apply_scheme(page, scheme)
+                written.append(save_webp(page, section_dir / f"docs-local-answer-{scheme}.webp", cfg.quality))
+            ctx.close()
+    return written
+
+
+def _extract_pdf_pages(stream, version):
+    from lumen.documents.extractors.pdf import _extract
+    from lumen.documents.worker import _decode
+
+    data = stream.read()
+    number = 1
+    while True:
+        page = _decode(
+            json.dumps(_extract(data, number)).encode(),
+            version.document_id, version.version, version.extraction_id, number,
+        )
+        yield page
+        if number == page.page_count:
+            break
+        number += 1
+
+
+def _login_cookie(user: str, secret: str) -> list[dict]:
+    from panel.util import base64url_encode
+    from tornado.web import create_signed_value
+
+    info = {
+        "login": user,
+        "email": f"{user}@example.org",
+        "email_verified": True,
+        "exp": int(time.time()) + 3600,
+    }
+    cookies = []
+    for name, value in (
+        ("user", user),
+        ("id_token", base64url_encode(json.dumps(info))),
+    ):
+        signed = create_signed_value(secret, name, value).decode()
+        cookies.append({"name": name, "value": signed, "domain": "127.0.0.1", "path": "/"})
+    return cookies
+
+
+def _capture_document_citations(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T5b: Citation popover and PDF inspector on the USGS PDFs in ``examples/documents/``."""
+    from types import SimpleNamespace
+
+    import panel as pn
+    import yaml
+
+    from panel_flowdash.auth import Identity
+
+    from lumen.documents.index import PassageIndex
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.app import build_project_routes
+    from lumen.flowdash.documents_routes import document_patterns
+    from lumen.flowdash.project import DOCUMENT_SERVICE
+
+    port = free_port()
+    prefix = "/docs-demo"
+    base = f"http://127.0.0.1:{port}{prefix}"
+    written: list[Path] = []
+    secret = os.urandom(24).hex()
+    prev_cwd = Path.cwd()
+    prev_secret = os.environ.get("PANEL_COOKIE_SECRET")
+    prev_expiry = os.environ.get("PANEL_OAUTH_EXPIRY")
+    prev_oauth = pn.config.oauth_provider
+    prev_auth_cb = pn.config.authorize_callback
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        os.environ["PANEL_COOKIE_SECRET"] = secret
+        os.environ["PANEL_OAUTH_EXPIRY"] = "1"
+        pn.config.authorize_callback = None
+        pn.config.oauth_provider = "github"
+        pn.state.encryption = None
+
+        project_yaml = tmp_path / "flowdash.yaml"
+        project_yaml.write_text(yaml.safe_dump({
+            "general": {"admins": ["auth:alice"]},
+            "theme": {"title": "USGS Mineral Summaries"},
+            "documents": {
+                "project_id": "usgs-minerals",
+                "storage": str(tmp_path / "private"),
+                "image": hashlib.sha256(b"docs-screenshots").hexdigest(),
+                "access": {"allow_users": ["alice", "bob"]},
+                "assistant_models": [cfg.model],
+            },
+        }), encoding="utf-8")
+
+        os.chdir(tmp_path)
+        try:
+            routes, project = build_project_routes(
+                project=project_yaml,
+                project_dir=tmp_path,
+                agent_model=cfg.model,
+                db_path=tmp_path / "chat.db",
+                url_prefix=prefix,
+            )
+            service = project.context[DOCUMENT_SERVICE]
+            admin_app = SimpleNamespace(
+                identity=Identity("alice", oauth_user="alice"),
+                still_admin=lambda: True,
+            )
+            owner = service.session(admin_app)
+            collection = owner.create_collection()
+            owner.set_policy(collection, Policy(assistant=True, readers=frozenset({"bob"})))
+            idx = PassageIndex(owner._store)
+            for pdf in sorted(EXAMPLE_DOCS.glob("*.pdf")):
+                idx.publish(
+                    owner._store.prepare(collection, pdf.stem),
+                    BytesIO(pdf.read_bytes()),
+                    title=pdf.name,
+                    parser_profile=service._config.launcher.profile,
+                    extract=_extract_pdf_pages,
+                )
+
+            server = pn.serve(
+                routes,
+                port=port,
+                address="127.0.0.1",
+                show=False,
+                threaded=True,
+                prefix=prefix,
+                subpaths=True,
+                oauth_provider="github",
+                extra_patterns=document_patterns(service),
+                websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
+            )
+            try:
+                wait_for_server(f"{base}/")
+                cookies = _login_cookie("bob", secret)
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+                )
+                ctx.add_cookies(cookies)
+                page = ctx.new_page()
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                chips = page.locator(".flowdash-home-chips")
+                chips.get_by_text(re.compile(r"Collection .*3 PDFs")).click(timeout=30_000)
+                composer = page.locator(".flowdash-home-ask textarea").first
+                composer.fill(DOCS_QUESTION)
+                composer.press("Enter")
+                page.get_by_role("button", name="Allow this question").click(timeout=20_000)
+                badge = page.get_by_role("button", name="Inspect source 1")
+                expect(badge).to_be_visible(timeout=90_000)
+                page.wait_for_timeout(1500)
+
+                for scheme in ("light", "dark"):
+                    _apply_scheme(page, scheme)
+                    # Popover on focus
+                    badge.focus()
+                    expect(page.get_by_role("tooltip").first).to_be_visible(timeout=10_000)
+                    page.wait_for_timeout(800)
+                    written.append(
+                        save_webp(page, section_dir / f"docs-citation-popover-{scheme}.webp", cfg.quality)
+                    )
+
+                    # Split inspector with highlighted PDF page
+                    badge.press("Enter")
+                    reader = page.locator(".pdf-reader")
+                    expect(reader.get_by_role("button", name="Citation 1")).to_be_visible(timeout=20_000)
+                    page.wait_for_timeout(2000)
+                    written.append(
+                        save_webp(page, section_dir / f"docs-citation-inspector-{scheme}.webp", cfg.quality)
+                    )
+                    # Close inspector before switching theme for the next pass
+                    close_btn = page.get_by_role("button", name=re.compile("Close", re.I)).filter(visible=True).first
+                    if close_btn.count():
+                        close_btn.click()
+                    else:
+                        page.keyboard.press("Escape")
+                    page.wait_for_timeout(800)
+                ctx.close()
+            finally:
+                server.stop()
+        finally:
+            os.chdir(prev_cwd)
+            if prev_secret is None:
+                os.environ.pop("PANEL_COOKIE_SECRET", None)
+            else:
+                os.environ["PANEL_COOKIE_SECRET"] = prev_secret
+            if prev_expiry is None:
+                os.environ.pop("PANEL_OAUTH_EXPIRY", None)
+            else:
+                os.environ["PANEL_OAUTH_EXPIRY"] = prev_expiry
+            pn.config.oauth_provider = prev_oauth
+            pn.config.authorize_callback = prev_auth_cb
+    return written
+
+
+def capture_get_started(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Get started tutorials (T1 through T5)."""
+    section_dir = cfg.out_dir / "get-started"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("penguins"):
+                written.extend(_capture_penguins_home(browser, cfg, section_dir))
+            if cfg.want("nyc"):
+                written.extend(_capture_nyc_flights(browser, cfg, section_dir))
+            if cfg.want("notebook"):
+                written.extend(_capture_notebook_answer(browser, cfg, section_dir))
+            if cfg.want("docs-local"):
+                written.extend(_capture_local_documents(browser, cfg, section_dir))
+            if cfg.want("docs-citations"):
+                written.extend(_capture_document_citations(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
+SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
+    "get-started": capture_get_started,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--section",
+        action="append",
+        choices=[*SECTIONS, "all"],
+        help="Section to capture (repeatable; defaults to all).",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="Optional capture group filter within a section (e.g. penguins, nyc, notebook, docs-local, docs-citations).",
+    )
+    parser.add_argument("--list", action="store_true", help="List available sections and exit.")
+    parser.add_argument("--model", default="openrouter:openai/gpt-6-luna", help="Agent model id.")
+    parser.add_argument("--out", type=Path, default=OUT, help="Base image output directory.")
+    parser.add_argument("--quality", type=int, default=88, help="WebP quality (1-100).")
+    args = parser.parse_args(argv)
+
+    if args.list:
+        for name in SECTIONS:
+            sys.stdout.write(f"{name}\n")
+        return 0
+
+    selected = args.section or ["all"]
+    if "all" in selected:
+        selected = list(SECTIONS)
+
+    cfg = CaptureConfig(
+        model=args.model,
+        out_dir=args.out,
+        only=frozenset(args.only),
+        quality=args.quality,
+    )
+    for name in dict.fromkeys(selected):
+        SECTIONS[name](cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -61,15 +61,26 @@ Things to remember when writing code with Lumen:
 #: The API reference pages are mkdocstrings directives with no text of their own, so they are
 #: left out; api-list.txt gives the notebook API instead.
 SECTIONS = {
-    ("Start here", "Read data and ask questions from a notebook or script."): {
-        "getting_started/lumen_in_notebooks.md": (
-            "Lumen in notebooks",
-            "lumen.read(...).ask(...): answers, SQL, charts, maps, follow-ups, chats, retries, exports and sharing settings",
+    ("Start here", "Install Lumen, run the app, build your first dashboard, or ask from a notebook or PDF folder."): {
+        "get-started/install.md": ("Install and run Lumen", "install Lumen, pick a model provider and open Ask"),
+        "get-started/first-dashboard.md": (
+            "Your first answer and dashboard",
+            "serve NYC flights, ask a question, check its steps and SQL, add to a dashboard and inspect the graph",
         ),
-        "quick_start.md": ("Quick start", "install, connect an LLM and ask a first question"),
+        "get-started/project-setup.md": (
+            "Set up a project for your team",
+            "flowdash.yaml metrics, catalog access rules, personas, seed.py and headless check.py",
+        ),
+        "get-started/notebook.md": (
+            "Ask questions in a notebook",
+            "lumen.read(...).ask(...): answers, SQL, data, charts, follow-up chats and data sharing settings",
+        ),
+        "get-started/documents.md": (
+            "Chat with a folder of PDFs",
+            "lumen serve --documents with verified quotes, numbered sources and citation inspection",
+        ),
     },
-    ("Set up", "Install Lumen, pick an LLM and point it at data."): {
-        "installation.md": ("Installation", "pip extras for each LLM provider, local models and coding CLIs"),
+    ("Set up", "Pick an LLM and connect your data sources."): {
         "configuration/llm_providers.md": (
             "LLM providers", "OpenAI, Anthropic, Google, Mistral, Ollama, Llama.cpp, keyless Kilo and others, and choosing models",
         ),
@@ -103,9 +114,9 @@ EXAMPLES = {
 #: Links outside the docs tree for the Optional section
 OPTIONAL_LINKS = {
     "Release notes": ("https://github.com/holoviz/lumen/releases", "what changed in each version"),
-    "What goes to the LLM provider": (
-        f"{MARKDOWN_URL}/getting_started/lumen_in_notebooks.md",
-        "its last section: what prompts contain, and the share and mask_pii settings that limit it",
+    "What reaches the model": (
+        f"{MARKDOWN_URL}/get-started/notebook.md",
+        "its sharing section: what prompts contain, and the share and mask_pii settings that limit it",
     ),
 }
 
