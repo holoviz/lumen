@@ -121,7 +121,7 @@ In a signed-in document project (configured under `documents:` in `flowdash.yaml
 <figcaption>The citation inspector highlights the verified occurrence on the original PDF page.</figcaption>
 </figure>
 
-To set up a multi-user document library with uploads, folder sync, OCR and per-collection access control, see [Enable documents in a signed-in project](../configuration/flowdash.md#enable-documents-in-a-signed-in-project) and [Check a citation](../configuration/flowdash.md#check-a-citation).
+To set up a multi-user document library with uploads, folder sync, OCR and per-collection access control, see [Enable documents in a signed-in project](../configuration/flowdash.md#enable-documents-in-a-signed-in-project), [Add PDFs to a project](../how-to/chat/add-pdfs.md) and [Check a citation](../how-to/chat/check-a-citation.md).
 
 !!! flowdash "In FlowDash's docs"
     Document chat in signed-in projects builds on FlowDash's sign-in and private chat boundaries. See [Data Handling](https://panel-extensions.github.io/panel-flowdash/trust/data-handling/) and [Security Model](https://panel-extensions.github.io/panel-flowdash/trust/security-model/).

@@ -201,7 +201,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-forum-outline:</span>Chat with data and documents</p>
 <p markdown>Ask, check the steps and SQL, and cite PDFs page by page.</p>
-<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](configuration/flowdash.md#upload-private-documents)</p>
+<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](how-to/chat/add-pdfs.md)</p>
 </div>
 
 <div class="lumen-card" markdown>

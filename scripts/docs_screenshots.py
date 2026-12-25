@@ -436,7 +436,7 @@ def _capture_local_documents(browser: Browser, cfg: CaptureConfig, section_dir: 
 
 
 @contextmanager
-def _hosted_document_demo(cfg: CaptureConfig):
+def _hosted_document_demo(cfg: CaptureConfig, *, uploads: bool = False, user: str = "bob"):
     """Serve a temporary signed-in document project populated with ``examples/documents/``.
 
     Private scaffolding lives in this one helper because hosted ``ProjectDocuments``
@@ -510,17 +510,22 @@ def _hosted_document_demo(cfg: CaptureConfig):
         pn.config.oauth_provider = "github"
         pn.state.encryption = None
 
+        docs_cfg: dict = {
+            "project_id": "usgs-minerals",
+            "storage": str(tmp_path / "private"),
+            "image": hashlib.sha256(b"docs-screenshots").hexdigest(),
+            "access": {"allow_users": ["alice", "bob"]},
+            "assistant_models": [cfg.model],
+        }
+        if uploads:
+            docs_cfg["uploads"] = True
+            docs_cfg["roots"] = {"reports": str(EXAMPLE_DOCS.resolve())}
+
         project_yaml = tmp_path / "flowdash.yaml"
         project_yaml.write_text(yaml.safe_dump({
             "general": {"admins": ["auth:alice"]},
             "theme": {"title": "USGS Mineral Summaries"},
-            "documents": {
-                "project_id": "usgs-minerals",
-                "storage": str(tmp_path / "private"),
-                "image": hashlib.sha256(b"docs-screenshots").hexdigest(),
-                "access": {"allow_users": ["alice", "bob"]},
-                "assistant_models": [cfg.model],
-            },
+            "documents": docs_cfg,
         }), encoding="utf-8")
 
         os.chdir(tmp_path)
@@ -564,7 +569,7 @@ def _hosted_document_demo(cfg: CaptureConfig):
                 websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
             )
             wait_for_server(f"{base}/")
-            yield base, _login_cookies("bob", secret)
+            yield base, _login_cookies(user, secret)
         finally:
             if server is not None:
                 server.stop()
@@ -654,12 +659,253 @@ def capture_get_started(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+def _capture_chat_answer_steps(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """PR 4: Expanded answer steps including a retried SQL query on nyc_flights."""
+    import panel as pn
+
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+
+    from lumen.agent import create_agent, create_explore_agent
+    from lumen.flowdash.app import build_project_routes
+
+    valid_sql = (
+        "SELECT a.name AS airline, f.carrier, "
+        "ROUND(AVG(CASE WHEN f.month = 7 AND f.dep_delay IS NOT NULL "
+        "THEN CASE WHEN f.dep_delay <= 15 THEN 1.0 ELSE 0.0 END END), 3) AS july_rate, "
+        "COUNT(*) FILTER (WHERE f.month = 7 AND f.dep_delay IS NOT NULL) AS july_flights, "
+        "ROUND(AVG(CASE WHEN f.dep_delay IS NOT NULL "
+        "THEN CASE WHEN f.dep_delay <= 15 THEN 1.0 ELSE 0.0 END END), 3) AS annual_rate, "
+        "COUNT(*) FILTER (WHERE f.dep_delay IS NOT NULL) AS annual_flights "
+        "FROM flights f JOIN airlines a ON f.carrier = a.carrier "
+        "WHERE f.origin = 'LGA' "
+        "GROUP BY a.name, f.carrier "
+        "HAVING COUNT(*) FILTER (WHERE f.month = 7 AND f.dep_delay IS NOT NULL) > 0 "
+        "ORDER BY july_rate ASC LIMIT 1"
+    )
+    script = [
+        ToolCallPart("list_tables", {}),
+        # Intentionally reference flights.flights so Lumen's SQL check refuses it and
+        # the step list renders "Retried in a later step, which succeeded."
+        ToolCallPart(
+            "add_sql",
+            {
+                "source": "flights",
+                "name": "worst_lga_july_carrier_vs_annual",
+                "sql": "SELECT carrier FROM flights.flights WHERE origin = 'LGA' LIMIT 5",
+            },
+        ),
+        ToolCallPart(
+            "add_sql",
+            {
+                "source": "flights",
+                "name": "worst_lga_july_carrier_vs_annual",
+                "sql": valid_sql,
+            },
+        ),
+        TextPart(
+            "Frontier Airlines Inc. (F9) had the lowest on-time departure rate at LaGuardia "
+            "in July 2013: **44.8%** across 58 departed flights. Across all of 2013 at "
+            "LaGuardia, its rate was **71.8%** across 682 departed flights, 27.0 percentage "
+            "points higher."
+        ),
+    ]
+
+    def _respond(messages, info):
+        step = sum(isinstance(message, ModelResponse) for message in messages)
+        return ModelResponse(parts=[script[min(step, len(script) - 1)]])
+
+    async def _stream(messages, info):
+        for i, part in enumerate(_respond(messages, info).parts):
+            if isinstance(part, TextPart):
+                yield part.content
+            else:
+                yield {i: DeltaToolCall(name=part.tool_name, json_args=json.dumps(part.args))}
+
+    model = FunctionModel(_respond, stream_function=_stream, model_name="openai/gpt-6-luna")
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        import yaml
+
+        tmp_path = Path(tmp)
+        db_path = tmp_path / "dashboards.db"
+        spec = yaml.safe_load((NYC_FLIGHTS / "flowdash.yaml").read_text(encoding="utf-8"))
+        spec.pop("permissions", None)
+        spec.pop("mcp", None)
+        project_yaml = tmp_path / "flowdash.yaml"
+        project_yaml.write_text(yaml.safe_dump(spec), encoding="utf-8")
+
+        routes, _ = build_project_routes(
+            [str(NYC_FLIGHTS / "data" / "flights"), str(NYC_FLIGHTS / "data" / "weather.db")],
+            project=project_yaml,
+            project_dir=NYC_FLIGHTS,
+            db_path=db_path,
+            agent_model=cfg.model,
+            agent_factory=lambda _model=None, _choice=None, **kw: create_agent(model, **kw),
+            explore_agent_factory=lambda _model=None, _choice=None, **kw: create_explore_agent(model, **kw),
+        )
+        server = pn.serve(
+            routes,
+            port=port,
+            address="127.0.0.1",
+            show=False,
+            threaded=True,
+            subpaths=True,
+            websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
+        )
+        try:
+            wait_for_server(f"{base}/")
+            ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+            )
+            page = ctx.new_page()
+            page.goto(f"{base}/", wait_until="domcontentloaded")
+            box = page.get_by_placeholder(re.compile("Ask a question", re.I)).first
+            box.wait_for(timeout=45_000)
+            box.fill(NYC_QUESTION)
+            box.press("Enter")
+            page.get_by_text("Frontier Airlines Inc. (F9)", exact=False).first.wait_for(timeout=60_000)
+            page.get_by_text(re.compile(r"^1 answer ·")).first.wait_for(timeout=60_000)
+            page.wait_for_timeout(2000)
+
+            retried = page.get_by_text("Retried in a later step, which succeeded.")
+            if not retried.is_visible():
+                step_btn = page.locator(".pa-step-list-summary button").first
+                step_btn.wait_for(state="visible", timeout=15_000)
+                step_btn.click()
+            expect(retried).to_be_visible(timeout=15_000)
+            page.wait_for_timeout(1500)
+            question = page.get_by_text(NYC_QUESTION, exact=True).last
+            for scheme in ("light", "dark"):
+                _apply_scheme(page, scheme)
+                question.evaluate(
+                    "el => {"
+                    "  let p = el;"
+                    "  while (p) {"
+                    "    if (p.scrollHeight && p.clientHeight && p.scrollHeight > p.clientHeight + 4) {"
+                    "      p.scrollTop = 0;"
+                    "    }"
+                    "    const next = p.parentElement;"
+                    "    if (next) { p = next; continue; }"
+                    "    const root = p.getRootNode ? p.getRootNode() : null;"
+                    "    p = root && root.host ? root.host : null;"
+                    "  }"
+                    "}"
+                )
+                page.wait_for_timeout(300)
+                written.append(save_webp(page, section_dir / f"answer-steps-{scheme}.webp", cfg.quality))
+            ctx.close()
+        finally:
+            server.stop()
+    return written
+
+
+def _capture_chat_documents_ui(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """PR 4: Data > Documents list and Upload documents dialog on ``examples/documents/``."""
+    written: list[Path] = []
+    with _hosted_document_demo(cfg, uploads=True, user="alice") as (base, cookies):
+        ctx = browser.new_context(
+            viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+        )
+        ctx.add_cookies(cookies)
+        page = ctx.new_page()
+        page.goto(f"{base}/data/documents", wait_until="domcontentloaded")
+        expect(page.get_by_role("button", name="usgs-mcs2025-rare-earths.pdf")).to_be_visible(timeout=45_000)
+        expect(page.get_by_role("button", name="Upload documents")).to_be_visible(timeout=15_000)
+        page.wait_for_timeout(2000)
+
+        for scheme in ("light", "dark"):
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"documents-list-{scheme}.webp", cfg.quality))
+
+        page.get_by_role("button", name="Upload documents").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog.get_by_text("New private collection", exact=True)).to_be_visible(timeout=15_000)
+        expect(dialog.get_by_role("button", name="Drop documents here or choose files")).to_be_visible(timeout=15_000)
+        page.wait_for_timeout(1200)
+
+        for scheme in ("light", "dark"):
+            _apply_scheme(page, scheme)
+            written.append(save_webp(page, section_dir / f"upload-dialog-{scheme}.webp", cfg.quality))
+        ctx.close()
+    return written
+
+
+def _capture_chat_citations(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """PR 4: Citation popover and split PDF inspector on ``examples/documents/``."""
+    written: list[Path] = []
+    with _hosted_document_demo(cfg) as (base, cookies):
+        ctx = browser.new_context(
+            viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+        )
+        ctx.add_cookies(cookies)
+        page = ctx.new_page()
+        page.goto(f"{base}/", wait_until="domcontentloaded")
+        chips = page.locator(".flowdash-home-chips")
+        chips.get_by_text(re.compile(r"Collection .*3 PDFs")).click(timeout=30_000)
+        composer = page.locator(".flowdash-home-ask textarea").first
+        composer.fill(DOCS_QUESTION)
+        composer.press("Enter")
+        page.get_by_role("button", name="Allow this question").click(timeout=20_000)
+        badge = page.get_by_role("button", name="Inspect source 1")
+        expect(badge).to_be_visible(timeout=90_000)
+        page.wait_for_timeout(1500)
+
+        for scheme in ("light", "dark"):
+            _apply_scheme(page, scheme)
+            badge.focus()
+            expect(page.get_by_role("tooltip").first).to_be_visible(timeout=10_000)
+            page.wait_for_timeout(800)
+            written.append(
+                save_webp(page, section_dir / f"citation-popover-{scheme}.webp", cfg.quality)
+            )
+
+            badge.press("Enter")
+            reader = page.locator(".pdf-reader")
+            expect(reader.get_by_role("button", name="Citation 1")).to_be_visible(timeout=20_000)
+            page.wait_for_timeout(2000)
+            written.append(
+                save_webp(page, section_dir / f"citation-inspector-{scheme}.webp", cfg.quality)
+            )
+            close_btn = page.get_by_role("button", name=re.compile("Close", re.I)).filter(visible=True).first
+            if close_btn.count():
+                close_btn.click()
+            else:
+                page.keyboard.press("Escape")
+            page.wait_for_timeout(800)
+        ctx.close()
+    return written
+
+
+def capture_chat(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Chat with data and documents how-to guides (PR 4)."""
+    section_dir = cfg.out_dir / "chat"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("answer-steps"):
+                written.extend(_capture_chat_answer_steps(browser, cfg, section_dir))
+            if cfg.want("documents-ui"):
+                written.extend(_capture_chat_documents_ui(browser, cfg, section_dir))
+            if cfg.want("citations"):
+                written.extend(_capture_chat_citations(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "chat": capture_chat,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "chat": frozenset({"answer-steps", "documents-ui", "citations"}),
 }
 
 
