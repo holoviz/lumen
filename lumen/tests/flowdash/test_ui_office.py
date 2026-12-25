@@ -78,8 +78,9 @@ def test_pptx_slide_citation_opens_in_chat_and_data_inspector(page, reports_chat
     meta = page.locator('.lumen-citation-meta-line').first
     expect(meta).to_contain_text('Review.pptx · Slide 2: Annual Review')
     expect(meta).not_to_contain_text('pptx:slide-2/shape-2')
-    expect(meta).to_have_attribute('title', re.compile(r'pptx:slide-2/shape-2'))
     _shot(page, 'office-slide-citation')
+    meta.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text('pptx:slide-2/shape-2')
 
     page.get_by_role('button', name='Open in Data').click()
     expect(page).to_have_url(re.compile('/data/documents/[a-f0-9]{32}/[a-f0-9]{32}$'))

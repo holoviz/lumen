@@ -324,6 +324,10 @@ class SourcePreview:
         )
         self.layout = pn.ui.Column(self.text, **layout_kwargs)
 
+    @property
+    def showing_pdf(self) -> bool:
+        return self._reader is not None
+
     def _cancel_ocr(self):
         self._ocr_token += 1
         task, self._ocr_task = self._ocr_task, None

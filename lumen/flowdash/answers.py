@@ -61,6 +61,8 @@ _ACTION_ICON_SX = {
     "flexShrink": 0,
 }
 
+# pmui's Dialog wraps its content inside a direct div child of MuiDialogContent-root
+# that does not flex by default; stretching it lets the PDF viewer fill the 85vh paper.
 _DIALOG_PDF_SX = {
     "& .MuiDialog-paper": {"height": "85vh"},
     "& .MuiDialogContent-root": {
@@ -86,16 +88,23 @@ _DIALOG_TEXT_SX = {
 }
 
 
-def _passage(citation, document):
-    if isinstance(citation, TextEvidence):
-        return f"{document.title}\n{document.collection_label} · {citation.location}"
-    return f"{document.title}\n{document.collection_label} · Page {citation.page} · {citation.source_method}"
+def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
+    return pn.ui.IconButton(
+        icon=icon,
+        description=label,
+        aria_label=label,
+        size="small",
+        icon_size="18px",
+        margin=0,
+        sx=_ACTION_ICON_SX,
+        **kwargs,
+    )
 
 
 def _inspector_meta(citation, document) -> str:
     """One short provenance line with no hashes or internal IDs."""
     parts = [document.title]
-    if alias := (getattr(document, "alias", None) or "").strip():
+    if alias := (document.alias or "").strip():
         parts.append(alias)
     if isinstance(citation, TextEvidence):
         if citation.headings:
@@ -120,8 +129,8 @@ def _inspector_meta(citation, document) -> str:
 def _inspector_tooltip(citation, document) -> str:
     """Full filename, collection and internal identifiers for the hover tooltip."""
     lines = [document.title]
-    alias = (getattr(document, "alias", None) or "").strip()
-    collection = getattr(document, "collection", "")
+    alias = (document.alias or "").strip()
+    collection = document.collection
     if alias and collection:
         lines.append(f"Collection: {alias} ({collection})")
     elif collection:
@@ -135,7 +144,7 @@ def _inspector_tooltip(citation, document) -> str:
         if citation.candidate_id:
             cell_ref = f"{citation.candidate_id}:{cell_ref}"
         lines.append(f"Cell: {cell_ref}")
-    if getattr(document, "document_id", None) and getattr(document, "version", None):
+    if document.document_id and document.version:
         lines.append(f"Document: {document.document_id} · Version: {document.version}")
     return "\n".join(lines)
 
@@ -379,32 +388,6 @@ class ComparisonTable(JSComponent):
     """
 
 
-class CitationMeta(JSComponent):
-    """Single-line citation metadata with full details in the hover tooltip."""
-
-    text = param.String(default="", doc="""Compact visible provenance line.""")
-
-    tooltip = param.String(default="", doc="""Full filename, collection and internal IDs on hover.""")
-
-    _esm = """
-    export function render({model, el}) {
-      const line = document.createElement('div')
-      line.className = 'lumen-citation-meta-line'
-      line.style.cssText = 'font-size:0.8125rem;line-height:1.4;color:var(--mui-palette-text-secondary,inherit);'
-        + 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;width:100%'
-      const sync = () => {
-        line.textContent = model.text
-        line.title = model.tooltip
-      }
-      sync()
-      model.on('text', sync)
-      model.on('tooltip', sync)
-      el.style.cssText = 'display:flex;align-items:center;min-width:0;width:100%;overflow:hidden'
-      el.append(line)
-    }
-    """
-
-
 class CitationAnswer:
     """One verified private turn. No file handles or browser-provided locators."""
 
@@ -619,7 +602,7 @@ class CitationAnswer:
     def _preview(self, number, badge, event):
         request = event.data.get("detail")
         if type(request) is int and (source := self._authorize(number)):
-            badge._send_msg({"request": request, "text": f"{_passage(*source)}\n\n{source[0].quote}"})
+            badge._send_msg({"request": request, "text": f"{_inspector_meta(*source)}\n\n{source[0].quote}"})
 
     def _action_buttons(self, number):
         buttons = []
@@ -629,28 +612,11 @@ class CitationAnswer:
                 (1, "chevron_right", "Next source"),
             ):
                 enabled = 1 <= number + delta <= len(self.citations)
-                button = pn.ui.IconButton(
-                    icon=icon,
-                    description=label,
-                    aria_label=label,
-                    size="small",
-                    icon_size="18px",
-                    margin=0,
-                    disabled=not enabled,
-                    sx=_ACTION_ICON_SX,
-                )
+                button = _icon_button(icon, label, disabled=not enabled)
                 if enabled:
                     button.on_click(partial(self.open, number + delta))
                 buttons.append(button)
-        data = pn.ui.IconButton(
-            icon="open_in_new",
-            description="Open in Data",
-            aria_label="Open in Data",
-            size="small",
-            icon_size="18px",
-            margin=0,
-            sx=_ACTION_ICON_SX,
-        )
+        data = _icon_button("open_in_new", "Open in Data")
         data.on_click(partial(self._data, number))
         buttons.append(data)
         return buttons
@@ -676,18 +642,46 @@ class CitationAnswer:
             citation.quote, pdf, page, citation, number, viewport,
             extraction_id=None if isinstance(citation, TextEvidence) else citation.extraction_id,
         )
-        showing_pdf = self.preview._reader is not None
+        showing_pdf = self.preview.showing_pdf
         self.body.sizing_mode = "stretch_both" if showing_pdf else "stretch_width"
         choice = [self.choice] if showing_pdf and self.preview._text_selected else []
-        meta = CitationMeta(
-            text=_inspector_meta(citation, doc),
-            tooltip=_inspector_tooltip(citation, doc),
+        meta_line = text_typography(
+            _inspector_meta(citation, doc),
+            variant="body2",
+            color="text.secondary",
+            margin=0,
+            min_width=0,
+            sizing_mode="stretch_width",
+            css_classes=["lumen-citation-meta-line"],
+            styles={"flex": "1 1 0%", "min-width": "0", "width": "100%", "overflow": "hidden"},
+            sx={
+                "display": "block",
+                "whiteSpace": "nowrap",
+                "overflow": "hidden",
+                "textOverflow": "ellipsis",
+                "minWidth": 0,
+                "width": "100%",
+                # Key differs from "& p" because pmui's Typography appends its own "& p" after sx.
+                "& > p": {
+                    "m": 0,
+                    "whiteSpace": "nowrap",
+                    "overflow": "hidden",
+                    "textOverflow": "ellipsis",
+                },
+            },
+        )
+        meta = pn.ui.Tooltip(
+            meta_line,
+            title=_inspector_tooltip(citation, doc),
+            placement="bottom-start",
             sizing_mode="stretch_width",
             min_width=0,
             margin=0,
             align="center",
             css_classes=["lumen-citation-meta"],
-            styles={"flex": "1 1 auto", "min-width": "0"},
+            stylesheets=[":host { min-width: 0; overflow: hidden; } .MuiBox-root { min-width: 0; overflow: hidden; }"],
+            sx={"& .MuiTooltip-tooltip": {"whiteSpace": "pre-line"}},
+            styles={"flex": "1 1 0%", "min-width": "0", "overflow": "hidden"},
         )
         buttons = self._action_buttons(number)
         title = f"Source {number} of {len(self.citations)}"
@@ -706,16 +700,8 @@ class CitationAnswer:
             if self.body in self.feed.inspector.body.objects:
                 return
         # The host split belongs to Explore, not the dashboard's drawer.
-        meta.styles = {"flex": "0 0 auto", "min-width": "0"}
-        close = pn.ui.IconButton(
-            icon="close",
-            description="Close",
-            aria_label="Close",
-            size="small",
-            icon_size="18px",
-            margin=0,
-            sx=_ACTION_ICON_SX,
-        )
+        meta.styles = {"flex": "0 0 auto", "min-width": "0", "overflow": "hidden"}
+        close = _icon_button("close", "Close")
         close.on_click(lambda _: self.close())
         header = pn.ui.Row(
             text_typography(

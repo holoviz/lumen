@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import param
 import pytest
 
+pytest.importorskip('duckdb')
 pytest.importorskip('panel_flowdash')
 
 from panel.custom import JSComponent
@@ -129,12 +130,14 @@ def test_source_preview_compact_mode_hides_quote_with_pdf_and_fills_height():
 
     # Text-only shows the quote and stays stretch_width.
     preview.show('Literal excerpt', None, None)
+    assert not preview.showing_pdf
     assert list(preview.layout) == [preview.text]
     assert preview.text.object == 'Literal excerpt'
     assert preview.layout.sizing_mode == 'stretch_width'
 
     # PDF with highlight drops the separate quote line and fills remaining height.
     preview.show('28.40', ('/orders.pdf', FakeViewer, FakeHighlight), 1, citation=citation, number=1, extraction_id='ext1')
+    assert preview.showing_pdf
     assert preview.text not in preview.layout
     assert list(preview.layout) == [preview._reader]
     assert preview.layout.sizing_mode == 'stretch_both'
@@ -143,6 +146,7 @@ def test_source_preview_compact_mode_hides_quote_with_pdf_and_fills_height():
 
     # Fallback restores the quote text and stretch_width layout.
     preview.fallback()
+    assert not preview.showing_pdf
     assert preview.text in preview.layout
     assert preview.text.object == '28.40'
     assert preview.text.styles == {}

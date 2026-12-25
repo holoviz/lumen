@@ -354,7 +354,8 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
     draft = serve(page, 'Check the summary.')
     badge = page.get_by_role('button', name='Inspect source 1')
     badge.focus()
-    expect(page.get_by_role('tooltip')).to_contain_text('Page 1 · PDF text')
+    expect(page.get_by_role('tooltip')).to_contain_text('p. 1')
+    expect(page.get_by_role('tooltip')).not_to_contain_text('Collection ')
     badge.press('Enter')
 
     reader = page.locator('.pdf-reader')
@@ -404,7 +405,7 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
     # Focus on the OCR citation badge reports method and uncertainty.
     followup_badge.focus()
     tip = page.get_by_role('tooltip').filter(has_text='Glacier 28.4')
-    expect(tip).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
+    expect(tip).to_contain_text('p. 2 · OCR, check the original')
 
     page.get_by_role('button', name='Return to selected passage').click()
     highlight = reader.get_by_role('button', name='Citation 1')
@@ -592,12 +593,13 @@ def test_older_or_absent_viewer_still_shows_authorized_ocr_excerpt(page, ocr_cha
     serve(page, 'Read the scanned page.')
     badge = page.get_by_role('button', name='Inspect source 1')
     badge.focus()
-    expect(page.get_by_role('tooltip')).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
+    expect(page.get_by_role('tooltip')).to_contain_text('p. 2 · OCR, check the original')
     badge.press('Enter')
 
     meta = page.locator('.lumen-citation-meta-line').first
     expect(meta).to_contain_text('p. 2 · OCR, check the original', timeout=15000)
-    expect(meta).to_have_attribute('title', re.compile(r'Page 2 · OCR · lowest word confidence 63/100\. Check the original\.'))
+    meta.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
     if mode == 'older':
         expect(page.locator('.older-pdf-viewer')).to_be_visible()
         expect(page.get_by_text('Glacier 28.4', exact=True)).to_have_count(0)

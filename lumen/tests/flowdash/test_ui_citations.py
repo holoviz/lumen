@@ -171,9 +171,9 @@ def test_keyboard_inspection_uses_the_cited_occurrence(page, reports_server, bro
     badge = serve(page)
     badge.focus()
     tip = page.get_by_role('tooltip').filter(has_text='Final measurement 28.4')
-    expect(tip).to_contain_text('Field notes.pdf')
-    expect(tip).to_contain_text('Collection ' + key[:8])
-    expect(tip).to_contain_text('Page 8 · PDF text')
+    expect(tip).to_contain_text('Field notes.pdf · p. 8')
+    expect(tip).not_to_contain_text('Collection ')
+    expect(tip).not_to_contain_text(key[:8])
     _shot(page, 'passage')
     with page.expect_response(re.compile(_PREFIX + '/lumen/documents/.*/versions/.*/content$'), timeout=15000) as opened:
         badge.press('Enter')
@@ -441,6 +441,14 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         page.get_by_role('button', name='Allow this question').click(timeout=15000)
         badge = page.get_by_role('button', name='Inspect source 1')
         expect(badge).to_be_visible(timeout=15000)
+
+        # Popover hides collection hash and internal table-cell IDs too.
+        badge.focus()
+        popover = page.get_by_role('tooltip').filter(has_text='28.40')
+        expect(popover).to_contain_text('Orders report.pdf · p. 1 · table cell, row 2, column 4')
+        popover_text = popover.inner_text()
+        for forbidden in ('Collection', key[:8], candidate_id[:8], 'r2:c4', orders.document_id[:8]):
+            assert forbidden not in popover_text
         badge.click()
 
         reader = page.locator('.pdf-reader')
@@ -459,8 +467,6 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         inspector_text = inspector.inner_text()
         for forbidden in ('Collection', key[:8], candidate_id[:8], 'r2:c4', orders.document_id[:8]):
             assert forbidden not in inspector_text
-        tooltip = meta.get_attribute('title') or ''
-        assert key in tooltip and f'{candidate_id}:r2:c4' in tooltip and 'Orders report.pdf' in tooltip
 
         # Separate quote line is dropped while the PDF viewer shows the highlight.
         expect(inspector.locator('pre').filter(has_text='28.40')).to_have_count(0)
@@ -476,18 +482,33 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         assert outer_scroll <= 2
         _shot(page, 'lci-explore-light')
 
+        # Hovering the meta line shows full collection and cell IDs in the MUI tooltip.
+        meta.hover()
+        meta_tip = page.get_by_role('tooltip').filter(has_text='Orders report.pdf')
+        expect(meta_tip).to_be_visible(timeout=5000)
+        expect(meta_tip).to_contain_text(key)
+        expect(meta_tip).to_contain_text(f'{candidate_id}:r2:c4')
+        page.mouse.move(0, 0)
+        expect(meta_tip).to_be_hidden(timeout=5000)
+
         # Dark theme renders cleanly.
         page.get_by_role('button', name='Toggle theme').click()
-        page.wait_for_timeout(600)
+        page.mouse.move(0, 0)
+        expect(page.locator('.mui-dark').first).to_be_visible(timeout=10000)
         expect(meta).to_be_visible()
         expect(reader.get_by_role('button', name='Citation 1')).to_be_visible()
         _shot(page, 'lci-explore-dark')
         page.get_by_role('button', name='Toggle theme').click()
-        page.wait_for_timeout(600)
+        page.mouse.move(0, 0)
+        expect(page.locator('.mui-light').first).to_be_visible(timeout=10000)
+        expect(page.locator('.mui-dark')).to_have_count(0)
 
         # Narrow desktop window (~356px inspector split): single-line meta, icons inside bounds, no outer scroll.
         page.set_viewport_size({'width': 1000, 'height': 800})
-        page.wait_for_timeout(400)
+        page.wait_for_function(
+            'el => el.getBoundingClientRect().width <= 410',
+            arg=inspector.element_handle(),
+        )
         dlg_box = inspector.bounding_box()
         meta_box = meta.bounding_box()
         btn_box = open_data.bounding_box()
@@ -578,8 +599,10 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         dialog_text = dialog2.inner_text()
         for forbidden in ('Collection', key[:8], candidate_id[:8], 'r2:c4', orders.document_id[:8]):
             assert forbidden not in dialog_text
-        assert f'{candidate_id}:r2:c4' in (meta2.get_attribute('title') or '')
         _shot(page, 'lci-dialog-source2-light')
+        meta2.hover()
+        expect(page.get_by_role('tooltip').filter(has_text=f'{candidate_id}:r2:c4')).to_be_visible(timeout=5000)
+        page.mouse.move(0, 0)
 
         dialog2.get_by_role('button', name='Close').click()
         expect(dialog2).to_be_hidden()
