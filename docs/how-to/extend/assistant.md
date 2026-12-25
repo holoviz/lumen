@@ -84,7 +84,7 @@ def my_explore_factory(model, choice=None, *, documents=False, **kwargs):
     if documents:
         from lumen.agent.assistant import create_document_agent
 
-        return create_document_agent(model, **kwargs)
+        return create_document_agent(model)
     return create_explore_agent(
         model,
         instructions="Keep answers under three sentences unless asked for a breakdown.",
@@ -100,6 +100,8 @@ routes = build_routes(
     explore_agent_factory=my_explore_factory,
 )
 ```
+
+If you pass several `agent_model` entries, wrap your custom factories with `functools.partial(..., defer_model_check=True)` (as `build_routes` does for the default factories) so an unusable default model does not fail at session start.
 
 ## Run the agent headlessly in Python
 

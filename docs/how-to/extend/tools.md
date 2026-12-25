@@ -47,16 +47,24 @@ Admins see every configured server (including disabled servers or ones whose `ac
 
 FlowDash's built-in **Tool** node (`Tools/Tool`) lets dashboards call an MCP tool or a registered Python tool deterministically whenever upstream inputs change, without involving the assistant.
 
-Wire a `Lumen/sql`, `Lumen/table` or `Lumen/metric` node's `result` into a Tool node's `data` input and reference it with `{{ data }}` or `{{ data.<column> }}` in the node's arguments:
+Wire an upstream node into one of the Tool node's inputs (`value`, `context`, or `data`) and reference it in `arguments` with `{{ value }}`, `{{ context }}`, `{{ data }}` (the table from a `Lumen/sql`, `Lumen/table` or `Lumen/metric` `result` port) or `{{ data.<column> }}` (a column as a list). For example, wire a `Widgets/Select` picker into `lookup_airport.value` to call the `airports` MCP server's `airport_info` tool:
 
 ```yaml title="Tool node calling an MCP tool"
 nodes:
+  airport_picker:
+    component: Widgets/Select
+    config:
+      label: Airport
+      default_options: [JFK, EWR, LGA]
   lookup_airport:
     component: Tools/Tool
     config:
       tool: mcp_airports__airport_info
+      refresh: on_change
       arguments:
         code: "{{ value }}"
+edges:
+  - {from: airport_picker.selected, to: lookup_airport.value}
 ```
 
 Set `offered_to: [assistant, explore]` on an MCP server in `flowdash.yaml` if you want to make its tools available to the assistant without offering them in Tool nodes. By default `offered_to` includes `assistant`, `explore` and `nodes`.

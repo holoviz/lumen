@@ -89,12 +89,18 @@ Register analyses on the host either from the command line or in Python. Pass cl
 
 === "CLI (`--analysis`)"
 
-    ```bash
-    lumen serve data/flights --project flowdash.yaml \
-      --analysis analyses.py:DelayProfile
+    Define a named instance in `analyses.py` so the CLI registers it under `delay_profile` (matching the dashboard YAML and access rules below):
+
+    ```python title="analyses.py"
+    delay_profile = DelayProfile.instance(name="delay_profile")
     ```
 
-    Pass `module:ClassName`, `path/to/file.py:ClassName`, or a module/file path without `:ClassName` to load every `Analysis` subclass defined in it. Repeat `--analysis` to load several.
+    ```bash
+    lumen serve data/flights data/weather.db --project flowdash.yaml \
+      --analysis analyses.py:delay_profile
+    ```
+
+    `--analysis` keys each entry by its `name` attribute (the class name for a class, or the `name=` passed to `.instance(...)`). Pass `module:attr`, `path/to/file.py:attr`, or a module/file path without `:attr` to load every `Analysis` subclass defined in it. Repeat `--analysis` to load several.
 
 === "Python (`build_routes`)"
 
@@ -177,6 +183,9 @@ analyses:
 ```
 
 You can also pass `analysis_access={"delay_profile": {"allow_groups": ["analysts"]}}` to `build_routes`, or `access={"allow_groups": ["analysts"]}` to `bind_analysis`. Users who do not match the rule do not see the analysis in the palette or in `list_tables`, and any node naming it reports that no such analysis is available to their session.
+
+!!! warning "Match the registered analysis name"
+    A rule naming an unregistered analysis (for example `delay_profile` when the host registered `DelayProfile`) is ignored with a log warning and does not deny access to anything. Check that the key under `analyses:` matches the registered name exactly.
 
 To require interactive approval before the assistant places an analysis node, add `"Lumen/analysis"` to `agent_sensitive_components` in `build_routes` (see [Give the assistant tools](tools.md#control-approvals)).
 

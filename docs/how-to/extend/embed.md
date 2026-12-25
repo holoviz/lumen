@@ -89,27 +89,7 @@ pn.serve(
 
 Pass the same `url_prefix` to `build_project_routes` and `prefix=` to `pn.serve`; Bokeh prepends the prefix once. Each mounted app enforces sign-in on its own mount path.
 
-## Run session hooks
-
-Lumen 2.0 does not execute Python hooks declared in YAML. Register session callbacks with Panel's standard hooks before calling `pn.serve`:
-
-```python
-import panel as pn
-
-
-def on_created(session_context):
-    # Initialize per-session state or telemetry here.
-    pass
-
-
-def on_destroyed(session_context):
-    # Clean up per-session resources here.
-    pass
-
-
-pn.state.on_session_created(on_created)
-pn.state.on_session_destroyed(on_destroyed)
-```
+Lumen 2.0 does not execute Python hooks declared in YAML; for per-session setup or teardown, use Panel's [Session Callbacks](https://panel.holoviz.org/en/docs/latest/how_to/callbacks/session.html).
 
 ## Serve PDF ranges to a viewer
 

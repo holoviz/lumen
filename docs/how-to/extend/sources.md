@@ -26,6 +26,8 @@ class MetricsAPISource(Source):
 
     endpoint = param.String(default="https://metrics.example.internal", doc="Base URL.")
 
+    api_token = param.String(default="", doc="Bearer token for the endpoint.")
+
     source_type = "metrics_api"
 
     def get_tables(self) -> list[str]:
@@ -60,6 +62,8 @@ Set `dialect` to the [sqlglot](https://sqlglot.com) dialect name (such as `"duck
 ```python title="my_sql_source.py"
 import sqlite3
 
+from pathlib import Path
+
 import pandas as pd
 import param
 
@@ -68,9 +72,9 @@ from lumen.transforms.sql import SQLFilter
 
 
 class ReadOnlySQLiteSource(BaseSQLSource):
-    """Minimal SQL source over a local SQLite database."""
+    """Minimal read-only SQL source over a local SQLite database file."""
 
-    path = param.String(default=":memory:", doc="Path to the SQLite database.")
+    path = param.String(doc="Path to the SQLite database file.")
 
     tables = param.ClassSelector(default=None, class_=(list, dict))
 
@@ -80,7 +84,8 @@ class ReadOnlySQLiteSource(BaseSQLSource):
 
     def __init__(self, **params):
         super().__init__(**params)
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        uri = f"{Path(self.path).resolve().as_uri()}?mode=ro"
+        self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
 
     def get_tables(self) -> list[str]:
         if isinstance(self.tables, dict):
@@ -161,7 +166,7 @@ from my_source import MetricsAPISource
 
 
 def _build_metrics_api(values: dict[str, str]) -> MetricsAPISource:
-    return MetricsAPISource(endpoint=values["endpoint"])
+    return MetricsAPISource(endpoint=values["endpoint"], api_token=values["api_token"])
 
 
 def _describe_metrics_api(values: dict[str, str]) -> str:

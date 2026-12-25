@@ -99,31 +99,32 @@ pn.serve(routes, port=5077, show=False)
 
 ## Ship agent tools with your library
 
-A component library can also declare `__flowdash_agent_tools__` so the assistant and Explore agent know how to inspect or place its components, with no custom `agent_factory` required:
+To expose library-specific placing tools to Lumen's assistant and Explore agent without importing `pydantic-ai` at library import time, define `__flowdash_agent_tools__` as a zero-argument function returning `AgentTools`. Make tools that mutate the dashboard `async def` so they run on the Bokeh event loop, and map each tool name in `places` to its component ID so `agent_sensitive_components` holds back your shorthand tool for approval just like `add_node`:
 
 ```python title="my_components.py"
-from panel_flowdash.agent import AgentTools, FlowDashDeps
-from pydantic_ai import FunctionToolset, RunContext
+def __flowdash_agent_tools__():
+    from panel_flowdash.agent import AgentTools, FlowDashDeps
+    from pydantic_ai import FunctionToolset, RunContext
 
-banner_tools = FunctionToolset()
+    banner_tools = FunctionToolset()
 
+    @banner_tools.tool
+    async def add_summary_banner(
+        ctx: RunContext[FlowDashDeps], name: str, upstream: str, prefix: str = "Rows"
+    ) -> str:
+        """Place a SummaryBanner wired to an upstream SQL or table node."""
+        ctx.deps.ops.add_node("Custom/summary_banner", {"prefix": prefix}, name=name)
+        ctx.deps.ops.connect(f"{upstream}.result", f"{name}.data")
+        return f"Placed {name} reading {upstream}."
 
-@banner_tools.tool
-def add_summary_banner(ctx: RunContext[FlowDashDeps], name: str, upstream: str, prefix: str = "Rows") -> str:
-    """Place a SummaryBanner wired to an upstream SQL or table node."""
-    ctx.deps.ops.add_node("Custom/summary_banner", {"prefix": prefix}, name=name)
-    ctx.deps.ops.connect(f"{upstream}.result", f"{name}.data")
-    return f"Placed {name} reading {upstream}."
-
-
-__flowdash_agent_tools__ = AgentTools(
-    toolset=banner_tools,
-    instructions="Use add_summary_banner when the user asks for a row-count banner.",
-    places={"add_summary_banner": "Custom/summary_banner"},
-)
+    return AgentTools(
+        toolset=banner_tools,
+        instructions="Use add_summary_banner when the user asks for a row-count banner.",
+        places={"add_summary_banner": "Custom/summary_banner"},
+    )
 ```
 
-Declaring `places` ensures that if a deployment lists `"Custom/summary_banner"` in `agent_sensitive_components`, FlowDash holds back `add_summary_banner` for approval just like `add_node`.
+For full library toolset options, see FlowDash's [Register Components](https://panel-extensions.github.io/panel-flowdash/how-to/register-components/#components-from-an-installed-library) guide.
 
 ## Package your extension for reuse
 

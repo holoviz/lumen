@@ -722,8 +722,9 @@ def _capture_extend_nyc(browser: Browser, cfg: CaptureConfig, section_dir: Path)
 
                 if cfg.want("analysis"):
                     page.goto(f"{base}/asset/weather-and-fleet", wait_until="domcontentloaded")
+                    page.get_by_text("Departures by delay band", exact=False).first.wait_for(timeout=60_000)
                     page.locator(".vega-embed").nth(3).wait_for(timeout=60_000)
-                    page.wait_for_timeout(4000)
+                    page.wait_for_timeout(1500)
                     _apply_scheme(page, scheme)
                     written.append(save_webp(page, section_dir / f"analysis-tile-{scheme}.webp", cfg.quality))
 
@@ -734,8 +735,12 @@ def _capture_extend_nyc(browser: Browser, cfg: CaptureConfig, section_dir: Path)
                     test_btn = page.get_by_role("button", name="Test").first
                     if test_btn.count():
                         test_btn.click()
-                        page.get_by_text("airport_info", exact=False).first.wait_for(timeout=30_000)
-                        page.wait_for_timeout(1500)
+                        toast = page.locator(".MuiAlert-message").filter(has_text="airports: Connected").first
+                        toast.wait_for(timeout=30_000)
+                        close_btn = page.locator(".MuiAlert-root").filter(has_text="airports: Connected").locator("button").first
+                        if close_btn.count():
+                            close_btn.click()
+                        toast.wait_for(state="hidden", timeout=15_000)
                     _apply_scheme(page, scheme)
                     written.append(save_webp(page, section_dir / f"mcp-integrations-{scheme}.webp", cfg.quality))
 
