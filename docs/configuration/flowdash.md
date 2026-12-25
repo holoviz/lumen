@@ -111,9 +111,11 @@ By default a worker runs up to two parsers, one per collection, and four concurr
 
 ### Sync a local or mounted document folder
 
-Project sync and uploads accept PDFs and UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`) and plain text (`.txt`). **Check existing folder connections**: an empty filename filter now includes these text files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
+Project sync and uploads accept PDFs, UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`), plain text (`.txt`) and, with `lumen[docs-office]`, Office Open XML documents (`.docx`, `.pptx`, `.xlsx`). **Check existing folder connections**: an empty filename filter now includes these text and Office files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
 
 Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per section, subject to the worker and index limits. Split longer paragraphs with blank lines. Lumen reads HTML 4 and XHTML exports as HTML, recovering visible text from mismatched tags. It doesn't load scripts, images or external resources. Remove XML entity declarations and flatten nested tables before syncing. HTML tables and Markdown pipe tables retain their physical cells for citations, without creating SQL tables.
+
+Office files (`.docx`, `.pptx`, `.xlsx`) are validated before extraction: archives with unsafe paths, symlinks, duplicate entries, macros, ActiveX controls, external relationships, XML DTD/entity declarations, excessive XML nesting, excessive sheet dimensions or zip-bomb expansion ratios are rejected without leaving active artifacts. Formulas are never executed; XLSX cells with cached values use those values, while formulas without cached results carry an `uncached_formula` review warning. Hidden runs, hidden slides, hidden shapes, hidden sheets, hidden rows and hidden columns are excluded by default, and slide speaker notes are labeled separately. Word sections/paragraphs (`docx:s1/p1`), PowerPoint slides/shapes/notes (`pptx:slide-2/shape-1`, `pptx:slide-2/notes`), and Excel sheet ranges (`xlsx:Summary!A1:D5`) keep native structural locators with no page guesses or raw Office rendering. Native Office tables and XLSX sheet-range blocks emit `TableCandidate` entries for explicit review and publication through `session.tables`, separate from ordinary Excel table uploads in **Add data**.
 
 For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
 
@@ -145,7 +147,13 @@ Install `lumen[docs-tables]` to look for ruled tables and simple rows separated 
 
 FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-Detection alone never creates a source. A document manager can publish a reviewed table to authorized sessions as described below. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
+Detection alone never creates a source. A document manager can review extracted tables beside the original page in **Data > Documents**, check warnings and cell coordinates, override headers, column types and the table name, and explicitly click **Publish to Data** (or **Unpublish**). Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions, and the table drawer's **View source document** action jumps back to the original PDF region or structural locator. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
+
+![Extracted Tables review beside the source PDF with warnings and highlighted cell](../assets/configuration/document-table-review.png)
+
+![Published document table drawer in Data with provenance action](../assets/configuration/document-table-drawer.png)
+
+![Saved FlowDash chart and analysis over a published document table](../assets/configuration/document-table-chart.png)
 
 Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
@@ -179,6 +187,32 @@ Check the original before using the suggestions. Confidence is a heuristic, not 
 PDFium reads the text and a separate pdfplumber process finds the grids. Locally, both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
 
 The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `PassageIndex.publish`.
+
+#### Optional local ML table second pass
+
+Where ruled and horizontal detection miss a borderless or merged table, an administrator can opt in to a local second pass through the Python API using `ExtractorRegistry` and `DoclingTableAdapter`. Base `lumen`, `lumen[docs]` and `lumen[docs-tables]` stay light. Install the separate `lumen[docs-ml]` extra (which uses the minimal permissive `docling-slim[convert-core,format-pdf-pypdfium2,models-local]` subset with `PyPdfiumDocumentBackend`) and preprovision local Docling model weights (`docling-project/docling-models`, licensed under `CDLA-Permissive-2.0` and `Apache-2.0`) in an absolute read-only directory. On Linux, default PyPI `torch` wheels pull proprietary NVIDIA CUDA packages, so permissive-only Linux deployments should install CPU-only PyTorch wheels (or conda-forge `pytorch-cpu`) alongside `docling-slim`.
+
+```python
+from pathlib import Path
+from lumen.documents.extractors.ml_tables import (
+    create_default_registry,
+    explain_ml_error,
+)
+from lumen.documents.jobs import PDFTables
+
+registry = create_default_registry(Path("/opt/models/docling"), enable_docling=True)
+extract = PDFTables(
+    ml_registry=registry,
+    ml_extractor="docling",
+    ml_pages={3, 8},
+)
+```
+
+Optional ML extractors are disabled by default, selected only through the Python/operator API (never from document content or entry points), and confined to explicitly requested low-confidence pages (at most 25 pages per document) under the existing process, time, memory and pixel budgets (`12,000,000` pixels at 144 dpi). The helper sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, disables remote services and OCR/enrichment downloads, audits code and weight licenses against a permissive SPDX allowlist, and blocks copyleft PDF/layout imports.
+
+Returned boxes map into the common `TableCandidate` record with `method="ml:<name>"` and an `ml_second_pass` warning. When model text disagrees with PDFium glyphs or an overlapping pass-1 candidate, Lumen keeps the authoritative PDF text, suppresses automatic numeric coercion, and flags `conflicting_numbers`, `text_disagreement` or `uncertain_cell`. When cell-level coordinates are missing, the cell cites the table region quad with `region_citation` and empty glyph ranges. Missing weights or inference failures preserve pass-1 candidates, record an `ml_*` code on `page.table_error` (`explain_ml_error(page.table_error)`), and never auto-publish tables.
+
+Before enabling `docs-ml` for users, measure cell F1, runtime, peak memory and diagram false positives on held-out borderless fixtures with `compare_table_fixtures` and `meets_enablement_gate` (or run `LUMEN_TEST_DOCLING_WEIGHTS=/abs/path/to/weights pixi run -e docs-ml pytest lumen/tests/documents/test_ml_tables.py -k live_docling`).
 
 ### Publish a reviewed table to FlowDash
 
@@ -214,6 +248,8 @@ Install Tesseract 5 and the language packs yourself. For trusted local use, put 
 
 PDFium renders only pages with little text and substantial image coverage or unreadable encoding. Pages with no content skip OCR. If a scanned blank or photo yields no new words, Lumen keeps any native text and continues with the other pages. The index stores word boxes in original PDF coordinates. Check numbers and names against the original: `citation.ocr_confidence` gives the lowest Tesseract word score in the quote (0 to 100, not a probability), or `None` for native text.
 
+When the optional `panel-pdf` viewer supports on-demand OCR layers, the FlowDash citation inspector and **Data > Documents** preview load only the visible scanned page's OCR words after rechecking the live session, sharing policy, version and extraction, instead of sending the whole document's OCR sidecar to the browser. Switching pages or sources cancels in-flight fetches and clears previous page layers; losing access clears the viewer, any pending selection and further OCR delivery. Selecting OCR words on a rotated or zoomed page shows the OCR method and lowest word confidence, and **Ask about selection** re-resolves the exact span on the server before attaching it to a follow-up. Native PDF pages continue to use the native text layer, and older viewer versions without `ocr_text_layers` still show the authorized text excerpt.
+
 Folder sync recognizes the first 25 pages that need OCR per PDF and leaves the rest marked **Needs OCR**. For **Run OCR**, split larger files into PDFs with at most 25 such pages each. Lumen renders at 216 dpi with a limit of 12 million pixels per page, subject to the worker's lower limits and per-page timeout (60 seconds by default). If processing fails or you cancel before publication, the previous text stays searchable. Check the language pack or replace a poor scan and retry.
 
 **Upgrading:** The parser profile changed to detect scans and unreadable text, so the next sync reprocesses all previously published PDFs, even with OCR off. Rebuild the hosted parser image and update its ID before syncing.
@@ -230,9 +266,11 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
 RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5' markdown-it-py lxml
+# Optional for Office (.docx, .pptx, .xlsx) extraction:
+RUN python -m pip install --no-cache-dir 'python-docx>=1.1' 'python-pptx>=1.0' 'openpyxl>=3.1'
 # Optional for English OCR. Install other language packs here as needed.
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py extractors/text.py /opt/parser/
+COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py extractors/text.py extractors/archives.py extractors/office.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
 # Omit LUMEN_TEST_TESSERACT if the image lacks English OCR.
@@ -318,6 +356,44 @@ Use **Edit connection** to change the schedule or replace the token. A blank tok
 
 **Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
 
+#### Sync an S3 or S3-compatible prefix
+
+Install the optional cloud connector extra on the POSIX server:
+
+```bash
+pip install 'lumen[docs-cloud]'
+```
+
+Set `FLOWDASH_SECRET_KEY` and list each approved HTTPS endpoint profile in `LUMEN_DOCUMENT_S3_PROFILES` before starting the signed-in project. Every profile must use an exact public HTTPS origin; arbitrary endpoints are not accepted in the form. For example:
+
+```bash
+export LUMEN_DOCUMENT_S3_PROFILES='{
+  "aws-east": {
+    "label": "AWS S3 (us-east-1)",
+    "endpoint": "https://s3.us-east-1.amazonaws.com",
+    "region": "us-east-1"
+  },
+  "corp-s3": {
+    "label": "Corp Object Store",
+    "endpoint": "https://objects.example.org",
+    "region": "us-east-1",
+    "virtual_hosted_style": false
+  }
+}'
+```
+
+The default is no S3 access. Lumen never reads `AWS_*` or proxy environment variables as a credential or endpoint fallback; provide explicit credentials in the form (or `${FLOWDASH_CONNECTOR_*}` references allowed by `FLOWDASH_CONNECTOR_SECRET_ENV_VARS`), or attach an operator `identity` callback in server code.
+
+As a named admin, open **Data > Documents > Connect remote** and choose **Amazon S3 / S3-compatible**. Pick an operator endpoint profile, enter the bucket, optional key prefix, optional comma-separated filename globs (such as `*.pdf, *.md`), explicit credentials, a per-file size limit and a schedule. Choose **Test connection** to estimate matching files and total bytes without downloading object bodies. Prefixes above 10,000 files or 25 GiB pause for confirmation after discovery.
+
+![S3 prefix estimate in the Connect remote dialog](../assets/configuration/s3-prefix-estimate.png)
+
+Choose **Save and sync** to create a private collection with assistant access off by default. Object keys stay opaque (never interpreted as filesystem paths) and are encrypted in private checkpoints. Sync indexes each object individually so completed files are readable and searchable immediately while remaining objects are queued or awaiting retry.
+
+![Partial S3 prefix indexing with completed files and a retryable failure](../assets/configuration/s3-partial-retry.png)
+
+Repeat sync compares ETag (including multipart ETags), version ID and byte size rather than treating an ETag as a content hash, skipping unchanged objects without downloading bytes. Conditional reads (`If-Match` and version ID when available) catch objects modified during download. Deletions are inferred only after a complete listing; a failed page preserves existing publications. A 401 or 403 response suspends the connection and hides its publications until a successful sync. Editing the endpoint profile, bucket, prefix, filters or size limit requires entering credentials again.
+
 #### Upload private documents
 
 Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
@@ -337,11 +413,15 @@ Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uplo
 
 A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
 
-For text documents, use **Next section** and **Previous section** to browse the extracted text. The inspector shows the heading path and a unique section ID even when headings repeat. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
+For text and Office documents, use **Next section** and **Previous section** to browse the extracted passages. The inspector shows the heading, slide or sheet path and a unique structural locator even when headings or slide titles repeat, and previews table candidates with their locator and review warnings. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
 
 ![Chat citation showing section html:4 under Annual results](../assets/configuration/document-section.png)
 
 ![The same passage in Data, with its section ID and character range](../assets/configuration/document-section-data.png)
+
+![Chat citation showing a PowerPoint slide passage with its slide/shape locator](../assets/configuration/office-slide-citation.png)
+
+![Data inspector showing an Excel sheet-range table candidate with its locator and review warnings](../assets/configuration/office-sheet-range.png)
 
 Character offsets start at zero within the extracted section and exclude the end position. In Python, `section.raw_range(start, end)` maps them to the extracted block before newline normalization and removal of invisible controls. For Markdown and plain text, `section.source_range` identifies the original lines in the decoded file by character offsets. For HTML, `section.path` identifies the DOM element.
 
@@ -374,7 +454,9 @@ Indexed project documents use SQLite FTS5 by default. To include related passage
 | `static` (default when enabled) | `lumen[docs-embed]` | `minishlab/potion-base-8M` | `tokenizer.json` and `model.safetensors` |
 | `bge` | `lumen[docs-onnx]` | `BAAI/bge-small-en-v1.5` | `tokenizer.json` and `onnx/model.onnx` copied as `model.onnx` |
 
-Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project runs one local encoder process. Every 30 seconds the scheduler checks for new chunks and builds vectors from stored text in batches of 32. If the worker can't start, check the server log. It retries after ten minutes.
+Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project with a `documents:` store runs one local encoder process. Every 30 seconds (and when table cards change) the scheduler checks for new chunks and table cards and builds vectors from stored text in batches of 32 in the background so search never blocks; projects without a document store use SQLite FTS5 lexical table search by default. If the worker can't start, check the server log. It retries after ten minutes.
+
+To also rerank fused passage and table-card candidates with a local ONNX cross-encoder in a documents project, set `LUMEN_DOCUMENT_RERANKER` to the absolute path of a read-only directory containing `tokenizer.json` and `model.onnx` (requires `lumen[docs-onnx]`). The search tool reports `hybrid+rerank` when reranking succeeds and falls back to `hybrid` on timeout or error.
 
 The search tool reports `hybrid` when it combines lexical and cosine ranks for the selected, authorized documents. It reports a `lexical:` fallback reason while the index is incomplete, if the encoder fails, if vectors and chunk IDs exceed 256 MiB per project or if semantic search takes more than two seconds. Direct PDF reads and chat model permissions don't change.
 

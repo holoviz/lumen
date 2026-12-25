@@ -441,6 +441,8 @@ def _catalog_readable(source: Source) -> bool:
 
 def known_tables(source: Source) -> list[str] | None:
     """The tables ``source`` listed last, however long ago, or None when it has not listed them or failed to."""
+    if read := document_read(source):
+        return [read.table] if _catalog_readable(source) else None
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
     if entry is None or entry[1] is None or not _catalog_readable(source):
@@ -450,6 +452,8 @@ def known_tables(source: Source) -> list[str] | None:
 
 def listing_error(source: Source) -> str | None:
     """Why ``source`` could not list its tables the last time it tried, if it could not."""
+    if document_read(source):
+        return None
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
     return None if entry is None else entry[2]
@@ -457,6 +461,8 @@ def listing_error(source: Source) -> str | None:
 
 def listing_due(source: Source) -> bool:
     """Whether ``source``'s tables should be listed: never listed, or listed longer than ``LISTING_TTL`` ago."""
+    if document_read(source):
+        return False
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
     return entry is None or time.monotonic() - entry[0] > LISTING_TTL
@@ -522,6 +528,11 @@ def forget_catalog(source: Source, table: str | None = None) -> None:
             _INFOS.pop(source, None)
         elif (infos := _INFOS.get(source)) is not None:
             infos.pop(table, None)
+    try:
+        from .table_cards import mark_table_cards_dirty
+    except Exception:
+        return
+    mark_table_cards_dirty(source)
 
 
 def catalog_tables(
@@ -572,7 +583,7 @@ def unlisted_refs(context: Mapping[str, Any]) -> list[str]:
     from .nodes import host_sources
 
     with _CACHE_LOCK:
-        return [ref for ref, source in host_sources(context).items() if source not in _LISTINGS]
+        return [ref for ref, source in host_sources(context).items() if not document_read(source) and source not in _LISTINGS]
 
 
 @dataclass

@@ -1,31 +1,6 @@
-# :material-notebook: Lumen in notebooks
+# Notebook API
 
-Ask a question from a notebook cell. Lumen uses the same FlowDash agent as the app to inspect your tables, write SQL and draw charts.
-
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/holoviz/lumen/blob/branch_2.0/examples/notebooks/ask_in_a_notebook.ipynb)
-
-## Load data and ask
-
-``` bash
-pip install "lumen[ai-openai] @ git+https://github.com/holoviz/lumen.git@branch_2.0" "hvsampledata>=0.1.5"
-```
-
-``` py title="Ask a question"
-import hvsampledata
-import lumen
-
-from lumen.ai.llm import Kilo
-
-source = lumen.read({"penguins": hvsampledata.penguins("pandas")})
-answer = source.ask("Which species is heaviest on average?", llm=Kilo())  # (1)!
-answer
-```
-
-1. `Kilo()` serves free models without an account. With an API key such as `OPENAI_API_KEY` set, leave out `llm=` and Lumen uses that provider.
-
-`lumen.read` takes file paths and URLs, pandas, polars and GeoPandas DataFrames, pyarrow Tables, xarray Datasets, DuckDB connections, Sources and Pipelines. A dict names the tables and puts them in one source, so a question can join them. A ready-made Source can't be mixed into the dict; pass it on its own. See [Data Sources](../configuration/sources.md#in-memory-data).
-
-`pipeline.ask(...)` limits the question to one table and its filters, and `await source.aask(...)` is the async form.
+Reference for `lumen.read`, `Answer`, `source.check`, `lumen.notebook.testing`, spatial and gridded queries, front-end rendering and data sharing settings. For a step-by-step introduction, see [Ask questions in a notebook](../get-started/notebook.md).
 
 ## Look at the data first
 
@@ -56,27 +31,6 @@ An `Answer` renders as a card with the text, the chart, and collapsed SQL, Spec 
 
 While a question runs, one line under the cell shows the step it is on. Interrupt the kernel to stop a `source.ask(...)` or `chat.ask(...)`; Lumen cancels the question and its LLM calls. An awaited `aask` is cancelled like any other task.
 
-## Follow up
-
-``` py
-chat = source.chat(llm=Kilo())
-chat.ask("What is the average body mass per species?")
-chat.ask("Only keep the species above 4000 g")  # (1)!
-```
-
-1. The agent sees the earlier questions and can reuse the previous result or query the original data.
-
-Each question uses the model, row limit and sharing settings in effect when it is asked, and a pipeline's table and filters as they are then. When the model, the data or the sharing level changes, only the earlier questions carry over: the earlier replies, SQL and rows were shared with another model, about other data or under other sharing rules.
-
-Displaying `chat` in a notebook shows it as a chat widget, starting with the answers so far. A question typed into it is asked with `chat.ask`, so the widget and your code share one conversation.
-
-To keep a conversation:
-
-| Method | What you get |
-|--------|--------------|
-| `chat.to_html("chat.html")` | One page: each question over its answer, the chart as an image, the SQL and the spec |
-| `chat.to_notebook("chat.ipynb")` | Each question and answer, then Lumen code that rebuilds its chart or data with no LLM |
-
 ## Ask several questions
 
 Independent questions run at the same time with `ask_many`, which returns their answers in order:
@@ -91,7 +45,7 @@ answers            # each question over its answer's card
 answers.to_frame() # one row per question: status, answer, SQL, seconds, tokens and cost
 ```
 
-At most four questions are in flight at a time; `concurrency=` changes that, e.g. `concurrency=1` to stay under a provider's rate limit. A question asked twice is asked once. A question that fails comes back with `status="error"` without stopping the others, and interrupting the kernel cancels them all. `await source.aask_many(...)` is the async form. Each question is asked on its own, so use a [chat](#follow-up) when one builds on another.
+At most four questions are in flight at a time; `concurrency=` changes that, e.g. `concurrency=1` to stay under a provider's rate limit. A question asked twice is asked once. A question that fails comes back with `status="error"` without stopping the others, and interrupting the kernel cancels them all. `await source.aask_many(...)` is the async form. Each question is asked on its own, so use a [chat](../get-started/notebook.md#follow-up-in-a-chat) when one builds on another.
 
 ## Check the data
 

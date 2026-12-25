@@ -13,15 +13,16 @@ install = 'python -m pip install --no-deps --disable-pip-version-check -e .'
 PYTHONIOENCODING = "utf-8"
 
 [environments]
-test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals"]
-test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docx", "evals", "docs-embed"]
-test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "test-ui"]
+test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "docs-cloud", "evals"]
+test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "docs-cloud", "evals"]
+test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "docs-cloud", "evals", "docs-embed"]
+test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "docs-office", "docs-cloud", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 test-314t = ["py314t", "flowdash-314t", "test-core", "test-314t"]
 docs = ["py312", "flowdash", "doc", "ai", "sql"]
 docs-embed = ["py314", "flowdash", "test-core", "test", "ai", "sql", "evals", "docs-embed", "docs-onnx"]
+docs-ml = ["py313", "flowdash", "test-core", "test", "ai", "sql", "docs-ml"]
 build = ["py312", "build"]
 lint = ["py312", "lint"]
 homepage = ["homepage"]
@@ -160,11 +161,23 @@ tokenizers = ">=0.20,<1"
 [feature.docs-onnx.pypi-dependencies]
 onnxruntime = ">=1.20"
 
+[feature.docs-ml.dependencies]
+# docling-core (PyPI) caps typer below 0.28.
+typer = "<0.28"
+
+[feature.docs-ml.pypi-dependencies]
+docling-slim = { version = ">=2.150,<3", extras = ["convert-core", "format-pdf-pypdfium2", "models-local"] }
+
 [feature.evals.dependencies]
 pydantic-evals = ">=2.60"
 
-[feature.docx.dependencies]
-python-docx = "*"
+[feature.docs-office.dependencies]
+python-docx = ">=1.1"
+python-pptx = ">=1.0"
+openpyxl = ">=3.1"
+
+[feature.docs-cloud.dependencies]
+obstore = ">=0.8"
 
 [feature.xarray.dependencies]
 xarray = "*"

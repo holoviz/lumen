@@ -71,6 +71,14 @@ def list_tables(args: Mapping[str, Any], _result: Any) -> StepText:
     )
 
 
+def find_tables(args: Mapping[str, Any], _result: Any) -> StepText:
+    query = _name(args.get("query"), "")
+    return StepText(
+        "Searched the tables", query, "searched the tables",
+        running="Searching the tables", failed="Couldn't search the tables",
+    )
+
+
 def describe_table(args: Mapping[str, Any], _result: Any) -> StepText:
     table = _name(args.get("table"), "a table")
     columns = [c for c in args.get("columns") or [] if isinstance(c, str)]
@@ -250,6 +258,7 @@ DOCUMENT_STEPS = {
 STEP_TEXT = {
     **DOCUMENT_STEPS,
     "list_tables": list_tables,
+    "find_tables": find_tables,
     "describe_table": describe_table,
     "distinct_values": distinct_values,
     "run_sql": run_sql,

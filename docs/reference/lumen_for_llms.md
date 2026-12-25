@@ -1,6 +1,6 @@
 # Lumen for LLMs
 
-One page for coding agents and LLMs writing Python with Lumen: the smallest working example, the API at a glance, and the errors people hit with their fixes. The full guide is [Lumen in notebooks](../getting_started/lumen_in_notebooks.md).
+One page for coding agents and LLMs writing Python with Lumen: the smallest working example, the API at a glance, and the errors people hit with their fixes. The full tutorial is [Ask questions in a notebook](../get-started/notebook.md).
 
 ## Smallest working example
 

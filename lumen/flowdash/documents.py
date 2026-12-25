@@ -12,7 +12,9 @@ import time
 import weakref
 
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import (
+    AsyncIterator, Callable, Mapping, Sequence,
+)
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import Context
 from dataclasses import dataclass, field, replace
@@ -20,6 +22,7 @@ from functools import partial
 from hashlib import blake2s
 from importlib.util import find_spec
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import panel as pn
@@ -50,7 +53,7 @@ from ..documents.connectors.local import LocalConnector
 from ..documents.connectors.upload import Destination, UploadQueue
 from ..documents.embeddings import SemanticIndex
 from ..documents.extractors import ocr
-from ..documents.extractors.base import mime_type, text_reader
+from ..documents.extractors.base import mime_type, structural_reader
 from ..documents.index import PassageIndex, _read, ocr_count
 from ..documents.jobs import JobQueue
 from ..documents.library import compatible_profile
@@ -86,6 +89,7 @@ except ImportError:  # Older FlowDash has no private run boundary.
 # Importing lumen.flowdash must not load lumen.ai through lumen.agent.
 if TYPE_CHECKING:
     from ..agent.documents import DocumentTurn
+    from .connectors import Connector
 
 logger = logging.getLogger(__name__)
 
@@ -585,7 +589,7 @@ class LibraryPage:
     upload_limit: int
     upload_progress: dict[str, str]
     uploads_pending: bool
-    providers: tuple[str, ...]
+    providers: Mapping[str, Connector]
     uploaded: dict[str, LibraryFile] = field(default_factory=dict)
 
 
@@ -1276,7 +1280,8 @@ class DocumentSession:
             self._service._loop.call_soon_threadsafe(self._service._resume_uploads, self, queue)
         return LibraryPage(files, matches, counts, collections, scans, roots, selection, page, sharing, rules,
                            self._rights.admin, destinations, queue.limit if queue else 0, progress, uploads_pending,
-                           tuple(self._service._remotes.providers) if self._rights.can_sync else (), uploaded)
+                           MappingProxyType(dict(self._service._remotes.providers)) if self._rights.can_sync else MappingProxyType({}),
+                           uploaded)
 
     def estimate(self, folder: Folder) -> tuple[int, int, bool]:
         """Stop counting at the discovery cap. Never open a file to estimate."""
@@ -1414,7 +1419,7 @@ class DocumentSession:
                     row["extraction_id"], row["generation"], row["policy_revision"], bool(row["build"]),
                     bool(row["partial"]) or row["state"] not in (None, "complete", "idle"),
                     folder.alias if folder and self._store._allowed(row, write=True) else None,
-                    bool(text_reader(row['parser_profile'])),
+                    bool(structural_reader(row['parser_profile'])),
                 ))
             return tuple(files)
 

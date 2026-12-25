@@ -1,6 +1,10 @@
 """Private chat attachments and server-side checks on PDF selection hints."""
 
+import asyncio
+import os
+
 from dataclasses import dataclass, replace
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -13,12 +17,17 @@ pytest.importorskip('duckdb')
 from panel.util import edit_readonly
 from panel_flowdash.home import DataChip
 
-from lumen.documents import DocumentError
+from lumen.agent.citations import Citation
+from lumen.documents import DocumentError, PageGeometry
 from lumen.documents.connectors.upload import Destination
-from lumen.documents.models import Version
+from lumen.documents.extractors import ocr
+from lumen.documents.models import OCRWord, Page, Version
 from lumen.flowdash.add_documents import ChatAttachments
 from lumen.flowdash.answers import CitationAnswer
-from lumen.flowdash.doc_viewer_pane import _chip_text, selected_anchor
+from lumen.flowdash.doc_viewer_pane import (
+    SourcePreview, _chip_text, ocr_layer_words, selected_anchor,
+    supports_ocr_layers,
+)
 from lumen.flowdash.documents import _DocumentChat
 from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 from lumen.tests.documents.test_index import page
@@ -277,3 +286,272 @@ async def test_attaching_after_a_saved_answer_keeps_the_follow_up_context():
     request = _PrivateRequest(follow_up, previous, None)
     assert saved_turns.inputs(follow_up.documents) == saved_turns.inputs(previous[0].selection.documents)
     assert await request._prior(Mock()) == ('your last question', ['passage'], None)
+
+
+def _rotated_ocr_page(rotation=90):
+    geometry = PageGeometry((0, 0, 480, 584), (24, 36, 456, 548), rotation, 1)
+    w, h = (1296, 1536) if rotation % 180 == 0 else (1536, 1296)
+    base = Page('doc', 'v1', 'ext1', 2, 4, geometry, 'needs_ocr', '', (), ocr_reason='image')
+    tsv = (
+        'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n'
+        f'1\t1\t0\t0\t0\t0\t0\t0\t{w}\t{h}\t-1\t\n'
+        '5\t1\t1\t1\t1\t1\t96\t200\t220\t60\t95\tEstimate\n'
+        '5\t1\t1\t1\t1\t2\t340\t200\t120\t60\t92\t28.4\n'
+        '5\t1\t1\t1\t2\t1\t96\t340\t210\t60\t94\tGlacier\n'
+        '5\t1\t1\t1\t2\t2\t340\t340\t120\t60\t63\t28.4\n'
+    ).encode()
+    return ocr._decode(base, tsv, ocr.MAX_PIXELS)
+
+
+@pytest.mark.parametrize('rotation', [0, 90, 180, 270])
+def test_ocr_layer_words_and_rotated_selection(rotation):
+    scanned = _rotated_ocr_page(rotation)
+    words = ocr_layer_words(scanned)
+    assert [w['text'] for w in words] == ['Estimate', '28.4', 'Glacier', '28.4']
+    assert [w['confidence'] for w in words] == [0.95, 0.92, 0.94, 0.63]
+    # Simulate a floating-point rotated quad from PDF.js convertToPdfPoint.
+    q1 = [v + (1e-12 if i == 2 else 0.0) for i, v in enumerate(words[2]['quad'])]
+    q2 = list(words[3]['quad'])
+    anchor = selected_anchor(scanned, dict(page=2, text='Glacier 28.4', quads=[q1, q2]))
+    assert anchor == scanned.resolve('Glacier 28.4', start=len('Estimate 28.4\r\n'))
+    assert anchor.ocr_confidence == 63
+    # Repeated number disambiguation works on rotated OCR pages.
+    second_only = selected_anchor(scanned, dict(page=2, text='28.4', quads=[q2]))
+    assert second_only == scanned.resolve('28.4', start=len('Estimate 28.4\r\nGlacier '))
+    # Cross-line OCR selection maps browser spaces back to the verbatim \r\n span.
+    cross = selected_anchor(scanned, dict(page=2, text='28.4 Glacier', quads=[list(words[1]['quad']), q1]))
+    assert cross == scanned.resolve('28.4\r\nGlacier', start=len('Estimate '))
+    # Bowtie / non-convex quad is refused.
+    assert selected_anchor(scanned, dict(page=2, text='28.4', quads=[[0, 0, 1, 1, 1, 0, 0, 1]])) is None
+
+
+def test_ocr_layer_words_bounds_and_skips_invalid_words():
+    geometry = PageGeometry((0, 0, 300, 200), (0, 0, 300, 200), 0, 1)
+    good_quad = ((10.0, 50.0), (40.0, 50.0), (40.0, 30.0), (10.0, 30.0))
+    ccw_quad = ((10.0, 30.0), (40.0, 30.0), (40.0, 50.0), (10.0, 50.0))
+    text = 'ok bad\x01 ccw over ' + 'x' * 300
+    quads = [good_quad] * len(text)
+    words = (
+        OCRWord(0, 2, 85),
+        OCRWord(3, 7, 90),  # control char
+        OCRWord(8, 11, 90),  # ccw quad
+        OCRWord(12, 16, 120),  # invalid confidence
+        OCRWord(17, 317, 90),  # > 256 chars
+    )
+    for i in range(8, 11):
+        quads[i] = ccw_quad
+    sample = Page('doc', 'v1', 'ext1', 1, 1, geometry, 'ok', text, tuple(quads), ocr_words=words)
+    assert ocr_layer_words(sample) == [dict(text='ok', quad=(10.0, 50.0, 40.0, 50.0, 40.0, 30.0, 10.0, 30.0), confidence=0.85)]
+    # Cap at 4096 words.
+    many_text = 'a' * 5000
+    many = Page('doc', 'v1', 'ext1', 1, 1, geometry, 'ok', many_text, (good_quad,) * 5000,
+                ocr_words=tuple(OCRWord(i, i + 1, 80) for i in range(5000)))
+    assert len(ocr_layer_words(many)) == 4096
+
+
+def test_citation_source_method_and_resolve_on():
+    scanned = _rotated_ocr_page(90)
+    anchor = scanned.resolve('Glacier 28.4', start=len('Estimate 28.4\r\n'))
+    citation = Citation.from_anchor(anchor, 'Survey.pdf')
+    assert citation.source_method == 'OCR · lowest word confidence 63/100. Check the original.'
+    assert citation.resolve_on(scanned) == citation
+    # Mismatched confidence or extraction fails closed.
+    assert replace(citation, ocr_confidence=95).resolve_on(scanned) is None
+    assert replace(citation, extraction_id='other').resolve_on(scanned) is None
+    native = page(Version('doc', 'v1', 'ext1', 'profile'), '28.4 then 28.4')
+    native_cit = Citation.from_anchor(native.resolve('28.4', start=10), 'Report.pdf')
+    assert native_cit.source_method == 'PDF text'
+    assert native_cit.resolve_on(native) == native_cit
+    # Cutting a number is refused.
+    assert replace(native_cit, quote='8.4', start=11, end=14).resolve_on(native) is None
+
+
+async def test_source_preview_cancels_stale_ocr_and_handles_older_viewer():
+    import param
+
+    class FakeViewer(param.Parameterized):
+        object = param.Parameter(default=None)
+        page = param.Integer(default=1)
+        highlights = param.List(default=[])
+        active_highlight = param.String(default=None, allow_None=True)
+        document_generation = param.Integer(default=0)
+        ocr_text_layers = param.Dict(default={})
+        height = param.Integer(default=480)
+        stylesheets = param.List(default=[])
+
+        def __init__(self, **params):
+            super().__init__(**params)
+            self.events = {}
+
+        def on_event(self, name, cb):
+            self.events[name] = cb
+
+        def on_load_error(self, cb):
+            pass
+
+    class OlderViewer(param.Parameterized):
+        object = param.Parameter(default=None)
+        page = param.Integer(default=1)
+        highlights = param.List(default=[])
+        active_highlight = param.String(default=None, allow_None=True)
+        height = param.Integer(default=480)
+        stylesheets = param.List(default=[])
+
+        def on_load_error(self, cb):
+            pass
+
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    calls = []
+
+    async def fetch(number, reader, page_num, generation):
+        calls.append((number, page_num, generation))
+        started.set()
+        await gate.wait()
+        return [dict(text='Glacier', quad=(10.0, 50.0, 40.0, 50.0, 40.0, 30.0, 10.0, 30.0), confidence=0.9)]
+
+    preview = SourcePreview(lambda *_: None, ocr_requested=fetch)
+    # Older viewer without ocr_text_layers does not fail and shows the excerpt.
+    preview.show('Authorized OCR excerpt', ('/doc.pdf', OlderViewer, Mock()), 2, number=1, extraction_id='e1')
+    assert not supports_ocr_layers(preview._reader)
+    assert preview.text.object == 'Authorized OCR excerpt'
+
+    # Current viewer loads visible page on demand and cancels stale responses on page turn or clear.
+    preview.show('Authorized OCR excerpt', ('/doc.pdf', FakeViewer, Mock()), 2, number=1, extraction_id='e2')
+    reader = preview._reader
+    assert supports_ocr_layers(reader)
+    task = asyncio.create_task(reader.events['ocr_request'](SimpleNamespace(data={'detail': {'page': 2, 'generation': 0}})))
+    await started.wait()
+    # Turn page during fetch -> cancels stale task and leaves ocr_text_layers empty.
+    reader.page = 3
+    gate.set()
+    await task
+    assert reader.ocr_text_layers == {}
+    # Request page 3 now -> delivers only page 3.
+    await reader.events['ocr_request'](SimpleNamespace(data={'detail': {'page': 3, 'generation': 0}}))
+    assert list(reader.ocr_text_layers) == [3]
+    # Clearing preview clears ocr_text_layers.
+    preview.clear()
+    assert reader.ocr_text_layers == {}
+
+
+def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
+    scanned = _rotated_ocr_page(90)
+    words = ocr_layer_words(scanned)
+    detail = dict(page=2, text='Glacier 28.4', quads=[list(words[2]['quad']), list(words[3]['quad'])])
+    reads = [scanned, replace(scanned, extraction_id='ext2')]
+    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=lambda doc_id, num: reads.pop(0)))
+
+    doc = SimpleNamespace(document_id='doc', title='Survey.pdf', version='v1', revision=1)
+    citation = SimpleNamespace(document_id='doc', version='v1', extraction_id='ext1')
+    reader = SimpleNamespace(page=2, zoom=1.25, rotation=0, document_generation=0)
+    choice = pn.ui.Column()
+    writes = []
+    choice.param.watch(lambda event: writes.append(len(event.new)), 'objects')
+    answer = Mock(choice=choice, preview=SimpleNamespace(_reader=reader))
+    answer._authorize.return_value = (citation, doc)
+    answer.selection.chat.session._store = Mock()
+
+    CitationAnswer._selected(answer, 1, reader, detail)
+    assert len(writes) == 1
+    assert any('OCR · lowest word confidence 63/100' in getattr(obj, 'object', '') for obj in answer.choice)
+    ask = next(obj for obj in answer.choice if isinstance(obj, pn.ui.Button))
+    ask.clicks += 1
+    # Extraction changed on server before confirm -> rejected without calling attachments.confirm.
+    answer.selection.chat.attachments.confirm.assert_not_called()
+    assert 'Select a short, distinct line again' in answer.choice[0].object
+
+    # DocumentError during confirm while still authorized clears the stale Ask button.
+    def read_or_fail(doc_id, num):
+        if reads:
+            return reads.pop(0)
+        raise DocumentError('changed', 'Page changed')
+
+    reads.append(scanned)
+    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=read_or_fail))
+    CitationAnswer._selected(answer, 1, reader, detail)
+    ask = next(obj for obj in answer.choice if isinstance(obj, pn.ui.Button))
+    ask.clicks += 1
+    answer.selection.chat.attachments.confirm.assert_not_called()
+    assert not any(isinstance(obj, pn.ui.Button) for obj in answer.choice)
+    assert 'Select a short, distinct line again' in answer.choice[0].object
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX')
+async def test_documents_view_ocr_request_real_store_refresh_and_fail_closed(tmp_path, monkeypatch):
+    from lumen.documents.index import PassageIndex, _read as index_read
+    from lumen.documents.policy import Access, Policy
+    from lumen.documents.store import SQLiteStore
+    from lumen.flowdash.documents import LibraryFile
+    from lumen.flowdash.documents_ui import DocumentsView
+
+    store = SQLiteStore(tmp_path, 'reports', lambda *args: Access('alice', write=True))
+    collection = store.create_collection(Policy(assistant=True))
+    passages = PassageIndex(store)
+    if not passages.available:
+        pytest.skip('SQLite lacks FTS5')
+
+    def extract_rotated(stream, version):
+        first = page(version, 'Native page 1')
+        yield replace(first, page=1, page_count=2)
+        scanned = _rotated_ocr_page(90)
+        yield replace(
+            scanned, document_id=version.document_id, version=version.version,
+            extraction_id=version.extraction_id, page=2, page_count=2,
+        )
+
+    published = passages.publish(
+        store.prepare(collection, 'survey.pdf'), BytesIO(b'%PDF-1.4\n'),
+        title='Survey.pdf', parser_profile='profile', extract=extract_rotated,
+    )
+    with store.transaction() as db:
+        revision = store._current(db, published.document_id)['policy_revision']
+
+    def make_item(version=published.version, rev=revision):
+        return LibraryFile(
+            key=published.document_id, title='Survey.pdf', collection=collection,
+            size=10, status='Ready', version=version, revision=rev,
+        )
+
+    reader = SimpleNamespace(page=2, document_generation=0)
+    view = Mock(_active=True)
+    view.session._store = store
+    view.detail = SimpleNamespace(
+        item=make_item(),
+        _extraction_id=published.extraction_id,
+        preview=SimpleNamespace(_reader=reader),
+    )
+
+    # Simulate a concurrent library refresh replacing detail.item with a new equal-valued LibraryFile
+    # while _read executes on the worker thread.
+    def refreshing_read(db, build, page_num):
+        view.detail.item = make_item()
+        return index_read(db, build, page_num)
+
+    monkeypatch.setattr('lumen.flowdash.documents_ui._read', refreshing_read)
+    words = await DocumentsView._ocr_requested(view, None, reader, 2, 0)
+    assert [w['text'] for w in words] == ['Estimate', '28.4', 'Glacier', '28.4']
+    assert [w['confidence'] for w in words] == [0.95, 0.92, 0.94, 0.63]
+    view._unavailable.assert_not_called()
+
+    # Invalid page returns empty words without marking the view unavailable.
+    reader.page = 99
+    assert await DocumentsView._ocr_requested(view, None, reader, 99, 0) == []
+    view._unavailable.assert_not_called()
+
+    # Policy change fails closed.
+    reader.page = 2
+    store.set_policy(collection, Policy(assistant=False))
+    assert await DocumentsView._ocr_requested(view, None, reader, 2, 0) is None
+    assert view._unavailable.call_count == 1
+
+    # Version change fails closed even when policy revision matches the new snapshot.
+    with store.transaction() as db:
+        new_revision = store._current(db, published.document_id)['policy_revision']
+    view.detail.item = make_item(version=published.version, rev=new_revision)
+    passages.publish(
+        store.prepare(collection, 'survey.pdf'), BytesIO(b'%PDF-1.4\nupdated'),
+        title='Survey.pdf', parser_profile='profile', extract=extract_rotated,
+    )
+    assert await DocumentsView._ocr_requested(view, None, reader, 2, 0) is None
+    assert view._unavailable.call_count == 2

@@ -218,9 +218,45 @@
 
 /* Screenshots */
 .md-typeset img.lumen-shot {
+  display: block;
+  width: 100%;
   border: 1px solid var(--lumen-border);
   border-radius: var(--lumen-radius);
   box-shadow: var(--lumen-elev);
+}
+
+.md-typeset figure.lumen-figure {
+  margin: .6rem 0 1.3rem;
+}
+
+.md-typeset figure.lumen-figure > p {
+  margin: 0;
+}
+
+.md-typeset figure.lumen-figure figcaption {
+  margin: .45rem 0 0;
+  max-width: none;
+  font-size: .68rem;
+  font-style: normal;
+  color: var(--md-default-fg-color--light);
+  text-align: left;
+}
+
+.md-typeset .lead {
+  font-size: .9rem;
+  line-height: 1.55;
+  color: var(--md-default-fg-color--light);
+  margin: .4rem 0 1rem;
+}
+
+/* External FlowDash docs admonition */
+.md-typeset .admonition.flowdash {
+  background-color: transparent;
+  border: 1px solid var(--lumen-border);
+}
+
+.md-typeset .admonition.flowdash > .admonition-title::before {
+  background-color: var(--lumen-link);
 }
 
 /* Tutorial steps: `## Title { .step }` headings numbered by a counter */
