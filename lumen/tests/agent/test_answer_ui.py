@@ -114,6 +114,7 @@ _TOOL_WORDS = [
     ("add_chart", {"spec": "not a spec"}, "Drew a chart"),
     ("add_table", {"data": "paid", "name": "paid_table"}, "Showed a table"),
     ("add_map", {"data": "plants", "name": "plants_map", "spec": {}}, "Drew a map"),
+    ("add_row_map", {"data": "plants", "name": "plants_row_map"}, "Mapped rows"),
     ("add_text", {"kind": "heading", "name": "h", "text": "Orders"}, "Wrote a heading"),
     ("add_text", {"kind": "divider", "name": "d"}, "Added a divider"),
     ("update_chart", {"name": "total_chart"}, "Changed total_chart"),

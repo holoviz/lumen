@@ -29,6 +29,7 @@ from ..flowdash.save_metric import adhoc_caption
 from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
+from ._graph import _Placed
 from .authoring import _upstream_port
 from .data import columns_clause, lineage_refusal, node_disclosure
 
@@ -58,36 +59,6 @@ Decimals = Annotated[int, Field(ge=0, le=MAX_DECIMALS)]
 # How a KPI card relates to the filter bar: FlowDash's global filters filter what a view shows,
 # not the value a card is given, so a card keeps its number whatever the bar picks.
 KPI_FILTERS = "KPI cards do not follow the global filter bar's filters; tell the user if the dashboard has one."
-
-
-class _Placed:
-    """The nodes and edges a tool placed so far, undone in reverse order when a later step fails."""
-
-    def __init__(self, ops):
-        self.ops = ops
-        self.undo: list[Any] = []
-
-    def node(self, component: str, config: dict[str, Any], name: str) -> str:
-        self.ops.add_node(component, config, name=name)
-        self.undo.append(lambda: self.ops.remove_node(name))
-        return name
-
-    def connect(self, source: str, target: str, transform: list[dict[str, Any]] | None = None) -> None:
-        self.ops.connect(source, target, transform)
-        self.undo.append(lambda: self.ops.disconnect(source, target))
-
-    def rewire(self, source: str, target: str, new: str) -> None:
-        self.ops.disconnect(source, target)
-        self.undo.append(lambda: self.ops.connect(source, target))
-        self.connect(new, target)
-
-    def rollback(self) -> None:
-        for step in reversed(self.undo):
-            try:
-                step()
-            except (OperationError, KeyError, ValueError):
-                pass
-        self.undo.clear()
 
 
 def _free(ops, *names: str) -> None:

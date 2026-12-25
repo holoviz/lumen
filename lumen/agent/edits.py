@@ -30,6 +30,7 @@ from ..flowdash import (
 )
 from ..flowdash.analysis import analysis_doc
 from . import _graph
+from ._graph import EMBED_ID
 
 # The most nodes the state block lists; a dashboard with more ends it with a count.
 STATE_NODES = 60
@@ -57,6 +58,7 @@ STATE_STUB = "[The dashboard as it was at this turn; the latest user message has
 KINDS = {
     SQL_ID: "SQL", VIEW_ID: "chart", TABLE_VIEW_ID: "table", DECKGL_ID: "map", METRIC_ID: "metric",
     ANALYSIS_ID: "analysis", SOURCE_ID: "source", TABLE_ID: "table node", FILTER_ID: "filter",
+    EMBED_ID: "projection",
     _graph.HEADING_ID: "heading", _graph.MARKDOWN_ID: "markdown", _graph.DIVIDER_ID: "divider",
 }
 
@@ -152,6 +154,21 @@ def _gist(component: str, config: dict[str, Any]) -> str:
         return f"table {config.get('table')!r}"
     if component == FILTER_ID:
         return f"on {config.get('field')!r}"
+    if component == EMBED_ID:
+        if not isinstance(config, dict):
+            return ""
+        from .data import WITHHELD
+
+        if any(v == WITHHELD for v in config.values()):
+            return WITHHELD
+        parts = []
+        if isinstance(cols := config.get("columns"), list) and cols:
+            parts.append(f"columns {', '.join(map(str, cols))}")
+        if isinstance(text_cols := config.get("text_columns"), list) and text_cols:
+            parts.append(f"text {', '.join(map(str, text_cols))}")
+        if isinstance(method := config.get("method"), str) and method:
+            parts.append(method)
+        return "; ".join(parts)
     if component in _graph.TEXT_FIELDS:
         text = config.get(_graph.TEXT_FIELDS[component]) or ""
         return repr(_cut(text, STATE_TEXT_CHARS)) if text else ""

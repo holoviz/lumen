@@ -385,16 +385,15 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     "top_airline_delay": {"1/kpi_values": "W6"},
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs
-    # passed these and failed other checks of their own): a quake count over the model's own
-    # filter, a California count over the model's own match of the place, a summer flight count
-    # summed from a monthly metric across airports, its mean delays by origin and the mean across
-    # airports taken over other rows than the reference's, and a one-go penguin dashboard that ran
-    # out of requests before its count KPI, last charts and table.
-    "kpi_quakes_row": {"1/kpi_values": "W4"},
-    "california_quakes": {"1/value": "W4"},
-    "summer_dashboard": {"1/kpi_values": "W6", "1/numbers": "W6"},
+    # passed these and failed other checks of their own): wind_build placed two charts rather than
+    # three, texas_share computed state totals instead of Texas's share, remove_helpers used more
+    # requests than its budget, summer_dashboard placed one KPI rather than two, and
+    # mean_across_airports averaged the airports' means rather than over their flights.
+    "wind_build": {"1/chart_visible": "W1"},
+    "texas_share": {"1/value": "W4"},
+    "remove_helpers": {"1/requests": "W6"},
+    "summer_dashboard": {"1/kpis": "W1"},
     "mean_across_airports": {"1/kpi_values": "W6"},
-    "penguin_batch": {"1/chart_visible": "W1", "1/table_visible": "W1", "1/kpi_values": "W4"},
 }
 
 for _scenario in SCENARIOS:

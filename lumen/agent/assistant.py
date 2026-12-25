@@ -25,7 +25,7 @@ from pydantic_ai.messages import (
 )
 
 from . import _graph, documents
-from .authoring import CheckedConfig, authoring_toolset
+from .authoring import EMBED_ID, CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
 from .data import TableSearchCapability, WithheldDashboard, data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
@@ -351,6 +351,17 @@ RUN_PENDING_INSTRUCTIONS = """
   rather than generic FlowDash nodes.
 """
 
+# Added when the installed FlowDash and editor offer Data/EmbedAndProject and Views/DeckGL.
+ROW_MAP_INSTRUCTIONS = """
+- When the user asks to see the structure, clusters, similarity or outliers of a table's
+  rows, place a row map with add_row_map on a SQL, table, metric or filter node. Choose
+  sensible feature columns (numeric and low-cardinality categorical columns, plus
+  text_columns for free text when useful), pass a unique ID column as row_key rather than
+  as a feature, and optionally set category to a low-cardinality grouping column (at most
+  12 values) to colour points. In your reply, say which columns were used and that the map
+  is exploratory (distances and cluster sizes are not meaningful).
+"""
+
 # Whether agents review their turns with ``TurnGuard`` unless told otherwise, see ``create_agent``.
 # Off: in replays of the recorded scenarios the review changed no check while adding about half
 # again as many model requests.
@@ -482,15 +493,23 @@ DASHBOARD_TOOLS = {
 DATA_DASHBOARD_TOOLS = DASHBOARD_TOOLS["data"]
 
 
+def _offers_row_map(offer: Offer) -> bool:
+    """Whether ``offer`` allows placing both ``Data/EmbedAndProject`` and ``Views/DeckGL``."""
+    components = getattr(offer, "components", frozenset())
+    return EMBED_ID in components and "Views/DeckGL" in components
+
+
 def offered_instructions(text: str, offer: Offer, lays_out: bool = False) -> str:
     """
     Lumen's instructions ``text`` with the guidance for the FlowDash tools
     the run is offered, ``offer``: linking selections and reading tables
-    with add_node, citing numbers in a report with edit_report or
-    set_report, templates, pending report questions and, for an agent that
-    ``lays_out`` dashboards, laying out tiles with place_tile, or else
-    placing headline numbers.
+    with add_node, row maps when Embed and project is offered, citing
+    numbers in a report with edit_report or set_report, templates, pending
+    report questions and, for an agent that ``lays_out`` dashboards, laying
+    out tiles with place_tile, or else placing headline numbers.
     """
+    if _offers_row_map(offer):
+        text += ROW_MAP_INSTRUCTIONS
     if offer.has("add_node"):
         text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
     if offer.has("edit_report") or offer.has("set_report"):
