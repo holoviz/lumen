@@ -348,8 +348,10 @@ class _DocumentState(RunState):
             super().apply(ev.ToolCallEnd(run_id=event.run_id, tool_call_id=key), notify)
         elif isinstance(event, ev.ToolCallResult) and event.tool_call_id in self._steps:
             failed = event.is_error or self.turn.outcomes.get(event.tool_call_id) == "error"
+            reason = self.turn.outcome_reasons.get(event.tool_call_id, "") if failed else ""
             super().apply(ev.ToolCallResult(
-                run_id=event.run_id, tool_call_id=self._steps[event.tool_call_id], is_error=failed,
+                run_id=event.run_id, tool_call_id=self._steps[event.tool_call_id],
+                content=reason, is_error=failed,
             ), notify)
 
 

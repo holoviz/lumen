@@ -234,3 +234,41 @@ def test_unverified_drafts_never_reach_the_browser(page, monkeypatch, reports):
     assert "Draft claim" not in repr(frames)
     assert "example.invalid" not in repr(frames)
     expect(page.get_by_text("Sources", exact=True)).to_have_count(0)
+
+
+def test_failed_quote_check_renders_readable_reason_never_none(page, monkeypatch, reports):
+    marker = None
+
+    async def stream(messages, info):
+        nonlocal marker
+        part = messages[-1].parts[-1]
+        if isinstance(part, ToolReturnPart):
+            value = part.content
+            if part.tool_name == "list_documents":
+                yield {0: DeltaToolCall(name="read_passage", json_args=json.dumps({
+                    "document_id": value["documents"][0]["document_id"], "page": 8,
+                }))}
+            elif part.tool_name == "read_passage":
+                marker = value["passages"][0]["marker"]
+                yield {0: DeltaToolCall(name="quote_passage", json_args=json.dumps({
+                    "marker": marker, "quote": "nonexistent quote text",
+                }))}
+            elif part.tool_name == "quote_passage" and value.get("status") == "error":
+                yield {0: DeltaToolCall(name="quote_passage", json_args=json.dumps({
+                    "marker": marker, "quote": "Net growth was 28 percent.",
+                }))}
+            else:
+                yield "Net growth was 28 percent " + value["passages"][0]["marker"]
+        else:
+            yield {0: DeltaToolCall(name="list_documents", json_args="{}")}
+
+    model = FunctionModel(stream_function=stream, model_name="scripted")
+    monkeypatch.setattr(assistant, "resolve_model", lambda model_id: model)
+    _serve(page, monkeypatch).click()
+    _ask(page, "Quote the net growth sentence from page 8.")
+    expect(page.get_by_text("Net growth was 28 percent [1]", exact=True)).to_be_visible(timeout=30000)
+    steps = page.locator(".pa-step-list").first
+    expect(steps.get_by_text("Couldn't check a quote", exact=True)).to_be_visible()
+    expect(steps.get_by_text("The quote did not match a single visible span.", exact=False)).to_be_visible()
+    expect(steps.get_by_text("Retried in a later step, which succeeded.", exact=False)).to_be_visible()
+    expect(steps.get_by_text("None", exact=True)).to_have_count(0)

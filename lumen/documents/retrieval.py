@@ -62,21 +62,102 @@ def _visible(page: Page, start: int, end: int):
         yield page.resolve(quote, start=start)
 
 
+def _block_box(page: Page, start: int, end: int) -> tuple[float, float, float, float, bool] | None:
+    """Bounding box and stacking axis (True for y, False for x) of visible glyphs in [start, end)."""
+    quads = [q for q in page.quads[start:end] if q is not None]
+    if not quads:
+        return None
+    xs = [point[0] for q in quads for point in q]
+    ys = [point[1] for q in quads for point in q]
+    # A character quad's p0 -> p3 vector follows the line-stacking axis (y on unrotated text, x on 90-deg OCR).
+    first = quads[0]
+    stack_y = abs(first[3][1] - first[0][1]) >= abs(first[3][0] - first[0][0])
+    return min(xs), min(ys), max(xs), max(ys), stack_y
+
+
+def _separated(prev: tuple[float, float, float, float, bool] | None,
+               curr: tuple[float, float, float, float, bool] | None) -> bool:
+    if prev is None or curr is None or prev[4] != curr[4]:
+        return True
+    if prev[4]:
+        thickness = max(prev[3] - prev[1], curr[3] - curr[1], 1.0)
+        gap = max(prev[1] - curr[3], curr[1] - prev[3])
+    else:
+        thickness = max(prev[2] - prev[0], curr[2] - curr[0], 1.0)
+        gap = max(prev[0] - curr[2], curr[0] - prev[2])
+    return gap > thickness
+
+
+def _layout_group(groups, start: int, end: int):
+    for group in groups:
+        if group.start <= start and end <= group.end:
+            return group
+    return None
+
+
+def _in_table(group, cells, start: int, end: int) -> bool:
+    if group is not None and group.kind == 'table':
+        return True
+    return any(a < end and start < b for a, b, _, _ in cells)
+
+
+def _emit_span(page: Page, cuts: dict, start: int, end: int):
+    offset = start
+    while offset < end:
+        limit = min(end, offset + 1024)
+        left, right = _trim(cuts, offset, limit)
+        if right <= offset:
+            # The remaining number alone exceeds the anchor limit.
+            offset = cuts[limit][1]
+            continue
+        yield from _visible(page, left, right)
+        offset = right
+
+
 def passages(page: Page, start: int = 0):
-    """Split long lines at the anchor limit without normalizing the source text."""
+    """Group adjacent compatible lines up to the anchor limit without normalizing the source text."""
     cuts = _number_cuts(page.text)
+    groups = tuple(page.groups())
+    cells = page.cell_ranges()
+    run_start = run_end = None
+    run_group = None
+    prev_box = None
     for block in page.blocks:
         end = block.start + len(block.text.rstrip('\r\n'))
         offset = max(start, block.start)
-        while offset < end:
-            limit = min(end, offset + 1024)
-            left, right = _trim(cuts, offset, limit)
-            if right <= offset:
-                # The remaining number alone exceeds the anchor limit.
-                offset = cuts[limit][1]
-                continue
-            yield from _visible(page, left, right)
-            offset = right
+        if offset >= end:
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            continue
+        box = _block_box(page, offset, end) if page.text[offset:end].strip() else None
+        if box is None:
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            continue
+        group = _layout_group(groups, offset, end)
+        if _in_table(group, cells, offset, end):
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            yield from _emit_span(page, cuts, offset, end)
+            continue
+        if (run_start is not None and (
+            end - run_start > 1024 or group != run_group or _separated(prev_box, box)
+        )):
+            yield from _emit_span(page, cuts, run_start, run_end)
+            run_start = run_end = None
+        if run_start is None:
+            run_start = offset
+            run_group = group
+        run_end = end
+        prev_box = box
+    if run_start is not None:
+        yield from _emit_span(page, cuts, run_start, run_end)
 
 
 def _phrase_pattern(phrase):

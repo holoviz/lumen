@@ -784,12 +784,47 @@ async def test_local_document_chat_sends_no_request_on_a_closed_library():
 
 def test_document_steps_remain_distinct_when_provider_reuses_ids():
     state = documents._DocumentState()
-    state.start(SimpleNamespace(run_id="run", outcomes={}), "Question")
+    state.start(SimpleNamespace(run_id="run", outcomes={}, outcome_reasons={}), "Question")
     for tool in ("list_documents", "read_passage", "quote_passage"):
         state.apply(ev.ToolCallStart(run_id="run", tool_call_id="call_0", tool_name=tool))
         state.apply(ev.ToolCallResult(run_id="run", tool_call_id="call_0"))
     assert len(state.tool_calls) == 3
     assert "call_0" not in state.tool_calls
+
+
+def test_failed_document_step_shows_readable_reason_never_none():
+    from panel_flowdash.agent.steps import mark_refusals
+    from panel_flowdash.ui.chat_steps import step_data
+
+    state = documents._DocumentState()
+    mark_refusals(state)
+    turn = SimpleNamespace(
+        run_id="run",
+        outcomes={"c1": "error", "c2": "ok", "c3": "error"},
+        outcome_reasons={"c1": "The quote was outside the passage that was read."},
+    )
+    state.start(turn, "Question")
+
+    # Failed quote check with a known fixed reason, then a successful retry.
+    state.apply(ev.ToolCallStart(run_id="run", tool_call_id="c1", tool_name="quote_passage"))
+    state.apply(ev.ToolCallResult(run_id="run", tool_call_id="c1", content={"secret": "CANARY"}))
+    state.apply(ev.ToolCallStart(run_id="run", tool_call_id="c2", tool_name="quote_passage"))
+    state.apply(ev.ToolCallResult(run_id="run", tool_call_id="c2"))
+
+    # Failed quote check from an exception / unknown error (no allowlisted reason).
+    state.apply(ev.ToolCallStart(run_id="run", tool_call_id="c3", tool_name="quote_passage"))
+    state.apply(ev.ToolCallResult(run_id="run", tool_call_id="c3", content="CANARY raw error", is_error=True))
+
+    first, second, third = state.tool_calls.values()
+    assert first.status == "failed"
+    assert "The quote was outside the passage that was read." in first.error
+    assert "Retried in a later step, which succeeded." in first.error
+    assert "None" not in first.error and "CANARY" not in first.error
+    assert second.status == "success"
+    assert third.status == "failed"
+    assert third.error == ""
+    assert "error" not in step_data(third)
+    assert "None" not in repr(step_data(third)) and "CANARY" not in repr(step_data(third))
 
 
 def test_served_app_offers_lumen_nodes_over_the_data(csv):
