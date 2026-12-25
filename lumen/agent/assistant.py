@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
 from . import _graph, documents
 from .authoring import CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
-from .data import WithheldDashboard, data_toolset
+from .data import TableSearchCapability, WithheldDashboard, data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
@@ -622,7 +622,8 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     capabilities = [
         ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state), guard, calls,
         *kwargs.pop("capabilities", []), KeepTileSlots(name for name in authoring.tools if name != "update_chart"),
-        WithheldDashboard(), CheckedConfig(), ReasoningRequired(), OllamaContext(), *([ReasoningBudget()] if model_settings is None else []),
+        TableSearchCapability(), WithheldDashboard(), CheckedConfig(), ReasoningRequired(), OllamaContext(),
+        *([ReasoningBudget()] if model_settings is None else []),
     ]
     # set_config now runs the SQL it is given, so fixing a query may take a few tries, and a
     # second cut-off answer or the review after an unplaced one would otherwise end the run.

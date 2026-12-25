@@ -454,7 +454,9 @@ Indexed project documents use SQLite FTS5 by default. To include related passage
 | `static` (default when enabled) | `lumen[docs-embed]` | `minishlab/potion-base-8M` | `tokenizer.json` and `model.safetensors` |
 | `bge` | `lumen[docs-onnx]` | `BAAI/bge-small-en-v1.5` | `tokenizer.json` and `onnx/model.onnx` copied as `model.onnx` |
 
-Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project runs one local encoder process. Every 30 seconds the scheduler checks for new chunks and builds vectors from stored text in batches of 32. If the worker can't start, check the server log. It retries after ten minutes.
+Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project runs one local encoder process. Every 30 seconds the scheduler checks for new chunks and table cards and builds vectors from stored text in batches of 32. If the worker can't start, check the server log. It retries after ten minutes.
+
+To also rerank fused passage and table-card candidates with a local ONNX cross-encoder, set `LUMEN_DOCUMENT_RERANKER` to the absolute path of a read-only directory containing `tokenizer.json` and `model.onnx` (requires `lumen[docs-onnx]`). The search tool reports `hybrid+rerank` when reranking succeeds and falls back to `hybrid` on timeout or error.
 
 The search tool reports `hybrid` when it combines lexical and cosine ranks for the selected, authorized documents. It reports a `lexical:` fallback reason while the index is incomplete, if the encoder fails, if vectors and chunk IDs exceed 256 MiB per project or if semantic search takes more than two seconds. Direct PDF reads and chat model permissions don't change.
 

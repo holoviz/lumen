@@ -26,7 +26,7 @@ from ..data.catalog import (
     DEGRADED_NOTE, Metaset, get_metaset, resolve_table_slug,
 )
 from ..data.quality import lint_data
-from ..data.sharing import looks_like_pii, sharing
+from ..data.sharing import looks_like_pii, shares_values, sharing
 from ..data.sql import (
     PROMPT_OTHER_TABLES, SAMPLE_TIMEOUT, SCHEMA_MAX_TOKENS, Disclosure,
     ExplorationError, Samples, disclosure, execute_distinct_values,
@@ -38,6 +38,7 @@ from ..data.stats import get_stats_store
 from ..data.utils import (
     clean_sql, format_error, log_debug, slug_to_table_name,
 )
+from ..documents.table_cards import format_table_card
 from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
     SELECT_ID, SORT_ID, SOURCE_ID, SQL_ID, TABLE_ID, VIEW_ID, assistant_tables,
@@ -59,6 +60,9 @@ from ..flowdash.nodes import (
     effective_limit, filter_columns, result_query, result_table,
 )
 from ..flowdash.results import expand, merge, results_of
+from ..flowdash.table_cards import (
+    TABLE_SEARCH_THRESHOLD_KEY, project_table_cards,
+)
 from ..flowdash.transforms import (
     COLUMN_USES, COUNT_COLUMN, TRANSFORM_COMPONENTS,
 )
@@ -73,6 +77,16 @@ from .notices import refused
 STATS_TIMEOUT = 30
 # Tables SQLAgent's data summary describes, as its schema_tables_shown default; PROMPT_OTHER_TABLES more are named.
 SCHEMA_TABLES_SHOWN = 25
+# Measured prompt cost threshold: full table descriptions average ~161 tokens/table (o200k_base),
+# saturating SCHEMA_MAX_TOKENS (3,000) around 19 tables and reaching ~4,025 tokens at 25 tables,
+# whereas find_tables costs ~130 tokens for its schema plus ~800 tokens for top-8 cards. Above this
+# threshold the agent switches from listing every table to searching with find_tables(query).
+TABLE_SEARCH_THRESHOLD = 25
+FIND_TABLES_INSTRUCTIONS = (
+    "This project has {count:,} tables, too many to list at once. Call find_tables(query) to find "
+    "relevant tables by topic, meaning, column, unit or origin instead of listing every table, "
+    "then call describe_table(table, source) for full column statistics before writing SQL."
+)
 DESCRIBE_NOTE = "Some tables list names and types only; describe_table gives their statistics."
 # Placed nodes list_tables shows, and the characters of SQL it shows of each.
 NODES_SHOWN = 12
@@ -89,7 +103,7 @@ METRIC_FIELD_CHARS = 80
 METRIC_NAMES_CHARS = 600
 
 # The tools whose results show the model a table's name, and so count as looking at it.
-LOOKING_TOOLS = ("list_tables", "describe_table", "distinct_values")
+LOOKING_TOOLS = ("list_tables", "find_tables", "describe_table", "distinct_values")
 # Whether a query may only read tables the model has looked at, see ``looked_at``. Off until
 # measured: scripted conversations that place SQL without listing tables first trip it.
 REQUIRE_LOOKING = True
@@ -1479,6 +1493,125 @@ def _lineage_refusal(ops, node: str, context, scope) -> str | None:
     return None
 
 
+def _table_search_threshold(context: dict[str, Any]) -> int:
+    value = context.get(TABLE_SEARCH_THRESHOLD_KEY)
+    if type(value) is int and value >= 0:
+        return value
+    return TABLE_SEARCH_THRESHOLD
+
+
+def _accessible_table_count(deps: FlowDashDeps) -> tuple[int, dict[str, tuple[str | None, Source | None]]]:
+    """Count tables across all sources the assistant can currently read."""
+    ops = deps.ops
+    context = ops.editor.context
+    scope = scope_of(ops)
+    try:
+        found = _sources_by_name(deps)
+    except (PermissionError, OperationError):
+        found = {
+            ref: (None, src)
+            for ref, src in authorized_sources(context).items()
+            if not document_read(src) and (scope is None or scope.allows_source(src))
+        }
+    total = 0
+    for _, value in found.values():
+        if value is not None:
+            try:
+                total += len(_scoped_tables(ops, value, scope))
+            except Exception:
+                continue
+    return total, found
+
+
+def _use_table_search(deps: FlowDashDeps) -> tuple[bool, int]:
+    context = deps.ops.editor.context
+    threshold = _table_search_threshold(context)
+    total, _ = _accessible_table_count(deps)
+    return total > threshold, total
+
+
+class TableSearchCapability(AbstractCapability[FlowDashDeps]):
+    """Offer ``find_tables`` and its guidance once a project exceeds ``TABLE_SEARCH_THRESHOLD`` tables.
+
+    Projects at or below the threshold keep the existing compact ``list_tables``
+    workflow with zero extra tool-definition or instruction tokens.
+    """
+
+    def get_instructions(self):
+        def instructions(ctx: RunContext[FlowDashDeps]) -> str | None:
+            use_search, total = _use_table_search(ctx.deps)
+            if not use_search:
+                return None
+            return FIND_TABLES_INSTRUCTIONS.format(count=total)
+
+        return instructions
+
+    async def prepare_tools(self, ctx, tool_defs):
+        use_search, _ = _use_table_search(ctx.deps)
+        if use_search:
+            return tool_defs
+        return [tool_def for tool_def in tool_defs if tool_def.name != "find_tables"]
+
+
+async def find_tables(
+    ctx: RunContext[FlowDashDeps], query: str, source: str | None = None, limit: int = 8,
+) -> str:
+    """Search tables across every authorized Lumen source by meaning, topic, column, unit, sample value or origin.
+
+    Args:
+        query: Natural-language description of the data, metric, column, unit or topic you need.
+        source: Optional source name to restrict the search.
+        limit: Maximum number of matching table cards to return (1 to 20, default 8).
+    """
+    if not isinstance(query, str) or not query.strip() or len(query) > 512:
+        raise ModelRetry("Provide a non-empty search query of at most 512 characters.")
+    k = max(1, min(int(limit), 20))
+    ops = ctx.deps.ops
+    context = ops.editor.context
+    found = _sources_by_name(ctx.deps)
+    live_sources = {name: src for name, (_, src) in found.items() if src is not None}
+    resolved_source: str | None = None
+    if source is not None:
+        if source in live_sources:
+            resolved_source = source
+        else:
+            name, _ = resolve_source(ctx.deps, source)
+            resolved_source = name
+    manager = project_table_cards(context)
+    thread_bound = any(getattr(src, "_thread_bound", False) for src in live_sources.values())
+    if thread_bound:
+        result = manager.search(
+            query, context, ops=ops, sources=live_sources, source_filter=resolved_source, limit=k, assistant=True,
+        )
+    else:
+        result = await asyncio.to_thread(
+            manager.search,
+            query, context, ops=ops, sources=live_sources, source_filter=resolved_source, limit=k, assistant=True,
+        )
+    if result.status == "index_unavailable":
+        return "Table search index is unavailable; use list_tables instead."
+    if not result.hits:
+        return (
+            f"No matching tables found for {query!r} across {result.total_scoped:,} accessible table(s). "
+            "Try broader domain terms, synonyms, or column/unit keywords."
+        )
+    allow_samples = shares_values()
+    rendered = []
+    for hit in result.hits:
+        masked: set[str] = set()
+        if sharing.mask_pii:
+            for col in hit.card.columns:
+                if looks_like_pii(col.name, list(col.samples)):
+                    masked.add(col.name)
+        rendered.append(format_table_card(hit.card, include_samples=allow_samples, masked_columns=frozenset(masked)))
+    strategy_note = f", {result.strategy}" if result.strategy != "lexical" else ""
+    header = (
+        f"Top {len(result.hits)} of {result.total_scoped:,} accessible table(s) for {query!r}{strategy_note} "
+        "(call describe_table(table, source) for full column statistics):"
+    )
+    return header + "\n" + "\n".join(rendered)
+
+
 async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, node: str | None = None) -> str:
     """List the app's metrics, a source's tables with column types and stats, its SQL dialect and the nodes already placed.
 
@@ -1505,6 +1638,26 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
     scope = scope_of(ops)
     if scope is not None and not document_project(ops.editor.context):
         text += f"This chat is limited to this data: {scope.describe()}.\n\n"
+    threshold = _table_search_threshold(ops.editor.context)
+    if source is None:
+        counts = {
+            name: (len(_scoped_tables(ops, value, scope)) if value is not None else 0)
+            for name, (_, value) in found.items()
+        }
+        total = sum(counts.values())
+        if total > threshold:
+            summary_lines = [
+                f"- {name} ({getattr(value, 'dialect', None) or 'no'} SQL): "
+                f"{counts[name]:,} table{'s' if counts[name] != 1 else ''}" if value is not None
+                else f"- {name}: not resolved"
+                for name, (_, value) in found.items()
+            ]
+            return (
+                text
+                + f"{total:,} tables across {len(found)} source(s) (too many to list; call find_tables(query) "
+                "to search by topic, meaning, columns or origin, then describe_table(table, source)):\n"
+                + "\n".join(summary_lines)
+            )
     if source is None and len(found) > 1:
         lines = [
             f"- {name} ({getattr(value, 'dialect', None) or 'no'} SQL): "
@@ -1515,6 +1668,12 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
     name, src = resolve_source(ctx.deps, source)
     on = assistant_tables(src, ops.editor.context)
     tables = _scoped_tables(ops, src, scope)
+    if len(tables) > threshold:
+        return (
+            text
+            + f"Source {name!r} ({src.dialect} SQL) has {len(tables):,} tables, too many to list. "
+            f"Call find_tables(query, source={name!r}) to locate relevant tables, then describe_table(table, {name!r})."
+        )
     meta = await metaset(src, tables)
     await note_tables(src, meta, meta.get_top_tables(SCHEMA_TABLES_SHOWN))
     others = ", ".join(n for n in found if n != name)
@@ -1667,9 +1826,9 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
 
 def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:
     """
-    The data tools: list_tables, describe_table, distinct_values and run_sql,
+    The data tools: list_tables, find_tables, describe_table, distinct_values and run_sql,
     and with ``check`` check_data, whose findings add_sql already reports.
     """
     return FunctionToolset[FlowDashDeps](
-        [list_tables, describe_table, distinct_values, run_sql, *([check_data] if check else [])], max_retries=2,
+        [list_tables, find_tables, describe_table, distinct_values, run_sql, *([check_data] if check else [])], max_retries=2,
     )
