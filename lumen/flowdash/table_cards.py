@@ -25,11 +25,20 @@ from typing import Any
 from panel_flowdash.value_text import redact_secrets
 
 from ..data.sharing import looks_like_pii, shares_values, sharing
-from ..data.stats import ColumnStats, TableStats, get_stats_store
+from ..data.stats import (
+    ColumnStats, TableStats, get_adapter, get_stats_store, quote_identifier,
+)
+from ..documents.column_cards import (
+    ColumnCardIndex, ColumnCardRecord, ColumnSuggestionsResult, coarse_type,
+)
 from ..documents.models import DocumentError
 from ..documents.table_cards import (
     ColumnCard, TableCard, TableCardIndex, TableOrigin, TableSearchResult,
     build_document_table_card, extract_unit, make_card_id, sanitize_url,
+)
+from ..documents.value_index import (
+    MAX_CARDINALITY_INDEX, MAX_VALUE_CHARS, MAX_VALUES_PER_COLUMN, ValueIndex,
+    ValueMatchResult, match_value_candidates,
 )
 from ..sources.base import (
     BaseSQLSource, FileSource, RESTSource, Source,
@@ -63,6 +72,10 @@ _BULK_THRESHOLD = 60
 # Maximum newly added/updated cards to embed inline when no background scheduler is running.
 _INLINE_BACKFILL_MAX = 32
 _INLINE_BACKFILL_TIMEOUT = 2.0
+
+# Categorical value indexing limits per table during incremental sync.
+_VALUE_SYNC_MAX_COLS = 12
+_VALUE_QUERY_TIMEOUT = 10.0
 
 # Bump when a source's schema or metadata is explicitly invalidated.
 _DIRTY_REVISIONS: weakref.WeakKeyDictionary[Source, int] = weakref.WeakKeyDictionary()
@@ -582,14 +595,113 @@ def project_table_cards(context: dict[str, Any]) -> ProjectTableCards:
     return manager
 
 
+def _fetch_distinct_column_values(
+    source: Source,
+    table: str,
+    column: str,
+    *,
+    limit: int = MAX_VALUES_PER_COLUMN,
+    prefer_live: bool = False,
+    allow_live: bool = True,
+) -> tuple[list[tuple[str, int]], bool, int] | None:
+    """Read bounded distinct values and row counts for one column from cached stats or SQL."""
+    if not shares_values(column):
+        return None
+    if not prefer_live or not isinstance(source, BaseSQLSource):
+        stats_store = get_stats_store()
+        try:
+            tstats = stats_store.get(source, table)
+        except Exception:  # cleanup: ignore[blind-except] Best-effort cached stats lookup.
+            tstats = None
+        if tstats is not None:
+            cstats = next((c for c in tstats.columns if c.name == column), None)
+            if cstats is not None:
+                if cstats.distinct is not None and cstats.distinct > MAX_CARDINALITY_INDEX:
+                    return None
+                if cstats.values and all(isinstance(n, int) for _, n in cstats.values):
+                    pairs = [
+                        (str(v).strip(), int(n))
+                        for v, n in cstats.values
+                        if v is not None and str(v).strip() and len(str(v).strip()) <= MAX_VALUE_CHARS
+                    ]
+                    if not pairs:
+                        return None
+                    if sharing.mask_pii and looks_like_pii(column, [v for v, _ in pairs[:25]]):
+                        return None
+                    complete = bool(cstats.values_complete) and len(pairs) <= limit
+                    total = int(cstats.distinct) if cstats.distinct is not None else len(pairs)
+                    return pairs[:limit], complete, total
+
+    if allow_live and isinstance(source, BaseSQLSource):
+        try:
+            adapter = get_adapter(source, get_stats_store().profiler.max_bytes_billed)
+            qcol = quote_identifier(column, adapter.dialect)
+            query = adapter.limit(
+                f'SELECT {qcol} AS lumen_v, COUNT(*) AS lumen_n '
+                f'FROM {adapter.relation(table)} '
+                f'WHERE {qcol} IS NOT NULL '
+                f'GROUP BY {qcol} '
+                f'ORDER BY lumen_n DESC, lumen_v',
+                int(limit) + 1,
+            )
+            df = adapter.execute(query, adapter.params(table), _VALUE_QUERY_TIMEOUT)
+        except Exception:  # cleanup: ignore[blind-except] Distinct indexing is best-effort across SQL drivers.
+            return None
+        if df is None or len(df) == 0:
+            return None
+        raw_pairs = [
+            (str(v).strip(), int(n))
+            for v, n in zip(df.iloc[:, 0].tolist(), df.iloc[:, 1].tolist(), strict=False)
+            if v is not None and str(v).strip()
+        ]
+        if not raw_pairs:
+            return None
+        # Skip free-text columns with long prose values.
+        avg_len = sum(len(v) for v, _ in raw_pairs[:50]) / min(len(raw_pairs), 50)
+        if avg_len > 100:
+            return None
+        filtered = [(v, n) for v, n in raw_pairs if len(v) <= MAX_VALUE_CHARS]
+        if not filtered:
+            return None
+        if sharing.mask_pii and looks_like_pii(column, [v for v, _ in filtered[:25]]):
+            return None
+        complete = len(raw_pairs) <= limit
+        return filtered[:limit], complete, len(raw_pairs)
+
+    return None
+
+
+def _is_categorical_column(col: ColumnCard) -> bool:
+    ctype = coarse_type(col.type)
+    if ctype == 'string':
+        return True
+    if ctype == 'unknown' and col.samples:
+        return any(not s.replace('.', '', 1).replace('-', '', 1).isdigit() for s in col.samples)
+    return False
+
+
 class ProjectTableCards:
-    """Project-scoped manager that keeps ``TableCardIndex`` synchronized and enforces live per-user access."""
+    """Project-scoped manager that keeps table cards, column cards and categorical values synchronized."""
 
     def __init__(self, index: TableCardIndex, *, kick_backfill: Callable[[], None] | None = None):
         self.index = index
+        self.columns = ColumnCardIndex(index._db, semantic=index.semantic)
+        self.values = ValueIndex(index._db, semantic=index.semantic)
         self._versions: dict[str, str] = {}
+        self._refreshed_sources: set[str] = set()
         self._lock = threading.RLock()
         self._kick_backfill = kick_backfill
+
+    def is_source_fresh(self, source_ref: str, source: Source, context: Mapping[str, Any] | None) -> bool:
+        """Return True when ``source_ref`` has been synced and its version token still matches."""
+        expected = self._versions.get(source_ref)
+        if expected is None:
+            return False
+        try:
+            tables = list(listed_tables(source))
+        except Exception:  # cleanup: ignore[blind-except] Fail closed when tables cannot be listed.
+            return False
+        return _source_version_token(source, tables, context) == expected
 
     def close(self) -> None:
         self.index.close()
@@ -606,6 +718,49 @@ class ProjectTableCards:
         raw = context.get(SOURCES_KEY) or {}
         return {ref: src for ref, src in raw.items() if isinstance(src, Source) and not document_read(src)}
 
+    def _sync_source_values(
+        self, source: Source, source_ref: str, cards: Sequence[TableCard], *, refreshed: bool = False,
+    ) -> None:
+        """Seed categorical values from cached stats and invalidate stale rows on source refresh.
+
+        Live SQL ``GROUP BY`` queries are never run inside ``sync()`` under ``self._lock``;
+        uncached columns are populated lazily on demand when ``match_values`` or ``suggest_joins``
+        inspects them.
+        """
+        if not shares_values():
+            self.values.remove_source(source_ref)
+            self._refreshed_sources.discard(source_ref)
+            return
+        if refreshed:
+            self.values.remove_source(source_ref)
+            self._refreshed_sources.add(source_ref)
+            return
+        self.values.prune_source_tables(source_ref, [c.card_id for c in cards])
+        if len(cards) > _BULK_THRESHOLD:
+            return
+        for card in cards:
+            indexed_cols = 0
+            for col in card.columns:
+                if indexed_cols >= _VALUE_SYNC_MAX_COLS:
+                    break
+                if not _is_categorical_column(col):
+                    continue
+                fetched = _fetch_distinct_column_values(
+                    source, card.name, col.name, allow_live=False,
+                )
+                if fetched is None:
+                    continue
+                pairs, complete, total_distinct = fetched
+                self.values.upsert_column(
+                    source_ref,
+                    card.name,
+                    col.name,
+                    pairs,
+                    total_distinct=total_distinct,
+                    complete=complete,
+                )
+                indexed_cols += 1
+
     def sync(
         self,
         context: Mapping[str, Any],
@@ -614,7 +769,7 @@ class ProjectTableCards:
         force: bool = False,
         include_documents: bool = True,
     ) -> tuple[int, int, int]:
-        """Incrementally refresh cards for any source whose schema, metadata or publications changed."""
+        """Incrementally refresh cards, column cards and categorical values for changed sources."""
         from .nodes import SOURCES_KEY
 
         with self._lock:
@@ -632,8 +787,11 @@ class ProjectTableCards:
                 token = _source_version_token(src, tables, context)
                 if not force and self._versions.get(ref) == token:
                     continue
+                was_synced = ref in self._versions
                 cards = build_source_table_cards(src, ref, tables, context=context)
                 a, u, r = self.index.sync_source(ref, cards)
+                self.columns.sync_source(ref, cards)
+                self._sync_source_values(src, ref, cards, refreshed=was_synced)
                 added += a
                 updated += u
                 removed += r
@@ -666,6 +824,7 @@ class ProjectTableCards:
                     except (DocumentError, sqlite3.Error):
                         continue
                     a, u, r = self.index.sync_source(pub.ref, [card])
+                    self.columns.sync_source(pub.ref, [card])
                     added += a
                     updated += u
                     removed += r
@@ -677,6 +836,9 @@ class ProjectTableCards:
             for old_ref in list(self._versions):
                 if old_ref not in keep_refs and not old_ref.startswith('document_'):
                     removed += self.index.remove_source(old_ref)
+                    self.columns.remove_source(old_ref)
+                    self.values.remove_source(old_ref)
+                    self._refreshed_sources.discard(old_ref)
                     del self._versions[old_ref]
 
         if (added or updated or removed) and self.index.semantic is not None:
@@ -840,3 +1002,208 @@ class ProjectTableCards:
             total_scoped=result.total_scoped,
             truncated=result.truncated,
         )
+
+    def suggest_joins(
+        self,
+        context: Mapping[str, Any],
+        *,
+        ops: Any | None = None,
+        sources: Mapping[str, Source] | None = None,
+        tables: Sequence[str] | None = None,
+        source_filter: str | None = None,
+        kind: str = 'all',
+        limit: int = 8,
+        assistant: bool = True,
+        include_documents: bool = True,
+        assistant_model: str | None = None,
+        sync: bool = True,
+    ) -> ColumnSuggestionsResult:
+        """Suggest cross-table joins, unions and unit mismatches strictly within authorized tables."""
+        if sync:
+            self.sync(context, sources=sources, include_documents=include_documents)
+        allowed = self.allowed_cards_for(
+            context,
+            ops=ops,
+            sources=sources,
+            source_filter=source_filter,
+            assistant=assistant,
+            include_documents=include_documents,
+            assistant_model=assistant_model,
+        )
+        if not allowed:
+            return ColumnSuggestionsResult()
+        allowed_set = set(allowed)
+        focus_cards: list[str] | None = None
+        missing_tables: list[str] = []
+        if tables:
+            requested = [t.strip() for t in tables if isinstance(t, str) and t.strip()]
+            focus_set: list[str] = []
+            for req in requested:
+                low = req.lower()
+                matched = [
+                    cid for cid in allowed
+                    if cid.split('\0', 1)[1].lower() == low or cid.replace('\0', '.').lower() == low
+                ]
+                if matched:
+                    for cid in matched:
+                        if cid not in focus_set:
+                            focus_set.append(cid)
+                else:
+                    missing_tables.append(req)
+            if not focus_set or (len(requested) >= 2 and missing_tables and len(focus_set) < 2):
+                return ColumnSuggestionsResult(missing_tables=tuple(missing_tables))
+            focus_cards = focus_set
+
+        live_sources = self._sources_in_context(context, sources)
+        allow_vals = shares_values()
+
+        def allow_column_values(rec: ColumnCardRecord) -> bool:
+            if not allow_vals or rec.card_id not in allowed_set:
+                return False
+            return shares_values(rec.name, list(rec.samples[:25]))
+
+        def value_provider(source_ref: str, table_name: str, column_name: str) -> list[str] | None:
+            cid = make_card_id(source_ref, table_name)
+            if cid not in allowed_set or not shares_values(column_name):
+                return None
+            cached = self.values.get_values(source_ref, table_name, column_name, allowed_cards=allowed_set)
+            if cached is not None:
+                vals = [v for v, _ in cached[0]]
+                if not shares_values(column_name, vals[:25]):
+                    return None
+                return vals
+            src = live_sources.get(source_ref)
+            if src is None:
+                return None
+            fetched = _fetch_distinct_column_values(
+                src, table_name, column_name, prefer_live=(source_ref in self._refreshed_sources),
+            )
+            if fetched is None:
+                return None
+            pairs, complete, total_distinct = fetched
+            vals = [v for v, _ in pairs]
+            if not shares_values(column_name, vals[:25]):
+                return None
+            with self._lock:
+                self.values.upsert_column(
+                    source_ref, table_name, column_name, pairs,
+                    total_distinct=total_distinct, complete=complete,
+                )
+            return vals
+
+        result = self.columns.suggest(
+            allowed_cards=allowed,
+            focus_cards=focus_cards,
+            kind=kind,  # type: ignore[arg-type]
+            value_provider=value_provider if allow_vals else None,
+            allow_column_values=allow_column_values,
+            include_samples=allow_vals,
+            limit=limit,
+        )
+        # Recheck authorization before delivery (fail closed on concurrent revocation).
+        still_allowed = set(self.allowed_cards_for(
+            context,
+            ops=ops,
+            sources=sources,
+            source_filter=source_filter,
+            assistant=assistant,
+            include_documents=include_documents,
+            assistant_model=assistant_model,
+        ))
+        checked_joins = tuple(
+            j for j in result.joins
+            if make_card_id(j.left_source, j.left_table) in still_allowed
+            and make_card_id(j.right_source, j.right_table) in still_allowed
+        )
+        checked_unions = tuple(
+            u for u in result.unions
+            if make_card_id(u.left_source, u.left_table) in still_allowed
+            and make_card_id(u.right_source, u.right_table) in still_allowed
+        )
+        checked_mismatches = tuple(
+            mm for mm in result.unit_mismatches
+            if make_card_id(mm.left_source, mm.left_table) in still_allowed
+            and make_card_id(mm.right_source, mm.right_table) in still_allowed
+        )
+        return ColumnSuggestionsResult(
+            joins=checked_joins,
+            unions=checked_unions,
+            unit_mismatches=checked_mismatches,
+            strategy=result.strategy,
+            tables_considered=result.tables_considered,
+            total_tables=result.total_tables,
+            truncated=result.truncated,
+            missing_tables=tuple(missing_tables),
+        )
+
+    def match_values(
+        self,
+        source_ref: str,
+        table: str,
+        column: str,
+        query: str,
+        context: Mapping[str, Any],
+        *,
+        ops: Any | None = None,
+        sources: Mapping[str, Source] | None = None,
+        limit: int = 8,
+        assistant: bool = True,
+        sync: bool = True,
+    ) -> ValueMatchResult | None:
+        """Match a user-supplied string against indexed distinct values of an authorized categorical column."""
+        if not shares_values(column):
+            return None
+        if sync:
+            self.sync(context, sources=sources, include_documents=False)
+        allowed = set(self.allowed_cards_for(
+            context,
+            ops=ops,
+            sources=sources,
+            source_filter=source_ref,
+            assistant=assistant,
+            include_documents=False,
+        ))
+        card_id = make_card_id(source_ref, table)
+        if card_id not in allowed:
+            return None
+        entry = self.values.get_values(source_ref, table, column, allowed_cards=allowed)
+        if entry is None:
+            live_sources = self._sources_in_context(context, sources)
+            src = live_sources.get(source_ref)
+            if src is not None:
+                fetched = _fetch_distinct_column_values(
+                    src, table, column, prefer_live=(source_ref in self._refreshed_sources),
+                )
+                if fetched is not None:
+                    pairs, complete, total_distinct = fetched
+                    with self._lock:
+                        self.values.upsert_column(
+                            source_ref, table, column, pairs,
+                            total_distinct=total_distinct, complete=complete,
+                        )
+                    entry = (pairs, complete, total_distinct)
+        if entry is None:
+            return None
+        pairs, complete, total_distinct = entry
+        if not shares_values(column, [v for v, _ in pairs[:25]]):
+            return None
+        result = match_value_candidates(
+            query,
+            pairs,
+            limit=limit,
+            semantic=self.index.semantic,
+            complete=complete,
+            total_distinct=total_distinct,
+        )
+        # Recheck authorization before delivery (fail closed on concurrent revocation).
+        still_allowed = set(self.allowed_cards_for(
+            context,
+            ops=ops,
+            sources=sources,
+            source_filter=source_ref,
+            assistant=assistant,
+            include_documents=False,
+        ))
+        if card_id not in still_allowed or not shares_values(column, [v for v, _ in pairs[:25]]):
+            return None
+        return result

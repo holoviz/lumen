@@ -98,3 +98,24 @@ def test_widget_filter_explicit_widget_to_spec():
         }}
     )
     assert wfilter.to_spec() == {'type': 'widget', 'field': 'test', 'widget': 'panel.widgets.slider.RangeSlider'}
+
+
+def test_semantic_filter_from_spec_clones_status_and_query_is_pure():
+    schema = {'example': {'city': {'type': 'enum', 'enum': ['New York, NY', 'San Francisco, CA', 'Boston, MA']}}}
+    sfilter = Filter.from_spec({'type': 'semantic', 'field': 'city', 'label': 'City'}, schema)
+    p1 = sfilter.panel
+    p2 = sfilter.panel
+    assert p1[0] is not p2[0]
+    assert p1[1] is not p2[1]
+
+    # Updating value reactively updates both cloned status widgets without requiring query read.
+    sfilter.value = 'NYC'
+    assert "Matched 'NYC' to 'New York, NY'" in sfilter.matched_note
+    assert p1[1].value == sfilter.matched_note
+    assert p2[1].value == sfilter.matched_note
+    assert p1[1].visible is True and p2[1].visible is True
+
+    # Reading query must not mutate matched_note or _status.
+    sfilter.matched_note = 'sentinel'
+    assert sfilter.query == 'New York, NY'
+    assert sfilter.matched_note == 'sentinel'

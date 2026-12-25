@@ -396,3 +396,122 @@ async def filter_choices(config: dict[str, Any], inputs: dict[str, Any]) -> dict
     if values:
         choices["value"] = Choices(values, restrict=False)
     return choices
+
+
+def _has_pipeline_access(pipeline: Pipeline, context: Mapping[str, Any] | None) -> bool:
+    """Fail closed unless ``pipeline`` passes document-table and catalog source/table ACLs."""
+    from .access import can_access_source, can_access_table
+
+    require_access(pipeline, context)
+    source = getattr(pipeline, "source", None)
+    if source is None or not can_access_source(source, context):
+        return False
+    if pipeline.table and not can_access_table(source, pipeline.table, context):
+        return False
+    return True
+
+
+def _pipeline_distinct_strings(
+    pipeline: Pipeline,
+    field: str,
+    context: Mapping[str, Any] | None = None,
+) -> tuple[list[tuple[str, int]], bool]:
+    """Distinct string values for ``field`` and whether the list is complete."""
+    from .nodes import SOURCES_KEY
+    from .table_cards import TABLE_CARDS_KEY, ProjectTableCards
+
+    unfiltered = not (pipeline.pipeline or pipeline.filters or pipeline.transforms or pipeline.sql_transforms)
+    if unfiltered and context is not None and isinstance(manager := context.get(TABLE_CARDS_KEY), ProjectTableCards):
+        sources = context.get(SOURCES_KEY) or {}
+        source_ref = next((ref for ref, src in sources.items() if src is pipeline.source), None)
+        if source_ref is not None and pipeline.table and manager.is_source_fresh(source_ref, pipeline.source, context):
+            allowed = manager.allowed_cards_for(
+                context, source_filter=source_ref, assistant=False, include_documents=False,
+            )
+            entry = manager.values.get_values(source_ref, pipeline.table, field, allowed_cards=allowed)
+            if entry is not None:
+                return entry[0], entry[1]
+    vals = distinct_values(pipeline, field)
+    if not vals:
+        return [], False
+    return [(v, 1) for v in vals if isinstance(v, str)], True
+
+
+def suggest_filter_values(
+    pipeline: Pipeline,
+    field: str,
+    query: str,
+    *,
+    context: Mapping[str, Any] | None = None,
+    limit: int = 8,
+):
+    """Rank real stored values of ``field`` matching user text ``query`` (aliases, typos, abbreviations)."""
+    from ..documents.value_index import (
+        ValueMatchResult, match_value_candidates,
+    )
+    from .table_cards import TABLE_CARDS_KEY, ProjectTableCards
+
+    if not isinstance(pipeline, Pipeline) or not _has_pipeline_access(pipeline, context):
+        return ValueMatchResult(query=query)
+    stored, complete = _pipeline_distinct_strings(pipeline, field, context=context)
+    semantic = None
+    if context is not None and isinstance(manager := context.get(TABLE_CARDS_KEY), ProjectTableCards):
+        semantic = manager.index.semantic
+    return match_value_candidates(query, stored, limit=limit, semantic=semantic, complete=complete)
+
+
+def match_filter_value(
+    pipeline: Pipeline,
+    field: str,
+    value: Any,
+    *,
+    context: Mapping[str, Any] | None = None,
+) -> tuple[Any, list[tuple[str, str]]]:
+    """Resolve fuzzy string filter value(s) to real stored values when unambiguous.
+
+    Returns ``(resolved_value, matches)`` where ``matches`` lists ``(original, matched)``
+    pairs for any value that was resolved from user text to a stored value.
+    """
+    if not isinstance(pipeline, Pipeline) or value is None:
+        return value, []
+    if not _has_pipeline_access(pipeline, context):
+        return value, []
+    kind = (pipeline_column_types(pipeline) or {}).get(field)
+    if kind not in ("string", None):
+        return value, []
+    if isinstance(value, str):
+        items = [value]
+        single = True
+    elif isinstance(value, list) and any(isinstance(v, str) for v in value):
+        items = list(value)
+        single = False
+    else:
+        return value, []
+
+    stored, complete = _pipeline_distinct_strings(pipeline, field, context=context)
+    if not stored or not complete:
+        return value, []
+    exact = {v for v, _ in stored}
+    if all((not isinstance(item, str)) or item in exact for item in items):
+        return value, []
+
+    from ..documents.value_index import match_value_candidates
+    from .table_cards import TABLE_CARDS_KEY, ProjectTableCards
+
+    semantic = None
+    if context is not None and isinstance(manager := context.get(TABLE_CARDS_KEY), ProjectTableCards):
+        semantic = manager.index.semantic
+
+    resolved: list[Any] = []
+    matched_pairs: list[tuple[str, str]] = []
+    for item in items:
+        if not isinstance(item, str) or item in exact:
+            resolved.append(item)
+            continue
+        res = match_value_candidates(item, stored, limit=4, semantic=semantic, complete=complete)
+        if res.best is not None and res.best.value != item:
+            resolved.append(res.best.value)
+            matched_pairs.append((item, res.best.value))
+        else:
+            resolved.append(item)
+    return (resolved[0] if single else resolved), matched_pairs

@@ -3119,17 +3119,29 @@ class FilterNode(PipelineNode):
 
     _waiting = "Waiting for a pipeline and a field"
 
+    def __init__(self, **params):
+        self.matched_values: list[tuple[str, str]] = []
+        super().__init__(**params)
+
     @param.depends("pipeline", "value", "selection", "field", watch=True, on_init=True)
     def _refresh(self, *events):
         super()._refresh()
 
     def _resolve(self) -> Pipeline | None:
         if self.pipeline is None or not (self.field or self.selection is not None):
+            self.matched_values = []
             return None
         limit = row_ceiling(self.editor)
         pipeline = self.pipeline
+        self.matched_values = []
         if self.field:
-            pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
+            value = self.value
+            if filter_value(value) and (isinstance(value, str) or (isinstance(value, list) and any(isinstance(v, str) for v in value))):
+                from .choices import match_filter_value
+
+                value, matched = match_filter_value(pipeline, self.field, value, context=self._context)
+                self.matched_values = matched
+            pipeline = filtered_pipeline(pipeline, self.field, value, limit)
         if self.selection is not None and not self.selection.empty:
             selection = self.selection
             shapes = [p for p in selection.predicates if p.op == "within"]

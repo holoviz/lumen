@@ -8,9 +8,10 @@ import json
 import re
 import weakref
 
+from collections.abc import Mapping
 from dataclasses import replace
 from itertools import takewhile
-from typing import Any
+from typing import Any, Literal
 
 import sqlglot
 import yaml
@@ -38,6 +39,7 @@ from ..data.stats import get_stats_store
 from ..data.utils import (
     clean_sql, format_error, log_debug, slug_to_table_name,
 )
+from ..documents.column_cards import format_column_suggestions
 from ..documents.table_cards import format_table_card
 from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
@@ -103,7 +105,7 @@ METRIC_FIELD_CHARS = 80
 METRIC_NAMES_CHARS = 600
 
 # The tools whose results show the model a table's name, and so count as looking at it.
-LOOKING_TOOLS = ("list_tables", "find_tables", "describe_table", "distinct_values")
+LOOKING_TOOLS = ("list_tables", "find_tables", "suggest_joins", "describe_table", "distinct_values", "match_values")
 # Whether a query may only read tables the model has looked at, see ``looked_at``. Off until
 # measured: scripted conversations that place SQL without listing tables first trip it.
 REQUIRE_LOOKING = True
@@ -643,7 +645,10 @@ def preview(frame, shown: Disclosure, capped: bool = False, checks: bool = True)
     return text
 
 
-async def result_notes(source: BaseSQLSource, sql: str, frame, shown: Disclosure | None = None) -> list[str]:
+async def result_notes(
+    source: BaseSQLSource, sql: str, frame, shown: Disclosure | None = None,
+    *, context: Mapping[str, Any] | None = None,
+) -> list[str]:
     """
     The facts a query's result is reported with: whether it answers
     anything, where the dates it reads end when it reads today's date, and
@@ -658,7 +663,7 @@ async def result_notes(source: BaseSQLSource, sql: str, frame, shown: Disclosure
         root, statement = expand(sql, source)
     except (ValueError, sqlglot.errors.SqlglotError):
         return notes
-    return notes + await query_notes(root, statement, frame, _stats_of(root), shown)
+    return notes + await query_notes(root, statement, frame, _stats_of(root), shown, context=context)
 
 
 _REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -1748,6 +1753,114 @@ async def describe_table(
     return meta.table_detail(slug, include_lineage=False, columns=wanted)
 
 
+async def suggest_joins(
+    ctx: RunContext[FlowDashDeps],
+    tables: list[str] | None = None,
+    source: str | None = None,
+    kind: Literal["all", "join", "union"] = "all",
+    limit: int = 8,
+) -> str:
+    """Suggest joins, unions and unit mismatches across authorized tables using column cards and key overlap.
+
+    Returns suggestions only: always confirm key cardinality, unmatched rows and units with run_sql.
+
+    Args:
+        tables: Optional table names to focus on (one table finds partners; two or more compares them).
+        source: Optional source name to restrict suggestions to.
+        kind: "all" (default), "join", or "union".
+        limit: Maximum suggestions per section (1 to 20, default 8).
+    """
+    k = max(1, min(int(limit), 20))
+    ops = ctx.deps.ops
+    context = ops.editor.context
+    found = _sources_by_name(ctx.deps)
+    live_sources = {name: src for name, (_, src) in found.items() if src is not None}
+    resolved_source: str | None = None
+    if source is not None:
+        if source in live_sources:
+            resolved_source = source
+        else:
+            name, _ = resolve_source(ctx.deps, source)
+            resolved_source = name
+    manager = project_table_cards(context)
+    thread_bound = any(getattr(src, "_thread_bound", False) for src in live_sources.values())
+    if thread_bound:
+        result = manager.suggest_joins(
+            context, ops=ops, sources=live_sources, tables=tables,
+            source_filter=resolved_source, kind=kind, limit=k,
+            assistant=True, include_documents=False,
+        )
+    else:
+        result = await asyncio.to_thread(
+            manager.suggest_joins,
+            context, ops=ops, sources=live_sources, tables=tables,
+            source_filter=resolved_source, kind=kind, limit=k,
+            assistant=True, include_documents=False,
+        )
+    return format_column_suggestions(result, include_samples=shares_values())
+
+
+async def match_values(
+    ctx: RunContext[FlowDashDeps],
+    table: str,
+    column: str,
+    query: str,
+    source: str | None = None,
+    limit: int = 8,
+) -> str:
+    """Match a user term, abbreviation or typo against real stored values of a categorical column.
+
+    Args:
+        table: Table name.
+        column: Column name.
+        query: What the user said (e.g. "NYC", "UK", "Californa").
+        source: Source name; defaults to the one with the table.
+        limit: Maximum matched values to return (1 to 20, default 8).
+    """
+    if not isinstance(query, str) or not query.strip():
+        raise ModelRetry("Provide a non-empty value query to match.")
+    k = max(1, min(int(limit), 20))
+    name, src = resolve_source(ctx.deps, source, table)
+    table = _canonical_table(src, table)
+    context = ctx.deps.ops.editor.context
+    if not can_access_table(src, table, context):
+        return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
+    if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
+        return refusal
+    scope = scope_of(ctx.deps.ops)
+    if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
+        return refusal
+    if not shares_values(column):
+        return f"The values of {column!r} are withheld: data sharing or personal-data rules hide them."
+    manager = project_table_cards(context)
+    live_sources = {name: src}
+    if getattr(src, "_thread_bound", False):
+        result = manager.match_values(
+            name, table, column, query, context, ops=ctx.deps.ops, sources=live_sources, limit=k, assistant=True,
+        )
+    else:
+        result = await asyncio.to_thread(
+            manager.match_values,
+            name, table, column, query, context, ops=ctx.deps.ops, sources=live_sources, limit=k, assistant=True,
+        )
+    if result is None:
+        return f"No indexed categorical values available for {table}.{column}; try distinct_values instead."
+    if not result.matches:
+        return f"No stored values of {table}.{column} matched {query!r}. Call distinct_values to inspect values."
+    lines = [f"Matched stored values for {query!r} in {table}.{column}:"]
+    for m in result.matches:
+        rows = f", {m.count} rows" if m.count else ""
+        lines.append(f"- {m.value!r} ({m.reason}, score={m.score:.2f}{rows})")
+    if result.best is not None and result.best.value != query.strip():
+        lines.append(
+            f"Best match: {result.best.value!r}. Use this exact stored value in SQL and mention in your answer "
+            f"that you matched {query.strip()!r} to {result.best.value!r}."
+        )
+    elif result.ambiguous:
+        lines.append("Multiple values match closely; confirm which one the user means or include all relevant ones.")
+    return "\n".join(lines)
+
+
 async def distinct_values(
     ctx: RunContext[FlowDashDeps], table: str, column: str, like: str | None = None, source: str | None = None
 ) -> str:
@@ -1771,12 +1884,28 @@ async def distinct_values(
         return refusal
     tables = _scoped_tables(ctx.deps.ops, src, scope)
     # Only the tables the session may read, so neither resolution nor its errors reach the others
-    return await execute_distinct_values(
+    text = await execute_distinct_values(
         table, column, like, sources={(src.name, t): src for t in tables},
         metaset=await metaset(src, tables),
         timeout=QUERY_TIMEOUT,
         on_query=lambda: record_query(src, tables=[table.strip()], context=context, tool="distinct_values"),
     )
+    if like and text.startswith("No values of ") and shares_values(column):
+        manager = project_table_cards(context)
+        live_sources = {name: src}
+        if getattr(src, "_thread_bound", False):
+            matched = manager.match_values(
+                name, table, column, like, context, ops=ctx.deps.ops, sources=live_sources, limit=6, assistant=True,
+            )
+        else:
+            matched = await asyncio.to_thread(
+                manager.match_values,
+                name, table, column, like, context, ops=ctx.deps.ops, sources=live_sources, limit=6, assistant=True,
+            )
+        if matched is not None and matched.matches:
+            rendered = ", ".join(f"{m.value!r} ({m.reason}, {m.count} rows)" for m in matched.matches)
+            text += f"\nClosest matched values: {rendered}."
+    return text
 
 
 async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = None) -> str:
@@ -1813,7 +1942,7 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     if not shown.labels:
         return text
     notes = [] if capped else answer_notes(frame, shown)
-    notes += await query_notes(root, statement, frame, _stats_of(root), shown)
+    notes += await query_notes(root, statement, frame, _stats_of(root), shown, context=context)
     return text + "".join(f"\nNote: {note}" for note in notes)
 
 
@@ -1853,9 +1982,14 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
 
 def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:
     """
-    The data tools: list_tables, find_tables, describe_table, distinct_values and run_sql,
-    and with ``check`` check_data, whose findings add_sql already reports.
+    The data tools: list_tables, find_tables, suggest_joins, describe_table,
+    distinct_values, match_values and run_sql, and with ``check`` check_data,
+    whose findings add_sql already reports.
     """
     return FunctionToolset[FlowDashDeps](
-        [list_tables, find_tables, describe_table, distinct_values, run_sql, *([check_data] if check else [])], max_retries=2,
+        [
+            list_tables, find_tables, suggest_joins, describe_table, distinct_values,
+            match_values, run_sql, *([check_data] if check else []),
+        ],
+        max_retries=2,
     )
