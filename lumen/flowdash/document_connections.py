@@ -179,6 +179,11 @@ def _handle(*parts):
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
+async def _invalid_range():
+    raise DocumentError('range', 'Document range unavailable.')
+    yield b''  # pragma: no cover
+
+
 class DocumentConnections:
     """Bind one installed provider to an owner-scoped store and an operator policy.
 
@@ -267,7 +272,8 @@ class DocumentConnections:
             if replaces is not None:
                 old = self._read(db, collection, replaces)
                 options = old['options']
-                if not use_identity:
+                has_new_secrets = any(f.secret and values.get(f.name) for f in connector.fields)
+                if not use_identity and (connector.build is not ObjectStoreConnector or not has_new_secrets):
                     # Preserve references, not a snapshot of the server environment.
                     stored = masked(connector, options) | resolved_values(connector, {}, old['secret'])
                     reuse_secrets(connector, values, stored, options)
@@ -402,6 +408,7 @@ class RemoteSetup:
         if self._values.keys() - {f.name for f in connector.fields}:
             raise ConnectionDenied()
         values = {k: v.strip() for k, v in self._values.items() if v.strip()}
+        use_identity = False
         if self._remote:
             with session._store.transaction() as db:
                 current = registry.collections(db).get(self._collection)
@@ -411,8 +418,12 @@ class RemoteSetup:
             if set(values) - {f.name for f in connector.fields if f.secret}:
                 raise ConnectionDenied()
             values.update(connector.location(old['options']))
-            stored = masked(connector, old['options']) | resolved_values(connector, {}, old['secret'])
-            reuse_secrets(connector, values, stored, old['options'])
+            has_new_secrets = any(f.secret and values.get(f.name) for f in connector.fields)
+            if old['identity'] and not has_new_secrets:
+                use_identity = True
+            elif connector.build is not ObjectStoreConnector or not has_new_secrets:
+                stored = masked(connector, old['options']) | resolved_values(connector, {}, old['secret'])
+                reuse_secrets(connector, values, stored, old['options'])
         if connector.problems(values) or any(
             f.options and values.get(f.name, f.default) not in f.options.values() for f in connector.active(values)
         ):
@@ -421,20 +432,28 @@ class RemoteSetup:
             validate_bucket(values.get('bucket', ''))
             normalize_prefix(values.get('prefix', ''))
             parse_filters(values.get('filters', ''))
-            secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
-            validate_s3_credentials(secret_vals)
-        return service, values
+            if not use_identity:
+                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
+                validate_s3_credentials(secret_vals)
+        return service, values, use_identity
 
     @_private
     def _preview(self):
-        service, values = self._prepare()
+        service, values, use_identity = self._prepare()
         connector = service._connector
         location = connector.location(values)
         transport = service._policy.transport(location['endpoint'])
-        options, secret = stored_values(connector, values, signed_in=True)
+        options, secret = ({}, None) if use_identity else stored_values(connector, values, signed_in=True)
 
         def credentials():
             self._session._check()
+            if use_identity:
+                if service._identity is None:
+                    raise ConnectionDenied()
+                creds = service._identity(location)
+                if not creds or not all(isinstance(v, str) and v.strip() for v in creds.values()):
+                    raise ConnectionDenied()
+                return creds
             data = resolved_values(connector, options, secret)
             return {f.name: data[f.name] for f in connector.fields if f.secret and f.name in data}
 
@@ -468,11 +487,12 @@ class RemoteSetup:
         if not self._tested or type(seconds) is not int or seconds not in SCHEDULE.values():
             raise ConnectionDenied()
         self._tested = False
-        service, values = self._prepare()
+        service, values, use_identity = self._prepare()
         remote = self._remote
         collection, _ = service._save(
             self._collection, values, seconds=seconds, replaces=remote.ref if remote else None,
-            revision=remote.revision if remote else None, new_policy=None if remote else Policy(assistant=assistant),
+            use_identity=use_identity, revision=remote.revision if remote else None,
+            new_policy=None if remote else Policy(assistant=assistant),
         )
         return collection
 
@@ -603,11 +623,6 @@ class _BoundConnector:
         except Exception as exc:  # cleanup: ignore[blind-except] Never chain a provider exception.
             error = _provider_error(exc, item=True)
         raise error
-
-
-async def _invalid_range():
-    raise DocumentError('range', 'Document range unavailable.')
-    yield b''  # pragma: no cover
 
 
 class _BoundRange(_BoundConnector):

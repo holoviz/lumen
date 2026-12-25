@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 
+from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
 from uuid import uuid4
@@ -63,9 +64,15 @@ class AddRemote:
         return not scan.running and not scan.state.startswith('held_')
 
     def update(self, snapshot):
-        configured = getattr(getattr(getattr(self.view.session, '_service', None), '_remotes', None), 'providers', None)
-        registry = configured or PROVIDERS
-        self.providers = {key: registry.get(key, PROVIDERS[key]) for key in snapshot.providers if key in registry or key in PROVIDERS}
+        if isinstance(snapshot.providers, Mapping):
+            self.providers = dict(snapshot.providers)
+        else:
+            self.providers = {
+                key: PROVIDERS[key] for key in snapshot.providers
+                if key in PROVIDERS and (
+                    key != 's3' or any(f.name == 'endpoint' and f.options for f in PROVIDERS[key].fields)
+                )
+            }
         self.button.visible = bool(self.providers)
         if self.dialog.open and (not self.providers or (self._scan and not any(
             s.collection == self._scan.collection and s.remote == self._scan.remote and self.editable(s)

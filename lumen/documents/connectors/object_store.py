@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -36,23 +37,38 @@ CLOUD_HINT = 'Install lumen[docs-cloud] to connect S3 and cloud object stores.'
 MAX_PREFIX_LENGTH = 1024
 MAX_FILTERS_LENGTH = 256
 _MAX_ESTIMATE_SCANNED = 50_000
-_STREAM_CHUNK = 65_536
+_MAX_PINNED_VERSIONS = 1024
 
 _BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
 _IPV4_RE = re.compile(r'^\d+\.\d+\.\d+\.\d+$')
 _PROFILE_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 _REGION_RE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$')
 _CREDENTIAL_KEYS = frozenset(('access_key_id', 'secret_access_key', 'session_token'))
-_DENIED_MARKERS = ('401', '403', 'accessdenied', 'invalidaccesskeyid', 'signaturedoesnotmatch', 'expiredtoken')
-_TRANSIENT_MARKERS = (
-    '408', '429', '500', '502', '503', '504', 'timedout', 'timed out', 'timeout',
-    'error sending request', 'connection', 'reset', 'broken pipe', 'slowdown',
+_URI_FIELD_RE = re.compile(r'\b(?:uri:\s*Some\([^)]*\)|path:\s*"[^"]*")', re.DOTALL)
+_REQ_TARGET_RE = re.compile(r'\bError performing [A-Z]+ \S+ in [0-9.]+(?:ns|µs|us|ms|s)\b')
+_HTTP_STATUS_RE = re.compile(r'\bstatus(?:\s+code)?[:=\s]+(401|403|404|408|412|429|5\d\d)\b', re.IGNORECASE)
+_S3_CODE_RE = re.compile(
+    r'(?:<code[^>]*>\s*|["\']?code["\']?\s*[:=]\s*["\']?)'
+    r'(accessdenied|invalidaccesskeyid|signaturedoesnotmatch|expiredtoken|'
+    r'nosuchbucket|nosuchkey|preconditionfailed|slowdown|requesttimeout|'
+    r'serviceunavailable|internalerror)'
+    r'(?:\s*</code>|["\']|\b)',
+    re.IGNORECASE,
 )
-_MISSING_MARKERS = ('404', 'nosuchbucket', 'nosuchkey', 'not found')
-
-
-class _OffsetUnsupported(Exception):
-    """Internal signal that the backend cannot resume from a key offset."""
+_DENIED_CODES = frozenset(('accessdenied', 'invalidaccesskeyid', 'signaturedoesnotmatch', 'expiredtoken'))
+_MISSING_CODES = frozenset(('nosuchbucket', 'nosuchkey'))
+_TRANSIENT_CODES = frozenset(('slowdown', 'requesttimeout', 'serviceunavailable', 'internalerror'))
+_TRANSIENT_PHRASES = (
+    'http error: error sending request',
+    'http error: operation timed out',
+    'operation timed out',
+    'connection reset',
+    'connection refused',
+    'connection closed',
+    'broken pipe',
+    'dns error',
+    'unexpected eof',
+)
 
 
 def obstore_available() -> bool:
@@ -136,6 +152,14 @@ class S3Profile:
         if type(self.virtual_hosted_style) is not bool:
             raise ConnectionDenied()
         _origins([self.endpoint], 'https')
+        if self.virtual_hosted_style:
+            host = urlsplit(self.endpoint).hostname or ''
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                raise ConnectionDenied()
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +181,7 @@ class ObjectBackend(Protocol):
     supports_offset: bool
 
     def list_chunks(
-        self, prefix: str, *, offset: str | None = None, chunk_size: int = 256, for_estimate: bool = False,
+        self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000, for_estimate: bool = False,
     ) -> AsyncIterator[Sequence[ObjectEntry]]: ...
 
     async def head(self, key: str) -> ObjectEntry: ...
@@ -221,20 +245,32 @@ def _translate_obstore_error(exc: Exception, obstore, *, for_list: bool = False,
         return DocumentError('unavailable', 'Object store operation unavailable.')
     if isinstance(exc, errors.InvalidPathError):
         return DocumentError('unavailable', 'Object key rejected by storage backend.')
-    text = str(exc).lower()
-    if any(marker in text for marker in _DENIED_MARKERS):
+    cleaned = _REQ_TARGET_RE.sub('', _URI_FIELD_RE.sub('', str(exc)))
+    lowered = cleaned.lower()
+    status_codes = {int(match.group(1)) for match in _HTTP_STATUS_RE.finditer(cleaned)}
+    s3_codes = {match.group(1).lower() for match in _S3_CODE_RE.finditer(cleaned)}
+    if status_codes & {401, 403} or s3_codes & _DENIED_CODES:
         return ConnectionDenied()
-    if '412' in text or 'precondition' in text:
+    if 412 in status_codes or 'preconditionfailed' in s3_codes:
         return DocumentError('changed', 'Object changed during download.')
-    if any(marker in text for marker in _MISSING_MARKERS):
+    if 404 in status_codes or s3_codes & _MISSING_CODES:
         if for_estimate:
             return DocumentError('missing', 'Bucket or prefix not found.')
         if for_list:
             return ConnectionDenied()
         return DocumentError('changed', 'Object changed during download.')
-    if isinstance(exc, (TimeoutError, OSError)) or any(marker in text for marker in _TRANSIENT_MARKERS):
+    if 'error following redirect' in lowered:
+        return DocumentError('redirect', 'Object store redirect refused.')
+    if (isinstance(exc, (TimeoutError, OSError)) or
+            any(code in (408, 429) or code >= 500 for code in status_codes) or
+            s3_codes & _TRANSIENT_CODES or
+            any(phrase in lowered for phrase in _TRANSIENT_PHRASES)):
         return TransientError()
     return DocumentError('unavailable', 'Object store unavailable.')
+
+
+class _OffsetUnsupported(Exception):
+    """Internal signal that the backend cannot resume from a key offset."""
 
 
 class ObstoreBackend:
@@ -252,7 +288,7 @@ class ObstoreBackend:
             self._before_request()
 
     async def list_chunks(
-        self, prefix: str, *, offset: str | None = None, chunk_size: int = 256, for_estimate: bool = False,
+        self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000, for_estimate: bool = False,
     ) -> AsyncIterator[Sequence[ObjectEntry]]:
         self._charge()
         kwargs = {'chunk_size': chunk_size}
@@ -313,7 +349,7 @@ class ObstoreBackend:
 
         async def _stream() -> AsyncIterator[bytes]:
             try:
-                async for chunk in result.stream(min_chunk_size=_STREAM_CHUNK):
+                async for chunk in result.stream(min_chunk_size=65_536):
                     yield bytes(chunk)
             except (ConnectionDenied, TransientError, DocumentError):
                 raise
@@ -326,12 +362,18 @@ class ObstoreBackend:
 def s3_egress(profile: S3Profile) -> Callable[..., Callable[[str], ObstoreBackend]]:
     """Build an OutboundPolicy sdk_egress factory bound strictly to one S3Profile.
 
-    Disables environment credentials, IMDS, redirects and environment proxies.
+    Disables environment credentials, IMDS, plain HTTP and environment proxies,
+    and restricts direct egress to the approved profile host (or bucket-scoped
+    virtual host) via a closed proxy fallback so cross-host redirects and
+    HTTPS-to-HTTP downgrades fail closed. Same-host HTTPS redirects remain
+    governed by the underlying obstore HTTP client.
     """
     obstore = _require_obstore()
-    host = urlsplit(profile.endpoint).hostname
+    parsed = urlsplit(profile.endpoint)
+    host = parsed.hostname
     if not host:
         raise ConnectionDenied()
+    port = parsed.port
 
     def open_sdk(credentials: Mapping[str, str], *, timeout: float, max_bytes: int, before_request: Callable[[], None]):
         access_key, secret_key, session_token = validate_s3_credentials(credentials)
@@ -344,23 +386,31 @@ def s3_egress(profile: S3Profile) -> Callable[..., Callable[[str], ObstoreBacken
                 'expires_at': None,
             }
 
-        client_options = {
-            'allow_http': False,
-            'timeout': timedelta(seconds=float(timeout)),
-            'connect_timeout': timedelta(seconds=min(float(timeout), 10.0)),
-            # Override env proxies (HTTP_PROXY/HTTPS_PROXY) while permitting direct egress to the approved host only.
-            'proxy_url': 'http://127.0.0.1:1',
-            'proxy_excludes': host,
-        }
-
         def open_bucket(bucket: str) -> ObstoreBackend:
             checked = validate_bucket(bucket)
+            if profile.virtual_hosted_style:
+                # Reject dots so single-label wildcard TLS certificates verify safely.
+                if '.' in checked:
+                    raise ConnectionDenied()
+                target_host = f'{checked}.{host}'
+                endpoint = f'https://{target_host}:{port}' if port else f'https://{target_host}'
+            else:
+                target_host = host
+                endpoint = profile.endpoint
+            client_options = {
+                'allow_http': False,
+                'timeout': timedelta(seconds=float(timeout)),
+                'connect_timeout': timedelta(seconds=min(float(timeout), 10.0)),
+                # Override env proxies (HTTP_PROXY/HTTPS_PROXY) while permitting direct egress to target_host only.
+                'proxy_url': 'http://127.0.0.1:1',
+                'proxy_excludes': target_host,
+            }
             store = obstore.store.S3Store(
                 checked,
                 region=profile.region,
                 default_region=profile.region,
-                endpoint=profile.endpoint,
-                aws_endpoint_url_s3=profile.endpoint,
+                endpoint=endpoint,
+                aws_endpoint_url_s3=endpoint,
                 virtual_hosted_style_request=profile.virtual_hosted_style,
                 skip_signature=False,
                 request_payer=False,
@@ -429,14 +479,34 @@ class ObjectStoreConnector:
         # Construct the transport off the event loop (same contract as HTTPConnector).
         self._limit = min(connection.transport().max_bytes, int(connection.location.get('max_bytes', 64 << 20)))
         self._pinned_versions: dict[tuple[str, str, int], str] = {}
+        self._cached_backend: tuple[tuple, ObjectBackend] | None = None
 
-    async def _backend(self) -> ObjectBackend:
-        transport = await asyncio.to_thread(self._connection.transport)
-        credentials = await asyncio.to_thread(self._connection.credentials)
+    def _pin_version(self, pin: tuple[str, str, int], version: str) -> None:
+        if pin not in self._pinned_versions and len(self._pinned_versions) >= _MAX_PINNED_VERSIONS:
+            self._pinned_versions.pop(next(iter(self._pinned_versions)))
+        self._pinned_versions[pin] = version
+
+    def _open_backend(self) -> ObjectBackend:
+        transport = self._connection.transport()
+        credentials = self._connection.credentials()
         if not credentials:
             raise ConnectionDenied()
+        policy = getattr(transport, '_policy', None)
+        origin = getattr(transport, '_origin', None)
+        cache_key = None
+        if policy is not None:
+            egress = getattr(policy, '_egress', {}).get(origin)
+            cache_key = (id(policy), origin, id(egress), tuple(sorted(credentials.items())))
+            if self._cached_backend is not None and self._cached_backend[0] == cache_key:
+                return self._cached_backend[1]
         client = transport.sdk(credentials)
-        return client(self._bucket) if callable(client) else client
+        backend = client(self._bucket) if callable(client) else client
+        if cache_key is not None:
+            self._cached_backend = (cache_key, backend)
+        return backend
+
+    async def _backend(self) -> ObjectBackend:
+        return await asyncio.to_thread(self._open_backend)
 
     def _is_prefix_marker(self, entry: ObjectEntry) -> bool:
         return entry.size == 0 and (entry.key.endswith('/') or (bool(self._prefix) and entry.key + '/' == self._prefix))
@@ -484,7 +554,7 @@ class ObjectStoreConnector:
         matched, seen_keys = [], set()
         digest = hashlib.sha256()
         seen_count, prev_key, last_key, ordered, stopped = 0, start_after, start_after, True, False
-        scan_budget = max(limit * 4, 1000)
+        scan_budget = 1000 if for_estimate else max(limit * 4, 1000)
 
         async with aclosing(backend.list_chunks(
             self._prefix, offset=start_after, chunk_size=min(limit, 1000), for_estimate=for_estimate,
@@ -520,7 +590,7 @@ class ObjectStoreConnector:
         matched, seen_keys = [], set()
         digest = hashlib.sha256()
         seen_count = scanned_after = 0
-        scan_budget = max(limit * 4, 1000)
+        scan_budget = 1000 if for_estimate else max(limit * 4, 1000)
         stopped = False
 
         async with aclosing(backend.list_chunks(
@@ -580,9 +650,9 @@ class ObjectStoreConnector:
         limits = policy or strategy.ReadPolicy()
         files = size = pages = 0
         cursor = None
-        max_pages = max(1, _MAX_ESTIMATE_SCANNED // 256)
+        max_pages = max(1, _MAX_ESTIMATE_SCANNED // 1000)
         while True:
-            page = await self._list_page(cursor, 256, for_estimate=True)
+            page = await self._list_page(cursor, 1000, for_estimate=True)
             files += len(page.items)
             size += sum(item.size for item in page.items)
             pages += 1
@@ -611,8 +681,9 @@ class ObjectStoreConnector:
             if entry.version:
                 pinned = self._pinned_versions.get(pin)
                 if pinned is None:
-                    self._pinned_versions[pin] = entry.version
+                    self._pin_version(pin, entry.version)
                 elif pinned != entry.version:
+                    self._pinned_versions.pop(pin, None)
                     updated = self._entry_to_item(entry)
                     if updated is None:
                         raise DocumentError('changed', 'Object version changed during read.')
@@ -639,7 +710,7 @@ class ObjectStoreConnector:
                     (version and (entry.version or '') != version)):
                 raise DocumentError('changed', 'Object changed during download.')
             if byte_range is None and not expected_version and entry.version:
-                self._pinned_versions[pin] = entry.version
+                self._pin_version(pin, entry.version)
             received = 0
             async for chunk in source:
                 received += len(chunk)

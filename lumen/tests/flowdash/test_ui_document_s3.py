@@ -179,7 +179,8 @@ def test_s3_preflight_confirmation_partial_indexing_and_retry(page, s3_operator,
     wait_until(lambda: scan.collection not in service._tasks, page, timeout=15000)
     assert scan.remote.kind == 's3' and scan.remote.seconds == 86400
 
-    # Edit connection keeps destination fields locked without echoing bucket, prefix or secrets.
+    # Edit connection keeps destination fields locked without echoing bucket, prefix or secrets,
+    # and completing an edit updates the schedule and rotates credentials without re-downloading unchanged files.
     page.get_by_role('button', name='Edit connection').click()
     expect(bucket).to_be_disabled()
     expect(prefix).to_be_disabled()
@@ -189,3 +190,24 @@ def test_s3_preflight_confirmation_partial_indexing_and_retry(page, s3_operator,
     expect(access_key).to_have_value('')
     expect(secret_key).to_have_value('')
     expect(page.get_by_text('Leave credentials blank', exact=False)).to_be_visible()
+
+    gets_before_edit = srv.get_calls
+    srv.requests.clear()
+    access_key.fill('AKIAUIROTATED123')
+    secret_key.fill('ui-rotated-secret-value')
+    page.get_by_role('combobox', name='Sync schedule').click()
+    page.get_by_role('option', name='Hourly').click()
+    test_btn.click()
+    expect(page.get_by_text('Estimated transfer:', exact=False)).to_be_visible(timeout=10000)
+    expect(save_btn).to_be_enabled()
+    save_btn.click()
+    expect(save_btn).to_be_hidden(timeout=10000)
+
+    wait_until(
+        lambda: (scans := owner.library().scans) and scans[0].remote.seconds == 3600 and scans[0].collection not in service._tasks,
+        page, timeout=15000,
+    )
+    assert srv.get_calls == gets_before_edit
+    assert any('AKIAUIROTATED123' in h.get('authorization', '') for _, _, h in srv.requests)
+    expect(page.locator('body')).not_to_contain_text('ui-rotated-secret-value')
+    expect(page.locator('body')).not_to_contain_text('AKIAUIROTATED123')

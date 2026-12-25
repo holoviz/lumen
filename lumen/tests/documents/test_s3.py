@@ -6,12 +6,14 @@ import asyncio
 import json
 import logging
 import os
-import traceback
+import ssl
+import tempfile
 
-from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from importlib.util import find_spec
+from ipaddress import IPv4Address
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -23,8 +25,8 @@ from lumen.documents import DocumentError, worker
 from lumen.documents.connectors.base import ConnectionDenied, RemoteConnection
 from lumen.documents.connectors.object_store import (
     CLOUD_HINT, ObjectEntry, ObjectStoreConnector, ObstoreBackend, S3Profile,
-    normalize_prefix, obstore_available, parse_filters, s3_egress,
-    validate_bucket,
+    _translate_obstore_error, normalize_prefix, obstore_available,
+    parse_filters, s3_egress, validate_bucket,
 )
 from lumen.documents.connectors.transport import OutboundPolicy
 from lumen.documents.index import PassageIndex
@@ -86,6 +88,7 @@ class FakeS3Server:
         self.mutate_on_get: dict[str, StoredObject] = {}
         self.short_read_keys: set[str] = set()
         self.fail_keys: dict[str, int] = {}
+        self.fail_methods: dict[tuple[str, str], int] = {}
         self._server = None
         self.url = ''
 
@@ -226,8 +229,10 @@ class FakeS3Server:
             self.head_calls += 1
         else:
             self.get_calls += 1
-        if status := self.fail_keys.get(key):
-            await self._send(writer, f'{status} Error', {})
+        if status := self.fail_methods.get((method, key)) or self.fail_keys.get(key):
+            body = b'<Error><Code>AccessDenied</Code></Error>' if status == 403 else b''
+            headers_out = {'Content-Type': 'application/xml'} if body else {}
+            await self._send(writer, f'{status} Error', headers_out, body)
             return
         if method == 'GET' and key in self.mutate_on_get:
             self.objects[key] = self.mutate_on_get.pop(key)
@@ -278,24 +283,32 @@ class FakeS3Server:
 class FakeObjectBackend:
     """In-memory ObjectBackend for testing no-cursor replay, opaque keys and missing wheel."""
 
-    def __init__(self, entries: list[tuple[ObjectEntry, bytes]], *, supports_offset: bool = True, filter_prefix: bool = True):
+    def __init__(self, entries: list[tuple[ObjectEntry, bytes]], *, supports_offset: bool = True,
+                 filter_prefix: bool = True, before_request=None):
         self.supports_offset = supports_offset
         self.filter_prefix = filter_prefix
         self.entries = list(entries)
+        self.before_request = before_request
         self.list_calls = 0
         self.get_calls = 0
 
-    async def list_chunks(self, prefix: str, *, offset: str | None = None, chunk_size: int = 256,
+    async def list_chunks(self, prefix: str, *, offset: str | None = None, chunk_size: int = 1000,
                           for_estimate: bool = False):
         self.list_calls += 1
+        if self.before_request is not None:
+            self.before_request()
         items = [
             e for e, _ in self.entries
             if (not self.filter_prefix or e.key.startswith(prefix)) and (offset is None or e.key > offset)
         ]
         for i in range(0, len(items), chunk_size):
+            if i and self.before_request is not None:
+                self.before_request()
             yield items[i:i + chunk_size]
 
     async def head(self, key: str) -> ObjectEntry:
+        if self.before_request is not None:
+            self.before_request()
         for entry, _ in self.entries:
             if entry.key == key:
                 return entry
@@ -304,6 +317,8 @@ class FakeObjectBackend:
     async def get(self, key: str, *, if_match: str | None = None, version: str | None = None,
                   byte_range: tuple[int, int] | None = None):
         self.get_calls += 1
+        if self.before_request is not None:
+            self.before_request()
         for entry, data in self.entries:
             if entry.key == key:
                 if if_match and entry.etag != if_match:
@@ -312,8 +327,8 @@ class FakeObjectBackend:
                     raise DocumentError('changed', 'Version mismatch.')
                 chunk = data[byte_range[0]:byte_range[1]] if byte_range else data
 
-                async def _chunks():
-                    yield chunk
+                async def _chunks(payload=chunk):
+                    yield payload
 
                 return entry, _chunks()
         raise DocumentError('changed', 'Object disappeared.')
@@ -726,3 +741,394 @@ def test_s3_egress_locks_store_config_to_profile_and_explicit_creds():
     for bad_creds in ({}, {'access_key_id': 'only'}, {'access_key_id': 'a', 'secret_access_key': 'b', 'extra': 'c'}):
         with pytest.raises(ConnectionDenied):
             transport.sdk(bad_creds)
+
+
+@pytest.mark.parametrize('key_fragment', ['401', '403', '404', '500', 'accessdenied', 'connection'])
+@pytest.mark.parametrize('reason', [
+    'Server returned non-2xx status code: 503 Service Unavailable',
+    'HTTP error: error sending request',
+])
+def test_translate_obstore_error_ignores_status_digits_in_uri_and_timing(key_fragment, reason):
+    obstore = pytest.importorskip('obstore')
+    msg = (
+        f'Generic S3 error: Error performing GET https://objects.example.org/bucket/{key_fragment}/q1.pdf '
+        f'in 403.5µs - {reason}\n\nDebug source:\n'
+        f'Generic {{ uri: Some(https://objects.example.org/bucket/{key_fragment}/q1.pdf), '
+        f'path: "{key_fragment}/q1.pdf", elapsed: 403.5µs }}'
+    )
+    translated = _translate_obstore_error(obstore.exceptions.GenericError(msg), obstore)
+    assert isinstance(translated, TransientError)
+
+
+def test_translate_obstore_error_matches_structured_status_and_s3_codes():
+    obstore = pytest.importorskip('obstore')
+    generic = obstore.exceptions.GenericError
+    assert isinstance(_translate_obstore_error(generic('status code: 401 Unauthorized'), obstore), ConnectionDenied)
+    assert isinstance(_translate_obstore_error(generic('status: 403 Forbidden'), obstore), ConnectionDenied)
+    assert isinstance(_translate_obstore_error(generic('<Code>AccessDenied</Code>'), obstore), ConnectionDenied)
+    precond = _translate_obstore_error(generic('status code: 412 Precondition Failed'), obstore)
+    assert isinstance(precond, DocumentError) and precond.code == 'changed'
+    missing = _translate_obstore_error(generic('<Code>NoSuchBucket</Code>'), obstore, for_estimate=True)
+    assert isinstance(missing, DocumentError) and missing.code == 'missing'
+    assert isinstance(_translate_obstore_error(generic('<Code>SlowDown</Code>'), obstore), TransientError)
+    redir = _translate_obstore_error(generic('HTTP error: error following redirect'), obstore)
+    assert isinstance(redir, DocumentError) and redir.code == 'redirect'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_s3_503_on_key_containing_403_retries_instead_of_suspending(setup, indexing):
+    pytest.importorskip('obstore')
+    async with FakeS3Server(page_limit=10) as srv:
+        srv.put('reports/202403/403_report.pdf', b'Keep published', etag='"e1"')
+        policy = OutboundPolicy(https=[S3_ORIGIN], sdk_egress={S3_ORIGIN: srv.egress()})
+        service = _service(setup, policy)
+        ref = service.save(setup.collection, BASE_VALUES)
+        job = SyncJob(JobQueue(setup.store), setup.collection, service.bind(setup.collection, ref), trusted=True)
+        assert (await job.run()).ready == 1
+
+        # A 503 on a key containing 403 must be treated as transient, not ConnectionDenied.
+        srv.put('reports/202403/403_report.pdf', b'Updated content', etag='"e2"')
+        srv.fail_keys['reports/202403/403_report.pdf'] = 503
+        mid = await job.run()
+        assert mid.state == 'retrying'
+        assert len(setup.store.list()) == 1
+
+
+async def test_s3_egress_virtual_hosted_style_scopes_origin_and_excludes():
+    obstore = pytest.importorskip('obstore')
+    vhost_profile = S3Profile('aws-vhost', 'AWS VHost', S3_ORIGIN, 'us-east-1', virtual_hosted_style=True)
+    policy = OutboundPolicy(https=[S3_ORIGIN], sdk_egress={S3_ORIGIN: s3_egress(vhost_profile)})
+    opener = policy.transport(S3_ORIGIN).sdk(CREDS)
+    backend = opener(BUCKET)
+    store = backend._store
+    expected_origin = 'https://company-reports.s3.us-east-1.amazonaws.com'
+    assert store.config['endpoint'] == expected_origin
+    assert store.config['endpoint_url_s3'] == expected_origin
+    assert store.config['virtual_hosted_style_request'] in (True, 'true')
+    assert store.client_options['proxy_excludes'] == 'company-reports.s3.us-east-1.amazonaws.com'
+
+    # Verify obstore sends the endpoint's host verbatim as Host and places only /<key> in the path.
+    captured: list[tuple[str, str, str]] = []
+
+    async def capture_handler(reader, writer):
+        raw = await reader.readuntil(b'\r\n\r\n')
+        lines = raw.decode('latin-1').split('\r\n')
+        method, target, _ = lines[0].split(' ', 2)
+        host = next((line.split(':', 1)[1].strip() for line in lines[1:] if line.lower().startswith('host:')), '')
+        captured.append((method, target, host))
+        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: "e1"\r\nConnection: close\r\n\r\n')
+        await writer.drain()
+        writer.close()
+
+    srv = await asyncio.start_server(capture_handler, '127.0.0.1', 0)
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        wire_store = obstore.store.S3Store(
+            BUCKET, region='us-east-1',
+            endpoint=f'http://127.0.0.1:{port}', aws_endpoint_url_s3=f'http://127.0.0.1:{port}',
+            virtual_hosted_style_request=True, skip_signature=True,
+            client_options={'allow_http': True}, retry_config={'max_retries': 0},
+        )
+        await obstore.head_async(wire_store, 'reports/a.pdf')
+    finally:
+        srv.close()
+        await srv.wait_closed()
+    assert captured == [('HEAD', '/reports/a.pdf', f'127.0.0.1:{port}')]
+
+    # Dots in bucket names break single-label wildcard TLS certificates and must be refused.
+    with pytest.raises(ConnectionDenied):
+        opener('dotted.bucket')
+
+    # IP-literal endpoints cannot use virtual-hosted-style bucket subdomains.
+    with pytest.raises(ConnectionDenied):
+        S3Profile('ip-vhost', 'IP VHost', 'https://93.184.216.34', 'us-east-1', virtual_hosted_style=True)
+
+    # Non-default port is preserved on bucket-scoped virtual-hosted origins.
+    port_origin = 'https://objects.example.org:8443'
+    port_profile = S3Profile('port-vhost', 'Port VHost', port_origin, 'us-east-1', virtual_hosted_style=True)
+    port_store = OutboundPolicy(
+        https=[port_origin], sdk_egress={port_origin: s3_egress(port_profile)},
+    ).transport(port_origin).sdk(CREDS)(BUCKET)._store
+    assert port_store.config['endpoint'] == 'https://company-reports.objects.example.org:8443'
+    assert port_store.client_options['proxy_excludes'] == 'company-reports.objects.example.org'
+
+
+async def test_s3_egress_blocks_cross_host_redirect_and_https_downgrade():
+    obstore = pytest.importorskip('obstore')
+    x509 = pytest.importorskip('cryptography.x509')
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    # 1. Cross-host redirect must fail closed via proxy_url + proxy_excludes and never reach target.
+    target_hit = False
+
+    async def target_handler(reader, writer):
+        nonlocal target_hit
+        target_hit = True
+        await reader.readuntil(b'\r\n\r\n')
+        writer.write(b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nSECRET')
+        await writer.drain()
+        writer.close()
+
+    target_srv = await asyncio.start_server(target_handler, '127.0.0.1', 0)
+    target_port = target_srv.sockets[0].getsockname()[1]
+
+    async def cross_host_redirector(reader, writer):
+        await reader.readuntil(b'\r\n\r\n')
+        loc = f'http://localhost:{target_port}/secret'
+        writer.write(f'HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'.encode())
+        await writer.drain()
+        writer.close()
+
+    origin_srv = await asyncio.start_server(cross_host_redirector, '127.0.0.1', 0)
+    origin_port = origin_srv.sockets[0].getsockname()[1]
+    try:
+        cross_store = obstore.store.S3Store(
+            BUCKET, region='us-east-1',
+            endpoint=f'http://127.0.0.1:{origin_port}', aws_endpoint_url_s3=f'http://127.0.0.1:{origin_port}',
+            skip_signature=True,
+            client_options={'allow_http': True, 'proxy_url': 'http://127.0.0.1:1', 'proxy_excludes': '127.0.0.1'},
+            retry_config={'max_retries': 0},
+        )
+        with pytest.raises((TransientError, DocumentError, ConnectionDenied)):
+            await ObstoreBackend(cross_store).get('reports/a.pdf')
+        assert not target_hit
+    finally:
+        origin_srv.close()
+        await origin_srv.wait_closed()
+
+    # 2. HTTPS -> HTTP downgrade redirect on the same host must fail closed when allow_http=False.
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, '127.0.0.1')])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address('127.0.0.1'))]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    with tempfile.NamedTemporaryFile(suffix='.pem') as cert_file, tempfile.NamedTemporaryFile(suffix='.pem') as key_file:
+        cert_file.write(cert.public_bytes(serialization.Encoding.PEM))
+        cert_file.flush()
+        key_file.write(key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption(),
+        ))
+        key_file.flush()
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(cert_file.name, key_file.name)
+
+        async def downgrade_redirector(reader, writer):
+            await reader.readuntil(b'\r\n\r\n')
+            loc = f'http://127.0.0.1:{target_port}/secret'
+            writer.write(f'HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'.encode())
+            await writer.drain()
+            writer.close()
+
+        https_srv = await asyncio.start_server(downgrade_redirector, '127.0.0.1', 0, ssl=ssl_ctx)
+        https_port = https_srv.sockets[0].getsockname()[1]
+        try:
+            tls_store = obstore.store.S3Store(
+                BUCKET, region='us-east-1',
+                endpoint=f'https://127.0.0.1:{https_port}', aws_endpoint_url_s3=f'https://127.0.0.1:{https_port}',
+                skip_signature=True,
+                client_options={
+                    'allow_http': False,
+                    'allow_invalid_certificates': True,
+                    'proxy_url': 'http://127.0.0.1:1',
+                    'proxy_excludes': '127.0.0.1',
+                },
+                retry_config={'max_retries': 0},
+            )
+            with pytest.raises(DocumentError) as err:
+                await ObstoreBackend(tls_store).get('reports/a.pdf')
+            assert err.value.code == 'redirect'
+            assert not target_hit
+        finally:
+            https_srv.close()
+            await https_srv.wait_closed()
+            target_srv.close()
+            await target_srv.wait_closed()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_s3_rotating_sts_to_long_lived_credentials_clears_session_token(setup, indexing):
+    pytest.importorskip('obstore')
+    async with FakeS3Server(page_limit=10) as srv:
+        srv.put('reports/doc.pdf', b'STS content', etag='"e1"')
+        policy = OutboundPolicy(https=[S3_ORIGIN], sdk_egress={S3_ORIGIN: srv.egress()})
+        service = _service(setup, policy)
+        sts_values = {**BASE_VALUES, 'session_token': 'EXPIRED_STS_TOKEN'}
+        ref = service.save(setup.collection, sts_values)
+
+        # Initial sync includes x-amz-security-token.
+        await SyncJob(JobQueue(setup.store), setup.collection, service.bind(setup.collection, ref), trusted=True).run()
+        assert any(h.get('x-amz-security-token') == 'EXPIRED_STS_TOKEN' for _, _, h in srv.requests)
+
+        # Schedule-only edit (all secret fields blank) keeps the saved STS credentials intact.
+        loc_only = {k: v for k, v in BASE_VALUES.items() if k not in CREDS}
+        assert service.save(setup.collection, loc_only, replaces=ref, seconds=3600) == ref
+        srv.requests.clear()
+        await SyncJob(JobQueue(setup.store), setup.collection, service.bind(setup.collection, ref), trusted=True).run()
+        assert any(h.get('x-amz-security-token') == 'EXPIRED_STS_TOKEN' for _, _, h in srv.requests)
+
+        # Partial credential edit is refused instead of mixing old and new keys.
+        with pytest.raises(ConnectionDenied):
+            service.save(setup.collection, {**loc_only, 'access_key_id': 'AKIAONLYONE12345'}, replaces=ref)
+
+        # Rotating to long-lived IAM credentials (blank session_token) must clear the stale token.
+        rotated = {**loc_only, 'access_key_id': 'AKIALONGLIVED123', 'secret_access_key': 'new-long-lived-secret'}
+        assert service.save(setup.collection, rotated, replaces=ref) == ref
+        srv.requests.clear()
+        await SyncJob(JobQueue(setup.store), setup.collection, service.bind(setup.collection, ref), trusted=True).run()
+        assert srv.requests
+        for _, _, headers in srv.requests:
+            assert 'x-amz-security-token' not in headers
+            assert 'AKIALONGLIVED123' in headers.get('authorization', '')
+
+
+async def test_s3_estimate_large_prefixes_within_outbound_rate_limit():
+    # 50,000 non-matching objects must return (0, 0, True) cleanly within OutboundPolicy's 120 req/min budget.
+    non_matching = [(ObjectEntry(f'reports/{i:06d}.png', 10, f'"e{i}"'), b'') for i in range(55_000)]
+    policy_non = OutboundPolicy(https=[COMPAT_ORIGIN], per_minute=120, sdk_egress={
+        COMPAT_ORIGIN: lambda creds, *, timeout, max_bytes, before_request: lambda _: FakeObjectBackend(
+            non_matching, before_request=before_request,
+        ),
+    })
+    conn_non = ObjectStoreConnector(RemoteConnection(
+        'est-non', {'endpoint': COMPAT_ORIGIN, 'bucket': BUCKET, 'prefix': 'reports/'},
+        lambda: CREDS, lambda: policy_non.transport(COMPAT_ORIGIN),
+    ))
+    files, size, over = await conn_non.estimate()
+    assert (files, size, over) == (0, 0, True)
+    assert len(policy_non._requests) == 50
+
+    # >10,000 matching objects hit confirmation limit in 11 charges without exhausting the budget.
+    matching = [(ObjectEntry(f'reports/{i:06d}.pdf', 100, f'"e{i}"'), b'') for i in range(12_000)]
+    policy_match = OutboundPolicy(https=[COMPAT_ORIGIN], per_minute=120, sdk_egress={
+        COMPAT_ORIGIN: lambda creds, *, timeout, max_bytes, before_request: lambda _: FakeObjectBackend(
+            matching, before_request=before_request,
+        ),
+    })
+    conn_match = ObjectStoreConnector(RemoteConnection(
+        'est-match', {'endpoint': COMPAT_ORIGIN, 'bucket': BUCKET, 'prefix': 'reports/'},
+        lambda: CREDS, lambda: policy_match.transport(COMPAT_ORIGIN),
+    ))
+    files2, size2, over2 = await conn_match.estimate()
+    assert files2 == 11_000 and size2 == 1_100_000 and over2 is True
+    assert len(policy_match._requests) == 11
+
+
+@pytest.mark.skipif(os.name != 'posix' or not obstore_available() or find_spec('duckdb') is None,
+                    reason='Requires POSIX, obstore and duckdb')
+async def test_s3_remote_setup_edits_identity_connection_and_sts_rotation(project, setup, monkeypatch):
+    from lumen.flowdash.add_documents import AddRemote
+    from lumen.flowdash.documents import ProjectDocuments
+
+    async with FakeS3Server() as srv:
+        srv.put('reports/q1.pdf', b'%PDF-1.4 q1', etag='"e1"')
+        monkeypatch.setenv('LUMEN_DOCUMENT_S3_PROFILES', json.dumps({
+            'corp': {'label': 'Corp Object Store', 'endpoint': COMPAT_ORIGIN, 'region': 'us-east-1'},
+        }))
+        monkeypatch.setattr(document_connections, 's3_egress', lambda _profile: srv.egress())
+        service = ProjectDocuments(project)
+        identity = Mock(return_value={'access_key_id': 'AKIAIDENTITY1234', 'secret_access_key': 'identity-secret'})
+        service._remotes._services['s3']._identity = identity
+
+        owner = service.session(app())
+        snapshot = owner.library()
+        # LibraryPage exposes configured provider specs so AddRemote never traverses private session attributes.
+        s3_spec = snapshot.providers['s3']
+        endpoint_field = next(f for f in s3_spec.fields if f.name == 'endpoint')
+        assert endpoint_field.options == {'Corp Object Store': COMPAT_ORIGIN}
+        add_remote = AddRemote(SimpleNamespace(session=None))
+        add_remote.update(snapshot)
+        assert add_remote.providers['s3'] == s3_spec
+
+        # Save an operator-identity S3 connection and edit its schedule via RemoteSetup without entering secrets.
+        col = owner.create_collection()
+        s3_service = service._remotes._scoped(owner._store, 's3')
+        s3_service.save(col, {'endpoint': COMPAT_ORIGIN, 'bucket': BUCKET, 'prefix': 'reports/'},
+                        use_identity=True, seconds=0)
+        with owner._store.transaction() as db:
+            remote = service._remotes.collections(db)[col]
+        draft = RemoteSetup(owner, 's3', {}, col, remote)
+        count, size = await draft.estimate()
+        assert count == 1 and size == len(b'%PDF-1.4 q1')
+        assert draft.save(3600, False) == col
+        assert identity.called
+        with owner._store.transaction() as db:
+            updated = service._remotes.collections(db)[col]
+            record = s3_service._read(db, col, updated.ref)
+        assert updated.seconds == 3600 and record['identity'] is True
+
+        # RemoteSetup rotating STS credentials to long-lived credentials drops session_token.
+        sts_draft = RemoteSetup(owner, 's3', {
+            'endpoint': COMPAT_ORIGIN, 'bucket': BUCKET, 'prefix': 'reports/',
+            **CREDS, 'session_token': 'OLD_STS_TOKEN',
+        })
+        await sts_draft.estimate()
+        sts_col = sts_draft.save(0, False)
+        with owner._store.transaction() as db:
+            sts_remote = service._remotes.collections(db)[sts_col]
+        rotate = RemoteSetup(owner, 's3', {
+            'access_key_id': 'AKIAROTATED12345', 'secret_access_key': 'rotated-secret',
+        }, sts_col, sts_remote)
+        await rotate.estimate()
+        assert rotate.save(86400, False) == sts_col
+        srv.requests.clear()
+        await service._remotes.bind(owner._store, sts_col, sts_remote).list_page(None, 10)
+        assert srv.requests
+        assert all('x-amz-security-token' not in h for _, _, h in srv.requests)
+        assert any('AKIAROTATED12345' in h.get('authorization', '') for _, _, h in srv.requests)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_s3_version_change_same_etag_stream_growth_and_mid_sync_403(setup, indexing):
+    pytest.importorskip('obstore')
+
+    # 1. Version-ID change when ETag and size stay equal is caught via _pinned_versions in stat().
+    entry_v1 = ObjectEntry('reports/same-etag.pdf', 5, '"same-etag"', version='v1')
+    entry_v2 = ObjectEntry('reports/same-etag.pdf', 5, '"same-etag"', version='v2')
+    backend = FakeObjectBackend([(ObjectEntry('reports/same-etag.pdf', 5, '"same-etag"'), b'hello')])
+    policy = OutboundPolicy(https=[COMPAT_ORIGIN], sdk_egress={COMPAT_ORIGIN: lambda *a, **kw: lambda _: backend})
+    connector = ObjectStoreConnector(RemoteConnection(
+        'ver', {'endpoint': COMPAT_ORIGIN, 'bucket': BUCKET, 'prefix': 'reports/'},
+        lambda: CREDS, lambda: policy.transport(COMPAT_ORIGIN),
+    ))
+    discovered = (await connector.list_page(None, 10)).items[0]
+    assert discovered.version is None
+    backend.entries = [(entry_v1, b'hello')]
+    assert await connector.stat(discovered) == discovered
+    backend.entries = [(entry_v2, b'world')]
+    changed = await connector.stat(discovered)
+    assert changed.version == 'v2' and changed.validator != discovered.validator
+
+    # 2. Object growth during stream() fails closed with DocumentError('changed').
+    backend.entries = [(ObjectEntry('reports/grow.pdf', 4, '"g1"', version='v1'), b'123456789')]
+    grow_item = (await connector.list_page(None, 10)).items[0]
+    with pytest.raises(DocumentError) as grown:
+        _ = [chunk async for chunk in connector.stream(grow_item, 1024)]
+    assert grown.value.code == 'changed'
+
+    # 3. Mid-sync 403 during HEAD and during GET suspends the connection and hides publications.
+    for fail_method in ('HEAD', 'GET'):
+        async with FakeS3Server(page_limit=10) as srv:
+            srv.put('reports/doc.pdf', b'Initial version', etag='"v1"')
+            s3_policy = OutboundPolicy(https=[S3_ORIGIN], sdk_egress={S3_ORIGIN: srv.egress()})
+            s3_service = _service(setup, s3_policy)
+            col = setup.store.create_collection()
+            ref = s3_service.save(col, BASE_VALUES)
+            job = SyncJob(JobQueue(setup.store), col, s3_service.bind(col, ref), trusted=True)
+            assert (await job.run()).ready == 1
+            assert [d.title for d in setup.store.list()] == ['doc.pdf']
+
+            # Trigger re-fetch with a new ETag, then return 403 specifically on HEAD or GET (LIST still succeeds).
+            srv.put('reports/doc.pdf', b'Second version', etag='"v2"')
+            srv.fail_methods[(fail_method, 'reports/doc.pdf')] = 403
+            denied = await job.run()
+            assert denied.state == 'failed'
+            assert not setup.store.list()
