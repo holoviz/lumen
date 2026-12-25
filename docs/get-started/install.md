@@ -25,7 +25,7 @@ Lumen requires Python 3.12 or newer on Linux, macOS or Windows.
     ```
 
 !!! info "Installing the 2.0 pre-release"
-    Until Lumen 2.0 is released, `pip install lumen` installs 1.x. Lumen 2.0 also requires an unreleased `panel-flowdash` whose frontend bundles build with `esbuild`, so install both from git with Node.js and `esbuild` on your `PATH`:
+    Until Lumen 2.0 is released, both `pip install lumen` and `conda install -c conda-forge lumen` install 1.x. Lumen 2.0 also requires an unreleased `panel-flowdash` whose frontend bundles build with `esbuild`, so install both from git with Node.js and `esbuild` on your `PATH`:
 
     ```bash
     pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@b64ec738b07e88d8e6e92a2b714bb6f8412f15c5" \
@@ -55,6 +55,15 @@ Add optional extras for extra databases, document chat, spatial formats or model
 
 ```bash
 pip install 'lumen[sql,docs]'
+```
+
+## Verify the installation { .step }
+
+Check the installed version and subcommands from your terminal:
+
+```bash
+lumen --version
+lumen serve --help
 ```
 
 ## Choose a model provider { .step }
@@ -90,7 +99,7 @@ Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and uses `
 
     ```bash
     pip install 'lumen[ai-google]'
-    export GEMINI_API_KEY="..."
+    export GOOGLE_API_KEY="..."
     ```
 
     Model string: `google-gla:gemini-3.8-flash`
@@ -156,15 +165,6 @@ lumen serve sales.csv customers.parquet --agent-model openai:gpt-6-luna --show
 lumen serve data/ --agent-model openai:gpt-6-luna --show
 lumen serve sqlite:///warehouse.db --agent-model openai:gpt-6-luna --show
 lumen serve postgresql://user:pass@localhost:5432/mydb --agent-model openai:gpt-6-luna --show
-```
-
-## Verify the installation { .step }
-
-Check the installed version and subcommands from your terminal:
-
-```bash
-lumen --version
-lumen serve --help
 ```
 
 ## Next steps

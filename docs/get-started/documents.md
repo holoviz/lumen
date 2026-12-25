@@ -76,7 +76,34 @@ Lumen checks the quoted text and numbers against the cited passages, not the mod
 
 ## Inspect a citation on the original page { .step }
 
-In a signed-in document project (configured under `documents:` in `flowdash.yaml` with the PDF range endpoint enabled) or in a notebook using `answer.open_citation(0)` with `panel-pdf`, each numbered citation is an interactive badge:
+`lumen serve --documents` lists verified quotes under **Sources**. To highlight a citation directly on the original PDF page against the same folder, open `examples/documents/` from a notebook with `DocumentLibrary.from_folder` and call `answer.open_citation(0)` (pass a pydantic-ai `Model` object from `infer_model` so `open_citation` can verify the approved model):
+
+```python
+from pathlib import Path
+from pydantic_ai.models import infer_model
+from lumen.documents import DocumentLibrary
+from lumen.notebook import aask
+
+library = DocumentLibrary.from_folder(Path("examples/documents").resolve())
+model = infer_model("openrouter:openai/gpt-6-luna")
+answer = await aask(
+    "According to page 1 of usgs-mcs2025-rare-earths.pdf, what was U.S. domestic production in 2024? Quote the exact sentence.",
+    llm=model,
+    documents=library,
+    allow_document_text=True,
+)
+[(c.title, c.page, c.start, c.end) for c in answer.citations]
+```
+
+```text
+[('usgs-mcs2025-rare-earths.pdf', 1, 209, 298)]
+```
+
+Display `answer.open_citation(0)` in the next cell while `library` is still open. With `panel-pdf` installed (`lumen[docs]`), it returns a `PDFViewer` scrolled to page 1 with **Citation 1** highlighted over the exact quoted sentence (without `panel-pdf`, it shows the verified quote text). Call `library.close()` when you finish inspecting citations.
+
+### Citation popover and inspector in a signed-in project
+
+In a signed-in document project (configured under `documents:` in `flowdash.yaml` with the PDF range endpoint enabled), every `[1]` marker in the web app is an interactive badge:
 
 - Hover over `[1]` or focus it with <kbd>Tab</kbd> to open the citation popover with the document name, collection ID, page number and exact verified excerpt.
 

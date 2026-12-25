@@ -79,6 +79,10 @@ SECTIONS = {
             "Chat with a folder of PDFs",
             "lumen serve --documents with verified quotes, numbered sources and citation inspection",
         ),
+        "reference/notebook.md": (
+            "Notebook API",
+            "source.overview, ask_many, source.check, cassettes, spatial/gridded queries, front ends and data sharing",
+        ),
     },
     ("Set up", "Pick an LLM and connect your data sources."): {
         "configuration/llm_providers.md": (
@@ -115,7 +119,7 @@ EXAMPLES = {
 OPTIONAL_LINKS = {
     "Release notes": ("https://github.com/holoviz/lumen/releases", "what changed in each version"),
     "What reaches the model": (
-        f"{MARKDOWN_URL}/get-started/notebook.md",
+        f"{MARKDOWN_URL}/reference/notebook.md",
         "its sharing section: what prompts contain, and the share and mask_pii settings that limit it",
     ),
 }

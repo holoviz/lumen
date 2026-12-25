@@ -30,7 +30,7 @@ lumen serve data/flights data/weather.db --project flowdash.yaml \
   --agent-model openrouter:openai/gpt-6-luna --show
 ```
 
-Sign in as `ana` with password `ana-demo` (the throwaway analyst account from `demo_users.json`) so you can see both sources and edit dashboards. If `PANEL_COOKIE_SECRET` is already set in your shell, omit `--cookie-secret`.
+Sign in as `ana` with password `ana-demo` (the throwaway analyst account from `demo_users.json`) so you can see both sources and edit dashboards. If `PANEL_COOKIE_SECRET` is already set in your shell, omit `--cookie-secret`. On Windows, `lumen serve` names the weather source after its full path, so *Weather and fleet* cannot find it; run `python serve.py` instead.
 
 <figure class="lumen-figure" markdown>
 ![The NYC Flight Operations Ask home page showing flights and weather data chips, suggested questions and Your data](../assets/images/get-started/nyc-home-light.webp#only-light){ .lumen-shot }
@@ -70,7 +70,7 @@ Open the step summary above the answer. Each line shows what the assistant did (
 
 ## Add it to a dashboard { .step }
 
-Select **+ Add to...** on the answer card and pick **Airport operations** (or choose **Make a dashboard** in the top bar to turn an entire chat into a new dashboard). The new tile runs the same query, so the dashboard's filter bar and airport picker narrow it alongside every other tile.
+Select **Add to…** on the answer card and pick **Airport operations** (or choose **Make a dashboard** in the top bar to turn an entire chat into a new dashboard). The new tile runs the same query, so the dashboard's filter bar and airport picker narrow it alongside every other tile.
 
 Open **Dashboards > Airport operations** to see your tile next to the seeded KPIs, monthly on-time trend, airport bar chart and delay-by-hour chart.
 

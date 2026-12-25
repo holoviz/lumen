@@ -107,7 +107,11 @@ def save_webp(target, path: Path, quality: int = 88) -> Path:
     raw = target.screenshot(type="png", animations="disabled", timeout=120_000)
     with Image.open(io.BytesIO(raw)) as img:
         img.save(path, format="WEBP", quality=quality, method=6)
-    sys.stdout.write(f"wrote {path.relative_to(ROOT)}\n")
+    try:
+        label = path.relative_to(ROOT)
+    except ValueError:
+        label = path
+    sys.stdout.write(f"wrote {label}\n")
     sys.stdout.flush()
     return path
 
@@ -139,29 +143,36 @@ def launch_server(cmd: list[str], cwd: Path, url: str, env: dict[str, str] | Non
             proc.wait(timeout=5)
 
 
+def _body_luma(page: Page) -> float:
+    return float(page.evaluate("""() => {
+        const bg = getComputedStyle(document.body).backgroundColor;
+        const m = bg.match(/\\d+/g);
+        if (!m) return 255;
+        return 0.2126 * Number(m[0]) + 0.7152 * Number(m[1]) + 0.0722 * Number(m[2]);
+    }"""))
+
+
 def _apply_scheme(page: Page, scheme: str) -> None:
     """Ensure the app matches ``scheme`` even if FlowDash defaults to light."""
     page.emulate_media(color_scheme=scheme)
     # Wait for the app shell to finish rendering, then toggle if the background
     # does not match the requested color scheme.
     page.wait_for_timeout(1200)
-    bg_luma = page.evaluate("""() => {
-        const bg = getComputedStyle(document.body).backgroundColor;
-        const m = bg.match(/\\d+/g);
-        if (!m) return 255;
-        return 0.2126 * Number(m[0]) + 0.7152 * Number(m[1]) + 0.0722 * Number(m[2]);
-    }""")
-    is_dark = bg_luma < 128
+    bg_luma = _body_luma(page)
     want_dark = scheme == "dark"
-    if is_dark != want_dark:
+    if (bg_luma < 128) != want_dark:
         toggle = page.locator(
             'button[aria-label*="theme" i], button[aria-label*="dark" i], '
             'button[aria-label*="light" i], button[title*="theme" i], '
             'button[title*="dark" i], button[title*="light" i]'
         ).filter(visible=True).first
-        if toggle.count():
-            toggle.click()
-            page.wait_for_timeout(1200)
+        if not toggle.count():
+            raise RuntimeError(f"Could not find a theme toggle to switch to {scheme!r} mode (body luma={bg_luma:.1f})")
+        toggle.click()
+        page.wait_for_timeout(1200)
+        bg_luma = _body_luma(page)
+        if (bg_luma < 128) != want_dark:
+            raise RuntimeError(f"Theme did not switch to {scheme!r} mode after toggling (body luma={bg_luma:.1f})")
 
 
 def _login_basic_auth(page: Page, base: str, username: str, password: str) -> None:
@@ -293,7 +304,7 @@ def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path
                 _apply_scheme(page, scheme)
                 written.append(save_webp(page, section_dir / f"nyc-dashboard-{scheme}.webp", cfg.quality))
 
-                # 5. Airport operations Dataflow graph
+                # 4. Airport operations Dataflow graph
                 page.goto(f"{base}/asset/airport-operations?edit=true&view=dataflow", wait_until="domcontentloaded")
                 page.locator(".react-flow__controls-fitview").first.wait_for(timeout=60_000)
                 page.wait_for_timeout(3000)
@@ -302,14 +313,14 @@ def _capture_nyc_flights(browser: Browser, cfg: CaptureConfig, section_dir: Path
                 page.wait_for_timeout(2000)
                 written.append(save_webp(page, section_dir / f"nyc-graph-{scheme}.webp", cfg.quality))
 
-                # 6. Data > Tables (T3)
+                # 5. Data > Tables (T3)
                 page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
                 page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
                 page.wait_for_timeout(4000)
                 _apply_scheme(page, scheme)
                 written.append(save_webp(page, section_dir / f"nyc-data-tables-{scheme}.webp", cfg.quality))
 
-                # 7. Data > Metrics (T3)
+                # 6. Data > Metrics (T3)
                 page.goto(f"{base}/data/metrics", wait_until="domcontentloaded")
                 page.get_by_text("departures", exact=False).first.wait_for(timeout=45_000)
                 page.wait_for_timeout(4000)
@@ -424,68 +435,72 @@ def _capture_local_documents(browser: Browser, cfg: CaptureConfig, section_dir: 
     return written
 
 
-def _extract_pdf_pages(stream, version):
-    from lumen.documents.extractors.pdf import _extract
-    from lumen.documents.worker import _decode
+@contextmanager
+def _hosted_document_demo(cfg: CaptureConfig):
+    """Serve a temporary signed-in document project populated with ``examples/documents/``.
 
-    data = stream.read()
-    number = 1
-    while True:
-        page = _decode(
-            json.dumps(_extract(data, number)).encode(),
-            version.document_id, version.version, version.extraction_id, number,
-        )
-        yield page
-        if number == page.page_count:
-            break
-        number += 1
-
-
-def _login_cookie(user: str, secret: str) -> list[dict]:
-    from panel.util import base64url_encode
-    from tornado.web import create_signed_value
-
-    info = {
-        "login": user,
-        "email": f"{user}@example.org",
-        "email_verified": True,
-        "exp": int(time.time()) + 3600,
-    }
-    cookies = []
-    for name, value in (
-        ("user", user),
-        ("id_token", base64url_encode(json.dumps(info))),
-    ):
-        signed = create_signed_value(secret, name, value).decode()
-        cookies.append({"name": name, "value": signed, "domain": "127.0.0.1", "path": "/"})
-    return cookies
-
-
-def _capture_document_citations(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
-    """T5b: Citation popover and PDF inspector on the USGS PDFs in ``examples/documents/``."""
+    Private scaffolding lives in this one helper because hosted ``ProjectDocuments``
+    cannot be driven via a local ``lumen serve --project ... --basic-auth`` subprocess:
+    hosted documents reject basic-auth sign-in (requiring an OAuth identity) and hosted
+    folder sync requires rootless Podman on Linux with a pinned parser image ID.
+    """
     from types import SimpleNamespace
 
     import panel as pn
     import yaml
 
+    from panel.util import base64url_encode
     from panel_flowdash.auth import Identity
+    from tornado.web import create_signed_value
 
+    from lumen.documents.extractors.pdf import _extract
     from lumen.documents.index import PassageIndex
     from lumen.documents.policy import Policy
+    from lumen.documents.worker import _decode
     from lumen.flowdash.app import build_project_routes
     from lumen.flowdash.documents_routes import document_patterns
     from lumen.flowdash.project import DOCUMENT_SERVICE
 
+    def _extract_pdf_pages(stream, version):
+        data = stream.read()
+        number = 1
+        while True:
+            page = _decode(
+                json.dumps(_extract(data, number)).encode(),
+                version.document_id, version.version, version.extraction_id, number,
+            )
+            yield page
+            if number == page.page_count:
+                break
+            number += 1
+
+    def _login_cookies(user: str, secret: str) -> list[dict]:
+        info = {
+            "login": user,
+            "email": f"{user}@example.org",
+            "email_verified": True,
+            "exp": int(time.time()) + 3600,
+        }
+        return [
+            {
+                "name": name,
+                "value": create_signed_value(secret, name, value).decode(),
+                "domain": "127.0.0.1",
+                "path": "/",
+            }
+            for name, value in (("user", user), ("id_token", base64url_encode(json.dumps(info))))
+        ]
+
     port = free_port()
     prefix = "/docs-demo"
     base = f"http://127.0.0.1:{port}{prefix}"
-    written: list[Path] = []
     secret = os.urandom(24).hex()
     prev_cwd = Path.cwd()
     prev_secret = os.environ.get("PANEL_COOKIE_SECRET")
     prev_expiry = os.environ.get("PANEL_OAUTH_EXPIRY")
     prev_oauth = pn.config.oauth_provider
     prev_auth_cb = pn.config.authorize_callback
+    prev_encryption = pn.state.encryption
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -509,6 +524,7 @@ def _capture_document_citations(browser: Browser, cfg: CaptureConfig, section_di
         }), encoding="utf-8")
 
         os.chdir(tmp_path)
+        server = None
         try:
             routes, project = build_project_routes(
                 project=project_yaml,
@@ -547,54 +563,11 @@ def _capture_document_citations(browser: Browser, cfg: CaptureConfig, section_di
                 extra_patterns=document_patterns(service),
                 websocket_origin=[f"127.0.0.1:{port}", f"localhost:{port}"],
             )
-            try:
-                wait_for_server(f"{base}/")
-                cookies = _login_cookie("bob", secret)
-                ctx = browser.new_context(
-                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
-                )
-                ctx.add_cookies(cookies)
-                page = ctx.new_page()
-                page.goto(f"{base}/", wait_until="domcontentloaded")
-                chips = page.locator(".flowdash-home-chips")
-                chips.get_by_text(re.compile(r"Collection .*3 PDFs")).click(timeout=30_000)
-                composer = page.locator(".flowdash-home-ask textarea").first
-                composer.fill(DOCS_QUESTION)
-                composer.press("Enter")
-                page.get_by_role("button", name="Allow this question").click(timeout=20_000)
-                badge = page.get_by_role("button", name="Inspect source 1")
-                expect(badge).to_be_visible(timeout=90_000)
-                page.wait_for_timeout(1500)
-
-                for scheme in ("light", "dark"):
-                    _apply_scheme(page, scheme)
-                    # Popover on focus
-                    badge.focus()
-                    expect(page.get_by_role("tooltip").first).to_be_visible(timeout=10_000)
-                    page.wait_for_timeout(800)
-                    written.append(
-                        save_webp(page, section_dir / f"docs-citation-popover-{scheme}.webp", cfg.quality)
-                    )
-
-                    # Split inspector with highlighted PDF page
-                    badge.press("Enter")
-                    reader = page.locator(".pdf-reader")
-                    expect(reader.get_by_role("button", name="Citation 1")).to_be_visible(timeout=20_000)
-                    page.wait_for_timeout(2000)
-                    written.append(
-                        save_webp(page, section_dir / f"docs-citation-inspector-{scheme}.webp", cfg.quality)
-                    )
-                    # Close inspector before switching theme for the next pass
-                    close_btn = page.get_by_role("button", name=re.compile("Close", re.I)).filter(visible=True).first
-                    if close_btn.count():
-                        close_btn.click()
-                    else:
-                        page.keyboard.press("Escape")
-                    page.wait_for_timeout(800)
-                ctx.close()
-            finally:
-                server.stop()
+            wait_for_server(f"{base}/")
+            yield base, _login_cookies("bob", secret)
         finally:
+            if server is not None:
+                server.stop()
             os.chdir(prev_cwd)
             if prev_secret is None:
                 os.environ.pop("PANEL_COOKIE_SECRET", None)
@@ -606,6 +579,55 @@ def _capture_document_citations(browser: Browser, cfg: CaptureConfig, section_di
                 os.environ["PANEL_OAUTH_EXPIRY"] = prev_expiry
             pn.config.oauth_provider = prev_oauth
             pn.config.authorize_callback = prev_auth_cb
+            pn.state.encryption = prev_encryption
+
+
+def _capture_document_citations(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """T5b: Citation popover and PDF inspector on the USGS PDFs in ``examples/documents/``."""
+    written: list[Path] = []
+    with _hosted_document_demo(cfg) as (base, cookies):
+        ctx = browser.new_context(
+            viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+        )
+        ctx.add_cookies(cookies)
+        page = ctx.new_page()
+        page.goto(f"{base}/", wait_until="domcontentloaded")
+        chips = page.locator(".flowdash-home-chips")
+        chips.get_by_text(re.compile(r"Collection .*3 PDFs")).click(timeout=30_000)
+        composer = page.locator(".flowdash-home-ask textarea").first
+        composer.fill(DOCS_QUESTION)
+        composer.press("Enter")
+        page.get_by_role("button", name="Allow this question").click(timeout=20_000)
+        badge = page.get_by_role("button", name="Inspect source 1")
+        expect(badge).to_be_visible(timeout=90_000)
+        page.wait_for_timeout(1500)
+
+        for scheme in ("light", "dark"):
+            _apply_scheme(page, scheme)
+            # Popover on focus
+            badge.focus()
+            expect(page.get_by_role("tooltip").first).to_be_visible(timeout=10_000)
+            page.wait_for_timeout(800)
+            written.append(
+                save_webp(page, section_dir / f"docs-citation-popover-{scheme}.webp", cfg.quality)
+            )
+
+            # Split inspector with highlighted PDF page
+            badge.press("Enter")
+            reader = page.locator(".pdf-reader")
+            expect(reader.get_by_role("button", name="Citation 1")).to_be_visible(timeout=20_000)
+            page.wait_for_timeout(2000)
+            written.append(
+                save_webp(page, section_dir / f"docs-citation-inspector-{scheme}.webp", cfg.quality)
+            )
+            # Close inspector before switching theme for the next pass
+            close_btn = page.get_by_role("button", name=re.compile("Close", re.I)).filter(visible=True).first
+            if close_btn.count():
+                close_btn.click()
+            else:
+                page.keyboard.press("Escape")
+            page.wait_for_timeout(800)
+        ctx.close()
     return written
 
 
@@ -636,6 +658,10 @@ SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
 }
 
+SECTION_GROUPS: dict[str, frozenset[str]] = {
+    "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+}
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -664,9 +690,18 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(f"{name}\n")
         return 0
 
-    selected = args.section or ["all"]
+    selected = list(dict.fromkeys(args.section or ["all"]))
     if "all" in selected:
         selected = list(SECTIONS)
+
+    if args.only:
+        valid = set().union(*(SECTION_GROUPS.get(name, frozenset()) for name in selected))
+        unknown = sorted(set(args.only) - valid)
+        if unknown:
+            parser.error(
+                f"Unknown --only group(s): {', '.join(unknown)}. "
+                f"Valid for {', '.join(selected)}: {', '.join(sorted(valid))}"
+            )
 
     cfg = CaptureConfig(
         model=args.model,
@@ -674,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         only=frozenset(args.only),
         quality=args.quality,
     )
-    for name in dict.fromkeys(selected):
+    for name in selected:
         SECTIONS[name](cfg)
     return 0
 

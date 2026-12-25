@@ -60,6 +60,7 @@ nav = [
       {"Transforms" = "reference/api/transforms.md"},
       {"Views" = "reference/api/views.md"}
     ]},
+    {"Notebook API" = "reference/notebook.md"},
     {"Lumen for LLMs" = "reference/lumen_for_llms.md"},
     {"FAQ" = "faq.md"},
     {"Releases" = "releases.md"},

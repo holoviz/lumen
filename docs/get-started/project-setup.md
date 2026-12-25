@@ -118,6 +118,8 @@ lumen serve data/flights data/weather.db --project flowdash.yaml \
   --show
 ```
 
+On Windows, `lumen serve` names the weather source after its full path, so *Weather and fleet* cannot find it; run `python serve.py` instead.
+
 When Lumen starts, it validates every metric in `flowdash.yaml` against the served sources: column names, default parameter values and every declared time grain. If a column is misspelled (for example, `column: originn` instead of `column: origin` in `departures`), Lumen logs the exact file, line, column and suggestion and leaves the broken metric out:
 
 ```text
@@ -157,7 +159,7 @@ python check.py
 == weather-and-fleet.yaml: ok
 ```
 
-Now check what `victor` sees under his viewer permissions:
+Now check what `victor` sees under `victor`'s viewer permissions:
 
 ```bash
 python check.py --as victor
@@ -175,7 +177,7 @@ python check.py --as victor
   ...
 ```
 
-Both commands exit `0`: every dashboard runs cleanly for `ana`, and for `victor` only the nodes covered by his access rules (`fleet_age`, `weather` and `delay_profile`) are refused. Any unexpected node error makes `check.py` exit `1`, so you can run it in CI.
+Both commands exit `0`: every dashboard runs cleanly for `ana`, and for `victor` only the nodes covered by `victor`'s access rules (`fleet_age`, `weather` and `delay_profile`) are refused. Any unexpected node error makes `check.py` exit `1`, so you can run it in CI.
 
 !!! flowdash "In FlowDash's docs"
     Sign-in providers, group mapping, dashboard permissions and project-file sections are covered in FlowDash's docs. See [Serve a Project](https://panel-extensions.github.io/panel-flowdash/how-to/serve-project/), [Sign In with Google and Invite People](https://panel-extensions.github.io/panel-flowdash/how-to/sign-in-and-invite/), [Manage Permissions](https://panel-extensions.github.io/panel-flowdash/how-to/manage-permissions/) and [Project File Reference](https://panel-extensions.github.io/panel-flowdash/reference/project-file/).

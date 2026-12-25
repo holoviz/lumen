@@ -3,7 +3,7 @@
 Configure which AI model powers Lumen.
 
 !!! tip "First time setup?"
-    See [Install and run Lumen](../get-started/install.md) for setting up API keys and environment variables for each provider.
+    See [Install and run Lumen](../get-started/install.md) for setting up API keys and environment variables for the common providers; see [API keys](#api-keys) below for the rest.
 
 ## Quick start
 
@@ -642,7 +642,7 @@ For OpenRouter and LiteLLM, use the `provider/model` format for routed models.
 
 **Slow responses** - Local models are slower than cloud APIs. Use cloud providers when speed matters.
 
-**AWS credentials not found** - For Bedrock, ensure AWS credentials are configured. See [Install and run Lumen](../get-started/install.md#choose-a-model-provider).
+**AWS credentials not found** - For Bedrock, ensure AWS credentials are configured. See [API keys](#api-keys) and [Router / Gateway providers](#router-gateway-providers).
 
 ## Best practices
 

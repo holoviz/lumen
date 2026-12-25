@@ -41,7 +41,7 @@ In a notebook, `answer` renders as a card with the written answer, the chart, co
 <figure class="lumen-figure" markdown>
 ![Rendered notebook Answer card showing a bar chart of average body mass by penguin species, with collapsible SQL, Spec and Steps sections below](../assets/images/get-started/notebook-answer-light.webp#only-light){ .lumen-shot }
 ![Rendered notebook Answer card showing a bar chart of average body mass by penguin species, with collapsible SQL, Spec and Steps sections below](../assets/images/get-started/notebook-answer-dark.webp#only-dark){ .lumen-shot }
-<figcaption>An Answer card rendered in a notebook, with collapsible SQL, Spec and Steps sections and a token usage summary.</figcaption>
+<figcaption>An Answer card, with collapsible SQL, Spec and Steps sections and a token usage summary.</figcaption>
 </figure>
 
 ## Read the SQL, data and chart in Python { .step }
@@ -122,13 +122,15 @@ from lumen.notebook import configure
 configure(
     llm="openrouter:openai/gpt-6-luna",
     share="schema",   # "sample" (default), "schema" (no values), or "none" (names and row counts only)
-    mask_pii=True,    # withhold columns that look like personal data
+    mask_pii=True,    # best-effort: withhold columns that look like personal data
     max_rows=100_000, # cap rows kept in answer.data (default 1,000,000)
     cache=True,       # reuse identical answers in memory
 )
 ```
 
-For a single-page summary of the notebook API, `%%lumen` cell magics, typed answers (`returns=`), data checks (`source.check`) and offline replay cassettes, see [Lumen for LLMs](../reference/lumen_for_llms.md).
+`mask_pii=True` is a best-effort heuristic: columns are judged by name, and a renamed column (such as `first_name AS who`) is caught only when its values look like emails, phone numbers, SSNs or IP addresses. For data that must not leave your machine, use `share="schema"` or `"none"`, and note that database error messages can still quote a value. The SQL runs in DuckDB, which can read local files on your machine (for example `read_text('/...')`), and what a query returns reaches the model as far as `share` allows.
+
+See the [Notebook API reference](../reference/notebook.md) for `source.overview`, `ask_many`, `source.check`, `%%lumen` cell magics, typed answers (`returns=`), spatial and gridded queries, front-end rendering and offline replay cassettes, or [Lumen for LLMs](../reference/lumen_for_llms.md) for a compact one-page cheat sheet.
 
 !!! flowdash "In FlowDash's docs"
     The notebook API runs on the same FlowDash agent as the web app. See [The Agent and Its Limits](https://panel-extensions.github.io/panel-flowdash/concepts/agent/) and [Data Handling](https://panel-extensions.github.io/panel-flowdash/trust/data-handling/).
