@@ -1,6 +1,6 @@
 # :material-puzzle-plus: Extending Lumen
 
-Lumen's [Sources](configuration/sources.md) and [Analyses](configuration/analyses.md) are subclassable Python classes. If you've built a custom component and want to share it as a reusable, installable Python package, the **Panel Extension Copier Template** gives you a fully configured project scaffold to do just that.
+Lumen's [Sources](how-to/data/sql-databases.md) and [Analyses](configuration/analyses.md) are subclassable Python classes. If you've built a custom component and want to share it as a reusable, installable Python package, the **Panel Extension Copier Template** gives you a fully configured project scaffold to do just that.
 
 ### What is the Panel Extension Copier Template?
 
@@ -30,6 +30,6 @@ From there, follow the template's [step-by-step guide](https://github.com/panel-
 
 ## Further Reading
 
-- [Data Sources](configuration/sources.md) — built-in sources and how to configure them
+- [Connect a SQL database](how-to/data/sql-databases.md): built-in SQL sources and how to configure them
 - [Analyses](configuration/analyses.md) — deterministic analysis functions
 - [Panel Extension Copier Template on GitHub](https://github.com/panel-extensions/copier-template-panel-extension)

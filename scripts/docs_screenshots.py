@@ -654,12 +654,100 @@ def capture_get_started(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+def capture_connect_data(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Connect data how-to guides."""
+    section_dir = cfg.out_dir / "connect-data"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        db_path = tmp_path / "dashboards.db"
+        upload_dir = tmp_path / "uploads"
+        subprocess.run(
+            [sys.executable, "seed.py", "--db", str(db_path)],
+            cwd=NYC_FLIGHTS, check=True, stdout=subprocess.DEVNULL,
+        )
+        env = dict(os.environ)
+        env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_SECRET_KEY"] = secrets.token_urlsafe(32)
+        env["FLOWDASH_MCP_STDIO_COMMANDS"] = f"{sys.executable} mcp_server.py"
+        cmd = [
+            _lumen_bin(), "serve", "data/flights", "data/weather.db",
+            "--project", "flowdash.yaml",
+            "--db-path", str(db_path),
+            "--upload-dir", str(upload_dir),
+            "--basic-auth", "demo_users.json",
+            "--cookie-secret", secrets.token_urlsafe(32),
+            "--port", str(port),
+            "--address", "127.0.0.1",
+        ]
+        with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env), sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+            try:
+                prep_ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+                )
+                prep_page = prep_ctx.new_page()
+                _login_basic_auth(prep_page, base, "ana", "ana-demo")
+                cookies = prep_ctx.cookies()
+                prep_ctx.close()
+
+                for scheme in ("light", "dark"):
+                    ctx = browser.new_context(
+                        viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                    )
+                    ctx.add_cookies(cookies)
+                    page = ctx.new_page()
+
+                    if cfg.want("tables"):
+                        page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
+                        page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
+                        page.wait_for_timeout(4000)
+                        _apply_scheme(page, scheme)
+                        written.append(save_webp(page, section_dir / f"data-tables-{scheme}.webp", cfg.quality))
+
+                    if cfg.want("metrics"):
+                        page.goto(f"{base}/data/metrics", wait_until="domcontentloaded")
+                        page.get_by_text("departures", exact=False).first.wait_for(timeout=45_000)
+                        page.wait_for_timeout(4000)
+                        _apply_scheme(page, scheme)
+                        written.append(save_webp(page, section_dir / f"data-metrics-{scheme}.webp", cfg.quality))
+
+                    if cfg.want("admin-sources"):
+                        page.goto(f"{base}/admin/data_sources", wait_until="domcontentloaded")
+                        page.get_by_role("button", name=re.compile("Connect a source", re.I)).first.wait_for(
+                            timeout=45_000
+                        )
+                        page.wait_for_timeout(4000)
+                        _apply_scheme(page, scheme)
+                        written.append(save_webp(page, section_dir / f"admin-sources-{scheme}.webp", cfg.quality))
+
+                    if cfg.want("add-data"):
+                        page.goto(f"{base}/data", wait_until="domcontentloaded")
+                        page.locator(".lumen-data-add button").first.wait_for(state="visible", timeout=45_000)
+                        page.wait_for_timeout(2000)
+                        _apply_scheme(page, scheme)
+                        page.locator(".lumen-data-add button").first.click()
+                        page.get_by_role("dialog").first.wait_for(state="visible", timeout=30_000)
+                        page.wait_for_timeout(2500)
+                        written.append(save_webp(page, section_dir / f"add-data-dialog-{scheme}.webp", cfg.quality))
+
+                    ctx.close()
+            finally:
+                browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "connect-data": capture_connect_data,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "connect-data": frozenset({"tables", "metrics", "admin-sources", "add-data"}),
 }
 
 

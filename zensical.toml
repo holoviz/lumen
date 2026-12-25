@@ -20,8 +20,13 @@ nav = [
   {"How-to guides" = [
     {"The FlowDash app" = "configuration/flowdash.md"},
     {"Connect data" = [
-      {"Data sources" = "configuration/sources.md"},
-      {"Choose what the assistant may read" = "how-to/data/catalog.md"}
+      {"Serve files and folders" = "how-to/data/files-and-folders.md"},
+      {"Connect a SQL database" = "how-to/data/sql-databases.md"},
+      {"Let admins connect sources in the app" = "how-to/data/admin-sources.md"},
+      {"Choose what the assistant may read" = "how-to/data/catalog.md"},
+      {"Define shared metrics" = "how-to/data/metrics.md"},
+      {"Use dbt Semantic Layer metrics" = "how-to/data/dbt-metrics.md"},
+      {"Let people upload tables" = "how-to/data/uploads.md"}
     ]},
     {"Chat with data and documents" = [
       {"Ask and check an answer" = "how-to/chat/check-an-answer.md"},
