@@ -595,10 +595,13 @@ def test_older_or_absent_viewer_still_shows_authorized_ocr_excerpt(page, ocr_cha
     expect(page.get_by_role('tooltip')).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
     badge.press('Enter')
 
-    expect(page.get_by_text('Glacier 28.4', exact=True)).to_be_visible(timeout=15000)
-    expect(page.get_by_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.', exact=False)).to_be_visible()
+    meta = page.locator('.lumen-citation-meta-line').first
+    expect(meta).to_contain_text('p. 2 · OCR, check the original', timeout=15000)
+    expect(meta).to_have_attribute('title', re.compile(r'Page 2 · OCR · lowest word confidence 63/100\. Check the original\.'))
     if mode == 'older':
         expect(page.locator('.older-pdf-viewer')).to_be_visible()
+        expect(page.get_by_text('Glacier 28.4', exact=True)).to_have_count(0)
     else:
+        expect(page.get_by_text('Glacier 28.4', exact=True)).to_be_visible()
         expect(page.locator('.pdf-reader')).to_have_count(0)
     assert requested == []

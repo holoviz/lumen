@@ -75,8 +75,10 @@ def test_pptx_slide_citation_opens_in_chat_and_data_inspector(page, reports_chat
     answer.get_by_role('button', name='Inspect source 1').click()
     quote = page.get_by_text('Final revenue increased by 8%.', exact=True)
     expect(quote).to_be_visible()
-    expect(page.get_by_text('pptx:slide-2/shape-2', exact=False).filter(visible=True).first).to_be_visible()
-    expect(page.get_by_text('Slide 2: Annual Review', exact=False).filter(visible=True).first).to_be_visible()
+    meta = page.locator('.lumen-citation-meta-line').first
+    expect(meta).to_contain_text('Review.pptx · Slide 2: Annual Review')
+    expect(meta).not_to_contain_text('pptx:slide-2/shape-2')
+    expect(meta).to_have_attribute('title', re.compile(r'pptx:slide-2/shape-2'))
     _shot(page, 'office-slide-citation')
 
     page.get_by_role('button', name='Open in Data').click()

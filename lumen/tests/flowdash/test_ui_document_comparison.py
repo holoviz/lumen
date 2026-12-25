@@ -98,7 +98,7 @@ def test_keyboard_inspection_and_narrow_comparison(page, comparison):
     expect(page.get_by_role('tooltip')).to_contain_text('Q2 report.pdf')
     badge.press('Enter')
     expect(page.get_by_text('Capex $14M', exact=True)).to_be_visible()
-    expect(page.get_by_text('Page 2 · PDF text', exact=False)).to_contain_text('Q2 report.pdf')
+    expect(page.locator('.lumen-citation-meta-line').first).to_have_text('Q2 report.pdf · p. 2')
     _shot(page, 'inspector')
     page.get_by_role('button', name='Close inspector').click()
     page.set_viewport_size({'width': 390, 'height': 844})
