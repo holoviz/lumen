@@ -1455,9 +1455,11 @@ class CatalogSettings(Viewer):
             # a stale result; done() decides on the loop.
             if not current():
                 return
-            # The awaited result is shown as is: a bound query's statistics
-            # are not cached, so looking them up again would profile again.
-            result.append(table_detail(source, table, visible=visible, ref=ref, stats=stats, include_sample=False))
+            # Cacheable queries go through the store's normal validated lookup
+            # so modification checks still run; bound queries are not cached,
+            # so their awaited result is shown directly.
+            supplied = stats if getattr(pending, "bound", False) else None
+            result.append(table_detail(source, table, visible=visible, ref=ref, stats=supplied, include_sample=False))
 
         def done():
             if result and current() and not self._enrich_panel.visible:

@@ -396,6 +396,65 @@ def test_drawer_drops_stats_of_a_query_that_changed_meanwhile(project, source, m
     assert drawer.view._detail.stats is None
 
 
+@pytest.mark.parametrize("match, before, after", [
+    ("1", [1], [1.0]),
+    ("1", [1], [True]),
+    ("0.0", [0.0], [-0.0]),
+], ids=["int-float", "int-bool", "signed-zero"])
+def test_drawer_drops_stats_when_rebound_to_python_equal_sql_distinct_value(
+    project, source, monkeypatch, match, before, after,
+):
+    source.tables = {
+        **source.tables,
+        "orders": TABLES["orders"] + f" WHERE order_id <= CASE WHEN CAST(? AS VARCHAR) = '{match}' THEN 4 ELSE 2 END",
+    }
+    source.table_params = {"orders": before}
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    assert drawer.view._detail.rows == 4 and drawer.view._detail.stats is None
+    # Rebind to a Python-equal but SQL-distinct value and clear only the source
+    # schema cache (no store invalidation).
+    source.table_params = {"orders": after}
+    source.clear_cache()
+    drawer.finish()
+    assert drawer.view._detail.stats is None
+
+
+def test_drawer_revalidates_awaited_unbound_stats_after_table_replacement(tmp_path, monkeypatch):
+    source = DuckDBSource(uri=":memory:", name="shop")
+    source._connection.execute(f"CREATE TABLE orders AS {TABLES['orders']}")
+    source.tables = {"orders": "SELECT * FROM orders"}
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
+    try:
+        store = get_stats_store()
+        real_compute_within = store.compute_within
+        drawer = _Drawer(project, monkeypatch)
+        drawer.view.open_table("shop", "orders")
+        drawer.run(0)
+        assert drawer.view._detail.rows == 4 and drawer.view._detail.stats is None
+        pending = drawer.view._detail.stats_pending
+        drawer.release.set()
+        assert pending.result(10).rows == 4
+
+        # Replace the physical table and clear only the schema cache (no store invalidation).
+        # Leave the stale 4-row profile in the store so _await_stats itself must validate it.
+        source._connection.execute("CREATE OR REPLACE TABLE orders AS SELECT * FROM orders WHERE order_id <= 2")
+        source.clear_cache()
+        assert len(store._memory) == 1
+
+        # Restore normal timeout so the callback's validated lookup recomputes cleanly.
+        monkeypatch.setattr(store, "compute_within", real_compute_within)
+        drawer.run(0)
+        assert drawer.view._detail.rows == 2
+        assert drawer.view._detail.stats is not None
+        assert drawer.view._detail.stats.rows == 2
+        assert drawer.profiles == ["orders", "orders"]
+    finally:
+        source.close()
+
+
 def test_drawer_refresh_supersedes_an_unfinished_opening(project, source, monkeypatch):
     drawer = _Drawer(project, monkeypatch)
     drawer.view.open_table("shop", "orders")
