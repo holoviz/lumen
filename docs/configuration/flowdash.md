@@ -111,9 +111,11 @@ By default a worker runs up to two parsers, one per collection, and four concurr
 
 ### Sync a local or mounted document folder
 
-Project sync and uploads accept PDFs and UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`) and plain text (`.txt`). **Check existing folder connections**: an empty filename filter now includes these text files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
+Project sync and uploads accept PDFs, UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`), plain text (`.txt`) and, with `lumen[docs-office]`, Office Open XML documents (`.docx`, `.pptx`, `.xlsx`). **Check existing folder connections**: an empty filename filter now includes these text and Office files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
 
 Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per section, subject to the worker and index limits. Split longer paragraphs with blank lines. Lumen reads HTML 4 and XHTML exports as HTML, recovering visible text from mismatched tags. It doesn't load scripts, images or external resources. Remove XML entity declarations and flatten nested tables before syncing. HTML tables and Markdown pipe tables retain their physical cells for citations, without creating SQL tables.
+
+Office files (`.docx`, `.pptx`, `.xlsx`) are validated before extraction: archives with unsafe paths, symlinks, duplicate entries, macros, ActiveX controls, external relationships, XML DTD/entity declarations, excessive XML nesting, excessive sheet dimensions or zip-bomb expansion ratios are rejected without leaving active artifacts. Formulas are never executed; XLSX cells with cached values use those values, while formulas without cached results carry an `uncached_formula` review warning. Hidden runs, hidden slides, hidden shapes, hidden sheets, hidden rows and hidden columns are excluded by default, and slide speaker notes are labeled separately. Word sections/paragraphs (`docx:s1/p1`), PowerPoint slides/shapes/notes (`pptx:slide-2/shape-1`, `pptx:slide-2/notes`), and Excel sheet ranges (`xlsx:Summary!A1:D5`) keep native structural locators with no page guesses or raw Office rendering. Native Office tables and XLSX sheet-range blocks emit `TableCandidate` entries for explicit review and publication through `session.tables`, separate from ordinary Excel table uploads in **Add data**.
 
 For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
 
@@ -232,9 +234,11 @@ Build the image as that account from the matching Lumen checkout. Pin the base i
 podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
 FROM docker.io/library/python:3.14-slim
 RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5' markdown-it-py lxml
+# Optional for Office (.docx, .pptx, .xlsx) extraction:
+RUN python -m pip install --no-cache-dir 'python-docx>=1.1' 'python-pptx>=1.0' 'openpyxl>=3.1'
 # Optional for English OCR. Install other language packs here as needed.
 RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py extractors/text.py /opt/parser/
+COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py extractors/text.py extractors/archives.py extractors/office.py /opt/parser/
 EOF
 export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
 # Omit LUMEN_TEST_TESSERACT if the image lacks English OCR.
@@ -339,11 +343,15 @@ Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uplo
 
 A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
 
-For text documents, use **Next section** and **Previous section** to browse the extracted text. The inspector shows the heading path and a unique section ID even when headings repeat. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
+For text and Office documents, use **Next section** and **Previous section** to browse the extracted passages. The inspector shows the heading, slide or sheet path and a unique structural locator even when headings or slide titles repeat, and previews table candidates with their locator and review warnings. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
 
 ![Chat citation showing section html:4 under Annual results](../assets/configuration/document-section.png)
 
 ![The same passage in Data, with its section ID and character range](../assets/configuration/document-section-data.png)
+
+![Chat citation showing a PowerPoint slide passage with its slide/shape locator](../assets/configuration/office-slide-citation.png)
+
+![Data inspector showing an Excel sheet-range table candidate with its locator and review warnings](../assets/configuration/office-sheet-range.png)
 
 Character offsets start at zero within the extracted section and exclude the end position. In Python, `section.raw_range(start, end)` maps them to the extracted block before newline normalization and removal of invisible controls. For Markdown and plain text, `section.source_range` identifies the original lines in the decoded file by character offsets. For HTML, `section.path` identifies the DOM element.
 

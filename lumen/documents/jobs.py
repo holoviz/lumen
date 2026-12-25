@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from . import blobs
+from .extractors.base import HOSTED_PROFILE
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, Progress
@@ -21,7 +22,6 @@ from .tables import annotate
 if TYPE_CHECKING:
     from .isolation import PodmanLauncher
 
-HOSTED_PROFILE = 'podman-v1:'
 TABLES_SUFFIX = ':tables-v1'
 TABLES_HINT = 'Install lumen[docs-tables] to detect PDF tables.'
 _MAX_ATTEMPTS = 4

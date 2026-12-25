@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .. import blobs
 from ..extractors.base import (
-    READERS, mime_type, profile_for, text_reader,
+    OFFICE_MIMES, READERS, mime_type, office_reader, profile_for, text_reader,
 )
 from ..index import PassageIndex
 from ..jobs import JobQueue
@@ -63,9 +63,13 @@ def display_name(name):
 
 def sniff(name, data):
     mime = mime_type(name)
-    if (mime == 'application/pdf') != data.startswith(b'%PDF-'):
+    if mime is None:
         return None
-    return mime
+    if mime == 'application/pdf':
+        return mime if data.startswith(b'%PDF-') else None
+    if mime in OFFICE_MIMES:
+        return mime if data.startswith(b'PK\x03\x04') else None
+    return None if data.startswith(b'%PDF-') else mime
 
 
 class UploadQueue(JobQueue):
@@ -212,6 +216,8 @@ class UploadQueue(JobQueue):
             def extract():
                 if text_reader(candidate.parser_profile):
                     return parser.text(self.launcher, data, candidate)
+                if office_reader(candidate.parser_profile):
+                    return parser.office(self.launcher, data, candidate)
                 count = asyncio.run(parser.call(self.launcher.validate, data))
                 return pdf_pages(candidate, lambda: data, partial(parser.call, self.launcher.read_page), {},
                                  partial(self.heartbeat, lease), count=count)
