@@ -1040,9 +1040,12 @@ class Pipeline(Viewer, Component):
                     unapplied.append(UnappliedFilter(missing[0], missing_reason(missing[0])))
                     continue
                 try:
-                    applied.append(self._coerce_compound(raw_pred, {c: col_type(c) for c in raw_pred.columns}))
+                    coerced = self._coerce_compound(raw_pred, {c: col_type(c) for c in raw_pred.columns})
                 except P.PredicateError as exc:
                     unapplied.append(UnappliedFilter(sorted(raw_pred.columns)[0], str(exc)))
+                    continue
+                # Each member of an And filters where it would on its own, before or after an aggregation.
+                applied.extend(P.split_conjunction(coerced))
                 continue
 
             col = raw_pred.column if is_sql_pred else raw_pred.field
