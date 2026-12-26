@@ -52,12 +52,15 @@ def prepare_vegalite_spec(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def vegalite_field_references(spec: Any) -> set[str]:
-    """Return every column name referenced under a ``field`` key in a Vega-Lite spec."""
+    """Return column references in a Vega-Lite spec, excluding inline data."""
     refs: set[str] = set()
 
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             for key, val in node.items():
+                # Inline records can have a literal column named "field".
+                if key in ("data", "datasets"):
+                    continue
                 if key == "field" and isinstance(val, str):
                     refs.add(val)
                 else:
