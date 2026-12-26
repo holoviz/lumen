@@ -147,7 +147,7 @@ class OutboundPolicy:
         with self._lock:
             now = time.monotonic()
             if len(self._requests) == self._requests.maxlen:
-                delay = self._requests[0] + 60 - now
+                delay = 60 - (now - self._requests[0])
                 if delay > 0:
                     raise TransientError(delay)
             self._requests.append(now)
