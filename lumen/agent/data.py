@@ -1056,14 +1056,17 @@ def _result_line(ops, name: str) -> str | None:
         return None
     if pipeline is None or frame is None:
         return None
-    if not node_shown(ops, name, frame).labels:
-        return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({_rows(len(frame))}); {WITHHELD_COLUMNS}"
     limit = _graph.config_of(ops, name).get("limit")
     ceiling = effective_limit(ops.editor, limit if isinstance(limit, int) else None)
-    rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
+    rows = _rows(len(frame))
+    if len(frame) >= ceiling:
+        rows += " shown, the tile's limit; a query reads every row"
+    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); "
+    if not node_shown(ops, name, frame).labels:
+        return line + WITHHELD_COLUMNS
     types = {column: spec.get("type", "") for column, spec in (pipeline.schema or {}).items() if isinstance(spec, dict)}
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
-    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    line += f"columns: {columns}"
     if _graph.shadowed(ops, name):
         line += (
             f"; its name is also the app's source {_graph.host_aliases(ops)[name]!r}, so query a node reading it instead"

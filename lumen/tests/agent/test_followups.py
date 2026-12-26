@@ -10,7 +10,10 @@ from pydantic_ai.messages import TextPart, ToolCallPart, ToolReturnPart
 from lumen.agent import AgentSession, _graph
 from lumen.agent.assistant import INSTRUCTIONS
 from lumen.agent.authoring import add_sql
-from lumen.agent.data import list_tables, resolve_input, run_sql
+from lumen.agent.data import (
+    earlier_results, list_tables, resolve_input, run_sql,
+)
+from lumen.data.sharing import sharing
 from lumen.flowdash import (
     SOURCE_ALIASES_KEY, SQL_ID, bind_source, set_row_ceiling,
 )
@@ -216,6 +219,19 @@ async def test_list_tables_lists_earlier_results_with_typed_columns(ctx, session
     assert results.splitlines()[:2] == [
         "- regions: table 'regions' (1 row); columns: region string",
         "- paid: table 'paid' (2 rows shown, the tile's limit; a query reads every row); columns: customer string, region string, amount integer",
+    ]
+
+
+def test_earlier_results_reports_the_limit_when_columns_are_withheld(session, monkeypatch):
+    set_row_ceiling(session.ops.editor, 2)
+    session.add_sql("paid", PAID)
+    session.add_sql("regions", "SELECT DISTINCT region FROM customers WHERE region = 'west'")
+    monkeypatch.setattr(sharing, "share", "none")
+
+    results = earlier_results(session.ops)
+    assert results.splitlines()[1:] == [
+        "- regions: table 'regions' (1 row); columns withheld by data sharing",
+        "- paid: table 'paid' (2 rows shown, the tile's limit; a query reads every row); columns withheld by data sharing",
     ]
 
 
