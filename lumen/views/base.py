@@ -2053,10 +2053,25 @@ class DeckGLView(View):
         A GeoDataFrame is emitted as a GeoJSON FeatureCollection (which a
         GeoJsonLayer consumes and Bokeh can serialize), since raw shapely
         geometry objects cannot be sent to the browser. Plain frames use the
-        usual list-of-records form.
+        usual list-of-records form. Numeric labels become accessor names
+        such as ``col_1_5`` for 1.5. String labels keep their original names.
         """
         if is_geodataframe(df):
             return geometry_to_geojson(df)
+        # Panel sorts the keys and Bokeh requires strings. Keep existing
+        # fields intact because the spec already refers to them by name.
+        if not all(isinstance(col, str) for col in df.columns):
+            fields = []
+            for col in df.columns:
+                if isinstance(col, str):
+                    fields.append(col)
+                else:
+                    label = str(col).replace('-', 'neg_').replace('.', '_')
+                    fields.append(f'col_{label}')
+            df = df.set_axis(fields, axis='columns')
+        if not df.columns.is_unique:
+            name = df.columns[df.columns.duplicated()][0]
+            raise ValueError(f"Ambiguous deck.gl field {name!r}. Rename the columns before rendering.")
         return df.to_dict(orient='records')
 
     def _get_params(self) -> dict[str, Any]:

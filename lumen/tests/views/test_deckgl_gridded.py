@@ -53,3 +53,22 @@ def test_deckglview_row_limit_passes_under_threshold():
         {"lon": 0.0, "lat": 0.0, "value": 1.0},
         {"lon": 1.0, "lat": 1.0, "value": 2.0},
     ]
+
+
+def test_deckgl_numeric_labels_do_not_collide_with_string_fields():
+    df = pd.DataFrame([[1, 2, 3, 4, 5]], columns=["lon", "lat", 1, "1", 1.5])
+    view = _deckgl_view(df)
+    view.spec["layers"][0]["getRadius"] = "@@=col_1"
+
+    model = view.get_panel().get_root()
+    data = model.data_sources[0].data
+    assert {key: values[0] for key, values in data.items()} == {
+        "lon": 1, "lat": 2, "col_1": 3, "1": 4, "col_1_5": 5,
+    }
+    assert list(df.columns) == ["lon", "lat", 1, "1", 1.5]
+
+
+def test_deckgl_rejects_ambiguous_numeric_field():
+    df = pd.DataFrame([[1, 2, 3, 4]], columns=["lon", "lat", 1, "col_1"])
+    with pytest.raises(ValueError, match="col_1"):
+        _deckgl_view(df)._get_params()
