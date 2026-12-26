@@ -46,6 +46,10 @@ if TYPE_CHECKING:
     Series = pd.Series | dSeries
 
 
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, float) and math.isnan(value)
+
+
 def _is_missing(value):
     """True for every spelling of a missing value a schema enum can carry.
 
@@ -598,7 +602,12 @@ class Filter(Transform):
             if k not in schema.names():
                 continue
             temporal = isinstance(schema[k], (nw.Datetime, nw.Date))
-            if np.isscalar(val) or isinstance(val, dt.date):
+            if _is_nan(val):
+                # A NaN stands for a missing value, as in a list
+                expr = nw.col(k).is_null()
+                if schema[k].is_float():
+                    expr = expr | nw.col(k).is_nan()
+            elif np.isscalar(val) or isinstance(val, dt.date):
                 if temporal:
                     val, _ = self._widen_dates(val, None)
                 expr = nw.col(k) == val
@@ -672,7 +681,10 @@ class Filter(Transform):
             if k not in df.columns:
                 continue
             column = df[k]
-            if np.isscalar(val) or isinstance(val, dt.date):
+            if _is_nan(val):
+                # A NaN stands for a missing value, as in a list
+                mask = column.isna()
+            elif np.isscalar(val) or isinstance(val, dt.date):
                 if (column.dtype.kind == 'M' and isinstance(val, dt.date)
                     and not isinstance(val, dt.datetime)):
                     val, _ = self._widen_dates(val, None)
@@ -695,7 +707,14 @@ class Filter(Transform):
             elif isinstance(val, list):
                 if not val:
                     continue
-                mask = column.isin(val)
+                members = [v for v in val if not _is_missing(v)]
+                if len(members) != len(val) and not pd.api.types.is_numeric_dtype(column):
+                    # isin matches a None against a None but not against a NaN, and the
+                    # other way round, so ask for missing values separately, as the
+                    # narwhals path does. On a numeric column isin already matches NaN.
+                    mask = column.isin(members) | column.isna()
+                else:
+                    mask = column.isin(val)
             elif isinstance(val, tuple):
                 mask = self._range_filter(column, *val)
             elif isinstance(val, Range):
