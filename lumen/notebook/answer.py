@@ -1187,11 +1187,13 @@ class Chat(param.Parameterized):
     async def _aask(
         self, question: str, returns: Any = None, in_widget: bool = False,
         content: str | None = None, backend: AgentBackend | None = None, identity: tuple | None = None,
+        context: AgentState | None = None,
     ) -> Answer:
-        """Ask question, sending content as the message if given, e.g. the question with the rows it is about."""
+        """Ask from the chat tip or a specific answer's context, optionally including its rows in the message."""
         message = {"role": "user", "content": question if content is None else content}
-        messages = [*self._messages, message]
-        return await self._turn(question, messages, self._messages, self._context, returns, in_widget, backend, identity)
+        history, prior = (self._messages, self._context) if context is None else (context.seen, context)
+        messages = [*history, message]
+        return await self._turn(question, messages, history, prior, returns, in_widget, backend, identity)
 
     async def _turn(
         self, question: str, messages: list[dict[str, str]],
@@ -1678,7 +1680,9 @@ class Answer(CardMixin, ChartMixin, DataMixin, param.Parameterized):
                 )
             content = about(question, self._selected(rows) if supplied is None else supplied)
             if self._conversation is not None:
-                return await self._conversation._aask(question, content=content, backend=backend, identity=identity)
+                return await self._conversation._aask(
+                    question, content=content, backend=backend, identity=identity, context=self._context,
+                )
             messages = []
             if carries:
                 outcome = self.value + (f"\n\nThe SQL was:\n{self.sql}" if self.sql else "")
