@@ -85,8 +85,17 @@ SECTIONS = {
         ),
     },
     ("Set up", "Pick an LLM and connect your data sources."): {
-        "configuration/llm_providers.md": (
-            "LLM providers", "OpenAI, Anthropic, Google, Mistral, Ollama, Llama.cpp, keyless Kilo and others, and choosing models",
+        "how-to/models/providers.md": (
+            "Choose models and providers",
+            "configure pydantic-ai models with --agent-model, the model picker, flowdash.yaml ai: and Python",
+        ),
+        "how-to/models/local-models.md": (
+            "Run on local models",
+            "run Lumen's assistant on Ollama, configure context length and review local model benchmarks",
+        ),
+        "how-to/models/evaluate.md": (
+            "Evaluate the assistant",
+            "replay dashboard scenarios, run SQL eval suites and check offline document retrieval and citations",
         ),
         "how-to/data/files-and-folders.md": (
             "Serve files and folders", "CSV, Parquet, JSON, folders, URLs, geospatial files, xarray grids, lumen.read and source/table naming",
@@ -115,6 +124,28 @@ SECTIONS = {
             "The FlowDash app", "lumen serve, sources, metrics, nodes, documents and embedding the app in your own",
         ),
         "configuration/cli.md": ("Command line", "lumen serve options, including --documents"),
+    },
+    ("Share, permissions and deploy", "Access control, sign-in, hosted documents and cloud deployment."): {
+        "how-to/share/access-rules.md": (
+            "Control who sees which data",
+            "access: rules on catalog sources, tables, metrics and analyses, inheritance, SQL guardrails and check.py",
+        ),
+        "how-to/share/sign-in.md": (
+            "Sign in and share",
+            "basic auth for trials, OAuth for teams, cookie secrets and naming the first admin",
+        ),
+        "how-to/share/signed-in-documents.md": (
+            "Enable documents for signed-in users",
+            "documents: section in flowdash.yaml, roots, uploads, collection access, trash and retention",
+        ),
+        "how-to/share/hosted-pdf-queue.md": (
+            "Run a hosted PDF queue",
+            "rootless Podman parser image, PodmanLauncher limits, PDF byte-range endpoint and OutboundPolicy",
+        ),
+        "how-to/share/deploy.md": (
+            "Deploy to a cloud host",
+            "container image with Litestream SQLite replication, secrets, OAuth redirect and Cloud Run deploy",
+        ),
     },
     ("Customize and extend", "Add analyses and packaged components."): {
         "extending.md": ("Extending Lumen", "where custom components plug in"),

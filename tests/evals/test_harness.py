@@ -1075,6 +1075,12 @@ def test_aggregate_prices_cache_writes_where_the_provider_charges_them():
     assert EVAL_PRICING.cold_surcharge(_request(cached=1000)) == pytest.approx(1000 * (0.10 - 0.01) / 1_000_000)
 
 
+def test_sonnet_56_prices_cache_reads_and_writes_separately():
+    request = _request("anthropic/claude-sonnet-5.6", cached=600, written=100)
+    expected = (300 * 2 + 600 * 0.10 + 100 * 2.50 + 10 * 10) / 1_000_000
+    assert EVAL_PRICING.cost(request) == pytest.approx(expected)
+
+
 def test_unknown_models_leave_the_cost_unknown_not_zero():
     unknown = _request("unknown-model", cost=0.5)
     assert EVAL_PRICING.cost(unknown) is None and EVAL_PRICING.cold_surcharge(unknown) is None

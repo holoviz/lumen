@@ -218,6 +218,105 @@ async def test_a_pattern_says_which_rows_it_misses_that_hold_an_abbreviation_of_
     assert "Note:" not in text
 
 
+async def test_an_in_list_says_which_rows_it_misses_that_hold_an_abbreviation_of_a_word_of_its_values(context):
+    ctx = context(fixture_source("quakes"))
+    await list_tables(ctx)
+    text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes "
+                              "WHERE place IN ('offshore Northern California', 'Northern California')")
+    assert ("Note: place IN ('offshore Northern California', 'Northern California') matches 21 rows of quakes, "
+            "not the 221 rows with 'CA' as a word, e.g. ") in text
+    assert text.rstrip().endswith("unless the user asked for that exact text, widen the filter to match them too, "
+                                  "e.g. with OR, and run or place the query again.")
+    # NE shares letters with Northern but not its place in the value
+    assert "'NE' as a word" not in text
+    text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes WHERE place = 'Northern California'")
+    assert "Note: place = 'Northern California' matches 10 rows of quakes, not the 221 rows with 'CA'" in text
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COUNT(*) AS n FROM quakes WHERE place IN ('offshore Northern California', 'Northern California') "
+    "OR place LIKE '%, CA'",
+    "SELECT COUNT(*) AS n FROM quakes WHERE type IN ('earthquake', 'explosion')",
+    "SELECT COUNT(*) AS n FROM quakes WHERE place = 'Puerto Rico region'",
+], ids=["covered", "unrelated-values", "no-abbreviated-rows"])
+async def test_an_in_list_says_nothing_when_no_abbreviated_rows_are_missed(context, sql):
+    ctx = context(fixture_source("quakes"))
+    await list_tables(ctx)
+    assert "Note:" not in await run_sql(ctx, sql)
+
+
+def test_equal_notes_only_count_an_abbreviation_in_the_place_of_its_word():
+    found = [facts.TextFilter("quakes", SimpleNamespace(name="place", kind="string"), "=", "Northern California", False)]
+    stored = [("Northern California", 10), ("5 km NE of Ridgecrest, CA", 4), ("CA quarry", 2)]
+    assert facts.equal_notes(found, stored, True) == [
+        "place = 'Northern California' matches 10 rows of quakes, not the 4 rows with 'CA' as a word, e.g. "
+        f"'5 km NE of Ridgecrest, CA'. {facts.WIDEN}"
+    ]
+    assert facts.equal_notes(found, stored, False)[0].startswith(
+        "In quakes, place = 'Northern California' misses at least 4 rows with 'CA' as a word")
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COUNT(*) AS n FROM turbines WHERE t_manu = 'Gamesa'",
+    "SELECT COUNT(*) AS n FROM turbines WHERE t_manu IN ('Gamesa', 'Vestas')",
+], ids=["equal", "in"])
+async def test_an_equal_filter_says_nothing_of_an_acronym_that_only_shares_its_letters(context, sql):
+    ctx = context(fixture_source("turbines"))
+    await list_tables(ctx)
+    assert "Note:" not in await run_sql(ctx, sql)
+
+
+@pytest.mark.parametrize("text, value", [
+    ("Gamesa", "GE Wind"),
+    ("California", "CA quarry"),
+    ("Northern California", "NE of Ridgecrest"),
+    ("Northern California", "NE Ridgecrest"),
+    ("offshore Northern California", "12km NE of Ridgecrest, Nevada"),
+    ("offshore Northern California", "offshore NE of Ridgecrest"),
+])
+def test_equal_notes_ignore_an_acronym_out_of_the_place_of_its_word(text, value):
+    found = [facts.TextFilter("t", SimpleNamespace(name="c", kind="string"), "=", text, False)]
+    assert facts.equal_notes(found, [(text, 5), (value, 3)], True) == []
+
+
+@pytest.mark.parametrize("text, value", [
+    ("California", "CA"),
+    ("California", "76 km NE of Ridgecrest, CA"),
+    ("California, USA", "CA, USA"),
+    ("Northern California", "NE California"),
+    ("15 km SW of Tonopah, Nevada", "38 km E of Hawthorne, NV"),
+])
+def test_equal_notes_count_an_acronym_in_the_place_of_its_word(text, value):
+    found = [facts.TextFilter("t", SimpleNamespace(name="c", kind="string"), "=", text, False)]
+    assert len(facts.equal_notes(found, [(text, 5), (value, 3)], True)) == 1
+
+
+def test_equal_notes_show_a_long_in_list_shortened():
+    texts = [f"{n} km SW of Tonopah, Nevada" for n in range(10)]
+    found = [facts.TextFilter("t", SimpleNamespace(name="place", kind="string"), "=", text, False) for text in texts]
+    stored = [(text, 1) for text in texts] + [("Hawthorne, NV", 7)]
+    [note] = facts.equal_notes(found, stored, True)
+    assert note.startswith("place IN ('0 km SW of Tonopah, Nevada', '1 km SW of Tonopah, Nevada', "
+                           "'2 km SW of Tonopah, Nevada', '3 km SW of Tonopah, Nevada', and 6 more) matches 10 rows")
+
+
+async def test_an_equal_filter_and_a_pattern_on_one_column_note_the_abbreviated_rows_once(context):
+    ctx = context(fixture_source("quakes"))
+    await list_tables(ctx)
+    text = await run_sql(ctx, "SELECT COUNT(*) AS n FROM quakes "
+                              "WHERE place = 'Northern California' OR place LIKE '%California%'")
+    assert text.count("'CA' as a word") == 1
+    assert "Note: place LIKE '%California%' matches 21 rows of quakes, not the 221 rows" in text
+
+
+def test_equal_notes_are_withheld_for_personal_data(monkeypatch):
+    found = [facts.TextFilter("t", SimpleNamespace(name="address", kind="string"), "=", "Northern California", False)]
+    stored = [("Northern California", 5), ("Ridgecrest, CA", 3)]
+    assert facts.equal_notes(found, stored, True)
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    assert facts.equal_notes(found, stored, True) == []
+
+
 async def test_a_query_reading_today_learns_where_the_data_ends(context, today):
     ctx = context(fixture_source("quakes"))
     await list_tables(ctx)

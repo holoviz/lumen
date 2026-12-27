@@ -18,4 +18,4 @@ These API modules are for reference. For practical guides on using these compone
 
 - [Connect a SQL database](../how-to/data/sql-databases.md): connect to databases and warehouses
 - [Serve files and folders](../how-to/data/files-and-folders.md): load files, folders, geospatial data and xarray grids
-- [LLM Providers](../configuration/llm_providers.md) — Configure your AI models
+- [Choose models and providers](../how-to/models/providers.md): Configure your AI models

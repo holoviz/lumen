@@ -32,6 +32,7 @@ from ...flowdash import (
 )
 from ...flowdash.chart_design import bars_drawn
 from ...usage import ToolCall
+from .._graph import EMBED_ID
 
 KPI_ID = "Widgets/KPI"
 HEADING_ID, MARKDOWN_ID = "Text/Heading", "Text/Markdown"
@@ -42,6 +43,7 @@ KINDS: dict[str, tuple[str, ...]] = {
     "chart": (VIEW_ID,),
     "table": (TABLE_VIEW_ID,),
     "map": (DECKGL_ID,),
+    "projection": (EMBED_ID,),
     "kpi": (KPI_ID, "Views/kpi"),
     "heading": (HEADING_ID,),
     "markdown": (MARKDOWN_ID,),

@@ -4,7 +4,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import Any
 
 from panel_flowdash.agent import (
@@ -25,7 +25,7 @@ from pydantic_ai.messages import (
 )
 
 from . import _graph, documents
-from .authoring import CheckedConfig, authoring_toolset
+from .authoring import EMBED_ID, CheckedConfig, authoring_toolset
 from .controls import controls_toolset, kpi_toolset
 from .data import TableSearchCapability, WithheldDashboard, data_toolset
 from .edits import KeepTileSlots, add_dashboard_state
@@ -59,6 +59,8 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
   describe_table gives the full detail of the columns you use, and distinct_values the
   stored form of each text value you filter on. run_sql is for checks of your own; the
   user does not see its result.
+- When asked why or whether a result is really correct, check with run_sql and explain
+  in your reply without placing nodes.
 - When a metric in list_tables answers the question, place it with add_metric instead of
   writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
 - When an analysis in list_tables fits the request, run it on a data node with add_analysis.
@@ -79,7 +81,7 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
   add_sql(source=<its SQL node>), and order that query yourself.
 - To join earlier results, pass their SQL nodes as a list, add_sql(source=[<node>, <node>]),
   and join their tables by name in one query.
-- Every number you state must come from a node; never compute or estimate one yourself.
+- Take numbers from nodes or, for explanations, run_sql. Never compute or estimate them yourself.
 - Meet every scope the request names, e.g. a period, place or group: filter the nodes to it, and
   never title a result with a scope its numbers do not have. A mean across groups is the mean
   over their rows, not of the groups' means. Leave groups with very few rows out of a ranking or
@@ -173,7 +175,8 @@ OPENAI_SYSTEMS = frozenset({"openai", "azure", "ollama"})
 
 def model_settings_for(model: Any) -> dict[str, Any]:
     """The agent's default settings for requests to ``model``, a pydantic-ai model."""
-    return dict(MODEL_SETTINGS if getattr(model, "system", None) in OPENAI_SYSTEMS else OTHER_MODEL_SETTINGS)
+    settings = MODEL_SETTINGS if getattr(model, "system", None) in OPENAI_SYSTEMS else OTHER_MODEL_SETTINGS
+    return _reasoning_settings(_model_key(model), dict(settings))
 
 
 # How OpenRouter and other endpoints refuse a request that turns reasoning off.
@@ -185,12 +188,30 @@ def _turns_reasoning_off(settings: dict[str, Any]) -> bool:
 
 
 def _model_key(model: Any) -> str:
-    return f"{getattr(model, 'system', '')}:{getattr(model, 'model_name', '')}"
+    system = getattr(model, "system", "")
+    name = getattr(model, "model_name", "")
+    if system == "openrouter":
+        name = name.partition(":")[0]  # Route suffixes such as :nitro do not change the model.
+    return f"{system}:{name}"
 
 
 # Models seen reasoning under settings that turn it off, or refusing such a request. Whether a
 # model reasons does not change between agents, so every agent's ReasoningBudget shares this.
 REASONERS: set[str] = set()
+# Refusing models need low effort, or the provider's default (None) if low is refused too.
+REASONING_LEVELS: dict[str, str | None] = {"openrouter:anthropic/claude-sonnet-5.6": "low"}
+
+
+def _reasoning_settings(key: str, settings: dict[str, Any]) -> dict[str, Any]:
+    if key not in REASONING_LEVELS:
+        return settings
+    level = REASONING_LEVELS[key]
+    if not _turns_reasoning_off(settings) and not (level is None and settings.get("thinking") == "low"):
+        return settings
+    settings = {k: v for k, v in settings.items() if k not in ("thinking", "openai_reasoning_effort")}
+    if level is not None:
+        settings["thinking"] = level
+    return settings
 
 
 class ReasoningRequired(AbstractCapability[Any]):
@@ -200,37 +221,31 @@ class ReasoningRequired(AbstractCapability[Any]):
     ``thinking=False`` then asks for their lowest effort. A model the
     profiles do not know is asked again at low effort after its first
     refusal, so ``max_tokens`` is not spent on default-effort reasoning, and
-    without a reasoning setting if it refuses that too; every later request
-    of this agent to it is sent the same way.
+    without a reasoning setting if it refuses that too. Fresh agents reuse
+    the learned setting from their first request.
     """
 
-    def __init__(self):
-        # The reasoning level each refusing model is sent: "low", or None for the provider's default.
-        self.levels: dict[str, str | None] = {}
-
     async def prepare_model_request(self, ctx, request_context):
-        key, settings = _model_key(request_context.model), request_context.model_settings or {}
-        if key not in self.levels or not _turns_reasoning_off(settings):
+        settings = request_context.model_settings or {}
+        adjusted = _reasoning_settings(_model_key(request_context.model), settings)
+        if adjusted is settings:
             return request_context
-        level = self.levels[key]
-        settings = {k: v for k, v in settings.items() if k not in ("thinking", "openai_reasoning_effort")}
-        if level is not None:
-            settings["thinking"] = level
-        return dataclasses.replace(request_context, model_settings=settings)
+        return dataclasses.replace(request_context, model_settings=adjusted)
 
     async def on_model_request_error(self, ctx, *, request_context, error):
         key = _model_key(request_context.model)
         rejected = isinstance(error, ModelRequestRejectedError) or (
             isinstance(error, ModelAPIError) and getattr(error, "status_code", None) == 400)
         refused = rejected and REASONING_REQUIRED.search(f"{getattr(error, 'body', '')} {error}")
-        if refused and key not in self.levels and _turns_reasoning_off(request_context.model_settings or {}):
-            self.levels[key] = "low"
-            REASONERS.add(key)
-            raise RetryModelRequest()
-        if refused and self.levels.get(key) == "low":
-            self.levels[key] = None
-            raise RetryModelRequest()
-        raise error
+        settings = request_context.model_settings or {}
+        if refused and _turns_reasoning_off(settings):
+            REASONING_LEVELS.setdefault(key, "low")
+        elif refused and settings.get("thinking") == "low" and REASONING_LEVELS.get(key) == "low":
+            REASONING_LEVELS[key] = None
+        else:
+            raise error
+        REASONERS.add(key)
+        raise RetryModelRequest()
 
 
 # At its provider's default effort gemini-4-hydrogen reasoned up to about 3,000 tokens before
@@ -351,6 +366,17 @@ RUN_PENDING_INSTRUCTIONS = """
   rather than generic FlowDash nodes.
 """
 
+# Added when the installed FlowDash and editor offer Data/EmbedAndProject and Views/DeckGL.
+ROW_MAP_INSTRUCTIONS = """
+- When the user asks to see the structure, clusters, similarity or outliers of a table's
+  rows, place a row map with add_row_map on a SQL, table, metric or filter node. Choose
+  sensible feature columns (numeric and low-cardinality categorical columns, plus
+  text_columns for free text when useful), pass a unique ID column as row_key rather than
+  as a feature, and optionally set category to a low-cardinality grouping column (at most
+  12 values) to colour points. In your reply, say which columns were used and that the map
+  is exploratory (distances and cluster sizes are not meaningful).
+"""
+
 # Whether agents review their turns with ``TurnGuard`` unless told otherwise, see ``create_agent``.
 # Off: in replays of the recorded scenarios the review changed no check while adding about half
 # again as many model requests.
@@ -382,6 +408,16 @@ def current_run(messages: list[ModelMessage]) -> list[ModelMessage]:
 def _calls(run: list[ModelMessage]) -> set[str]:
     return {part.tool_name for m in run if isinstance(m, ModelResponse)
             for part in m.parts if isinstance(part, ToolCallPart)}
+
+
+def _is_explanatory(prompt: str | Sequence[Any] | None) -> bool:
+    if not isinstance(prompt, str):
+        prompt = " ".join(part for part in prompt or () if isinstance(part, str))
+    prompt = re.sub(r'^\s*(?:@(?:"[^"]*"|\S+)\s*)+', "", prompt)
+    return bool(re.search(
+        r"\b(?:why|explain)\b|\b(?:is|are|was|were|do|does|did|has|have|whether)\b[^?!.]*\breally\b",
+        prompt, re.IGNORECASE,
+    ))
 
 
 def answered_from_run_sql(messages: list[ModelMessage]) -> bool:
@@ -482,15 +518,23 @@ DASHBOARD_TOOLS = {
 DATA_DASHBOARD_TOOLS = DASHBOARD_TOOLS["data"]
 
 
+def _offers_row_map(offer: Offer) -> bool:
+    """Whether ``offer`` allows placing both ``Data/EmbedAndProject`` and ``Views/DeckGL``."""
+    components = getattr(offer, "components", frozenset())
+    return EMBED_ID in components and "Views/DeckGL" in components
+
+
 def offered_instructions(text: str, offer: Offer, lays_out: bool = False) -> str:
     """
     Lumen's instructions ``text`` with the guidance for the FlowDash tools
     the run is offered, ``offer``: linking selections and reading tables
-    with add_node, citing numbers in a report with edit_report or
-    set_report, templates, pending report questions and, for an agent that
-    ``lays_out`` dashboards, laying out tiles with place_tile, or else
-    placing headline numbers.
+    with add_node, row maps when Embed and project is offered, citing
+    numbers in a report with edit_report or set_report, templates, pending
+    report questions and, for an agent that ``lays_out`` dashboards, laying
+    out tiles with place_tile, or else placing headline numbers.
     """
+    if _offers_row_map(offer):
+        text += ROW_MAP_INSTRUCTIONS
     if offer.has("add_node"):
         text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
     if offer.has("edit_report") or offer.has("set_report"):
@@ -655,7 +699,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         last = next((m for m in reversed(ctx.messages) if isinstance(m, ModelResponse)), None)
         if last is not None and last.finish_reason == "length":
             raise ModelRetry(CUT_OFF)
-        if answered_from_run_sql(ctx.messages):
+        if answered_from_run_sql(ctx.messages) and not _is_explanatory(ctx.prompt):
             raise ModelRetry(UNPLACED)
         if shape_check and needs_shape_check(ctx.messages) and not single_value(ctx.deps.ops, ctx.messages):
             raise ModelRetry(SHAPE_CHECK)
