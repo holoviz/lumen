@@ -42,6 +42,9 @@ import yaml
 
 from panel.viewable import Viewer
 from panel_flowdash.node_actions import NodeAction, register_node_action
+from panel_flowdash.ui.dialogs import (
+    cancel_button, primary_button, submit_on_enter,
+)
 from panel_flowdash.value_text import redact_secrets
 from sqlglot import exp
 from sqlglot.dialects.bigquery import BigQuery
@@ -923,11 +926,9 @@ class SaveMetricDialog(Viewer):
                                    css_classes=["lumen-save-metric-message"])
         self._preview_button = pn.ui.Button(label="Preview", icon="play_arrow", variant="outlined",
                                            css_classes=["lumen-save-metric-preview"])
-        self._save = pn.ui.Button(label="Save metric", icon="save", variant="contained", disabled=True,
-                                 css_classes=["lumen-save-metric-save"])
-        self._point = pn.ui.Button(label="Point the node at it", icon="swap_horiz", variant="contained",
-                                  visible=False, css_classes=["lumen-save-metric-point"])
-        self._close = pn.ui.Button(label="Cancel", variant="text", css_classes=["lumen-save-metric-close"])
+        self._save = primary_button("Save metric", disabled=True, css_classes=["lumen-save-metric-save"])
+        self._point = primary_button("Point the node at it", visible=False, css_classes=["lumen-save-metric-point"])
+        self._close = cancel_button(css_classes=["lumen-save-metric-close"])
         self._preview_button.on_click(lambda _event: self.run_preview())
         self._save.on_click(lambda _event: self.save())
         self._point.on_click(lambda _event: self.point())
@@ -940,8 +941,9 @@ class SaveMetricDialog(Viewer):
             pn.ui.Typography("SQL the metric runs", variant="subtitle2", margin=(8, 0, 0, 0)), self._sql,
             self._message,
             pn.ui.Row(self._preview_button, pn.ui.HSpacer(), self._close, self._save, self._point, sizing_mode="stretch_width"),
-            sizing_mode="stretch_width", css_classes=["lumen-save-metric"], min_width=520,
+            sizing_mode="stretch_width", css_classes=["lumen-save-metric"],
         )
+        submit_on_enter(self._save, self._name, self._description)
         self.run_preview()
 
     def _definition(self) -> dict[str, Any]:
@@ -1127,7 +1129,7 @@ def open_save_dialog(ctx: Any) -> SaveMetricDialog | None:
         ctx.notify("error", f"Cannot save this as a metric: {exc}")
         return None
     dialog = SaveMetricDialog(ctx, draft)
-    ctx.open_dialog("Save as metric", dialog, width="md")
+    ctx.open_dialog("Save as metric", dialog, width="large")
     return dialog
 
 

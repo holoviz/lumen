@@ -26,6 +26,9 @@ from pathlib import Path, PureWindowsPath
 import panel as pn
 
 from panel.viewable import Viewer
+from panel_flowdash.ui.dialogs import (
+    cancel_button, make_dialog, primary_button,
+)
 from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from .access import is_admin
@@ -39,6 +42,9 @@ from .uploads import (
 )
 
 ALL_SHEETS = "All sheets, a table each"
+
+# The dialog's tabs, by the ``mode`` ``AddDataDialog.open`` takes.
+MODES = {"upload": "Upload a file", "connect": "Connect a source"}
 
 _PREVIEW_CSS = """
 .k { font-size: 0.875rem; color: var(--mui-palette-text-primary); }
@@ -237,12 +243,11 @@ class AddDataDialog(Viewer):
         # Counts the files picked, so a sheet listing finished after a newer pick is dropped.
         self._picked = 0
         self._limits = pn.ui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
-        self._mode = pn.ui.RadioButtonGroup(
-            options={"Upload a file": "upload", "Connect a source": "connect"}, value="upload",
-            sizing_mode="stretch_width", margin=0, css_classes=["flowdash-add-data-mode"],
-            sx={"& .MuiButton-root, & .MuiToggleButton-root": {"textTransform": "none"}},
+        self._mode = pn.ui.TabMenu(
+            items=list(MODES.values()), active=0, sizing_mode="stretch_width", margin=0,
+            css_classes=["flowdash-add-data-mode"],
         )
-        self._mode.param.watch(lambda _event: self._show_mode(), "value")
+        self._mode.param.watch(lambda _event: self._show_mode(), "active")
         # Upload a file
         self._file = pn.ui.FileInput(
             label="Choose a file", icon="upload_file", variant="outlined", margin=0,
@@ -316,10 +321,9 @@ class AddDataDialog(Viewer):
             ),
             margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, visible=False,
         )
-        # As wide as the forms make the dialog, so picking a tile does not resize it.
         self._connect_pane = pn.ui.Column(
             self._tiles_pane, self._form_pane, margin=0, sizing_mode="stretch_width", visible=False,
-            sx={"minWidth": "min(880px, 80vw)"}, css_classes=["flowdash-connect"],
+            css_classes=["flowdash-connect"],
         )
         self._previewing = pn.ui.LinearProgress(variant="indeterminate", visible=False, margin=0, sizing_mode="stretch_width")
         self._preview_pane = pn.ui.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
@@ -337,32 +341,21 @@ class AddDataDialog(Viewer):
             margin=0, sizing_mode="stretch_width", sx={"alignItems": "center", "gap": "12px"},
         )
         self._note = pn.ui.Typography("", variant="caption", margin=0, sx={"color": "text.secondary"},
-                                     styles={"flex": "1 1 auto", "min-width": "0"})
-        self._cancel = pn.ui.Button(label="Cancel", variant="outlined", color="primary", margin=0)
+                                     css_classes=["flowdash-add-data-note"])
+        self._cancel = cancel_button()
         self._cancel.on_click(lambda _event: self.close())
-        self._submit = pn.ui.Button(
-            label="Add", icon="add", variant="contained", margin=0, disabled=True,
-            css_classes=["flowdash-upload-submit"],
-        )
+        self._submit = primary_button("Add table", disabled=True, css_classes=["flowdash-upload-submit"])
         self._submit.on_click(self._on_submit)
-        self._dialog = pn.ui.Dialog(
+        self._dialog = make_dialog(
+            # One Material UI column, so the panes shown and hidden reflow with CSS.
             pn.ui.Column(
-                self._limits,
-                self._mode,
-                self._upload_pane,
-                self._connect_pane,
-                self._previewing,
-                self._preview_pane,
-                self._alert,
-                assistant,
-                pn.ui.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
-                          sx={"gap": "8px", "alignItems": "center"}),
-                margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, styles={"min-width": "min(560px, 80vw)"},
-                css_classes=["flowdash-upload-dialog"],
+                self._mode, self._limits, self._upload_pane, self._connect_pane, self._previewing,
+                self._preview_pane, self._alert, assistant, self._note,
+                margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, css_classes=["flowdash-upload-dialog"],
             ),
-            title="Add data", open=False, show_close_button=True, close_on_click=False, width_option="md",
+            title="Add data", size="medium", primary=self._submit, cancel=self._cancel,
             # Its content stretches, which would otherwise stretch the dashboard bar item holding it.
-            sizing_mode="fixed", width=0, height=0, margin=0,
+            sizing_mode=None, margin=0,
         )
         # Closed from the browser too, with its close button or Escape.
         self._dialog.param.watch(lambda event: None if event.new else self._forget(), "open")
@@ -373,7 +366,7 @@ class AddDataDialog(Viewer):
 
     @property
     def connecting(self) -> bool:
-        return self._mode.value == "connect"
+        return self._mode.active == 1
 
     @property
     def connector(self) -> Connector:
@@ -392,11 +385,14 @@ class AddDataDialog(Viewer):
     def _tile(self, connector: Connector) -> t.Any:
         slug = re.sub(r"\W+", "-", connector.name).strip("-")
         missing = bool(connector.missing())
+        # Stretched in width only and filling its grid cell's height with CSS: stretching in
+        # height would make every layout up to the dialog's content stretch, and collapse it.
         tile = pn.ui.Clickable(
-            pn.ui.HTML(tile_html(connector), margin=0, sizing_mode="stretch_both", stylesheets=[_TILE_CSS]),
-            margin=0, sizing_mode="stretch_both",
+            pn.ui.HTML(tile_html(connector), margin=0, sizing_mode="stretch_width", stylesheets=[_TILE_CSS]),
+            margin=0, sizing_mode="stretch_width", styles={"height": "100%"},
             css_classes=["flowdash-connector-tile", f"flowdash-connector-tile-{slug}"],
             sx={
+                "height": "100%",
                 # A connector whose driver is missing reads as not installed: dashed, its logo grey.
                 "border": "1px dashed" if missing else "1px solid", "borderColor": "divider",
                 "borderRadius": "var(--fd-radius-md, 8px)",
@@ -563,7 +559,7 @@ class AddDataDialog(Viewer):
 
     def _sync_submit(self):
         preview = self._preview
-        self._submit.disabled = preview is None
+        self._submit.param.update(disabled=preview is None, label=self._submit_label())
         if preview is None:
             self._note.object = "Everyone who can open the app can read what you add in dashboards."
         elif isinstance(preview, Configured):
@@ -573,6 +569,15 @@ class AddDataDialog(Viewer):
                 f"Added as the source {escape_markdown(preview.ref)}. Everyone who can open the app can read it "
                 "in dashboards."
             )
+
+    def _submit_label(self) -> str:
+        """The primary action, named for what it adds."""
+        if not self.connecting:
+            several = self._sheet.visible and not self._sheet.value
+            return "Add tables" if several else "Add table"
+        if not self.picking and self.connector.configure is not None:
+            return f"Connect {self.connector.label}"
+        return "Connect source"
 
     def open(
         self, mode: str = "upload", location: str = "", name: str = "", connector: str = "",
@@ -617,7 +622,7 @@ class AddDataDialog(Viewer):
             self._assistant.value = True
             self._submit.loading = False
             self._mode.visible = admin
-            self._mode.value = mode if admin and mode == "connect" else "upload"
+            self._mode.active = 1 if admin and mode == "connect" else 0
             self._show_mode()
             self._dialog.open = True
 

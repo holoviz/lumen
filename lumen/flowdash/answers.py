@@ -27,6 +27,7 @@ import param
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
+from panel_flowdash.ui.dialogs import make_dialog
 
 from ..documents import DocumentError
 from ..documents.index import PassageIndex
@@ -545,7 +546,7 @@ class CitationAnswer:
                 return
         # The host split belongs to Explore, not the dashboard's drawer.
         if self.dialog is None:
-            self.dialog = pn.ui.Dialog(self.body, show_close_button=True, close_on_escape=True, width_option="md")
+            self.dialog = make_dialog(self.body, size="large")
             self.dialog.param.watch(self._dialog_changed, "open")
             self.view.append(self.dialog)
         self.dialog.param.update(title=title, open=True)

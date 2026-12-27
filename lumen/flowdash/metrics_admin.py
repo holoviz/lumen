@@ -44,6 +44,9 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, WIDTH, DataTable, chip as ui_chip,
     column_label, style_chip,
 )
+from panel_flowdash.ui.dialogs import (
+    cancel_button, make_dialog, primary_button,
+)
 from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 from ruamel.yaml import YAML
@@ -956,18 +959,14 @@ class MetricDrawer(Viewer):
         self._dialog_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
         )
-        cancel = pn.ui.Button(label="Cancel", variant="text", color="default", margin=0)
+        cancel = cancel_button()
         cancel.on_click(lambda _event: self.cancel_delete())
-        self._confirm = pn.ui.Button(label="Delete metric", variant="contained", color="error", margin=0)
+        # Renaming breaks the dashboards that read the metric as deleting does, so both are red.
+        self._confirm = primary_button("Delete metric", destructive=True)
         self._confirm.on_click(lambda _event: self.confirm())
-        self._dialog = pn.ui.Dialog(
-            pn.ui.Column(self._dialog_alert, self._dialog_text, margin=0, sizing_mode="stretch_width",
-                         sx={"gap": "12px"}),
-            actions=[cancel, self._confirm],
-            title="",
-            open=False,
-            close_on_click=True,
-            css_classes=["flowdash-admin-confirm"],
+        self._dialog = make_dialog(
+            self._dialog_alert, self._dialog_text, title="", size="small", primary=self._confirm, cancel=cancel,
+            gap=12, css_classes=["flowdash-admin-confirm"],
         )
         self._dialog.param.watch(self._on_dialog_open, "open")
 
