@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from fnmatch import fnmatchcase
+from functools import cache
 from importlib.util import find_spec
 from typing import Protocol
 from urllib.parse import urlsplit
@@ -70,13 +71,13 @@ _S3_CODE_RE = re.compile(
     r'(?:\s*</code>|["\']|\b)',
     re.IGNORECASE,
 )
-_DENIED_CODES = frozenset((
-    'accessdenied', 'invalidaccesskeyid', 'signaturedoesnotmatch', 'expiredtoken',
+_AZURE_DENIED_CODES = frozenset((
     'authenticationfailed', 'invalidauthenticationinfo', 'authorizationfailure',
     'authorizationsourceipmismatch', 'authorizationprotocolmismatch',
     'authorizationservicemismatch', 'authorizationresourcetypemismatch',
     'accountisdisabled', 'insufficientaccountpermissions',
 ))
+_DENIED_CODES = frozenset(('accessdenied', 'invalidaccesskeyid', 'signaturedoesnotmatch', 'expiredtoken')) | _AZURE_DENIED_CODES
 _ITEM_DENIED_CODES = frozenset(('authorizationpermissionmismatch',))
 _MISSING_CODES = frozenset(('nosuchbucket', 'nosuchkey', 'containernotfound', 'blobnotfound', 'pathnotfound'))
 _PRECONDITION_CODES = frozenset(('preconditionfailed', 'conditionnotmet'))
@@ -219,9 +220,7 @@ def _meta_to_entry(meta: Mapping, *, content_type: str = '') -> ObjectEntry:
     size = meta.get('size')
     if not isinstance(key, str) or type(size) is not int or size < 0:
         raise DocumentError('unavailable', 'Object store returned invalid metadata.')
-    etag = meta.get('e_tag')
-    if etag is not None and (not isinstance(etag, str) or not etag.strip()):
-        etag = None
+    etag = _normalize_etag(meta.get('e_tag'))
     version = meta.get('version')
     if version is not None and (not isinstance(version, str) or not version.strip()):
         version = None
@@ -387,6 +386,11 @@ def _check_unique_profiles(profiles: Sequence) -> tuple:
     return tuple(profiles)
 
 
+@cache
+def _tls_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
 @asynccontextmanager
 async def _silent_http(
     method: str, url_text: str, *, headers: Mapping[str, str] | None = None,
@@ -407,7 +411,7 @@ async def _silent_http(
         raise TransientError() from None
     if not addresses or (not allow_http and not all(_public(addr) for addr in addresses)):
         raise ConnectionDenied()
-    tls = ssl.create_default_context() if secure else None
+    tls = _tls_context() if secure else None
     writer = None
     for address in addresses:
         try:
@@ -425,7 +429,8 @@ async def _silent_http(
     try:
         wire = h11.Connection(h11.CLIENT)
         target = (parts.path or '/') + (f'?{parts.query}' if parts.query else '')
-        host_header = f'{host}:{port}' if parts.port else host
+        host_name = f'[{host}]' if ':' in host else host
+        host_header = f'{host_name}:{port}' if parts.port else host_name
         try:
             req_headers = [
                 (b'host', host_header.encode('ascii')),
@@ -778,7 +783,8 @@ class ObjectStoreConnector:
         cache_key = None
         if policy is not None:
             egress = getattr(policy, '_egress', {}).get(origin)
-            cache_key = (id(policy), origin, id(egress), tuple(sorted(credentials.items())))
+            digest = hashlib.sha256(json.dumps(sorted(credentials.items())).encode('utf-8')).hexdigest()
+            cache_key = (id(policy), origin, id(egress), digest)
             if self._cached_backend is not None and self._cached_backend[0] == cache_key:
                 return self._cached_backend[1]
         client = transport.sdk(credentials)

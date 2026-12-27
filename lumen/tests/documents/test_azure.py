@@ -298,7 +298,7 @@ class FakeAzureBlobServer:
             ver_xml = f'<VersionId>{escape(obj.version)}</VersionId>' if obj.version else ''
             blobs.append(
                 f'<Blob><Name>{escape(obj.key)}</Name>{ver_xml}<Properties>'
-                f'<Last-Modified>{dt}</Last-Modified><Etag>{escape(obj.etag)}</Etag>'
+                f'<Last-Modified>{dt}</Last-Modified><Etag>{escape(obj.etag.strip(chr(34)))}</Etag>'
                 f'<Content-Length>{len(obj.body)}</Content-Length>'
                 f'<Content-Type>{escape(obj.content_type)}</Content-Type>{res_type}'
                 f'</Properties></Blob>'
@@ -332,11 +332,11 @@ class FakeAzureBlobServer:
             await self._send(writer, '404 Not Found', {'x-ms-error-code': 'BlobNotFound'})
             return
         if_match = headers.get('if-match')
-        if if_match is not None and if_match != obj.etag:
+        if if_match is not None and if_match != f'"{obj.etag.strip(chr(34))}"':
             await self._send(writer, '412 Precondition Failed', {'x-ms-error-code': 'ConditionNotMet'})
             return
         resp_headers = {
-            'ETag': obj.etag,
+            'ETag': f'"{obj.etag.strip(chr(34))}"',
             'Last-Modified': format_datetime(datetime.fromtimestamp(obj.last_modified, UTC), usegmt=True),
             'Content-Type': obj.content_type,
         }
@@ -1110,3 +1110,93 @@ async def test_azure_remote_setup_preflight_caps_and_missing_container(project, 
         with pytest.raises(DocumentError) as err:
             await missing.estimate()
         assert err.value.code == 'missing' and 'missing-fs' not in str(err.value)
+
+
+ENCODED_SAS_SIG = 'ab+cd/ef='
+ENCODED_SAS_TOKEN = 'sv=2023-11-03&se=2030-01-01T00%3A00%3A00Z&sp=rl&sig=ab%2Bcd%2Fef%3D'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+async def test_azure_blob_failed_page_resumes_and_encoded_sas_survives_on_the_wire(setup, indexing):
+    pytest.importorskip('obstore')
+    async with FakeAzureBlobServer(page_limit=2, expected_sas_sig=ENCODED_SAS_SIG) as srv:
+        srv.put('reports/a.pdf', b'Blob report A', etag='"0x8DA"')
+        srv.put('reports/b.pdf', b'Blob report B', etag='"0x8DB"')
+        srv.put('reports/c.pdf', b'Blob report C', etag='"0x8DC"')
+
+        policy = OutboundPolicy(https=[BLOB_ORIGIN], sdk_egress={BLOB_ORIGIN: srv.egress()})
+        service = _service(setup, policy)
+        ref = service.save(setup.collection, {**BASE_BLOB_VALUES, 'sas_token': ENCODED_SAS_TOKEN})
+        bound = service.bind(setup.collection, ref)
+        clock = 0
+        job = SyncJob(JobQueue(setup.store, clock=lambda: clock), setup.collection, bound, trusted=True, page_size=2)
+
+        assert (await job.run()).ready == 3
+        targets = [t for _, t, _ in srv.requests]
+        assert targets and all('sig=ab%2Bcd%2Fef%3D' in t and '%25' not in t for t in targets)
+
+        # A failed second list page keeps every publication and resumes from the marker.
+        srv.delete('reports/c.pdf')
+        srv.list_calls = 0
+        srv.fail_second_page = True
+        mid = await job.run()
+        assert mid.state == 'retrying' and len(setup.store.list()) == 3
+        clock += 300
+        done = await job.run()
+        assert done.state == 'complete' and sorted(d.title for d in setup.store.list()) == ['a.pdf', 'b.pdf']
+
+    async with FakeADLSServer(page_limit=10) as adls:
+        adls.put('reports/doc.pdf', b'ADLS SAS content', etag='0x8D1')
+        backend = adls.egress()({'sas_token': ENCODED_SAS_TOKEN}, timeout=5, max_bytes=1 << 20,
+                                before_request=lambda: None)(ACCOUNT, CONTAINER)
+        entries, _ = await backend.list_page_token('reports/')
+        assert [e.key for e in entries] == ['reports/doc.pdf']
+        assert all(t.endswith(ENCODED_SAS_TOKEN) for _, t, _ in adls.requests)
+
+
+def test_azure_blob_egress_ignores_ambient_azure_env(monkeypatch):
+    pytest.importorskip('obstore')
+    for key, val in {
+        'AZURE_STORAGE_ACCOUNT_KEY': ACCOUNT_KEY,
+        'AZURE_STORAGE_SAS_TOKEN': SAS_TOKEN,
+        'AZURE_STORAGE_TOKEN': 'env-forbidden-token',
+        'AZURE_STORAGE_USE_EMULATOR': 'true',
+        'AZURE_STORAGE_ENDPOINT': 'http://127.0.0.1:1',
+        'HTTPS_PROXY': 'http://127.0.0.1:2',
+    }.items():
+        monkeypatch.setenv(key, val)
+    backend = azure_egress(BLOB_PROFILE)(
+        {'bearer_token': BEARER_TOKEN}, timeout=5, max_bytes=1 << 20, before_request=lambda: None,
+    )(ACCOUNT, CONTAINER)
+    store = backend._store
+    config = {k.lower(): v for k, v in store.config.items()}
+    assert config.get('endpoint', BLOB_ORIGIN) == BLOB_ORIGIN
+    assert not {'access_key', 'account_key', 'sas_key', 'sas_token', 'token', 'bearer_token'} & config.keys()
+    assert str(config.get('use_emulator', 'false')).lower() == 'false'
+    assert store.client_options['proxy_url'] == 'http://127.0.0.1:1'
+    assert store.credential_provider()['token'] == BEARER_TOKEN
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
+@pytest.mark.parametrize('field', ['sas_token', 'bearer_token', 'account_key'])
+async def test_azure_secret_env_references_validate_expanded_value(setup, indexing, monkeypatch, field):
+    pytest.importorskip('obstore')
+    secret = {'sas_token': SAS_TOKEN, 'bearer_token': BEARER_TOKEN, 'account_key': ACCOUNT_KEY}[field]
+    location = {k: v for k, v in BASE_BLOB_VALUES.items() if k != 'sas_token'}
+    ref_values = {**location, field: '${FLOWDASH_CONNECTOR_AZ_SECRET}'}
+    async with FakeAzureBlobServer() as srv:
+        srv.put('reports/a.pdf', b'Referenced secret report', etag='"0x8DA"')
+        policy = OutboundPolicy(https=[BLOB_ORIGIN], sdk_egress={BLOB_ORIGIN: srv.egress()})
+        service = _service(setup, policy)
+
+        monkeypatch.delenv('FLOWDASH_CONNECTOR_AZ_SECRET', raising=False)
+        with pytest.raises(ConnectionDenied):
+            service.save(setup.collection, ref_values)
+        monkeypatch.setenv('FLOWDASH_CONNECTOR_AZ_SECRET', 'not a valid secret\u00e9')
+        with pytest.raises(ConnectionDenied):
+            service.save(setup.collection, ref_values)
+
+        monkeypatch.setenv('FLOWDASH_CONNECTOR_AZ_SECRET', secret)
+        ref = service.save(setup.collection, ref_values)
+        bound = service.bind(setup.collection, ref)
+        assert (await SyncJob(JobQueue(setup.store), setup.collection, bound, trusted=True).run()).ready == 1

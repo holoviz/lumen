@@ -24,7 +24,7 @@ from ..jobs import TransientError
 from ..models import DocumentError
 from .base import ConnectionDenied
 from .object_store import (
-    _PROFILE_NAME_RE, _TOKEN_RE, ObjectEntry, ObjectStoreConnector,
+    _IPV4_RE, _PROFILE_NAME_RE, _TOKEN_RE, ObjectEntry, ObjectStoreConnector,
     _check_unique_profiles, _load_profile_specs, _ManagedByteStream,
     _normalize_etag, _parse_time, _read_bounded, _require_obstore,
     _silent_http, _validate_download_size, normalize_prefix, parse_filters,
@@ -36,7 +36,6 @@ GCS_READONLY_SCOPE = 'https://www.googleapis.com/auth/devstorage.read_only'
 
 _PROJECT_RE = re.compile(r'^[a-z][a-z0-9-]{4,28}[a-z0-9]$')
 _GCS_BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$')
-_IPV4_RE = re.compile(r'^\d+\.\d+\.\d+\.\d+$')
 _CREDENTIAL_KEYS = frozenset(('access_token', 'service_account_key'))
 _AUTH_REASONS = frozenset((
     'autherror', 'accountdisabled', 'unauthorized', 'invalidcredentials',
@@ -126,8 +125,11 @@ def _b64url(data: bytes) -> str:
 
 
 def _mint_jwt(client_email: str, private_key_pem: str, token_uri: str) -> str:
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import padding
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+    except ImportError:
+        raise ConnectionDenied() from None
 
     now = int(time.time())
     header = _b64url(json.dumps({'alg': 'RS256', 'typ': 'JWT'}, separators=(',', ':')).encode('utf-8'))
@@ -178,7 +180,6 @@ def _gcs_error(
 ) -> Exception:
     reasons: set[str] = set()
     err_status = ''
-    parsed_error = False
     if body:
         try:
             payload = json.loads(body[:4096])
@@ -188,13 +189,14 @@ def _gcs_error(
                 for detail in err.get('errors', ()) or ():
                     if isinstance(detail, dict) and isinstance(detail.get('reason'), str):
                         reasons.add(detail['reason'].strip().lower())
-                parsed_error = bool(reasons or err_status == 'PERMISSION_DENIED')
         except (ValueError, UnicodeDecodeError):
             pass
     if status == 401 or err_status == 'UNAUTHENTICATED' or reasons & _AUTH_REASONS:
         return ConnectionDenied()
     if status == 403:
-        if for_item and parsed_error:
+        # Only an object ACL denial hides a single document; any other 403 reason
+        # (quota, billing, API key, policy) fails closed for the whole connection.
+        if for_item and (reasons == {'forbidden'} or (not reasons and err_status == 'PERMISSION_DENIED')):
             return PermissionError('Document access denied.')
         return ConnectionDenied()
     if status == 412:

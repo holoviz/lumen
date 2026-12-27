@@ -28,11 +28,11 @@ from ..jobs import TransientError
 from ..models import DocumentError
 from .base import ConnectionDenied
 from .object_store import (
-    _PROFILE_NAME_RE, _TOKEN_RE, ObjectEntry, ObjectStoreConnector,
-    ObstoreBackend, _check_unique_profiles, _load_profile_specs,
-    _ManagedByteStream, _normalize_etag, _parse_time, _read_bounded,
-    _require_obstore, _silent_http, _validate_download_size, normalize_prefix,
-    parse_filters,
+    _AZURE_DENIED_CODES, _PROFILE_NAME_RE, _TOKEN_RE, ObjectEntry,
+    ObjectStoreConnector, ObstoreBackend, _check_unique_profiles,
+    _load_profile_specs, _ManagedByteStream, _normalize_etag, _parse_time,
+    _read_bounded, _require_obstore, _silent_http, _validate_download_size,
+    normalize_prefix, parse_filters,
 )
 from .transport import _origins
 
@@ -48,12 +48,6 @@ _SAS_PARAM_KEYS = frozenset((
     'rscc', 'rscd', 'rsce', 'rscl', 'rsct',
 ))
 _API_VERSION = '2023-11-03'
-_AUTH_ERROR_CODES = frozenset((
-    'authenticationfailed', 'invalidauthenticationinfo', 'authorizationfailure',
-    'authorizationsourceipmismatch', 'authorizationprotocolmismatch',
-    'authorizationservicemismatch', 'authorizationresourcetypemismatch',
-    'accountisdisabled', 'insufficientaccountpermissions',
-))
 
 
 def validate_azure_account(account: str) -> str:
@@ -185,7 +179,7 @@ def _adls_error(
                 code = str(payload['error'].get('code', '')).strip().lower()
         except (ValueError, UnicodeDecodeError):
             pass
-    if status == 401 or code in _AUTH_ERROR_CODES:
+    if status == 401 or code in _AZURE_DENIED_CODES:
         return ConnectionDenied()
     if status == 403:
         if for_item and code == 'authorizationpermissionmismatch':

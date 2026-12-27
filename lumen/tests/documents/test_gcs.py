@@ -632,3 +632,25 @@ async def test_gcs_remote_setup_preflight_caps_and_missing_bucket(project, setup
         with pytest.raises(DocumentError) as err:
             await missing.estimate()
         assert err.value.code == 'missing' and 'missing-gcs-bucket' not in str(err.value)
+
+
+@pytest.mark.parametrize(('reasons', 'status', 'expected'), [
+    (['forbidden'], '', PermissionError),
+    ([], 'PERMISSION_DENIED', PermissionError),
+    (['userProjectAccountProblem'], '', ConnectionDenied),
+    (['accessNotConfigured'], '', ConnectionDenied),
+    (['keyInvalid'], '', ConnectionDenied),
+    (['domainPolicy'], '', ConnectionDenied),
+    (['rateLimitExceeded'], '', ConnectionDenied),
+    (['dailyLimitExceeded'], '', ConnectionDenied),
+    (['forbidden', 'userProjectAccountProblem'], '', ConnectionDenied),
+    (['forbidden'], 'UNAUTHENTICATED', ConnectionDenied),
+    ([], '', ConnectionDenied),
+])
+def test_gcs_item_403_only_object_acl_denial_hides_single_document(reasons, status, expected):
+    err = {'code': 403, 'errors': [{'reason': r} for r in reasons]}
+    if status:
+        err['status'] = status
+    body = json.dumps({'error': err}).encode()
+    assert type(gcs_mod._gcs_error(403, {}, body, for_item=True)) is expected
+    assert type(gcs_mod._gcs_error(403, {}, body)) is ConnectionDenied

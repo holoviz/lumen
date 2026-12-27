@@ -44,7 +44,8 @@ from ..documents.policy import Policy
 from ..documents.store import SQLiteStore
 from .audit import record_document
 from .connectors import (
-    Connector, Field, masked, resolved_values, reuse_secrets, stored_values,
+    Connector, ConnectorError, Field, expanded_values, masked, resolved_values,
+    reuse_secrets, stored_values,
 )
 
 HTTP = Connector(
@@ -131,6 +132,17 @@ AZURE = azure_connector()
 GCS = gcs_connector()
 PROVIDERS = {HTTP.name: HTTP, S3.name: S3, AZURE.name: AZURE, GCS.name: GCS}
 SCHEDULE = {'Manual': 0, 'Hourly': 3600, 'Daily': 86400, 'Weekly': 604800}
+
+
+def _validate_credentials(connector: Connector, values: Mapping[str, str]) -> None:
+    # Check the value the connector will use, so ${FLOWDASH_CONNECTOR_...} references
+    # are judged by what they expand to, the same way for every secret field.
+    secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
+    try:
+        expanded = expanded_values(connector, secret_vals)
+    except ConnectorError:
+        raise ConnectionDenied() from None
+    connector.build.validate_credentials(expanded)
 
 
 def _is_object_store(connector: Connector) -> bool:
@@ -319,8 +331,7 @@ class DocumentConnections:
             if connector.problems(values) or (supplied and use_identity):
                 raise ConnectionDenied()
             if _is_object_store(connector) and not use_identity:
-                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
-                connector.build.validate_credentials(secret_vals)
+                _validate_credentials(connector, values)
             if (supplied or use_identity) and not location['endpoint'].lower().startswith('https://'):
                 raise ConnectionDenied()
             options, secret = stored_values(connector, values, signed_in=True)
@@ -379,45 +390,24 @@ class RemoteDocuments:
             self._services[HTTP.name] = DocumentConnections(store, project, HTTP, http_policy)
             if https or public:
                 self.providers[HTTP.name] = HTTP
-        profiles = load_s3_profiles()
-        if S3.available():
-            s3_spec = s3_connector(profiles)
-            egress = {profile.endpoint: s3_egress(profile) for profile in profiles}
-            s3_policy = OutboundPolicy(
+        for kind, load_profiles, make_spec, egress in (
+            (S3, load_s3_profiles, s3_connector, s3_egress),
+            (AZURE, load_azure_profiles, azure_connector, azure_egress),
+            (GCS, load_gcs_profiles, gcs_connector, gcs_egress),
+        ):
+            profiles = load_profiles()
+            if not kind.available():
+                continue
+            spec = make_spec(profiles)
+            policy = OutboundPolicy(
                 https=[profile.endpoint for profile in profiles],
-                sdk_egress=egress,
+                sdk_egress={profile.endpoint: egress(profile) for profile in profiles},
                 max_bytes=max_bytes,
             )
-            self._installed[S3.name] = s3_spec
-            self._services[S3.name] = DocumentConnections(store, project, s3_spec, s3_policy)
+            self._installed[kind.name] = spec
+            self._services[kind.name] = DocumentConnections(store, project, spec, policy)
             if profiles:
-                self.providers[S3.name] = s3_spec
-        azure_profiles = load_azure_profiles()
-        if AZURE.available():
-            azure_spec = azure_connector(azure_profiles)
-            azure_sdk = {profile.endpoint: azure_egress(profile) for profile in azure_profiles}
-            azure_policy = OutboundPolicy(
-                https=[profile.endpoint for profile in azure_profiles],
-                sdk_egress=azure_sdk,
-                max_bytes=max_bytes,
-            )
-            self._installed[AZURE.name] = azure_spec
-            self._services[AZURE.name] = DocumentConnections(store, project, azure_spec, azure_policy)
-            if azure_profiles:
-                self.providers[AZURE.name] = azure_spec
-        gcs_profiles = load_gcs_profiles()
-        if GCS.available():
-            gcs_spec = gcs_connector(gcs_profiles)
-            gcs_sdk = {profile.endpoint: gcs_egress(profile) for profile in gcs_profiles}
-            gcs_policy = OutboundPolicy(
-                https=[profile.endpoint for profile in gcs_profiles],
-                sdk_egress=gcs_sdk,
-                max_bytes=max_bytes,
-            )
-            self._installed[GCS.name] = gcs_spec
-            self._services[GCS.name] = DocumentConnections(store, project, gcs_spec, gcs_policy)
-            if gcs_profiles:
-                self.providers[GCS.name] = gcs_spec
+                self.providers[kind.name] = spec
 
     def _scoped(self, store, kind):
         # Each session and detached job has its own live authorization checks.
@@ -486,8 +476,7 @@ class RemoteSetup:
         if _is_object_store(connector):
             connector.build.validate_location(values)
             if not use_identity:
-                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
-                connector.build.validate_credentials(secret_vals)
+                _validate_credentials(connector, values)
         return service, values, use_identity
 
     @_private
