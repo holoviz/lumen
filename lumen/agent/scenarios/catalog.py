@@ -377,24 +377,18 @@ SCENARIOS: list[Scenario] = [
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # A Lumen table view has no title option, so the model finds no way to give the table a title
     # and renames the dashboard with set_title instead, leaving the table as it was.
-    "rename_table": {"1/node_title": "W1"},
-    # The model answers the why question by placing a corrected query rather than in its reply.
-    "why_question": {"1/no_new_nodes": "W6"},
-    # The demo Y lapses the guard does not yet catch: a top airline picked from a handful of
-    # flights, a metric whose inner join drops SJU, and a mean delay taken over the airports'
-    # means rather than over their flights.
-    "top_airline_delay": {"1/kpi_values": "W6"},
+    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
+    # The demo Y lapse the guard does not yet catch: the fifth busiest route from JFK misread.
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs
     # passed these and failed other checks of their own): wind_build placed two charts rather than
-    # three, texas_share computed state totals instead of Texas's share, remove_helpers used more
-    # requests than its budget, summer_dashboard placed one KPI rather than two, and
-    # mean_across_airports averaged the airports' means rather than over their flights.
+    # three, kpi_penguin_units placed new KPIs instead of changing the existing ones, penguin_batch
+    # left its table hidden, and california_quakes counted and ranked the quakes without the
+    # strongest California record.
     "wind_build": {"1/chart_visible": "W1"},
-    "texas_share": {"1/value": "W4"},
-    "remove_helpers": {"1/requests": "W6"},
-    "summer_dashboard": {"1/kpis": "W1"},
-    "mean_across_airports": {"1/kpi_values": "W6"},
+    "kpi_penguin_units": {"2/in_place": "W1"},
+    "penguin_batch": {"1/table_visible": "W1"},
+    "california_quakes": {"1/value": "W6", "1/strongest": "W6"},
 }
 
 for _scenario in SCENARIOS:
