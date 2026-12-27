@@ -218,6 +218,44 @@ async def test_a_pattern_says_which_rows_it_misses_that_hold_an_abbreviation_of_
     assert "Note:" not in text
 
 
+async def test_an_in_list_says_which_rows_it_misses_that_hold_an_abbreviation_of_a_word_of_its_values(context):
+    ctx = context(fixture_source("quakes"))
+    await list_tables(ctx)
+    text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes "
+                              "WHERE place IN ('offshore Northern California', 'Northern California')")
+    assert ("Note: place IN ('offshore Northern California', 'Northern California') matches 21 rows of quakes, "
+            "not the 221 rows with 'CA' as a word, e.g. ") in text
+    assert text.rstrip().endswith("unless the user asked for that exact text, widen the filter to match them too, "
+                                  "e.g. with OR, and run or place the query again.")
+    # NE shares letters with Northern but not its place in the value
+    assert "'NE' as a word" not in text
+    text = await run_sql(ctx, "SELECT COUNT(*) AS quakes FROM quakes WHERE place = 'Northern California'")
+    assert "Note: place = 'Northern California' matches 10 rows of quakes, not the 221 rows with 'CA'" in text
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT COUNT(*) AS n FROM quakes WHERE place IN ('offshore Northern California', 'Northern California') "
+    "OR place LIKE '%, CA'",
+    "SELECT COUNT(*) AS n FROM quakes WHERE type IN ('earthquake', 'explosion')",
+    "SELECT COUNT(*) AS n FROM quakes WHERE place = 'Puerto Rico region'",
+], ids=["covered", "unrelated-values", "no-abbreviated-rows"])
+async def test_an_in_list_says_nothing_when_no_abbreviated_rows_are_missed(context, sql):
+    ctx = context(fixture_source("quakes"))
+    await list_tables(ctx)
+    assert "Note:" not in await run_sql(ctx, sql)
+
+
+def test_equal_notes_only_count_an_abbreviation_in_the_place_of_its_word():
+    found = [facts.TextFilter("quakes", SimpleNamespace(name="place", kind="string"), "=", "Northern California", False)]
+    stored = [("Northern California", 10), ("5 km NE of Ridgecrest, CA", 4), ("CA quarry", 2)]
+    assert facts.equal_notes(found, stored, True) == [
+        "place = 'Northern California' matches 10 rows of quakes, not the 4 rows with 'CA' as a word, e.g. "
+        f"'5 km NE of Ridgecrest, CA'. {facts.WIDEN}"
+    ]
+    assert facts.equal_notes(found, stored, False)[0].startswith(
+        "In quakes, place = 'Northern California' misses at least 4 rows with 'CA' as a word")
+
+
 async def test_a_query_reading_today_learns_where_the_data_ends(context, today):
     ctx = context(fixture_source("quakes"))
     await list_tables(ctx)

@@ -767,6 +767,60 @@ def filter_notes(found: TextFilter, stored: list[tuple[str, int]], complete: boo
     return [f"In {found.table}, {clause} misses at least {'; and at least '.join(misses)}. {WIDEN}"]
 
 
+def _abbreviated_words(text: str) -> list[tuple[str, int, int]]:
+    """The words of ``text`` an abbreviation could stand for, with their place from its start and from its end."""
+    words = re.findall(r"\w+", text)
+    return [(w, i, i - len(words)) for i, w in enumerate(words) if w.isalpha() and len(w) > 4]
+
+
+def equal_notes(filters: list[TextFilter], stored: list[tuple[str, int]], complete: bool,
+                covered: Callable[[str], bool] | None = None) -> list[str]:
+    """
+    What the ``=`` and IN filters on one column miss: the rows that hold
+    an abbreviation of a word of a value they match in that word's place,
+    counted from the start or the end, as 'Ridgecrest, CA' does California
+    in 'Northern California'. Holding the place keeps out short words that
+    merely share letters with one, like the NE of '11 km NE of Ridgecrest'
+    for Northern. Rows ``covered`` by the query's other filters on the
+    column are not missed.
+    """
+    equal = [found for found in filters if found.op == "="]
+    if not equal or not shares_values(equal[0].column.name, [v for v, _ in stored]):
+        return []
+    match = _any_of([_matches(found) for found in equal])
+    texts = list(dict.fromkeys(found.text for found in equal if any(_matches(found)(v) for v, _ in stored)))
+    words = [word for text in texts for word in _abbreviated_words(text)]
+    if not words:
+        return []
+    tokens: dict[str, list[tuple[str, int]]] = {}
+    for v, n in stored:
+        if match(v) or (covered and covered(v)):
+            continue
+        parts = re.findall(r"\w+", v)
+        for i, token in enumerate(parts):
+            if re.fullmatch(r"[A-Z]{2,3}", token) and any(
+                _abbreviates(token, word) and (i == start or i - len(parts) == end) for word, start, end in words
+            ):
+                rows = tokens.setdefault(token, [])
+                if (v, n) not in rows:
+                    rows.append((v, n))
+    if not tokens:
+        return []
+    found = equal[0]
+    name = format_name(found.column.name)
+    shown = ", ".join(_quoted(text) for text in texts)
+    clause = f"{name} = {shown}" if len(texts) == 1 else f"{name} IN ({shown})"
+    misses = []
+    for token, rows in tokens.items():
+        examples = sorted(rows, key=lambda item: -item[1])[:EXAMPLES_SHOWN]
+        misses.append(f"{sum(n for _, n in rows)} rows with {_quoted(token)} as a word, "
+                      f"e.g. {', '.join(_quoted(v) for v, _ in examples)}")
+    if complete:
+        matched = sum(n for v, n in stored if match(v))
+        return [f"{clause} matches {matched} rows of {found.table}, not the {'; nor the '.join(misses)}. {WIDEN}"]
+    return [f"In {found.table}, {clause} misses at least {'; and at least '.join(misses)}. {WIDEN}"]
+
+
 def _adapter(source: Source):
     """The statistics adapter of ``source``, with the profiler's cap on the bytes a BigQuery query may bill."""
     return get_adapter(source, get_stats_store().profiler.max_bytes_billed)
@@ -845,4 +899,5 @@ async def query_notes(source: Source, sql: str, frame: Any,
         covered = _any_of([_matches(found) for found in filters])
         for found in filters:
             notes += filter_notes(found, *values, covered=covered)
+        notes += equal_notes(filters, *values, covered=covered)
     return list(dict.fromkeys(notes))
