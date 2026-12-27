@@ -218,8 +218,8 @@ SCENARIOS: list[Scenario] = [
               no_duplicates()]),
     ]),
     Scenario("kpi_quakes_row", "kpis", "quakes", playtest="B s3 t1", turns=[Turn(
-        "Give me a row of KPIs for all recorded events, including quarry blasts: total count, average magnitude "
-        "and largest magnitude.",
+        "Give me a row of KPIs for all recorded events, including quarry blasts and explosions: total count, "
+        "average magnitude and largest magnitude.",
         [kpis(3), kpi_values("SELECT COUNT(*) FROM quakes", "SELECT AVG(mag) FROM quakes", "SELECT MAX(mag) FROM quakes",
                              scales=COUNT), max_requests()])]),
     Scenario("kpi_top_bar", "kpis", "turbines", seed=WIND, playtest="C s3 t3", turns=[Turn(

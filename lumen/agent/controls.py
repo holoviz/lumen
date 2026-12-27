@@ -62,14 +62,14 @@ KPI_FILTERS = "KPI cards do not follow the global filter bar's filters; tell the
 
 
 def _free(ops, *names: str, kpi: str | None = None) -> None:
-    taken = [name for name in names if name in _graph.nodes(ops)]
-    if kpi is not None and kpi in taken:
-        raise ModelRetry(
-            f"{kpi!r} is taken; use node_id={_graph.free_name(ops, kpi)!r} for this card. "
-            "Each add_kpi call needs a unique node ID."
-        )
-    if taken:
-        raise ModelRetry(f"{', '.join(map(repr, taken))} is taken; pick another name.")
+    existing = set(_graph.nodes(ops))
+    taken = [name for name in names if name in existing]
+    if not taken:
+        return
+    if kpi is not None:
+        free = _graph.free_name(ops, kpi, *(name.removeprefix(kpi) for name in names))
+        raise ModelRetry(f"{taken[0]!r} is taken; use node_id={free!r}. Each add_kpi call needs a unique node ID.")
+    raise ModelRetry(f"{', '.join(map(repr, taken))} is taken; pick another name.")
 
 
 def _pipeline(ops, data: str, port: str) -> Pipeline:

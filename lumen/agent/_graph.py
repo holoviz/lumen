@@ -192,22 +192,20 @@ def component_label(ops: DashboardOps, name: str) -> str:
     return spec.title if spec is not None and spec.title else component.split("/")[-1]
 
 
-def free_name(ops: DashboardOps, stem: str) -> str:
+def free_name(ops: DashboardOps, stem: str, *suffixes: str) -> str:
     """
     ``stem``, or ``stem_2``, ``stem_3`` and so on, whichever no node has,
     cut so it stays a valid node name: at most ``MAX_NAME_LENGTH``
-    characters and no ``__``.
+    characters and no ``__``. With ``suffixes`` the derived names must be free too.
     """
     taken = set(nodes(ops))
-    if stem not in taken:
-        return stem
+    name = stem
     n = 2
-    while True:
+    while name in taken or any(name + suffix in taken for suffix in suffixes):
         suffix = f"_{n}"
         name = f"{stem[:MAX_NAME_LENGTH - len(suffix)].rstrip('_') or 'node'}{suffix}"
-        if name not in taken:
-            return name
         n += 1
+    return name
 
 
 def config_of(ops: DashboardOps, name: str) -> dict[str, Any]:

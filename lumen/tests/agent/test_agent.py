@@ -25,7 +25,7 @@ from lumen.agent.assistant import (
     REASONING_MAX_TOKENS, create_agent, model_settings_for,
 )
 from lumen.agent.authoring import (
-    add_chart, add_map, add_sql, add_table, add_text, check_text,
+    add_chart, add_map, add_sql, add_table, add_text, check_text, update_chart,
 )
 from lumen.agent.data import (
     check_data, data_toolset, describe_table, distinct_values, list_tables,
@@ -429,10 +429,9 @@ def test_openai_models_keep_openai_settings_and_others_get_neutral_ones():
 
 
 @pytest.fixture(autouse=True)
-def forget_reasoners():
-    assistant.REASONERS.clear()
-    yield
-    assistant.REASONERS.clear()
+def forget_reasoners(monkeypatch):
+    monkeypatch.setattr(assistant, "REASONERS", set())
+    monkeypatch.setattr(assistant, "REASONING_LEVELS", assistant.REASONING_LEVELS.copy())
 
 
 def openrouter(name, refuse=None, reasoning_tokens=0, cut_off=None, provider="openrouter"):
@@ -589,8 +588,9 @@ def effort(body):
 
 
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
-async def test_sonnet_56_starts_at_low_effort_without_a_rejected_request():
-    model, bodies = openrouter("anthropic/claude-sonnet-5.6", refuse=lambda body: MANDATORY if effort(body) == "none" else None)
+@pytest.mark.parametrize("route", ["", ":nitro"])
+async def test_sonnet_56_starts_at_low_effort_without_a_rejected_request(route):
+    model, bodies = openrouter(f"anthropic/claude-sonnet-5.6{route}", refuse=lambda body: MANDATORY if effort(body) == "none" else None)
     turn, = await ask(model, "Hi")
 
     assert turn.error is None and turn.output == "ok"
@@ -602,20 +602,23 @@ async def test_sonnet_56_starts_at_low_effort_without_a_rejected_request():
 async def test_a_model_refusing_reasoning_off_is_asked_again_at_low_effort():
     model, bodies = openrouter("z-ai/glm-9-unknown", refuse=lambda body: MANDATORY if effort(body) == "none" else None)
     first, second = await ask(model, "Hi", "Again")
+    fresh, = await ask(model, "New session")
 
-    assert first.error is None and first.output == "ok" and second.error is None
-    assert [effort(body) for body in bodies] == ["none", "low", "low"]
-    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, REASONING_MAX_TOKENS, REASONING_MAX_TOKENS]
+    assert first.error is None and first.output == "ok" and second.error is None and fresh.error is None
+    assert [effort(body) for body in bodies] == ["none", "low", "low", "low"]
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, *[REASONING_MAX_TOKENS] * 3]
+    assert model_settings_for(model)["thinking"] == "low"
 
 
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
 async def test_a_model_refusing_low_effort_too_is_asked_again_with_its_default_reasoning():
     model, bodies = openrouter("z-ai/glm-9-unknown", refuse=lambda body: MANDATORY if "reasoning" in body else None)
     first, second = await ask(model, "Hi", "Again")
+    fresh, = await ask(model, "New session")
 
-    assert first.error is None and second.error is None
-    assert [effort(body) for body in bodies] == ["none", "low", None, None]
-    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, *[REASONING_MAX_TOKENS] * 3]
+    assert first.error is None and second.error is None and fresh.error is None
+    assert [effort(body) for body in bodies] == ["none", "low", None, None, None]
+    assert [body["max_tokens"] for body in bodies] == [MAX_TOKENS, *[REASONING_MAX_TOKENS] * 4]
 
 
 async def test_a_rejected_request_without_an_http_status_is_asked_again_too():
@@ -630,7 +633,7 @@ async def test_a_rejected_request_without_an_http_status_is_asked_again_too():
     with pytest.raises(RetryModelRequest):
         await capability.on_model_request_error(None, request_context=request,
                                                 error=ModelRequestRejectedError(model_name="m", message=MANDATORY))
-    assert capability.levels == {"grpc:m": "low"}
+    assert model_settings_for(request.model)["thinking"] == "low"
 
 
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
@@ -896,7 +899,12 @@ async def test_set_config_checks_and_runs_sql_and_chart_specs():
     assert "COUNT(*)" in config["sql"] and turn.error is None
 
 
-@pytest.mark.parametrize("question", ["Why is the total 90?", "Is the total really 90?"])
+@pytest.mark.parametrize("question", [
+    "Why is the total 90?", "Is the total really 90?", "@orders why is the total 90?",
+    '@"Order totals" explain the total.', "The chart says 90. Why?", "Can you explain the total?",
+    "Does the total really include cancelled orders?", "Check whether the total is really 90.",
+    ["@orders", "Can you explain why the total is 90?"],
+])
 async def test_explanation_can_check_sql_without_placing_a_node(question):
     answer = "Yes, the total includes cancelled orders."
     model, requests = script(
@@ -909,7 +917,8 @@ async def test_explanation_can_check_sql_without_placing_a_node(question):
     assert not turn.nodes and len(requests) == 3
 
 
-async def test_an_answer_from_run_sql_alone_is_sent_back_to_be_placed():
+@pytest.mark.parametrize("question", ["What is the total amount?", '@"Why orders fell" What is the total amount?'])
+async def test_an_answer_from_run_sql_alone_is_sent_back_to_be_placed(question):
     model, requests = script(
         [ToolCallPart("list_tables", {})],
         [ToolCallPart("run_sql", {"sql": "SELECT SUM(amount) AS total FROM orders"})],
@@ -919,7 +928,7 @@ async def test_an_answer_from_run_sql_alone_is_sent_back_to_be_placed():
     )
     session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model)
     try:
-        turn = await session.ask("What is the total amount?")
+        turn = await session.ask(question)
     finally:
         session.close()
     assert "Place the query your answer is based on" in str(requests[3])
@@ -1386,10 +1395,11 @@ async def test_list_tables_lists_any_lumen_view_node(ctx, session):
     assert await list_tables(ctx, node="paid_rows") == '- paid_rows (table view of paid_by_region; spec {"page_size":20})'
 
 
-async def test_set_config_checks_a_table_spec_against_its_columns():
+@pytest.mark.parametrize(("frozen", "expected"), [(["region"], ["region"]), (1, ["customer_id"])])
+async def test_set_config_checks_a_table_spec_against_its_columns(frozen, expected):
     model, requests = script(
         [ToolCallPart("set_config", {"name": "rows", "config": {"spec": {"frozen_columns": ["revenue"]}}}, tool_call_id="s1")],
-        [ToolCallPart("set_config", {"name": "rows", "config": {"spec": {"frozen_columns": ["region"]}}}, tool_call_id="s2")],
+        [ToolCallPart("set_config", {"name": "rows", "config": {"spec": {"frozen_columns": frozen}}}, tool_call_id="s2")],
         [TextPart("Done.")],
     )
     session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model)
@@ -1404,7 +1414,35 @@ async def test_set_config_checks_a_table_spec_against_its_columns():
 
     (part,) = requests[1].parts
     assert "revenue" in str(part.content) and part.outcome == "retried"
-    assert component == TABLE_VIEW_ID and config["spec"] == {"frozen_columns": ["region"]}
+    assert component == TABLE_VIEW_ID and config["spec"] == {"frozen_columns": expected}
+
+
+@pytest.mark.parametrize(("count", "message"), [(2, "visible column names"), (-1, "frozen_columns")])
+async def test_set_config_only_allows_a_zero_count_without_table_data(count, message):
+    model, requests = script(
+        [ToolCallPart("set_config", {"name": "rows", "config": {"spec": {"frozen_columns": count}}})],
+        [ToolCallPart("set_config", {"name": "rows", "config": {"spec": {"frozen_columns": 0}}})],
+        [TextPart("Done.")],
+    )
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model)
+    try:
+        session.ops.add_node(TABLE_VIEW_ID, {}, name="rows")
+        turn = await session.ask("Freeze columns")
+        assert turn.error is None
+        (part,) = requests[1].parts
+        assert part.outcome == "retried" and message in str(part.content)
+        assert _graph.config_of(session.ops, "rows")["spec"] == {"frozen_columns": []}
+    finally:
+        session.close()
+
+
+def test_update_chart_does_not_infer_frozen_column_order_from_the_spec(ctx, session, monkeypatch):
+    session.add_sql("by_region", BY_REGION)
+    add_table(ctx, "by_region", "rows", {"widths": {"total": 120}})
+    monkeypatch.setattr(_graph, "pipeline_port", lambda ops, name: None)
+    with pytest.raises(ModelRetry, match="visible column names"):
+        update_chart(ctx, "rows", {"frozen_columns": 1})
+    assert _graph.config_of(session.ops, "rows")["spec"] == {"widths": {"total": 120}}
 
 
 async def test_a_table_turn_answers_from_the_node_it_shows(ctx, session):
