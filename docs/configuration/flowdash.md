@@ -19,16 +19,6 @@ The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connecti
 
 Ask can show a headline number as a KPI in a chat or in Explore. The card stays in the answer until you add it to a dashboard or report. In Edit, Ask puts KPIs in the dashboard's top bar or in the report as blocks. Filter controls are available only when editing a dashboard.
 
-With two models Ask shows a model picker, and the browser remembers the pick:
-
-``` bash
-lumen serve penguins.csv \
-  --agent-model openrouter:openai/gpt-6-luna=Luna \
-  --agent-model anthropic:claude-haiku-4-5=Haiku
-```
-
-A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run Ask on a model on your own machine, see [Running with local models](local_models.md).
-
 The Lumen AI explorer of Lumen 1.x and its `lumen-ai serve` command are removed; `lumen serve` refuses their options (`--provider`, `--api-key`, `--model`, `--temperature` and the like). Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
 
 ## Sources
@@ -41,7 +31,7 @@ Dashboards saved with earlier names keep working where the name is unambiguous. 
 
 ## Ask about a PDF folder in Python
 
-Install `lumen[docs]` alongside the FlowDash agent dependencies. On a POSIX machine, put up to ten trusted PDFs (10 MiB total) in `reports/`. This example uses a [local Ollama model](local_models.md) and needs no SQL source.
+Install `lumen[docs]` alongside the FlowDash agent dependencies. On a POSIX machine, put up to ten trusted PDFs (10 MiB total) in `reports/`. This example uses a [local Ollama model](../how-to/models/local-models.md) and needs no SQL source.
 
 ``` python
 import asyncio

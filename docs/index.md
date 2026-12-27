@@ -219,7 +219,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-brain:</span>Models and providers</p>
 <p markdown>OpenAI, Anthropic, OpenRouter or a local model through Ollama.</p>
-<p class="lumen-card__links" markdown>[Choose models](configuration/llm_providers.md) [Local models](configuration/local_models.md)</p>
+<p class="lumen-card__links" markdown>[Choose models](how-to/models/providers.md) [Local models](how-to/models/local-models.md) [Evaluate](how-to/models/evaluate.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
