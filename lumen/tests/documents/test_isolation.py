@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -63,30 +64,65 @@ def test_layout_span_must_cover_one_complete_line(text, start, end):
     assert error.value.code == 'corrupt'
 
 
-@pytest.mark.parametrize('missing', ['pdfplumber', 'helper', None])
-def test_table_probe_checks_both_helper_and_dependency(monkeypatch, missing):
+@pytest.mark.parametrize(('missing', 'expected'), [
+    ('pdfplumber', b'missing_extra'), ('pdf_tables.py', b'missing_extra'),
+    ('text.py', b'missing_text'), ('markdown_it', b'missing_text'), ('lxml', b'missing_text'),
+    (None, b'lumen-podman-v1:text'),
+])
+def test_probe_checks_helpers_and_dependencies(monkeypatch, missing, expected):
+    def load(path):
+        if path == f'/opt/parser/{missing}':
+            raise FileNotFoundError
+        if path == '/opt/parser/text.py':
+            runpy.run_path(str(Path(isolation.__file__).parent / 'extractors' / 'text.py'))
+
+    if missing in ('lxml', 'markdown_it'):
+        monkeypatch.setitem(sys.modules, missing, None)
     monkeypatch.setattr(isolation, '_check_profile', Mock())
     monkeypatch.setattr(isolation, 'os', Mock())
     monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
     for module in ('pypdf', 'pypdfium2', 'pdfplumber'):
         monkeypatch.setitem(sys.modules, module, None if module == missing else Mock())
-    probe = Mock()
-    if missing == 'helper':
-        probe.run_path.side_effect = FileNotFoundError
-    monkeypatch.setattr(isolation, 'runpy', probe)
+    monkeypatch.setattr(isolation, 'runpy', Mock(run_path=load))
     output = BytesIO()
     monkeypatch.setattr(isolation, 'sys', SimpleNamespace(
         argv=['parser', '1024', '60', '42', 'check', 'tables'],
         stdin=SimpleNamespace(buffer=BytesIO(isolation._PROBE)), stdout=SimpleNamespace(buffer=output),
     ))
     isolation._inside()
-    assert output.getvalue() == (b'missing_extra' if missing else isolation._PROBE)
+    assert output.getvalue() == expected
+
+
+@pytest.mark.parametrize(('missing', 'expected'), [
+    ('pdfplumber', b'missing_tables'), ('openpyxl', b'missing_office'),
+    ('office.py', b'missing_office'), (None, b'lumen-podman-v1:text'),
+])
+def test_probe_checks_both_tables_and_office(monkeypatch, missing, expected):
+    def load(path):
+        if path == f'/opt/parser/{missing}':
+            raise FileNotFoundError
+
+    monkeypatch.setattr(isolation, '_check_profile', Mock())
+    monkeypatch.setattr(isolation, 'os', Mock())
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    for module in ('pypdf', 'pypdfium2', 'pdfplumber', 'docx', 'pptx', 'openpyxl'):
+        monkeypatch.setitem(sys.modules, module, None if module == missing else Mock())
+    monkeypatch.setattr(isolation, 'runpy', Mock(run_path=load))
+    output = BytesIO()
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(
+        argv=['parser', '1024', '60', '42', 'check', 'tables', 'office'],
+        stdin=SimpleNamespace(buffer=BytesIO(isolation._PROBE)), stdout=SimpleNamespace(buffer=output),
+    ))
+    isolation._inside()
+    assert output.getvalue() == expected
 
 
 @pytest.mark.parametrize(('helper', 'args'), [
     ('pdf.py', ['validate', '500', '40000000', '536870912']), ('pdf.py', ['page', '1']),
     ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
     ('pdf_tables.py', ['tables', '1', '536870912', '60']),
+    ('text.py', ['text', 'markdown', '536870912', '60']),
+    ('office.py', ['office', 'docx', '536870912', '60']),
 ])
 def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
     monkeypatch.setattr(isolation, '_check_profile', Mock())
@@ -162,8 +198,10 @@ def test_inside_checks_effective_profile(tmp_path, monkeypatch, fault):
         argv=['parser', '1024', '60', '42', 'check'], stdin=stdin, stdout=stdout, exit=sys.exit,
     ))
     if fault is None:
+        monkeypatch.setattr(isolation, 'runpy', Mock())
         isolation._inside()
-        assert stdout.buffer.getvalue() == isolation._PROBE
+        isolation.runpy.run_path.assert_called_once_with('/opt/parser/text.py')
+        assert stdout.buffer.getvalue() == b'lumen-podman-v1:text'
     else:
         with pytest.raises(SystemExit) as error:
             isolation._inside()
@@ -200,7 +238,7 @@ elif args[0] == "start":
     if create[-1] == "check":
         if Path("incomplete").exists():
             sys.exit(125)
-        sys.stdout.buffer.write(data + (b" " * 1024 if Path("oversize").exists() else b""))
+        sys.stdout.buffer.write(data + b":text" + (b" " * 1024 if Path("oversize").exists() else b""))
     else:
         assert data == b"pdf"
         if Path("exit").exists():
@@ -303,6 +341,14 @@ async def test_invalid_page_never_starts_container(sandbox, tmp_path, number):
     assert not (tmp_path / 'commands').exists()
 
 
+@pytest.mark.parametrize('reply', [b'lumen-podman-v1', b'missing_text'])
+async def test_old_or_incomplete_image_needs_text_reader(sandbox, monkeypatch, reply):
+    monkeypatch.setattr(PodmanLauncher, '_run', AsyncMock(return_value=reply))
+    with pytest.raises(DocumentError, match='Rebuild the parser image with the text reader') as error:
+        await sandbox.check()
+    assert error.value.code == 'missing_extra'
+
+
 async def test_table_probe_reports_missing_extra_before_parsing(sandbox, monkeypatch):
     check = AsyncMock(return_value=b'missing_extra')
     monkeypatch.setattr(PodmanLauncher, '_run', check)
@@ -310,6 +356,27 @@ async def test_table_probe_reports_missing_extra_before_parsing(sandbox, monkeyp
         await sandbox.check(tables=True)
     assert error.value.code == 'missing_extra'
     check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables')
+
+
+async def test_office_probe_reports_missing_extra_before_parsing(sandbox, monkeypatch):
+    check = AsyncMock(return_value=b'missing_extra')
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match='docs-office') as error:
+        await sandbox.check(office=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'office')
+
+
+@pytest.mark.parametrize(('reply', 'match'), [
+    (b'missing_tables', 'docs-tables'), (b'missing_office', 'docs-office'),
+])
+async def test_combined_tables_and_office_probe_checks_both(sandbox, monkeypatch, reply, match):
+    check = AsyncMock(return_value=reply)
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match=match) as error:
+        await sandbox.check(tables=True, office=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables', 'office')
 
 
 async def test_table_detector_runs_in_the_pinned_image(sandbox, tmp_path):

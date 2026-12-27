@@ -7,13 +7,16 @@ import decimal
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
+import uuid
 import warnings
 import weakref
 
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from concurrent import futures
 from contextvars import ContextVar
 from functools import wraps
@@ -60,10 +63,10 @@ if TYPE_CHECKING:
     from panel.viewable import Viewable
     from pydantic_ai.models import Model
 
-    from ..ai.answer import Answer, Answers, Chat
-    from ..ai.checks import CheckResult
     from ..ai.llm import Llm
-    from ..ai.overview import Overview
+    from ..notebook.answer import Answer, Answers, Chat
+    from ..notebook.checks import CheckResult
+    from ..notebook.overview import Overview
 
     DataFrame = pd.DataFrame | dDataFrame
     Series = pd.Series | dSeries
@@ -110,25 +113,20 @@ def cached(method, locks=None):
                 'SQLTransforms cannot be used on a Source with cache_per_query '
                 'being disabled. Ensure you set `cache_per_query=True`.'
             )
-        if self in locks:
-            main_lock = locks[self]['main']
-        else:
-            main_lock = threading.RLock()
-            locks[self] = {'main': main_lock}
-        with main_lock:
-            if table in locks[self]:
-                lock = locks[self][table]
-            else:
-                locks[self][table] = lock = threading.RLock()
+        # setdefault, so concurrent first calls share one lock per table.
+        lock = locks.setdefault(self, {}).setdefault(table, threading.RLock())
         cache_query = query if self.cache_per_query else {}
         with lock:
             df, no_query = self._get_cache(table, **cache_query)
+            generation = self._cache_generation
         if df is None:
             if not self.cache_per_query and (hasattr(self, 'dask') or hasattr(self, 'use_dask')):
                 cache_query['__dask'] = True
             df = method(self, table, **cache_query)
             with lock:
-                self._set_cache(df, table, **cache_query)
+                # A refresh while the query ran makes its result stale.
+                if self._cache_generation == generation:
+                    self._set_cache(df, table, **cache_query)
         filtered = df
         if (not self.cache_per_query or no_query) and query:
             filtered = FilterTransform.apply_to(
@@ -143,6 +141,56 @@ def cached(method, locks=None):
             return filtered
         return filtered.compute()
     return wrapped
+
+
+def _scratch_path(path: Path) -> Path:
+    """A unique path next to ``path`` to write to before moving it into place."""
+    return path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _replace_path(tmp: Path, path: Path) -> None:
+    """Move ``tmp`` to ``path`` in one step; a directory (dask's parquet) replaces what was there."""
+    if tmp.is_dir() or path.is_dir():
+        _remove_path(path)
+    os.replace(tmp, path)
+
+
+def _write_atomically(path: Path, write: Callable[[Path], Any]) -> None:
+    """
+    Call ``write`` with a scratch path next to ``path`` and move the result into
+    place, so other sessions sharing the directory never read a partial file.
+    """
+    tmp = _scratch_path(path)
+    try:
+        write(tmp)
+        _replace_path(tmp, path)
+    finally:
+        _remove_path(tmp)
+
+
+def _read_cache_file(path: Path) -> DataFrame:
+    # A sidecar records which dataframe library wrote the file, so a warm
+    # cache hands back the same kind of frame the cold path produced rather
+    # than silently switching everything to pandas.
+    sidecar = path.with_suffix('.backend')
+    backend = sidecar.read_text() if sidecar.is_file() else None
+    if backend is not None:
+        try:
+            nw.Implementation.from_backend(backend).to_native_namespace()
+        except Exception:
+            # The library that wrote this cache is no longer installed.
+            # Parquet is portable, so read it as pandas.
+            backend = None
+    if backend is None:
+        return pd.read_parquet(path)
+    return nw.read_parquet(str(path), backend=backend).to_native()
 
 
 def _schema_locks(source):
@@ -547,8 +595,12 @@ class Source(MultiTypeComponent):
         try:
             path = self._schema_cache_path(kind)
             path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open('w') as f:
-                json.dump(entries, f, default=_schema_json_value)
+
+            def write(tmp):
+                with tmp.open('w') as f:
+                    json.dump(entries, f, default=_schema_json_value)
+
+            _write_atomically(path, write)
             self._failed_evictions.discard(kind)
         except (OSError, TypeError, ValueError) as e:
             self.param.warning(f"Could not cache {kind} to disk: {e}")
@@ -601,24 +653,13 @@ class Source(MultiTypeComponent):
         elif self._disk_cache_enabled:
             path = self.root / self.cache_dir / f'{key}.parq'
             if path.is_file():
-                # A sidecar records which dataframe library wrote the file, so
-                # a warm cache hands back the same kind of frame the cold path
-                # produced rather than silently switching everything to pandas.
-                backend = path.with_suffix('.backend')
-                if backend.is_file():
-                    try:
-                        return (
-                            nw.read_parquet(
-                                str(path), backend=backend.read_text()
-                            ).to_native(),
-                            not bool(query)
-                        )
-                    except Exception:
-                        # The library that wrote this cache is no longer
-                        # installed. Parquet is portable, so read it as pandas
-                        # rather than treating the cache as a miss.
-                        pass
-                return pd.read_parquet(path), not bool(query)
+                try:
+                    return _read_cache_file(path), not bool(query)
+                except Exception as e:
+                    # On Windows another session replacing the file makes it
+                    # briefly unreadable; recompute rather than fail.
+                    self.param.warning(f"Could not read cached '{table}' from parquet file: {e}")
+                    return None, not bool(query)
             if self.cache_with_dask and path.is_dir():
                 try:
                     import dask.dataframe as dd
@@ -643,31 +684,26 @@ class Source(MultiTypeComponent):
         if self._disk_cache_enabled and write_to_file:
             filepath = self.root / self.cache_dir / f'{key}.parq'
             filepath.parent.mkdir(parents=True, exist_ok=True)
+            sidecar = filepath.with_suffix('.backend')
+            # The sidecar goes into place before the parquet file, so a session
+            # that finds the file also finds the library that wrote it.
             try:
                 narwhals_data = as_narwhals(data)
                 if is_narwhals(narwhals_data) and not isinstance(data, pd.DataFrame):
                     # polars and pyarrow spell this write_parquet, and only an
-                    # eager frame has it. The sidecar written below is what
-                    # lets the read hand back this same kind of frame.
+                    # eager frame has it. The sidecar is what lets the read
+                    # hand back this same kind of frame.
                     if is_lazyframe(narwhals_data):
                         narwhals_data = narwhals_data.collect()
-                    narwhals_data.write_parquet(str(filepath))
-                    filepath.with_suffix('.backend').write_text(
-                        str(narwhals_data.implementation)
-                    )
+                    implementation = str(narwhals_data.implementation)
+                    _write_atomically(sidecar, lambda tmp: tmp.write_text(implementation))
+                    _write_atomically(filepath, lambda tmp: narwhals_data.write_parquet(str(tmp)))
                 else:
-                    data.to_parquet(filepath)
                     # A sidecar from an earlier non-pandas write would make the
                     # next read hand back the wrong kind of frame.
-                    filepath.with_suffix('.backend').unlink(missing_ok=True)
+                    sidecar.unlink(missing_ok=True)
+                    _write_atomically(filepath, data.to_parquet)
             except Exception as e:
-                # Remove the file this write was aiming at, not the whole cache
-                # directory it lives in.
-                if filepath.is_file():
-                    filepath.unlink()
-                elif filepath.is_dir():
-                    shutil.rmtree(filepath)
-                filepath.with_suffix('.backend').unlink(missing_ok=True)
                 self.param.warning(
                     f"Could not cache '{table}' to parquet file. "
                     f"Error during saving process: {e}"
@@ -718,6 +754,10 @@ class Source(MultiTypeComponent):
                     shutil.rmtree(path)
                 else:
                     path.unlink(missing_ok=True)
+            # Scratch files left behind by a write that was killed midway.
+            for path in directory.glob(f'.{namespace}_*.tmp'):
+                if re.fullmatch(r'\.[0-9a-f]{64}_[0-9a-f]{64}\.(parq|backend)\.[0-9a-f]{32}\.tmp', path.name):
+                    _remove_path(path)
 
     @property
     def panel(self) -> Viewable | None:
@@ -736,8 +776,8 @@ class Source(MultiTypeComponent):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import ask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import ask
         return ask(self, question, llm=llm, returns=returns, **options)
 
     async def aask(
@@ -749,8 +789,8 @@ class Source(MultiTypeComponent):
 
         ``llm`` defaults to the first provider with an API key set.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import aask
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import aask
         return await aask(self, question, llm=llm, returns=returns, **options)
 
     def ask_many(
@@ -761,8 +801,8 @@ class Source(MultiTypeComponent):
         Ask this source several independent questions at once and return their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import ask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import ask_many
         return ask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     async def aask_many(
@@ -773,8 +813,8 @@ class Source(MultiTypeComponent):
         Ask this source several independent questions at once and await their
         Answers in order, at most ``concurrency`` in flight at a time.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import aask_many
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import aask_many
         return await aask_many(self, questions, llm=llm, returns=returns, concurrency=concurrency, **options)
 
     def describe(self, table: str, description: str | None = None, columns: dict | None = None) -> Source:
@@ -836,10 +876,10 @@ class Source(MultiTypeComponent):
     def chat(self, *, llm: Llm | Model | str | None = None, **options) -> Chat:
         """
         Start a conversation with this source, where each question can follow
-        up on the answers before it. See :func:`lumen.ai.answer.chat`.
+        up on the answers before it. See :func:`lumen.notebook.chat`.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.answer import chat
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.answer import chat
         return chat(self, llm=llm, **options)
 
     def overview(self, *, questions: bool = True, llm: Llm | Model | str | None = None, **options) -> Overview:
@@ -849,8 +889,8 @@ class Source(MultiTypeComponent):
         questions to ask it, as buttons in a notebook. questions=False
         skips the one LLM call that writes them.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.overview import overview
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.overview import overview
         return overview(self, questions=questions, llm=llm, **options)
 
     def check(self, rule: str, table: str | None = None, *, llm: Llm | Model | str | None = None, **options) -> CheckResult:
@@ -861,8 +901,8 @@ class Source(MultiTypeComponent):
         rows break the rule, so ``assert source.check(...)`` works in pytest
         and its message shows them.
         """
-        # Deferred: lumen.ai pulls in the Panel UI stack, which import lumen avoids
-        from ..ai.checks import check
+        # Deferred: lumen.notebook pulls in the Panel UI stack, which import lumen avoids
+        from ..notebook.checks import check
         return check(self, rule, table, llm=llm, **options)
 
     def get_tables(self) -> list[str]:
@@ -1527,6 +1567,42 @@ class BaseSQLSource(Source):
         try:
             return await asyncio.wait_for(query, timeout)
         except TimeoutError as e:
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
+
+    def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False) -> DataFrame:
+        """
+        Executes a SQL query from synchronous code, giving up after
+        `timeout` seconds, counted from this call, so time spent waiting
+        for a worker counts too.
+
+        The default runs `execute_with_timeout` on a persistent event loop
+        whose workers are bounded, so statements a non-cancelling driver
+        leaves running cannot take more threads than that.
+
+        Arguments
+        ---------
+        sql_query : str
+            The SQL Query to execute
+        timeout : float | None
+            Seconds to wait for the result, or None to wait indefinitely.
+        fetch : bool
+            Whether to return the result in `dataframe_backend` like `fetch`.
+
+        Raises
+        ------
+        QueryTimeoutError
+            If the query does not finish within `timeout` seconds.
+        """
+        from ..util import run_sync
+
+        # A little longer than the timeout, which the coroutine enforces, so a
+        # worker that never frees up still cannot hold the caller
+        wait = None if timeout is None else timeout + 1
+        try:
+            return run_sync(self.execute_with_timeout(sql_query, timeout, fetch), wait, loop="sql")
+        except TimeoutError as e:
+            if isinstance(e, QueryTimeoutError):
+                raise
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
 
     def missing_table(self, error: Exception) -> str | None:

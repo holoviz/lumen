@@ -10,6 +10,7 @@ from pydantic import (
 )
 
 from ..documents import Anchor, DocumentError, DocumentLibrary
+from ..documents.models import Page
 from ..documents.retrieval import NUMBER, cuts_number, exact_extract
 from ..documents.text import TextEvidence
 
@@ -30,13 +31,36 @@ class Citation(Anchor):
                    cell=anchor.cell, candidate_id=anchor.candidate_id,
                    ocr_confidence=anchor.ocr_confidence)
 
+    @property
+    def source_method(self) -> str:
+        """Human-readable provenance and uncertainty label for inspection UI."""
+        if self.ocr_confidence is not None:
+            return f'OCR · lowest word confidence {self.ocr_confidence:.0f}/100. Check the original.'
+        if self.cell:
+            return 'Table cell'
+        if self.figure:
+            return 'Figure'
+        return 'PDF text'
+
+    def resolve_on(self, page: Page) -> 'Citation | None':
+        """Re-resolve this citation against a live server page, refusing cut numbers or mismatches."""
+        if not isinstance(page, Page):
+            return None
+        try:
+            anchor = page.resolve(self.quote, start=self.start)
+        except ValueError:
+            return None
+        if cuts_number(page, anchor):
+            return None
+        resolved = type(self).from_anchor(anchor, self.title)
+        return resolved if resolved == self else None
+
     async def verify(self, library: DocumentLibrary) -> bool:
         try:
             page = await library.read(self.document_id, self.page)
-            anchor = page.resolve(self.quote, start=self.start)
-        except (DocumentError, ValueError):
+        except DocumentError:
             return False
-        return not cuts_number(page, anchor) and self == Citation.from_anchor(anchor, self.title)
+        return self.resolve_on(page) is not None
 
 
 type Evidence = Citation | TextEvidence
@@ -130,10 +154,12 @@ def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[
         image = claim.endswith('!') and match.end(1) == match.start(2)
         if not claim or image or claim.endswith('\\') or not numbers.issuperset(NUMBER.findall(claim)):
             return None
+        normalized = re.sub(r'[ \t]*\r?\n[ \t]*', ' ', source.quote)
         for quote in QUOTED.finditer(claim):
             phrase = next(filter(None, quote.groups()))
-            start = source.quote.find(phrase)
-            if start < 0 or source.quote.find(phrase, start + 1) >= 0:
+            haystack = source.quote if '\n' in phrase or '\r' in phrase else normalized
+            start = haystack.find(phrase)
+            if start < 0 or haystack.find(phrase, start + 1) >= 0:
                 return None
         if re.search(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''', QUOTED.sub('', claim)):
             return None

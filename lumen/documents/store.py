@@ -232,19 +232,22 @@ class SQLiteStore:
                 yield db
 
     def create_collection(self, policy: Policy | None = None, *, delegated: bool = False) -> str:
+        with self.transaction(write=True) as db:
+            return self._create_collection(db, policy, delegated=delegated)
+
+    def _create_collection(self, db, policy, *, delegated=False):
         if policy is None:
             policy = Policy()
         if type(delegated) is not bool or (delegated and policy.readers):
             raise unavailable()
         collection_id = uuid4().hex
-        with self.transaction(write=True) as db:
-            access = self._access(self.project, None, None)
-            if not access or not access.identified or access.write is not True:
-                raise unavailable()
-            db.execute(
-                'INSERT INTO collections(collection_id, project, owner, policy, delegated) VALUES (?, ?, ?, ?, ?)',
-                (collection_id, self.project, access.principal, _encode(policy), delegated),
-            )
+        access = self._access(self.project, None, None)
+        if not access or not access.identified or access.write is not True:
+            raise unavailable()
+        db.execute(
+            'INSERT INTO collections(collection_id, project, owner, policy, delegated) VALUES (?, ?, ?, ?, ?)',
+            (collection_id, self.project, access.principal, _encode(policy), delegated),
+        )
         return collection_id
 
     def _allowed(self, row, *, write=False, assistant=False) -> bool:

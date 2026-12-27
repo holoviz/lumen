@@ -1,11 +1,15 @@
 """Tests for lumen.data.catalog: Metaset rendering."""
+import re
+
 import pytest
 import yaml
 
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.catalog import (
-    Column, DocumentChunk, Metaset, TableCatalogEntry,
+    Column, DocumentChunk, Metaset, TableCatalogEntry, resolve_table_slug,
 )
+from lumen.data.stats import TableStats
+from lumen.data.utils import slug_to_table_name
 
 SEP = SOURCE_TABLE_SEPARATOR
 
@@ -28,10 +32,18 @@ def _entry(slug, *, derived_from=None, created_order=0, similarity=1.0,
     )
 
 
+def _stats(schemas):
+    """Statistics from Source.get_schema-style dicts, by table slug."""
+    return {
+        slug: TableStats.from_json_schema(slug_to_table_name(slug), schema)
+        for slug, schema in (schemas or {}).items()
+    }
+
+
 def _metaset(entries, schemas=None, docs=None, schema_tables=None):
     catalog = {e.table_slug: e for e in entries}
     return Metaset(
-        query=None, catalog=catalog, schemas=schemas,
+        query=None, catalog=catalog, stats=_stats(schemas),
         docs=docs, schema_tables=schema_tables,
     )
 
@@ -41,22 +53,10 @@ def _col(name, description=None):
 
 
 # ---------------------------------------------------------------
-# Properties: has_schemas, has_docs, get_docs
+# Properties: has_docs, get_docs
 # ---------------------------------------------------------------
 
 class TestMetasetProperties:
-
-    def test_has_schemas_false_when_none(self):
-        ms = _metaset([_entry(f"S{SEP}t")])
-        assert ms.has_schemas is False
-
-    def test_has_schemas_false_when_empty(self):
-        ms = _metaset([_entry(f"S{SEP}t")], schemas={})
-        assert ms.has_schemas is False
-
-    def test_has_schemas_true(self):
-        ms = _metaset([_entry(f"S{SEP}t")], schemas={f"S{SEP}t": {"col": {"type": "int"}}})
-        assert ms.has_schemas is True
 
     def test_has_docs_false_when_none(self):
         ms = _metaset([_entry(f"S{SEP}t")])
@@ -428,10 +428,10 @@ class TestLineageRendering:
 
     def test_compact_context_includes_lineage_by_default(self, metaset_with_lineage):
         ms = metaset_with_lineage
-        ms.schemas = {
+        ms.stats = _stats({
             f"Src{SEP}data_csv": {"__len__": 100},
             f"Src{SEP}avg_by_season": {"__len__": 12},
-        }
+        })
         output = ms.compact_context()
         assert "derived_from" in output
 
@@ -667,3 +667,52 @@ class TestRealisticOutput:
         output = oni_metaset.full_context()
         assert "data_oni_csv (900 rows)\n  season VARCHAR" in output
         assert "aggregated_metrics_by_season (7 rows)\n  derived_from: data_oni_csv" in output
+
+
+SLUGS = [f"DuckDBSource00001{SEP}orders", f"DuckDBSource00001{SEP}Customers", f"other{SEP}data.csv"]
+
+
+@pytest.mark.parametrize("reference, expected", [
+    (f"DuckDBSource00001{SEP}orders", SLUGS[0]),
+    ("orders", SLUGS[0]),
+    ("ORDERS", SLUGS[0]),
+    ("customers", SLUGS[1]),
+    ("duckdbsource00001/customers", SLUGS[1]),
+    ("DuckDBSource00001.orders", SLUGS[0]),
+    ("source/orders", SLUGS[0]),
+    ("db.main.orders", SLUGS[0]),
+    ('"orders"', SLUGS[0]),
+    ("data.csv", SLUGS[2]),
+    ("other/data.csv", SLUGS[2]),
+])
+def test_resolve_table_slug(reference, expected):
+    assert resolve_table_slug(reference, SLUGS) == expected
+
+
+def test_resolve_table_slug_lists_closest_matches():
+    with pytest.raises(ValueError, match=re.escape("Unknown table 'order'. Closest matches: orders")) as error:
+        resolve_table_slug("order", SLUGS)
+    assert "Available tables: Customers, data.csv, orders" in str(error.value)
+
+
+def test_resolve_table_slug_rejects_ambiguous_names():
+    slugs = [f"a{SEP}orders", f"b{SEP}orders"]
+    with pytest.raises(ValueError, match="Ambiguous table 'source/orders'"):
+        resolve_table_slug("source/orders", slugs)
+    assert resolve_table_slug("b/orders", slugs) == slugs[1]
+
+
+def _catalog(n):
+    slugs = [f"src{SEP}table_{i:03d}" for i in range(n)]
+    return Metaset(
+        query=None,
+        catalog={slug: TableCatalogEntry(slug, 1 - i / 1000, []) for i, slug in enumerate(slugs)},
+    )
+
+
+def test_other_tables_continue_after_the_primary_page():
+    listing = _catalog(10).table_list(n=2, offset=4, n_others=2)
+    assert "table_004" in listing and "table_005" in listing
+    others = listing.split("Others available:")[1]
+    assert "table_006" in others and "table_007" in others
+    assert "table_000" not in others

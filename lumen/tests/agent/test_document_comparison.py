@@ -15,7 +15,7 @@ from pydantic_ai.messages import ToolCallPart
 # lumen.flowdash.access imports duckdb, which the minimal test-core environment omits.
 pytest.importorskip("duckdb")
 
-from lumen.agent import AgentSession
+from lumen.agent import DocumentAgentSession
 from lumen.agent.documents import (
     STALE, UNVERIFIED, DocumentAccess, DocumentTurn, compare_documents,
 )
@@ -71,7 +71,7 @@ async def test_reports_keep_separate_rankings_and_exact_evidence(indexed):
 
     model, calls = scripted(ToolCallPart('list_documents', {}), compare, answer)
     async with fixture_library(reports, indexed=indexed) as library:
-        with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+        with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
             turn = await session.ask('Compare Guidance and Capex across the three reports.')
         assert not turn.error
         assert [c.title for c in turn.citations] == ['Q1.pdf', 'Q1.pdf', 'Q2.pdf', 'Q2.pdf', 'Q3.pdf']
@@ -107,7 +107,7 @@ async def test_only_the_cells_own_marker_and_exact_value_are_accepted(bad):
         return invalid[0]
 
     model, calls = scripted(_compare(ids, ['Guidance', 'sales']), forge, lambda _: invalid[0])
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         result = await session.ask('Compare both reports.')
     assert result.output == UNVERIFIED and not result.citations
     assert len(calls) == 3
@@ -122,7 +122,7 @@ async def test_cited_follow_up_can_still_list_and_search_other_reports(question)
         ToolCallPart('list_documents', {}), ToolCallPart('search_documents', {'query': 'Outlook'}),
         lambda data: f'Outlook 5% {data["passages"][0]["marker"]}',
     )
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         first = await session.ask('What guidance does A give?')
         second = await session.ask(question)
     assert first.citations[0].title == 'A'
@@ -140,7 +140,7 @@ async def test_comparison_hint_includes_empty_rows_without_hiding_other_selected
         _compare([a, b, c], ['ITS-09/b']),
         lambda data: json.dumps([_value(data['rows'][1]['cells'][0], '10'), _value(data['rows'][2]['cells'][0], '50')]),
     )
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         first = await session.ask('Compare A and B on Guidance.')
         second = await session.ask(question)
     assert 'Not found' in first.output
@@ -195,7 +195,7 @@ async def test_follow_up_keeps_exact_topics_unless_explicitly_requoted(question,
         _compare(ids, [variant]), _compare(ids, [exact]),
         lambda data: json.dumps([_value(data['rows'][row]['cells'][0], value)]),
     )
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         first = await session.ask('Compare "ITS-09/b".')
         second = await session.ask(question)
     assert 'B · ITS-09/b: No verified value' in first.output
@@ -221,7 +221,7 @@ async def test_unreadable_report_allows_citations_from_other_reports(tool):
     else:
         steps = [ToolCallPart(tool, {'document_id': key, 'page': 1}) for key in ('b', 'a')]
     model, _ = scripted(*steps, lambda data: f'Guidance 4% {data["passages"][0]["marker"]}')
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         result = await session.ask('What guidance do they give?')
     assert not result.error
     assert result.output.startswith('Guidance 4% [1]')
@@ -238,7 +238,7 @@ async def test_pdf_version_change_mid_comparison_invalidates_the_turn():
 
     library = SimpleNamespace(list=listing, read=read)
     model, _ = scripted(_compare(['doc'], ['Guidance']), 'NO_ANSWER')
-    with closing(AgentSession(None, model, documents=library, allow_document_text=True)) as session:
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
         result = await session.ask('Compare guidance.')
     assert result.error == STALE
     assert not result.output and not result.citations

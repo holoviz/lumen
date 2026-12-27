@@ -25,9 +25,9 @@ from typing import Any
 from panel_flowdash import Choices, current_dashboard
 from panel_flowdash.util import is_failure
 
-from ..pipeline import Pipeline
+from ..data import predicates as P
+from ..pipeline import Pipeline, distinct_sql
 from ..sources.base import Source
-from ..transforms.sql import SQLDistinct, SQLLimit
 from .checks import pipeline_columns
 from .documents_tables import require_access
 
@@ -282,8 +282,7 @@ def _distinct_sql(pipeline: Pipeline, field: str, limit: int) -> str | None:
     sql = input_rows_sql(pipeline, field)
     if sql is None:
         return None
-    sql = SQLDistinct(columns=[field], write=pipeline.source.dialect).apply(sql)
-    return SQLLimit(limit=limit, write=pipeline.source.dialect).apply(sql)
+    return distinct_sql(sql, field, limit, P.normalize_dialect(pipeline.source.dialect), ordered=False)
 
 
 # The values a dashboard file holds as a literal; an object column of dates offers none.

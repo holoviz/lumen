@@ -1,12 +1,17 @@
 """Lumen's Ask home: the data chips it offers, a chat's scope and the questions it suggests."""
 import inspect
 
+from contextlib import closing
 from html import escape
 
+import panel as pn
 import pytest
 
 pytest.importorskip("duckdb")
 
+from bokeh.document import Document
+from panel.io.document import set_curdoc
+from panel_flowdash import users as flowdash_users
 from panel_flowdash.auth import Identity, Permission
 from panel_flowdash.home import DataAction, read_chips, read_questions
 
@@ -169,6 +174,20 @@ async def test_lumen_serve_opens_on_ask_with_the_sessions_chips_and_suggestions(
     assert "turbines.csv" in overview and "2 rows · 4 columns" in overview and 'href="/data"' in overview
 
 
+@pytest.mark.skipif(not hasattr(flowdash_users, "set_session_mount"), reason="Needs FlowDash's mounts")
+async def test_the_data_link_follows_the_server_prefix_and_the_mount(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    (tmp_path / "turbines.csv").write_text("p_name,t_state,p_year,p_cap\nAlta,CA,2010,6\n")
+    routes = build_routes(["turbines.csv"], db_path=tmp_path / "dash.db", url_prefix="/x", mount="/a")
+    doc = Document()
+    monkeypatch.setitem(pn.state._base_urls, doc, "/x/")
+    with set_curdoc(doc):
+        app = routes["/a"]()
+    overview = (await app.data_overview(app.identity)).object
+    assert 'href="/x/a/data"' in overview
+
+
 def test_a_host_keeps_its_own_home(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "t.csv").write_text("a\n1\n")
@@ -183,12 +202,12 @@ def test_add_data_opens_the_data_sections_dialog_for_someone_who_may_add(tmp_pat
         def __init__(self, offered):
             self._offered = offered
 
-        def offered(self, app):
+        def offered(self, app, *, admin=None):
             return self._offered
 
     class App:
         def __init__(self, admin=False):
-            self.admin = admin
+            self.is_admin = self.admin = admin
 
         def still_admin(self):
             return self.admin
@@ -224,7 +243,7 @@ async def test_suggestions_sample_a_source_that_is_not_duckdb(context, tmp_path)
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     path = tmp_path / "plants.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE plants (state TEXT, capacity_mw REAL)")
         conn.executemany("INSERT INTO plants VALUES (?, ?)", [("CA", 6.0), ("TX", 4.5), ("CA", 1.0)])
     context[SOURCES_KEY]["warehouse"] = SQLAlchemySource(url=f"sqlite:///{path}")
@@ -248,21 +267,33 @@ async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, 
     chips = [{"id": "shop::sales"}, {"id": "energy::codes"}]
     assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
 
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     calls = []
 
     def slow(*args, **kwargs):
         calls.append(args)
-        release.wait(5)
+        entered.set()
+        release.wait(30)
         return {"amount": {"type": "integer"}, "__len__": 1}
 
     monkeypatch.setattr(shop, "get_schema", slow)
-    monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.2)
+    off_loop, read = home._off_loop, ("columns", id(shop), ("sales",))
+
+    async def impatient(what, ref, key, func, *args):
+        # Only give up early on the held read: a loaded runner can take longer
+        # than any short timeout to start the reads which should succeed.
+        # Swapping the global per call is safe because _off_loop reads
+        # SOURCE_TIMEOUT before its first await.
+        monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.1 if key == read and not release.is_set() else 30)
+        return await off_loop(what, ref, key, func, *args)
+
+    monkeypatch.setattr(home, "_off_loop", impatient)
     try:
         assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
         assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
+        assert entered.wait(10)
         assert len(calls) == 1
-        parked = home._IN_FLIGHT[("columns", id(shop), ("sales",))]
+        parked = home._IN_FLIGHT[read]
     finally:
         release.set()
     parked.result(5)
@@ -365,12 +396,13 @@ async def test_your_data_never_holds_up_the_page(context, monkeypatch):
 
     from lumen.flowdash import catalog, home
 
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     calls = []
 
     def slow(*args, **kwargs):
         calls.append(args)
-        release.wait(5)
+        entered.set()
+        release.wait(30)
         return [], {}
 
     monkeypatch.setattr(catalog, "catalog_tables", slow)
@@ -378,6 +410,7 @@ async def test_your_data_never_holds_up_the_page(context, monkeypatch):
     try:
         assert await data_overview(context, Identity("bob")) is None
         assert await data_overview(context, Identity("alice")) is None
+        assert entered.wait(10)
         assert len(calls) == 1
         parked = home._IN_FLIGHT[("overview", id(context))]
     finally:

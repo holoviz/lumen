@@ -60,7 +60,7 @@ from lumen.flowdash.app import build_routes
 pn.serve(build_routes(["penguins.csv"], agent_model="openai:gpt-6-luna"))
 ```
 
-You can also [ask from a notebook](https://github.com/holoviz/lumen/blob/branch_2.0/docs/getting_started/lumen_in_notebooks.md). The same FlowDash agent uses a pydantic-ai model and records its tool calls in the answer:
+You can also [ask from a notebook](https://github.com/holoviz/lumen/blob/branch_2.0/docs/get-started/notebook.md). The same FlowDash agent uses a pydantic-ai model and records its tool calls in the answer:
 
 ```python
 import lumen
@@ -86,9 +86,9 @@ answer
 
 ## Learn more
 
-- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [tutorials](https://lumen.holoviz.org/en/docs/latest/examples/tutorials/)
+- [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [examples](https://lumen.holoviz.org/en/docs/latest/examples/)
 - [The FlowDash app](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/flowdash.md): options, sources, metrics and nodes
-- [Running with local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/local_models.md) through Ollama
+- [Run on local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/how-to/models/local-models.md) through Ollama
 - Questions and ideas on [Discourse](https://discourse.holoviz.org/c/lumen/) and [Discord](https://discord.com/invite/rb6gPXbdAr)
 
 [FlowDash](https://github.com/panel-extensions/panel-flowdash) is the UI underneath: a [Panel](https://panel.holoviz.org) framework and app for dashboards, reports and Explore, whose components are plain Python with typed ports.

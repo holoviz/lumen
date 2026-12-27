@@ -12,6 +12,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from uuid import uuid4, uuid5
 
+from ..extractors.base import mime_type
 from ..models import Document, DocumentError
 from .base import Listing, RemoteItem
 
@@ -106,7 +107,7 @@ def _remote(parts, info):
     if hasattr(info, 'st_birthtime_ns'):
         key += f':{info.st_birthtime_ns}'
     validator = f'{key}:{info.st_mtime_ns}:{info.st_ctime_ns}:{info.st_size}'
-    return RemoteItem(key, parts[-1], info.st_size, 'application/pdf', validator,
+    return RemoteItem(key, parts[-1], info.st_size, mime_type(parts[-1]), validator,
                       locator=os.fsencode('/'.join(parts)).hex())
 
 
@@ -230,7 +231,7 @@ class LocalConnector:
             for parts, info in _walk(root, ordered=True):
                 if info.st_dev != device:
                     raise DocumentError('unavailable', 'Configure nested mounts separately.')
-                if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and parts[-1].lower().endswith('.pdf')):
+                if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and mime_type(parts[-1])):
                     continue
                 if globs and not any(fnmatchcase(parts[-1], pattern) for pattern in globs):
                     continue
@@ -242,7 +243,7 @@ class LocalConnector:
                 if cursor is None:
                     batch.append(item)
                 elif digest.hexdigest() == cursor:
-                    # Replay the exact PDF prefix, independent of the old page size.
+                    # Replay the exact file prefix, independent of the old page size.
                     cursor = None
             if cursor is not None:
                 raise DocumentError('changed', 'Folder changed since the checkpoint.')
@@ -293,7 +294,7 @@ class LocalConnector:
             parts = os.fsdecode(bytes.fromhex(item.locator)).split('/')
         except ValueError as exc:
             raise DocumentError('unavailable', 'Invalid folder item.') from exc
-        if any(part in ('', '.', '..') or '\x00' in part for part in parts) or not parts[-1].lower().endswith('.pdf'):
+        if any(part in ('', '.', '..') or '\x00' in part for part in parts) or not mime_type(parts[-1]):
             raise DocumentError('unavailable', 'Invalid folder item.')
         with self._open() as root, ExitStack() as stack:
             directory = root

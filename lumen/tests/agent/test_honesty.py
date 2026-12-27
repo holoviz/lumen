@@ -53,7 +53,7 @@ def doc(nodes, tiles=(), title="Untitled", edges=()):
 
 def test_graph_changes_names_what_was_added_changed_moved_and_removed():
     sql = {"component": "Lumen/sql", "config": {"sql": "SELECT 1"}}
-    chart = {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}}
+    chart = {"component": "Views/VegaLite", "config": {"spec": {"mark": "bar"}}}
     before = doc({"a": sql, "b": chart, "gone": sql}, [{"node": "b", "width": 100}])
     after = doc(
         {"a": {**sql, "config": {"sql": "SELECT 2"}}, "b": chart, "c": chart, "d": sql},
@@ -70,20 +70,20 @@ def test_graph_changes_names_what_was_added_changed_moved_and_removed():
 
 
 def test_graph_changes_counts_a_rewired_node_as_changed():
-    nodes = {"a": {"component": "Lumen/sql"}, "b": {"component": "Lumen/sql"}, "chart": {"component": "Lumen/view"}}
-    before = doc(nodes, edges=[{"from": "a.pipeline", "to": "chart.pipeline"}])
-    after = doc(nodes, edges=[{"from": "b.pipeline", "to": "chart.pipeline"}])
+    nodes = {"a": {"component": "Lumen/sql"}, "b": {"component": "Lumen/sql"}, "chart": {"component": "Views/VegaLite"}}
+    before = doc(nodes, edges=[{"from": "a.pipeline", "to": "chart.data"}])
+    after = doc(nodes, edges=[{"from": "b.pipeline", "to": "chart.data"}])
     [changed] = graph_changes(before, after)
     assert changed.startswith("changed a (") and "b (" in changed and "chart (" in changed
 
 
 def test_graph_changes_leaves_a_node_read_by_a_new_node_unchanged():
     sql = {"component": "Lumen/sql", "config": {"sql": "SELECT 1"}}
-    chart = {"component": "Lumen/view", "config": {"spec": {"mark": "bar"}}}
-    before = doc({"source": sql, "old_chart": chart}, edges=[{"from": "source.pipeline", "to": "old_chart.pipeline"}])
+    chart = {"component": "Views/VegaLite", "config": {"spec": {"mark": "bar"}}}
+    before = doc({"source": sql, "old_chart": chart}, edges=[{"from": "source.pipeline", "to": "old_chart.data"}])
     after = doc({"source": sql, "old_chart": chart, "new_chart": chart},
-                edges=[{"from": "source.pipeline", "to": "old_chart.pipeline"},
-                       {"from": "source.pipeline", "to": "new_chart.pipeline"}])
+                edges=[{"from": "source.pipeline", "to": "old_chart.data"},
+                       {"from": "source.pipeline", "to": "new_chart.data"}])
     [added] = graph_changes(before, after)
     assert added.startswith("added new_chart (")
 
@@ -118,6 +118,25 @@ async def test_the_review_is_off_without_review_turns(monkeypatch):
     )
     [turn] = await ask(model, "Paid totals by region")
     assert turn.output == "Done." and len(requests) == 3
+
+
+@pytest.mark.parametrize("reviews", [True, False])
+async def test_a_run_keeps_the_dashboard_only_to_review_it_and_until_it_ends(monkeypatch, reviews):
+    monkeypatch.setattr(assistant, "REVIEW_TURNS", reviews)
+    reads, guards = [], []
+    read = honesty._doc
+    monkeypatch.setattr(honesty, "_doc", lambda ops: reads.append(ops) or read(ops))
+    init = honesty.TurnGuard.__init__
+    monkeypatch.setattr(honesty.TurnGuard, "__init__", lambda self, *a, **k: guards.append(self) or init(self, *a, **k))
+    model, requests = script(
+        [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION})],
+        [TextPart("Done.")], [TextPart("Paid totals by region are on the dashboard.")],
+    )
+    [turn] = await ask(model, "Paid totals by region")
+    assert turn.error is None
+    # Read at the start of the run and again for its review
+    assert len(reads) == (2 if reviews else 0)
+    assert [guard.reviews for guard in guards] == [reviews] and not guards[0]._runs
 
 
 async def test_a_repeated_error_is_named_and_the_same_call_refused_after_two_failures():
@@ -173,7 +192,8 @@ async def test_a_failed_call_runs_again_once_an_edit_has_succeeded():
 def test_a_partial_output_is_not_reviewed():
     guard = honesty.TurnGuard()
     guard._runs["run"] = honesty._Run({"nodes": {}})
-    ops = SimpleNamespace(get_dashboard=lambda: "nodes: {a: {component: Lumen/sql}}")
+    after = SimpleNamespace(document={"nodes": {"a": {"component": "Lumen/sql"}}})
+    ops = SimpleNamespace(has_open_dashboard=True, snapshot=lambda: after)
     ctx = SimpleNamespace(run_id="run", partial_output=True, usage=SimpleNamespace(requests=1), deps=SimpleNamespace(ops=ops))
     assert guard.review(ctx) is None
     assert not guard._runs["run"].reviewed
@@ -265,6 +285,7 @@ def test_lumen_tools_have_step_labels():
             assert text and text[0].isupper() and "None" not in text, (name, text)
     assert TOOL_LABELS["add_sql"]({"name": "sales"}) == "Query sales"
     assert TOOL_LABELS["add_kpi"]({"name": "kpi_revenue", "label": "Revenue"}) == "Add the KPI Revenue"
+    assert TOOL_LABELS["add_kpi"]({"node_id": "revenue", "name": None}) == "Add the KPI revenue"
 
 
 def test_lumen_step_labels_are_registered_with_flowdash():

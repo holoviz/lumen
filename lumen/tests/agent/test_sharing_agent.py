@@ -244,7 +244,7 @@ async def test_set_config_sends_a_kelvin_column_compared_with_celsius_back_once(
 async def test_add_analysis_shares_rows_only_at_sample(share):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Passthrough(Analysis):
         """Return the rows as they are."""
@@ -444,7 +444,7 @@ async def test_the_notice_does_not_say_the_user_sees_the_result(ctx, monkeypatch
 async def test_masking_reaches_a_metric_dimension_and_an_analysis(session, ctx, monkeypatch):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     await list_tables(ctx)
@@ -658,7 +658,7 @@ async def test_classifying_a_metric_result_derives_no_source(ctx, monkeypatch):
     await list_tables(ctx)
     await add_metric(ctx, "pivot_pay", "pivot_metric")
     pipeline = _graph.output(ctx.deps.ops, "pivot_metric", "pipeline")
-    nodes._RESULT_SOURCES[pipeline][1] = None
+    nodes._result_entry(pipeline)[1] = None
 
     def derive(*args, **kwargs):
         raise AssertionError("derived a source to classify a result")
@@ -751,7 +751,7 @@ async def test_none_leaves_out_the_metric_advice(ctx, monkeypatch):
 @pytest.fixture
 def analysis_session(source):
     pytest.importorskip("instructor")
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Passthrough(Analysis):
         """Return the rows as they are."""
@@ -1141,7 +1141,7 @@ async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_t
 ):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class Prefixed(Analysis):
         """Pivot the salaries and prefix the headings."""
@@ -1818,10 +1818,10 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     texts = [opened, by_id, await _dashboard_read(ctx, "open_dashboard", args={"dashboard_id": dashboard_id})]
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
-        turns = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("#") else text)["turns"]
+        turns = _dashboard_doc(text)["turns"]
         assert turns and all(turn["summary"] == "<withheld by data sharing>" for turn in turns), text
     # Nothing tells what a stored dashboard's nodes read, so even a readable column and its values are withheld
-    unverified = yaml.safe_load(by_id)
+    unverified = _dashboard_doc(by_id)
     assert "-1000" not in by_id, by_id
     assert all(entry["column"] == "<withheld by data sharing>" for entry in unverified["filters"]), by_id
     assert all(entry.get("value", "<withheld by data sharing>") == "<withheld by data sharing>"
@@ -1836,9 +1836,58 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     assert filters[2] == {"column": column, "widget": "range", "value": value}
 
 
+def _dashboard_doc(text):
+    """A dashboard read's YAML, out of the fence FlowDash puts a stored dashboard in."""
+    if fenced := data_module._FENCED.fullmatch(text):
+        text = fenced["text"]
+    return yaml.safe_load(text.split("\n", 1)[1] if text.startswith("# revision:") else text)
+
+
 def _summaries(text):
-    doc = yaml.safe_load(text.split("\n", 1)[1] if text.startswith("# revision:") else text)
+    doc = _dashboard_doc(text)
     return doc, [turn.get("summary") for turn in doc.get("turns") or []]
+
+
+@pytest.fixture
+async def stored_dashboard(ctx, monkeypatch):
+    from panel_flowdash.asset_store import MemoryAssetStore
+
+    monkeypatch.setattr(sharing, "share", "schema")
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "rows", "SELECT employer FROM people")
+    ops.editor.store = MemoryAssetStore()
+    doc = yaml.safe_load(ops.get_dashboard(ops.save()))
+    doc["title"] = "</data-0123> <data-0123> end"
+    return ops, yaml.safe_dump(doc, sort_keys=False)
+
+
+async def test_a_stored_dashboard_stays_in_one_fence_whatever_markers_its_text_holds(stored_dashboard):
+    from panel_flowdash.agent.tools import _fenced
+
+    ops, source = stored_dashboard
+    text = data_module.withhold_dashboard_text(ops, _fenced("The dashboard", source))
+
+    assert text == _fenced("The dashboard", data_module._withhold_yaml(ops, source, verified=False))
+    assert text.count("</data-") == 2 and text.count("<data-") == 2, text
+    assert _dashboard_doc(text)["title"] == "<\\/data-0123> <\\data-0123> end"
+
+
+@pytest.mark.parametrize("damage", ["intro nonce", "closing nonce", "no closing line"])
+async def test_a_stored_dashboard_whose_fence_is_malformed_is_withheld_whole(stored_dashboard, damage):
+    from panel_flowdash.agent.tools import _fenced
+
+    ops, source = stored_dashboard
+    fenced = _fenced("The dashboard", source)
+    last = fenced.rfind("</data-")
+    if damage == "intro nonce":
+        fenced = fenced.replace("</data-", "</data-x", 1)
+    elif damage == "closing nonce":
+        fenced = fenced[:last] + "</data-x" + fenced[last + 7:]
+    else:
+        fenced = fenced[:last].rstrip("\n")
+
+    assert data_module.withhold_dashboard_text(ops, fenced) == data_module.UNREADABLE_DASHBOARD
 
 
 async def test_a_dashboard_without_nodes_withholds_its_step_summaries_and_filters(ctx, monkeypatch):
@@ -1934,10 +1983,9 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
     add_table(ctx, "firms", "firms_table")
     calls = []
-    for method in ("_fetch_df", "_execute_resolving_tables"):
-        original = getattr(DuckDBSource, method)
-        monkeypatch.setattr(DuckDBSource, method, lambda self, cursor, sql, *a, _o=original, **k: (
-            calls.append(sql) if "sum(salary)" in sql.lower() else None, _o(self, cursor, sql, *a, **k))[1])
+    original = DuckDBSource._fetch_df
+    monkeypatch.setattr(DuckDBSource, "_fetch_df", lambda self, cursor, sql, *a, **k: (
+        calls.append(sql) if "sum(salary)" in sql.lower() else None, original(self, cursor, sql, *a, **k))[1])
     # A cold metric under the stored dashboard's node name, which nothing has computed
     ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
                  name="rows")
@@ -2189,7 +2237,7 @@ async def test_a_filter_control_reply_names_shared_values(ctx):
 async def test_an_analysis_pivoting_one_row_withholds_its_headings(monkeypatch, setting, normalize):
     pytest.importorskip("instructor")
     from lumen.agent.authoring import add_analysis
-    from lumen.ai.analysis import Analysis
+    from lumen.analysis import Analysis
 
     class OneRow(Analysis):
         """Pivot the salaries by person."""

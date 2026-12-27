@@ -1,0 +1,89 @@
+"""Reopen an authorized private chat, then withdraw an uncited file."""
+
+import os
+import re
+
+import pytest
+
+pytest.importorskip('pytest_playwright')
+policy = pytest.importorskip('panel_flowdash.agent.chat_policy')
+
+from panel.tests.util import serve_component
+from panel_flowdash import AssetStore
+from playwright.sync_api import expect
+
+from lumen.tests.flowdash import test_ui_document_scope as scope
+
+reports_chat = scope.reports_chat
+
+pytestmark = [
+    pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX'),
+    pytest.mark.skipif(not hasattr(policy, 'ProtectedTurns'), reason='Requires protected chat references'),
+    pytest.mark.filterwarnings('ignore:reference already known'),
+]
+
+
+def _ask(page, routes):
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    serve_component(page, routes, subpaths=True)
+    page.locator('.flowdash-home-chips').get_by_text(re.compile('Collection .*2 PDFs')).click(timeout=20000)
+    composer = page.locator('.flowdash-home-ask textarea').first
+    composer.fill('How did revenue change?')
+    composer.press('Enter')
+    approve = page.get_by_role('button', name='Allow this question')
+    approve.click(timeout=15000)
+    live = page.locator('.fd-private-answer:visible')
+    expect(live).to_contain_text('Revenue increased', timeout=15000)
+    return live
+
+
+def test_failed_chat_write_keeps_the_citation_usable(page, reports_chat, monkeypatch):
+    routes, _, _, _ = reports_chat
+    save = AssetStore.save_asset
+
+    def fail_protected_write(store, asset):
+        if asset.protected_turns():
+            raise OSError('Chat write failed')
+        save(store, asset)
+
+    monkeypatch.setattr(AssetStore, 'save_asset', fail_protected_write)
+    live = _ask(page, routes)
+    expect(live).to_contain_text('Private · Not saved')
+    live.get_by_role('button', name='Inspect source 1').click()
+    expect(page.get_by_text('Annual revenue increased by 8%.', exact=True)).to_be_visible()
+
+
+def test_reload_inspect_follow_up_and_revoke(page, reports_chat):
+    routes, calls, owner, _ = reports_chat
+    live = _ask(page, routes)
+    expect(live).not_to_contain_text('Not saved')
+    page.reload()
+    saved = page.locator('.fd-protected-turns:visible')
+    expect(saved).to_contain_text('How did revenue change?', timeout=20000)
+    saved.get_by_role('button', name='Inspect source 1').click()
+    expect(page.get_by_text('Page 1 · PDF text', exact=False)).to_be_visible()
+    expect(page.get_by_text('Annual revenue increased by 8%.', exact=True)).to_be_visible()
+    scope._shot(page, 'history')
+    assert len(calls) == 2
+    saved.get_by_role('button', name='Follow up').click()
+    prompt = page.get_by_placeholder(re.compile('Ask a follow-up')).filter(visible=True)
+    prompt.fill('What was the increase?')
+    prompt.press('Enter')
+    expect(live).to_contain_text('selected question', timeout=10000)
+    expect(saved).to_contain_text('How did revenue change?')
+    assert len(calls) == 2
+    page.get_by_role('button', name='Allow this question').click()
+    expect(live).to_contain_text('Revenue increased', timeout=15000)
+    assert 'Previous turn' in repr(calls[2])
+    page.reload()
+    expect(saved.get_by_role('button', name='Inspect source 1')).to_have_count(2, timeout=20000)
+    saved.get_by_role('button', name='Inspect source 1').last.click()
+    expect(page.get_by_text('Page 1 · PDF text', exact=False)).to_be_visible()
+    owner.delete(next(d.document_id for d in owner.list() if d.title == 'Forecast.pdf'))
+    unavailable = saved.get_by_text('Private answer unavailable')
+    expect(unavailable).to_have_count(2, timeout=10000)
+    expect(page.get_by_text('Page 1 · PDF text', exact=False)).to_have_count(0)
+    page.reload()
+    expect(unavailable).to_have_count(2, timeout=20000)
+    expect(page.get_by_text(re.compile('How did revenue|What was the increase|Revenue increased'))).to_have_count(0)
+    scope._shot(page, 'history-revoked')

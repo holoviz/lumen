@@ -1,0 +1,143 @@
+"""Private document history. Only the opaque key goes into a FlowDash chat."""
+
+from __future__ import annotations
+
+import json
+import time
+
+from dataclasses import dataclass
+from hashlib import sha256
+
+from .models import Page
+from .policy import unavailable
+from .retrieval import cuts_number
+
+NAMESPACE = 'lumen.documents'
+
+
+def initialize(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS document_turns (
+        key TEXT PRIMARY KEY, project TEXT NOT NULL, principal TEXT NOT NULL,
+        chat TEXT NOT NULL, run TEXT NOT NULL, model TEXT NOT NULL, target TEXT NOT NULL,
+        scope TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, spans TEXT NOT NULL,
+        created REAL NOT NULL, UNIQUE (project, chat, run))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS turn_inputs (
+        key TEXT REFERENCES document_turns ON DELETE CASCADE,
+        document_id TEXT NOT NULL REFERENCES documents, collection_id TEXT NOT NULL, version TEXT NOT NULL,
+        extraction_id TEXT NOT NULL, revision INTEGER NOT NULL, generation INTEGER NOT NULL,
+        PRIMARY KEY (document_id, key))''')
+    db.execute('CREATE INDEX IF NOT EXISTS inputs_by_turn ON turn_inputs(key)')
+    # Invalidate the whole answer in the same commit, including for background sync.
+    db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_document_turns
+        AFTER UPDATE OF collection_id, current_version, deleted_at, title, restriction, generation ON documents BEGIN
+            DELETE FROM document_turns WHERE key IN
+                (SELECT key FROM turn_inputs WHERE document_id = OLD.document_id);
+        END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS purge_document_turns
+        BEFORE DELETE ON documents BEGIN
+            DELETE FROM document_turns WHERE key IN
+                (SELECT key FROM turn_inputs WHERE document_id = OLD.document_id);
+        END''')
+    db.execute('''CREATE TRIGGER IF NOT EXISTS invalidate_collection_turns
+        AFTER UPDATE OF policy_revision ON collections BEGIN
+            DELETE FROM document_turns WHERE key IN
+                (SELECT key FROM turn_inputs WHERE collection_id = OLD.collection_id);
+        END''')
+
+
+def target(model):
+    # A model id can be repointed. Never persist its endpoint or provider options.
+    return sha256(json.dumps([model.system, model.model_name, str(model.base_url)]).encode()).hexdigest()
+
+
+def inputs(files):
+    return frozenset((d.document_id, d.collection, d.version, d.extraction_id, d.revision, d.generation) for d in files)
+
+
+@dataclass(frozen=True, repr=False)
+class SavedTurn:
+    model: str
+    target: str
+    scope: frozenset[str]
+    dependencies: frozenset[tuple]
+    question: str
+    answer: str
+    spans: list
+
+    async def anchors(self, library, files):
+        documents = {d.document_id: d for d in files}
+        anchors = []
+        for doc_id, number, start, end, digest in self.spans:
+            if doc_id not in documents:
+                raise unavailable()
+            doc = documents[doc_id]
+            page = await library.read(doc_id, number)
+            if (not isinstance(page, Page) or (page.document_id, page.version, page.extraction_id, page.page) !=
+                    (doc_id, doc.version, doc.extraction_id, number) or not 0 <= start < end <= len(page.text)):
+                raise unavailable()
+            quote = page.text[start:end]
+            if sha256(quote.encode()).hexdigest() != digest:
+                raise unavailable()
+            anchor = page.resolve(quote, start=start)
+            if cuts_number(page, anchor):
+                raise unavailable()
+            anchors.append((anchor, doc.title))
+        return anchors
+
+
+def save(store, ref, principal, model_id, model, scope, files, question, turn):
+    # Citation number is the index into this list. Never save a model marker or excerpt.
+    spans = [(c.document_id, c.page, c.start, c.end, sha256(c.quote.encode()).hexdigest()) for c in turn.citations]
+    with store.transaction(write=True) as db:
+        db.execute('INSERT INTO document_turns VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', (
+            ref.key, store.project, principal, ref.chat_id, ref.run_id, model_id, target(model),
+            json.dumps(sorted(scope)), question, turn.verified, json.dumps(spans), time.time(),
+        ))
+        for doc_id, collection, version, extraction, revision, generation in inputs(files):
+            row = store._current(db, doc_id, version=version, extraction_id=extraction, assistant=True)
+            if (row['collection_id'], row['policy_revision'], row['generation']) != (collection, revision, generation):
+                raise unavailable()
+            db.execute('INSERT INTO turn_inputs VALUES (?, ?, ?, ?, ?, ?, ?)',
+                       (ref.key, doc_id, collection, version, extraction, revision, generation))
+
+
+def load(store, ref, principal):
+    with store.transaction() as db:
+        row = db.execute('''SELECT * FROM document_turns WHERE project=? AND principal=? AND chat=? AND run=? AND key=?''',
+                         (store.project, principal, ref.chat_id, ref.run_id, ref.key)).fetchone()
+        if not row:
+            return None
+        dependencies = frozenset(tuple(r) for r in db.execute('''
+            SELECT document_id, collection_id, version, extraction_id, revision, generation FROM turn_inputs WHERE key=?
+        ''', (ref.key,)))
+        return SavedTurn(row['model'], row['target'], frozenset(json.loads(row['scope'])), dependencies,
+                         row['question'], row['answer'], json.loads(row['spans']))
+
+
+def delete(store, ref, principal):
+    with store.transaction(write=True) as db:
+        db.execute('DELETE FROM document_turns WHERE project=? AND principal=? AND chat=? AND run=? AND key=?',
+                   (store.project, principal, ref.chat_id, ref.run_id, ref.key))
+
+
+def expire_orphans(store, assets):
+    """Remove deleted chats' turns and allow five minutes for pending writes to existing chats."""
+    cutoff = time.time() - 300
+    chats = {}
+    with store.transaction() as db:
+        rows = db.execute('SELECT chat, run, key, created FROM document_turns WHERE project=?', (store.project,))
+        for chat, run, key, created in rows:
+            chats.setdefault(chat, {})[run, key] = created
+    missing = []
+    for chat, records in chats.items():
+        # Cleanup spans all owners. A reader's access denial doesn't mean the chat was deleted.
+        asset = assets._load_any(chat)
+        if asset is not None:
+            for turn in asset.protected_turns():
+                if turn.valid_reference(NAMESPACE):
+                    records.pop((turn.id, turn.protected), None)
+        missing.extend((store.project, key) for (_, key), created in records.items()
+                       if asset is None or created < cutoff)
+    if missing:
+        with store.transaction(write=True) as db:
+            db.executemany('DELETE FROM document_turns WHERE project=? AND key=?', missing)

@@ -182,7 +182,7 @@ def _typed(widget: t.Any) -> str:
 class MetricPage(Viewer):
     """
     The page of one metric, a ``data.MetricStatus``. ``controller`` is the
-    metrics' editor (``MetricsSettings``) an admin edits it with;
+    metrics' editor (``MetricDrawer``) an admin edits it with;
     ``navigate`` opens a URL in the app.
     """
 

@@ -75,6 +75,7 @@ from .project import (
 )
 
 if t.TYPE_CHECKING:
+    from .connectors import Configured, Connector
     from .metadata import DescriptionStore
 
 logger = logging.getLogger(__name__)
@@ -709,23 +710,36 @@ class Uploads:
     def max_bytes(self) -> int:
         return self.settings().max_mb * 2**20
 
-    def offered(self, app: t.Any) -> bool:
-        """Whether ``app``'s session gets the Add data button: uploads are on and it is an admin or in the groups."""
+    def offered(self, app: t.Any, *, admin: bool | None = None) -> bool:
+        """
+        Whether ``app``'s session gets the Add data button: uploads are on
+        and it is an admin or in the groups. A view drawing the button passes
+        the session's ``admin`` status it has; without it the project file is
+        read again, as an upload does.
+        """
         settings = self.settings()
         if not settings.enabled or app is None:
             return False
-        if not settings.groups or is_admin(app):
+        if not settings.groups or (is_admin(app) if admin is None else admin):
             return True
         identity = getattr(app, "identity", None)
         return identity is not None and identity.in_groups(settings.groups)
 
     def may_upload(self, app: t.Any) -> bool:
         """Whether ``app``'s session may upload: an admin always, anyone else as ``offered`` says."""
-        return is_admin(app) or self.offered(app)
+        admin = is_admin(app)
+        return admin or self.offered(app, admin=admin)
 
-    def may_delete(self, upload: Upload | None, app: t.Any) -> bool:
-        """Whether ``app``'s session may delete ``upload``: an admin always, or whoever uploaded it, themself."""
-        return upload is not None and (is_admin(app) or _is_uploader(app, upload))
+    def may_delete(self, upload: Upload | None, app: t.Any, *, admin: bool | None = None) -> bool:
+        """
+        Whether ``app``'s session may delete ``upload``: an admin always, or
+        whoever uploaded it, themself. A view drawing a row per upload passes
+        the session's ``admin`` status it has; ``delete`` reads the project
+        file again.
+        """
+        if upload is None:
+            return False
+        return (is_admin(app) if admin is None else admin) or _is_uploader(app, upload)
 
     # ------------------------------------------------------------------
     # The uploads
@@ -1182,6 +1196,87 @@ class Uploads:
             from panel_flowdash.value_text import error_text, redact_secrets
 
             raise UploadError(f"Could not read it: {_without(redact_secrets(error_text(exc)), secrets)}") from None
+
+    def sql_sources(self) -> list[str]:
+        """The refs of the app's SQL sources, e.g. the one a semantic layer runs its metrics on."""
+        from ..sources.base import BaseSQLSource
+
+        return sorted(ref for ref, source in self.sources.items() if isinstance(source, BaseSQLSource))
+
+    def _configuring(self, connector: str, values: Mapping[str, str], app: t.Any) -> tuple[Connector, dict[str, str]]:
+        """The connector ``connector``, which configures the project, and ``values`` checked here; or ``UploadError``."""
+        from .connectors import get_connector
+
+        if not is_admin(app):
+            raise UploadError("Only admins can connect sources.")
+        found = get_connector(connector)
+        if found is None or found.configure is None:
+            raise UploadError(f"No connector {connector!r} is installed here.")
+        if (missing := found.missing()) is not None:
+            raise UploadError(missing)
+        values = {key: value for key, value in values.items() if value}
+        if problems := found.problems(values):
+            raise UploadError(" ".join(problems))
+        served = self.sql_sources()
+        for f in found.active(values):
+            if f.sources and values.get(f.name) not in served:
+                raise UploadError(f"There is no SQL source {values.get(f.name)!r} to run it on; connect one first.")
+        return found, values
+
+    def read_configured(self, connector: str, values: Mapping[str, str], *, app: t.Any) -> Configured:
+        """
+        What adding the connector ``connector``, which configures the project
+        rather than adding a source (e.g. a semantic layer), would give with
+        the fields ``values``, checked with its service; only for an admin.
+        Raises ``UploadError`` with why not. Call it off the event loop.
+        """
+        from .connectors import Configured, ConnectorError, expanded_values
+
+        found, values = self._configuring(connector, values, app)
+        try:
+            expanded = expanded_values(found, values)
+        except ConnectorError as exc:
+            raise UploadError(str(exc)) from None
+        secrets = [expanded[f.name] for f in found.fields if f.secret and expanded.get(f.name)]
+        from .outbound import OutboundError
+
+        try:
+            if signed_in(app):
+                found.check_hosts(expanded)
+            result = found.build(expanded)
+        except (ConnectorError, OutboundError) as exc:
+            raise UploadError(_without(str(exc), secrets)) from None
+        except Exception as exc:
+            from panel_flowdash.value_text import error_text, redact_secrets
+
+            raise UploadError(f"Could not read it: {_without(redact_secrets(error_text(exc)), secrets)}") from None
+        if not isinstance(result, Configured):
+            raise UploadError(f"The {found.label} connector did not say what it adds.")
+        return result
+
+    def configure(
+        self, connector: str, values: Mapping[str, str], *, app: t.Any, checked: Configured | None = None,
+    ) -> Configured:
+        """
+        Write what the connector ``connector`` configures with the fields
+        ``values`` to the project file; ``checked`` is what
+        ``read_configured`` found for them, if it did. Only an admin may.
+        Raises ``UploadError`` with why it was refused or could not be read.
+        """
+        from .connectors import ConnectorError
+
+        found, values = self._configuring(connector, values, app)
+        if self.project is None:
+            raise UploadError("This app has no project file to keep it in.")
+        if checked is None:
+            checked = self.read_configured(connector, values, app=app)
+        secrets = [values[f.name] for f in found.fields if f.secret and values.get(f.name)]
+        try:
+            found.configure(self.project, values, signed_in(app))
+        except ConnectorError as exc:
+            raise UploadError(_without(str(exc), secrets)) from None
+        logger.info("Admin: %s connected %s (%s).", _identity_name(app), found.label, found.describe(values))
+        return checked
 
     def read_location(self, location: str, name: str | None = None, *, app: t.Any) -> tuple[Preview, Source]:
         """

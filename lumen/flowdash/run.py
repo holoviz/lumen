@@ -28,6 +28,7 @@ from .contracts import (
     ref_nodes, source_dialect, source_schema,
 )
 from .nodes import SOURCES_KEY
+from .views import current_views
 
 OK, FAILED, CONTRACT, USAGE = 0, 1, 2, 3
 
@@ -128,7 +129,7 @@ def run_dashboard(text: str | bytes, params: Mapping[str, Any] | None = None,
     """
     params, given = dict(params or {}), dict(sources or {})
     try:
-        doc = parse_yaml(text)
+        doc = current_views(parse_yaml(text))
         # Only validates: a document that parses as YAML may still not be a dashboard.
         dashboard_from_yaml(text)
     except DashboardYAMLError as exc:

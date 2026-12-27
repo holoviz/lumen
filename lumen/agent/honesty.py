@@ -12,16 +12,13 @@ import re
 from collections import OrderedDict
 from typing import Any
 
-import yaml
-
-from panel_flowdash.agent import (
-    REFUSAL_PREFIXES, FlowDashDeps, OperationError, same_target,
-)
+from panel_flowdash.agent import REFUSAL_PREFIXES, OperationError, same_target
 from pydantic_ai import ModelRetry
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.exceptions import ToolRetryError
 from pydantic_ai.messages import ToolReturn
 
+from . import _graph
 from .data import LOOKING_TOOLS
 from .documents import DOCUMENT_TOOLS
 from .edits import append, kind
@@ -66,8 +63,8 @@ the nodes show them, and say in the answer, not on the dashboard, what you could
 
 def _doc(ops: Any) -> dict[str, Any] | None:
     try:
-        return yaml.safe_load(ops.get_dashboard()) or {}
-    except (OperationError, PermissionError, yaml.YAMLError):
+        return _graph.snapshot(ops).document
+    except (OperationError, PermissionError):
         return None
 
 
@@ -146,13 +143,15 @@ class _Run:
         self.reviewed = False
 
 
-class TurnGuard(AbstractCapability[FlowDashDeps]):
+class TurnGuard(AbstractCapability[Any]):
     """
     Keeps a turn honest about what it did and bounded in what it spends:
 
-    - the dashboard at the start of each run is kept, so ``review`` can tell
-      the model what the run changed, from the dashboard, and ask it to check
-      that against each requirement of the request before it answers;
+    - with ``review``, the dashboard at the start of each run is kept until
+      the run ends, so ``review`` can tell the model what the run changed,
+      from the dashboard, and ask it to check that against each requirement
+      of the request before it answers; runs whose deps have no dashboard
+      (no ``ops``, as for ``DocumentDeps``) skip this;
     - a call that fails the same way as an earlier call of the same tool on
       the same target is told so, and a call made again with the same
       arguments after failing ``SAME_ERROR_LIMIT`` times since the last
@@ -164,9 +163,10 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
       naming what it did not get done; a tool it calls anyway is refused.
     """
 
-    def __init__(self, budget: int | None = None, same_errors: int | None = None):
+    def __init__(self, budget: int | None = None, same_errors: int | None = None, review: bool = False):
         self.budget = REQUEST_BUDGET if budget is None else budget
         self.same_errors = SAME_ERROR_LIMIT if same_errors is None else same_errors
+        self.reviews = review
         self._runs: OrderedDict[str, _Run] = OrderedDict()
 
     def _run(self, ctx) -> _Run:
@@ -176,9 +176,16 @@ class TurnGuard(AbstractCapability[FlowDashDeps]):
         return self._runs[run]
 
     async def before_run(self, ctx):
-        self._runs[ctx.run_id or ""] = _Run(_doc(ctx.deps.ops))
+        ops = getattr(ctx.deps, "ops", None)
+        self._runs[ctx.run_id or ""] = _Run(_doc(ops) if self.reviews and ops is not None else None)
         while len(self._runs) > RUNS_REMEMBERED:
             self._runs.popitem(last=False)
+
+    async def wrap_run(self, ctx, *, handler):
+        try:
+            return await handler()
+        finally:
+            self._runs.pop(ctx.run_id or "", None)
 
     def spent(self, ctx) -> bool:
         """Whether the run has no model requests left but the one for its answer."""

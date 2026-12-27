@@ -1,7 +1,10 @@
 """Scoring a case's output against its expectations."""
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from . import MISSING_EXTRA
@@ -20,6 +23,29 @@ from .results import Output
 DIAGNOSTIC_PREFIX = "diagnostic:"
 APPLICABILITY = "applicability"
 NOT_APPLICABLE = "not_applicable"
+
+
+def _answer_contains(answer: str, expected: str | int | float) -> bool:
+    """Match literal text or a complete signed decimal value in the answer."""
+    if isinstance(expected, str):
+        return expected in answer
+    if isinstance(expected, bool):
+        return False
+
+    answer = answer.replace("\N{MINUS SIGN}", "-")
+    # ISO dates and clock times are not amounts.
+    answer = re.sub(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)", " ", answer)
+    # A hyphen between digits separates range endpoints, unlike a leading minus.
+    answer = re.sub(r"(?<=\d)-(?=\d)", " ", answer)
+    # Keep signs, grouping and fractional digits together. Allow a currency code
+    # after the amount, but reject suffixes that scale it (35k, 35%).
+    numbers = re.finditer(
+        r"(?<![\w.+-])([+-]?)[$£€₹]?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+        r"(?:USD)?(?!\w|[.,]\d|%)",
+        answer,
+    )
+    target = Decimal(str(expected))
+    return any(Decimal(m[1] + m[2].replace(",", "")) == target for m in numbers)
 
 
 def _rows_match(rows: list[list[Any]] | None, expected: list[list[Any]]) -> bool:
@@ -91,7 +117,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
         if expected.view_type is not None:
             checks["view_type"] = expected.view_type in last.view_types
         if expected.answer_contains is not None:
-            checks["answer"] = expected.answer_contains in (last.answer or "")
+            checks["answer"] = _answer_contains(last.answer or "", expected.answer_contains)
         if expected.listing_contains is not None:
             checks["listing"] = expected.listing_contains in (last.listing or "")
         if expected.chart_mark is not None:

@@ -1,12 +1,17 @@
+from unittest.mock import patch
+
+import numpy as np
 import pandas as pd
 import pytest
 import sqlglot
 
+from lumen.data.catalog import get_metaset
 from lumen.data.sql import (
-    EXPLORATION_MAX_ROWS, build_distinct_values_sql, execute_distinct_values,
-    execute_exploration_sql, format_exploration_result, inline_tables,
-    validate_read_only_sql,
+    EXPLORATION_MAX_ROWS, EXPLORATION_MAX_TOKENS, build_distinct_values_sql,
+    execute_distinct_values, execute_exploration_sql,
+    format_exploration_result, inline_tables, validate_read_only_sql,
 )
+from lumen.data.utils import count_tokens
 
 
 @pytest.mark.parametrize("sql", [
@@ -391,3 +396,167 @@ def test_inline_tables_reads_the_table_a_definition_is_named_after(engine):
     sql = inline_tables("SELECT COUNT(*) FROM orders", tables, dialect)
     assert "orders_1 AS" in sql
     assert run(sql) == [(3,)]
+
+
+@pytest.fixture
+def values_source():
+    pytest.importorskip("duckdb")
+    from lumen.sources.duckdb import DuckDBSource
+
+    source = DuckDBSource(tables={
+        "people": """
+            SELECT * FROM (VALUES (1, 'Female', 10), (2, 'female ', 20), (3, 'Male', 30),
+                                  (4, 'Female', 40), (5, NULL, 50)) AS t(id, "Gender", score)
+        """,
+    })
+    yield source
+    source.close()
+
+
+@pytest.fixture
+def values_sources(values_source):
+    return {(values_source.name, "people"): values_source}
+
+
+async def test_distinct_values_counts_and_formats_values(values_source, values_sources):
+    metaset = await get_metaset([values_source], ["people"])
+    result = await execute_distinct_values("people", "gender", sources=values_sources, metaset=metaset)
+    assert result.splitlines() == [
+        "Values of 'Gender' in 'people', most frequent first (value: rows):",
+        "- 'Female': 2",
+        "- 'Male': 1",
+        "- 'female ': 1",
+        "- NULL: 1",
+    ]
+
+
+async def test_distinct_values_filters_case_insensitively_and_reports_truncation(values_sources):
+    result = await execute_distinct_values("PEOPLE", "Gender", like="fem", sources=values_sources, limit=1)
+    assert "- 'Female': 2" in result
+    assert "'female '" not in result
+    assert "More than 1 values match" in result
+
+
+async def test_distinct_values_unknown_column_lists_closest(values_source, values_sources):
+    metaset = await get_metaset([values_source], ["people"])
+    result = await execute_distinct_values("people", "gendr", sources=values_sources, metaset=metaset)
+    assert result.startswith("Unknown column 'gendr'. Closest matches: Gender.")
+
+
+def test_distinct_values_sql_transpiles_ilike():
+    sql = build_distinct_values_sql('SELECT * FROM "t"', "name", "sqlite", like="ab")
+    assert "ILIKE" not in sql.upper()
+    assert "LIKE" in sql.upper()
+    sqlglot.parse_one(sql, read="sqlite")
+
+
+async def test_exploration_sql_resolves_source_references(values_source, values_sources):
+    pytest.importorskip("tabulate")
+    from lumen.sources.duckdb import DuckDBSource
+
+    other = DuckDBSource(tables={"other": "SELECT 1 AS x"})
+    sources = {**values_sources, (other.name, "other"): other}
+    for reference in (values_source.name.lower(), "people", "source/people"):
+        result = await execute_exploration_sql(reference, "SELECT COUNT(*) AS n FROM people", sources=sources)
+        assert "1 rows x 1 columns" in result
+    result = await execute_exploration_sql(None, "SELECT 1", sources=sources)
+    assert "pass `source`" in result
+
+
+def _duckdb_source(tables, **params):
+    pytest.importorskip("duckdb")
+    from lumen.sources.duckdb import DuckDBSource
+
+    return DuckDBSource(tables=tables, **params)
+
+
+@pytest.mark.parametrize("backend", [None, "polars", "pyarrow"])
+async def test_sql_exploration_caps_fetched_rows(backend):
+    if backend:
+        pytest.importorskip(backend)
+    pytest.importorskip("tabulate")
+    source = _duckdb_source({"numbers": "SELECT i FROM range(5000) AS t(i)"}, dataframe_backend=backend)
+    with patch.object(source, "execute_with_timeout", wraps=source.execute_with_timeout) as execute:
+        result = await execute_exploration_sql(source.name, "SELECT i FROM numbers", sources={(source.name, "numbers"): source})
+    assert f"at least {EXPLORATION_MAX_ROWS} rows" in result
+    assert "LIMIT" in execute.call_args.args[0].upper()
+
+
+@pytest.mark.parametrize("query", ["SELECT 1; DROP TABLE numbers", "DELETE FROM numbers", "WITH x AS (DELETE FROM numbers) SELECT * FROM x", "SELECT * INTO temp FROM numbers", 'SELECT "unterminated FROM numbers'])
+async def test_sql_exploration_rejects_non_read_only(query):
+    source = _duckdb_source({"numbers": "SELECT 1 AS i"})
+    with patch.object(source, "execute_with_timeout", wraps=source.execute_with_timeout) as execute:
+        result = await execute_exploration_sql(source.name, query, sources={(source.name, "numbers"): source})
+    assert "error" in result.lower() or "read-only" in result.lower()
+    execute.assert_not_called()
+
+
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM numbers; -- trailing note",
+    "PIVOT numbers ON k USING SUM(i)",
+    "UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b INTO NAME n VALUE x",
+])
+async def test_sql_exploration_accepts_read_only_statements(query):
+    pytest.importorskip("tabulate")
+    source = _duckdb_source({"numbers": "SELECT 'a' AS k, 1 AS i"})
+    result = await execute_exploration_sql(source.name, query, sources={(source.name, "numbers"): source})
+    assert result.splitlines()[0].endswith(" columns")
+
+
+def _exploration_frame(n_rows=53, n_cols=7):
+    rng = np.random.default_rng(0)
+    data = {"station_id": [f"ST{i:04d}" for i in range(n_rows)]}
+    for c in range(n_cols - 1):
+        data[f"metric_{c}"] = rng.uniform(0, 100, n_rows).round(4)
+    return pd.DataFrame(data)
+
+
+def test_format_exploration_result_reports_full_shape():
+    """The true row count is stated, so no follow-up COUNT(*) is needed."""
+    pytest.importorskip("tabulate")
+    result = format_exploration_result(_exploration_frame())
+    assert "53 rows x 7 columns" in result
+    assert "first 5 of 53 rows" in result
+
+
+def test_format_exploration_result_stays_within_budget():
+    pytest.importorskip("tabulate")
+    wide = _exploration_frame(n_rows=100_000, n_cols=40)
+    result = format_exploration_result(wide)
+    assert count_tokens(result) <= EXPLORATION_MAX_TOKENS
+    assert "100000 rows x 40 columns" in result
+    assert "showing the first 25 columns" in result
+
+
+def test_format_exploration_result_is_far_cheaper_than_full_dump():
+    """The preview must cost a fraction of the old 50-row aligned to_string dump."""
+    pytest.importorskip("tabulate")
+    df = _exploration_frame()
+    old = df.head(100).to_string(max_cols=25, max_rows=50)
+    new = format_exploration_result(df)
+    assert count_tokens(new) < count_tokens(old) / 3
+
+
+def test_format_exploration_result_empty_frame():
+    result = format_exploration_result(_exploration_frame(n_rows=0))
+    assert "0 rows x 7 columns" in result
+    assert "no rows" in result
+
+
+async def test_sql_exploration_reports_timeout():
+    source = _duckdb_source({"t": "SELECT 1 AS a"})
+    slow = "SELECT COUNT(*) AS n FROM range(100000000) a, range(100000000) b"
+    result = await execute_exploration_sql(source.name, slow, sources={(source.name, "t"): source}, timeout=0.1)
+    assert result == "QueryTimeoutError: The query did not finish within 0.1 seconds."
+
+
+async def test_sql_exploration_error_hides_limit_wrapper():
+    source = _duckdb_source({"t": "SELECT 1 AS a"})
+    result = await execute_exploration_sql(source.name, "SELECT nope FROM t", sources={(source.name, "t"): source})
+
+    assert "subquery" not in result
+    query_line, caret_line = next(
+        (line, following) for line, following in zip(result.splitlines(), result.splitlines()[1:], strict=False)
+        if "SELECT nope FROM t" in line
+    )
+    assert caret_line.index("^") == query_line.index("nope")

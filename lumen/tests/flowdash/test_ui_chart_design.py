@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("pytest_playwright")
 
-from panel.tests.util import serve_component
+from panel.tests.util import serve_component, wait_until
 from panel_flowdash import FlowDash
 from panel_flowdash.agent import DashboardOps
 
@@ -66,37 +66,45 @@ def _serve_chart(page, rows, spec):
     ops.connect("capacity.pipeline", "chart.data")
     page.set_viewport_size({"width": 1400, "height": 1000})
     serve_component(page, editor)
-    canvas = page.locator(".vega-embed canvas, .vega-embed svg").first
-    canvas.wait_for(state="visible", timeout=20000)
-    return editor, canvas
+    chart = page.locator(".vega-embed svg").first
+    chart.wait_for(state="visible", timeout=20000)
+    return editor, chart
 
 
-def _hovered(page, canvas, key, value=None, count=20, downwards=False):
+def _hovered(page, chart, key, value=None):
     """
-    The tooltips of the bars under the mouse, ``value`` (or the first other
-    row) by ``key``, until ``count`` are found. Bars rise from the bottom of
-    the plot, or hang from its top when ``downwards``.
+    The tooltip of each bar under the mouse, ``value`` (or the first other
+    row) by ``key``. Each bar is pointed at directly: sweeping the mouse over
+    the plot took most of a minute on CI. Needs vega's SVG renderer, which
+    draws each bar as its own path.
     """
-    box = canvas.bounding_box()
-    height = int(box["height"])
-    rows = range(int(height * 0.2), height - 30, 12) if downwards else range(height - 30, int(height * 0.3), -12)
+    bars = chart.locator("g.mark-rect.role-mark path")
+    bars.first.wait_for()
+
+    def point_at(bar):
+        # Off the chart first, so the last tooltip cannot cover the bar.
+        page.mouse.move(0, 0)
+        # A bar may be drawn in two layers, one covering the other.
+        bar.hover(force=True)
+        cells = page.evaluate(TOOLTIP)
+        assert cells
+        return cells
+
+    # The svg shows before vega attaches its tooltips, and only a new mouse
+    # move raises one, so point again until it does.
+    wait_until(lambda: bool(point_at(bars.first)), page, timeout=10000)
     shown = {}
-    for y in rows:
-        for x in range(0, int(box["width"]), 6):
-            page.mouse.move(box["x"] + x, box["y"] + y)
-            cells = page.evaluate(TOOLTIP)
-            if cells and key in cells:
-                shown[cells[key]] = cells[value] if value else next(v for k, v in cells.items() if k != key)
-        if len(shown) >= count:
-            break
+    for bar in bars.all():
+        cells = point_at(bar)
+        shown[cells[key]] = cells[value] if value else next(v for k, v in cells.items() if k != key)
     return shown
 
 
 # FlowDash's bar folding casts inside its group-by, which narwhals warns about on pandas.
 @pytest.mark.filterwarnings("ignore:Found complex group-by expression")
 def test_too_many_bars_draw_the_largest_and_other_with_tooltips(page):
-    _, canvas = _serve_chart(page, ROWS, BAR)
-    shown = _hovered(page, canvas, "state", "capacity_mw")
+    _, chart = _serve_chart(page, ROWS, BAR)
+    shown = _hovered(page, chart, "state", "capacity_mw")
     assert len(shown) == 20
     assert set(shown) == {f"S{i:02d}" for i in range(3, 22)} | {OTHER}
     # The Other bar sums the three smallest states, 0 + 10 + 20 MW.
@@ -104,8 +112,8 @@ def test_too_many_bars_draw_the_largest_and_other_with_tooltips(page):
 
 
 def test_too_many_averages_draw_the_first_bars_and_say_how_many_are_left_out(page):
-    editor, canvas = _serve_chart(page, EFFECTS, MEAN_BAR)
-    shown = _hovered(page, canvas, "gene", downwards=True)
+    editor, chart = _serve_chart(page, EFFECTS, MEAN_BAR)
+    shown = _hovered(page, chart, "gene")
     assert set(shown) == {f"G{i:02d}" for i in range(5, 25)}
     assert OTHER not in shown and shown["G24"] == "\u221224.25"
     node = editor.node_component(DashboardOps(editor).instance_id("chart"))

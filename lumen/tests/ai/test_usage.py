@@ -7,10 +7,10 @@ import pytest
 
 from lumen.ai.llm import OpenAI
 from lumen.ai.tool_trace import ModelCall, ToolCall
-from lumen.ai.tools.base import FunctionTool
 from lumen.ai.usage import (
     Usage, meter_method, parse_usage, record_usage,
 )
+from lumen.tests.ai._tools import function_tool
 
 PRICING = {"m": {"input": 2, "cached": 0.2, "cache_write": 3, "output": 10}}
 
@@ -161,7 +161,7 @@ async def test_trace_only_captures_calls_inside_scope():
     def uppercase(value: str) -> str:
         return value.upper()
 
-    tool = FunctionTool(uppercase)
+    tool = function_tool(uppercase)
     calls = [{"id": "1", "function": {"name": "uppercase", "arguments": '{"value": "first"}'}}]
 
     await llm._run_tool_calls({"uppercase": tool}, calls, {}, [])
@@ -183,7 +183,7 @@ async def test_nested_trace_scopes_isolate_llms_and_child_tasks():
         await asyncio.sleep(0)
         return value
 
-    tool = FunctionTool(lookup)
+    tool = function_tool(lookup)
 
     async def execute(llm, value):
         calls = [{"id": value, "function": {"name": "lookup", "arguments": f'{{"value": "{value}"}}'}}]
@@ -245,7 +245,7 @@ async def test_trace_includes_structured_tool_round_trips(monkeypatch):
 
     monkeypatch.setattr(llm, "run_client", run_client)
     with llm.trace() as events:
-        result = await llm.invoke([{"role": "user", "content": "hello"}], tools=[FunctionTool(lookup)], response_model=Answer)
+        result = await llm.invoke([{"role": "user", "content": "hello"}], tools=[function_tool(lookup)], response_model=Answer)
 
     assert result.value == "done"
     assert [type(event) for event in events] == [ModelCall, ToolCall, ModelCall, ModelCall]

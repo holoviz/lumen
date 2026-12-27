@@ -22,8 +22,8 @@ import hvsampledata
 
 import lumen
 
-from lumen.ai.answer import aask, configure
 from lumen.ai.llm import ClaudeCode, Kilo
+from lumen.notebook.answer import aask, configure
 
 QUESTIONS = {
     "penguins": {

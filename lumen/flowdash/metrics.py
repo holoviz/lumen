@@ -49,6 +49,9 @@ room for them.
 """
 from __future__ import annotations
 
+import collections
+import contextlib
+import contextvars
 import copy
 import dataclasses
 import datetime as dt
@@ -1379,7 +1382,7 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
                  f"Metric {name!r} is left out: the app serves no source {metric.source!r}; its sources are: {refs}.")
             continue
         try:
-            check_metric(metric, source)
+            _check_once(metric, source)
         except MetricCheckError as exc:
             fail(name, exc.path, str(exc))
             continue
@@ -1392,19 +1395,114 @@ def check_metrics(metrics: MetricSet, context: Mapping[str, Any]) -> tuple[Metri
     ), warnings
 
 
+# How long a metric that passed its check on a source counts as passing, while the source's tables and
+# cache are unchanged: saving one metric loads the whole section again, which would probe every metric.
+CHECK_TTL = 300.0
+_CHECK_CACHE_SIZE = 512
+# By the metric and the source's generations and tables: when it passed, and the source's data caches then.
+_CHECKED: weakref.WeakKeyDictionary[Source, collections.OrderedDict[tuple, tuple[float, tuple]]] = (
+    weakref.WeakKeyDictionary()
+)
+_CHECKED_LOCK = threading.Lock()
+# Within ``reusing_failures``: the checks that failed, by source and key, with the error and the caches then.
+_FAILED: contextvars.ContextVar[dict[tuple, tuple[Exception, tuple]] | None] = contextvars.ContextVar(
+    "_FAILED", default=None,
+)
+
+
+@contextlib.contextmanager
+def reusing_failures() -> Iterator[None]:
+    """
+    Within the block, a metric that failed its check on a source fails
+    again without a probe while the source is unchanged: saving a metric
+    reads the section before the project file's lock and again under it.
+    """
+    reset = _FAILED.set({})
+    try:
+        yield
+    finally:
+        _FAILED.reset(reset)
+
+
+def _cache_refs(caches: tuple) -> tuple | None:
+    """Weak references to the data caches ``caches``, None when one cannot be referenced weakly."""
+    try:
+        return tuple(None if cache is None else weakref.ref(cache) for cache in caches)
+    except TypeError:
+        return None
+
+
+def _same_caches(refs: tuple, caches: tuple) -> bool:
+    # By identity: a source whose cache was cleared has a new one, and an old one's id may be reused.
+    return len(refs) == len(caches) and all(
+        (cache is None) if ref is None else ref() is cache for ref, cache in zip(refs, caches, strict=True)
+    )
+
+
+def _check_once(metric: Metric, source: Source) -> None:
+    """
+    ``check_metric``, skipped for a definition that passed it on ``source``
+    less than ``CHECK_TTL`` seconds ago, before the source's tables changed
+    or its cache was cleared, e.g. by a dashboard's refresh.
+    """
+    from .nodes import source_token
+
+    state = source_token(source)
+    key = refs = None
+    if state is not None and (refs := _cache_refs(state[1])) is not None:
+        key = (repr(metric), state[0])
+        try:
+            hash(key)
+        except TypeError:
+            key = None
+    failed = _FAILED.get()
+    if key is not None:
+        if failed is not None and (hit := failed.get((id(source), key))) and _same_caches(hit[1], state[1]):
+            raise hit[0]
+        with _CHECKED_LOCK:
+            checked = _CHECKED.get(source)
+            entry = checked.get(key) if checked is not None else None
+            if entry is not None and time.monotonic() - entry[0] < CHECK_TTL and _same_caches(entry[1], state[1]):
+                checked.move_to_end(key)
+                return
+    try:
+        check_metric(metric, source)
+    except Exception as exc:
+        if key is not None and failed is not None:
+            failed[(id(source), key)] = (exc, refs)
+        raise
+    if key is not None:
+        with _CHECKED_LOCK:
+            checked = _CHECKED.setdefault(source, collections.OrderedDict())
+            checked[key] = (time.monotonic(), refs)
+            checked.move_to_end(key)
+            while len(checked) > _CHECK_CACHE_SIZE:
+                checked.popitem(last=False)
+
+
+def forget_checks() -> None:
+    """Forget every metric that passed its check, so each is probed again."""
+    with _CHECKED_LOCK:
+        _CHECKED.clear()
+
+
 class MetricCheckError(ValueError):
     def __init__(self, message: str, path: tuple = ()):
         super().__init__(message)
         self.path = path
 
 
-def _columns(source: Source, table: str) -> dict[str, Any]:
-    schema = source.get_schema(table)
-    return {column: spec for column, spec in schema.items() if column != "__len__"}
+def table_columns(source: Source, table: str) -> dict[str, Any]:
+    """The columns of ``table`` on ``source``, each with its schema, without the row count ``get_schema`` adds."""
+    return {str(column): spec for column, spec in source.get_schema(table).items() if column != "__len__"}
 
 
-def check_metric(metric: Metric, source: Source) -> None:
-    """Raise ``MetricCheckError``, with the path of the key at fault, unless ``metric`` works on ``source``."""
+def check_metric(metric: Metric, source: Source, probe: bool = True) -> None:
+    """
+    Raise ``MetricCheckError``, with the path of the key at fault, unless
+    ``metric`` works on ``source``. Without ``probe`` the engine is not
+    asked to plan its queries, e.g. for a preview that runs one anyway.
+    """
     from .checks import check_query
 
     if not isinstance(source, BaseSQLSource):
@@ -1417,14 +1515,15 @@ def check_metric(metric: Metric, source: Source) -> None:
             check_query(sql, source)
         except (ValueError, sqlglot.errors.SqlglotError) as exc:
             raise MetricCheckError(f"Metric {metric.name!r}: {exc}", ("sql",)) from None
-        _probe(source, sql, metric, ("sql",))
+        if probe:
+            _probe(source, sql, metric, ("sql",))
     else:
         tables = source.get_tables()
         if metric.table not in tables:
             close = difflib.get_close_matches(metric.table, tables, n=1)
             hint = f" Did you mean {close[0]!r}?" if close else f" Its tables are: {', '.join(sorted(tables))}."
             raise MetricCheckError(f"The source {metric.source!r} has no table {metric.table!r}.{hint}", ("table",))
-        columns = _columns(source, metric.table)
+        columns = table_columns(source, metric.table)
         lowered = {c.lower(): c for c in columns}
         fields: list[tuple[tuple, str, str, str | None]] = [
             *((("measures", n, "expr"), n, m.expr, None) for n, m in metric.measures.items()),
@@ -1465,7 +1564,7 @@ def check_metric(metric: Metric, source: Source) -> None:
                 except (ValueError, sqlglot.errors.SqlglotError) as exc:
                     raise MetricCheckError(f"Metric {metric.name!r}: {exc}") from None
                 sqls.append(sql)
-            if sqls:
+            if sqls and probe:
                 _probe(source, _union_all(sqls, dialect), metric)
 
 

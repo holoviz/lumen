@@ -191,10 +191,12 @@ def test_sqlalchemy_tables_are_reflected(tmp_path):
     pytest.importorskip("sqlalchemy")
     import sqlite3
 
+    from contextlib import closing
+
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     path = tmp_path / "shop.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE orders (id INTEGER, amount REAL, status TEXT, day DATE)")
     source = SQLAlchemySource(url=f"sqlite:///{path}")
     assert source_schema(source) == {

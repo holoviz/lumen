@@ -16,11 +16,34 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class TextEvidence(SectionAnchor):
-    """A complete text chunk, with no PDF page or glyph coordinates."""
+    """A section-local quote, with no PDF page or glyph coordinates."""
 
     title: str
 
+    @classmethod
+    def from_anchor(cls, anchor, title):
+        return cls(anchor.document_id, anchor.version, anchor.extraction_id, anchor.locator, anchor.start,
+                   anchor.end, anchor.quote, title, headings=anchor.headings, cell=anchor.cell,
+                   candidate_id=anchor.candidate_id, position=anchor.position)
+
+    @property
+    def location(self):
+        label = f'section {self.locator}'
+        if self.headings:
+            label += ' · ' + ' / '.join(self.headings)
+        if self.cell:
+            label += f' · Row {self.cell.row + 1}, column {self.cell.column + 1}'
+        return label
+
     async def verify(self, library) -> bool:
+        # Retrieval also supports the in-memory text fixtures defined here.
+        from .retrieval import IndexedLibrary
+
+        if isinstance(library, IndexedLibrary):
+            try:
+                return await library.verify_section(self)
+            except (DocumentError, ValueError):
+                return False
         return isinstance(library, TextLibrary) and library.sections.get(self.locator) == self
 
 

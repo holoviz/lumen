@@ -273,11 +273,17 @@ class SnowflakeSource(BaseSQLSource):
         return SnowflakeSource(**source_params)
 
     def execute(self, sql_query: str, params: list | dict | None = None, *args, **kwargs):
+        # A cursor per query: sessions share the source, and a shared cursor
+        # hands one query's rows to whichever caller fetches next.
+        cursor = self._conn.cursor()
+        try:
+            if params:
+                df = cursor.execute(sql_query, params, *args, **kwargs).fetch_pandas_all()
+            else:
+                df = cursor.execute(sql_query, *args, **kwargs).fetch_pandas_all()
+        finally:
+            cursor.close()
         # TODO: remove cast in future, but keep until bokeh has a solution
-        if params:
-            df = self._cursor.execute(sql_query, params, *args, **kwargs).fetch_pandas_all()
-        else:
-            df = self._cursor.execute(sql_query, *args, **kwargs).fetch_pandas_all()
         return self._cast_to_supported_dtypes(df)
 
     async def execute_async(self, sql_query: str, params: list | dict | None = None, *args, **kwargs):
@@ -303,11 +309,18 @@ class SnowflakeSource(BaseSQLSource):
         pd.DataFrame
             The query result as a pandas DataFrame with supported dtypes
         """
+        cursor = self._conn.cursor()
+        try:
+            return await self._execute_async(cursor, sql_query, params, *args, **kwargs)
+        finally:
+            cursor.close()
+
+    async def _execute_async(self, cursor, sql_query: str, params: list | dict | None, *args, **kwargs):
         if params:
-            self._cursor.execute_async(sql_query, params, *args, **kwargs)
+            cursor.execute_async(sql_query, params, *args, **kwargs)
         else:
-            self._cursor.execute_async(sql_query, *args, **kwargs)
-        query_id = self._cursor.sfqid
+            cursor.execute_async(sql_query, *args, **kwargs)
+        query_id = cursor.sfqid
 
         # Poll query status. Each status check is a small HTTPS request
         # — keep it on a worker thread so we don't block the loop even
@@ -338,8 +351,8 @@ class SnowflakeSource(BaseSQLSource):
             raise snowflake.connector.errors.ProgrammingError(
                 f"Query failed with status: {status}")
 
-        self._cursor.get_results_from_sfqid(query_id)
-        df = self._cursor.fetch_pandas_all()
+        cursor.get_results_from_sfqid(query_id)
+        df = cursor.fetch_pandas_all()
         return self._cast_to_supported_dtypes(df)
 
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):

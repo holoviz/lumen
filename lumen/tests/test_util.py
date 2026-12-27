@@ -1,5 +1,10 @@
+import datetime as dt
 import subprocess
 import sys
+
+import pytest
+
+from lumen.util import parse_timedelta
 
 
 def test_lumen_util_does_not_eagerly_import_holoviews_or_hvplot():
@@ -45,3 +50,17 @@ def test_geometry_helpers_accept_native_polars_results():
     df = pl.DataFrame({"amount": [10]})
     assert geometry_columns(df) == []
     assert geometry_to_wkt(df) is df
+
+
+@pytest.mark.parametrize('time_str, expected', [
+    ('1w', dt.timedelta(weeks=1)),
+    ('3h', dt.timedelta(hours=3)),
+    ('1d2h3m4s', dt.timedelta(days=1, hours=2, minutes=3, seconds=4)),
+])
+def test_parse_timedelta(time_str, expected):
+    assert parse_timedelta(time_str) == expected
+
+
+@pytest.mark.parametrize('time_str', ['', '5', '1.5h', 'abc', '3h ago', '1h30'])
+def test_parse_timedelta_invalid(time_str):
+    assert parse_timedelta(time_str) is None

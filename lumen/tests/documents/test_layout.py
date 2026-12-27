@@ -125,7 +125,7 @@ def test_rotated_shifted_page_indexes_each_occurrence_in_original_space(index):
         anchor = page.resolve('28.4', start=start)
         # Helvetica at 12 pt: 3 digits at .556 em plus the .278 em decimal point.
         assert iou(bounds(anchor), (71.4, y, 80, y + 23.35)) >= .85
-    assert version.parser_profile.startswith('layout-v2:')
+    assert version.parser_profile.startswith('layout-v3:')
 
 
 @pytest.mark.parametrize('title', ['Figure 1 - Sales', 'Figure 2 (left): Rainfall', 'Figure 2, Rainfall'])
@@ -213,9 +213,7 @@ async def test_direct_search_folds_ligatures_but_returns_verbatim_offsets(tmp_pa
     b'45 510 200 130 re S 65 520 30 70 re f 110 520 30 60 re f\n',
 ], ids=['raster-with-ticks', 'framed-bars'])
 async def test_caption_locator_survives_indexing_and_citation(index, drawing):
-    from lumen.agent.documents import (
-        DOCUMENTS_KEY, DocumentTurn, quote_passage,
-    )
+    from lumen.agent.documents import DocumentDeps, DocumentTurn, quote_passage
 
     title, detail = 'Figure 2. Seasonal rainfall', 'in the northern basin: 81 mm'
     data = make_pdf(at(50, 600, 'Abstract'), drawing + b'330 510 160 110 re S\n' +
@@ -240,9 +238,7 @@ async def test_caption_locator_survives_indexing_and_citation(index, drawing):
         assert citation.figure == hit.figure and await citation.verify(library)
         followup = DocumentTurn(access, model, 'how much?')
         reissued, = (await followup.reissue([citation], 'rainfall'))['passages']
-        ctx = Mock(run_id=followup.run_id, model=model)
-        ctx.deps.document_turn = None
-        ctx.deps.ops.editor.context = {DOCUMENTS_KEY: followup}
+        ctx = SimpleNamespace(run_id=followup.run_id, model=model, deps=DocumentDeps(followup))
         narrowed, = (await quote_passage(ctx, reissued['marker'], '81 mm'))['passages']
         for item in (reissued, narrowed):
             assert item['evidence'] == 'caption_only' and item['figure_region'] == hit.figure.region

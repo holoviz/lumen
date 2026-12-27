@@ -42,7 +42,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.models.wrapper import WrapperModel
 
 from ..data.sql import Disclosure
-from ..documents import DocumentError, DocumentLibrary
+from ..documents import DocumentLibrary
 from ..documents.text import TextLibrary
 from ..flowdash import (
     ANALYSES_ACCESS_KEY, ANALYSES_KEY, COMPONENTS, METRIC_ID, METRICS_KEY,
@@ -58,10 +58,9 @@ from .assistant import create_agent, create_document_agent
 from .citations import Evidence
 from .data import node_shown, prepare_node
 from .documents import (
-    DOCUMENT_TOOLS, DOCUMENTS_KEY, STALE, WITHHELD, DocumentAccess,
-    DocumentTurn,
+    DOCUMENT_TOOLS, DocumentAccess, DocumentTurn, run_document_turn,
 )
-from .history import ComparisonHistory, document_prompt
+from .history import ComparisonHistory
 from .local import resolve_model
 
 _GENERATED_NAME = re.compile(r"^[A-Za-z]*Source\d+$")
@@ -167,12 +166,8 @@ class AgentSession:
     Parameters
     ----------
     source
-        The Lumen source the source node is bound to, or None for a document library.
-    documents
-        A caller-owned library for a read-only session without a source or custom agent.
-        Raw traces, messages and tool arguments and results are withheld in this mode.
-    allow_document_text
-        Permit this model to see titles and passages while data sharing allows it.
+        The Lumen source the source node is bound to. ``DocumentAgentSession``
+        answers from documents instead.
     model
         The pydantic-ai model of every run, e.g. a ``Cassette`` to play a recording back.
     agent
@@ -201,32 +196,22 @@ class AgentSession:
         they are refused.
     """
 
-    def __init__(self, source: Source | None, model: Any, *, agent: Any = None, instructions: str = "",
-                 documents: DocumentLibrary | TextLibrary | None = None, allow_document_text: bool = False,
+    def __init__(self, source: Source, model: Any, *, agent: Any = None, instructions: str = "",
                  model_settings: dict[str, Any] | None = None,
                  trace: str | os.PathLike | None = None, metrics: Mapping[str, Any] | None = None,
                  analyses: Mapping[str, Any] | Sequence[Any] | None = None,
                  analysis_access: Mapping[str, Any] | None = None,
                  approve: Callable[[str, dict[str, Any]], bool] | None = None):
-        if (source is None) == (documents is None):
-            raise ValueError("Supply either a source or a document library.")
-        if documents is not None and agent is not None:
-            raise ValueError("Document sessions require the read-only agent.")
+        if source is None:
+            raise ValueError("Supply a source, or use DocumentAgentSession for a document library.")
         self.source = source
-        self.model = Meter(streamable(resolve_model(model) if documents is not None else model))
-        self._documents = None
-        self._previous: tuple[str, list[Evidence] | ComparisonHistory] = ("", [])
-        if documents is not None:
-            self._documents = DocumentAccess(documents, self.model, allow_document_text)
-            agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
-            trace = None
+        self.model = Meter(streamable(model))
         self.editor = FlowDash(components=COMPONENTS)
         # A new dashboard, as the app opens one to edit, so the agent can title it.
         self.editor.new_dashboard("Untitled")
         self.ops = DashboardOps(self.editor)
-        self.source_node = source_node_name(source) if source is not None else None
-        if source is not None:
-            bind_source(self.editor, source, self.source_node)
+        self.source_node = source_node_name(source)
+        bind_source(self.editor, source, self.source_node)
         if metrics:
             self.editor.context[METRICS_KEY] = metrics
         if analyses:
@@ -235,8 +220,7 @@ class AgentSession:
             self.editor.context[ANALYSES_ACCESS_KEY] = parse_analysis_access(
                 analysis_access, known=host_analyses(self.editor.context),
             )
-        if source is not None:
-            self.ops.add_node(SOURCE_ID, {"ref": self.source_node}, name=self.source_node)
+        self.ops.add_node(SOURCE_ID, {"ref": self.source_node}, name=self.source_node)
         if agent is None:
             agent = create_agent(self.model, instructions=instructions or None, model_settings=model_settings)
         self.agent = agent
@@ -258,10 +242,7 @@ class AgentSession:
         if isinstance(event, ev.ToolCallResult):
             if (start := self._started.pop(event.tool_call_id, None)) is not None:
                 self._seconds[event.tool_call_id] = time.monotonic() - start
-            if self._documents is not None:
-                self._results[event.tool_call_id] = "[withheld]"
-            else:
-                self._results[event.tool_call_id] = event.content if isinstance(event.content, str) else str(event.content)
+            self._results[event.tool_call_id] = event.content if isinstance(event.content, str) else str(event.content)
             if event.is_error:
                 self._errors.append(event.tool_call_id)
         if isinstance(event, ev.ApprovalRequested):
@@ -289,18 +270,8 @@ class AgentSession:
     def graph(self) -> str:
         return dashboard_to_yaml(self.editor)
 
-    async def ask(
-        self, prompt: str, *, previous: tuple[str, list[Evidence]] | None = None,
-    ) -> TurnResult:
-        """Continue the conversation, optionally branching from a prior document turn.
-
-        Only reverified passages from ``previous`` can reach the model, never the
-        earlier assistant's prose or tool history.
-        """
-        if self._documents is not None:
-            return await self._ask_documents(prompt, previous)
-        if previous is not None:
-            raise ValueError("Only document sessions accept prior citations.")
+    async def ask(self, prompt: str) -> TurnResult:
+        """Continue the conversation with ``prompt``."""
         before = self._configs()
         self._results, self._errors = {}, []
         self._started, self._seconds = {}, {}
@@ -329,7 +300,100 @@ class AgentSession:
             error=_error_text(error) if error is not None else None,
         )
 
-    def _document_steps(self, turn: DocumentTurn, result: TurnResult):
+    def close(self):
+        if self.recorder is not None:
+            self.recorder.close()
+        self._unsubscribe()
+        self.runner.close()
+        unbind_source(self.editor, self.source_node)
+        self.editor.dispose()
+
+
+class DocumentAgentSession:
+    """
+    The read-only document agent answering from a caller-owned library over
+    the turns of one conversation, without a dashboard. Each turn runs on its
+    own ``DocumentTurn`` and keeps no model history; a follow-up sees only the
+    passages the previous turn cited, verified again.
+
+    Raw traces, messages and tool arguments and results are withheld.
+
+    Parameters
+    ----------
+    model
+        The pydantic-ai model of every run.
+    documents
+        The library to answer from, which the caller closes.
+    allow_document_text
+        Permit this model to see titles and passages while data sharing allows it.
+    instructions
+        Extra instructions for the document agent.
+    model_settings
+        Model settings for the agent, by default ``model_settings_for`` the model of each request.
+    """
+
+    def __init__(self, model: Any, documents: DocumentLibrary | TextLibrary, *, allow_document_text: bool = False,
+                 instructions: str = "", model_settings: dict[str, Any] | None = None):
+        self.model = Meter(streamable(resolve_model(model)))
+        self.access = DocumentAccess(documents, self.model, allow_document_text)
+        self.agent = create_document_agent(self.model, instructions=instructions, model_settings=model_settings)
+        self.runner = AgentRunner(self.agent, run_kwargs={"model": self.model})
+        self._previous: tuple[str, list[Evidence] | ComparisonHistory] = ("", [])
+        self._turn: DocumentTurn | None = None
+        self._called: set[str] = set()
+        self._errors: list[str] = []
+        self._started: dict[str, float] = {}
+        self._seconds: dict[str, float] = {}
+        self._unsubscribe = self.runner.state.subscribe(self._on_event)
+
+    def _on_event(self, event: ev.Event):
+        # Only that a call returned, how long it took and whether it failed, never what it returned.
+        if isinstance(event, ev.ToolCallEnd):
+            self._started[event.tool_call_id] = time.monotonic()
+        if isinstance(event, ev.ToolCallResult):
+            if (start := self._started.pop(event.tool_call_id, None)) is not None:
+                self._seconds[event.tool_call_id] = time.monotonic() - start
+            self._called.add(event.tool_call_id)
+            if event.is_error:
+                self._errors.append(event.tool_call_id)
+
+    async def ask(
+        self, prompt: str, *, previous: tuple[str, list[Evidence] | ComparisonHistory] | None = None,
+    ) -> TurnResult:
+        """Answer ``prompt``, after the previous turn or the one ``previous`` gives.
+
+        Only reverified passages from the previous turn can reach the model,
+        never the earlier assistant's prose or tool history.
+        """
+        if self._turn is not None:
+            raise RuntimeError("Wait for the current document question to finish.")
+        self.model.responses.clear()
+        previous = previous or self._previous
+        self._previous = ("", [])
+        result = TurnResult(prompt, None, "", [])
+        turn = self._turn = DocumentTurn(self.access, self.model, prompt)
+        self.runner.clear()
+        try:
+            result.output, result.error = await run_document_turn(self.runner, turn, self.model, previous)
+            if result.error is None:
+                result.citations = turn.citations
+                self._previous = (prompt, turn.history())
+            self._steps(turn, result)
+            return result
+        finally:
+            self._turn = None
+            self.runner.clear()
+            self.runner.state.reset()
+            # A cancelled turn has no TurnResult. Keep only its metering data for the caller.
+            self.model.responses[:] = [
+                ModelResponse([], usage=r.usage, model_name=r.model_name) for r in self.model.responses
+            ]
+            self._called.clear()
+            self._errors.clear()
+            self._started.clear()
+            self._seconds.clear()
+
+    def _steps(self, turn: DocumentTurn, result: TurnResult):
         # Keep usage and step names, not model text, arguments, provider details or even caller-supplied IDs.
         names = {tool.__name__ for tool in DOCUMENT_TOOLS}
         for response in self.model.responses:
@@ -340,7 +404,7 @@ class AgentSession:
                 call = ToolCallPart(part.tool_name, {})
                 calls.append(call)
                 status = turn.outcomes.get(part.tool_call_id, "[withheld]")
-                if part.tool_call_id in self._results:
+                if part.tool_call_id in self._called:
                     result.tool_results[call.tool_call_id] = status
                     if part.tool_call_id in self._seconds:
                         result.tool_seconds[call.tool_call_id] = self._seconds[part.tool_call_id]
@@ -348,63 +412,10 @@ class AgentSession:
                     result.tool_errors.append(call.tool_call_id)
             result.responses.append(ModelResponse(calls, usage=response.usage, model_name=response.model_name))
 
-    async def _ask_documents(self, prompt: str, prior: tuple[str, list[Evidence]] | None) -> TurnResult:
-        if DOCUMENTS_KEY in self.editor.context:
-            raise RuntimeError("Wait for the current document question to finish.")
-        self.model.responses.clear()
-        previous, sources = prior or self._previous
-        self._previous = ("", [])
-        result = TurnResult(prompt, None, self.graph(), [])
-        if not self._documents.permits(self.model):
-            result.error = WITHHELD
-            return result
-        turn = DocumentTurn(self._documents, self.model, prompt)
-        self.editor.context[DOCUMENTS_KEY] = turn
-        self.runner.clear()
-        self.deps.start_request()
-        try:
-            try:
-                evidence = await turn.reissue(sources, previous)
-                if turn.titles is None:
-                    # Even a fresh turn must not call the model on a closed library.
-                    await turn.listing()
-            except DocumentError as exc:
-                result.error = str(exc) if exc.code == "limit" else STALE
-                return result
-            output = await self.runner.run(document_prompt(prompt, previous, evidence), run_id=turn.run_id)
-            if self.runner.error is not None:
-                result.error = STALE if isinstance(self.runner.error, PermissionError) else "Document request failed."
-            elif not self._documents.permits(self.model) or not await turn.current():
-                result.error = STALE
-            else:
-                result.output = output
-                result.citations = turn.citations
-                self._previous = (prompt, turn.history())
-            self._document_steps(turn, result)
-            return result
-        finally:
-            self.deps.end_request()
-            self.editor.context.pop(DOCUMENTS_KEY, None)
-            self.runner.clear()
-            self.runner.state.reset()
-            # A cancelled turn has no TurnResult. Keep only its metering data for the caller.
-            self.model.responses[:] = [
-                ModelResponse([], usage=r.usage, model_name=r.model_name) for r in self.model.responses
-            ]
-            self._results.clear()
-            self._errors.clear()
-            self._started.clear()
-            self._seconds.clear()
-
     def close(self):
         self._previous = ("", [])
-        if self.recorder is not None:
-            self.recorder.close()
         self._unsubscribe()
         self.runner.close()
-        if self.source is not None:
-            unbind_source(self.editor, self.source_node)
-        self.editor.dispose()
 
 
 def answer_nodes(ops: Any, names: Iterable[str]) -> tuple[str | None, list[str]]:
@@ -562,12 +573,20 @@ class TurnReading:
     """The turn's error, if it failed, and why reading ``frame`` failed, if it did."""
 
 
-def read_turn(session: AgentSession, turn: TurnResult) -> TurnReading:
-    """Read what ``turn`` answered from the nodes it added or changed on ``session``'s dashboard."""
-    ops = session.ops
-    data, charts = answer_nodes(ops, [*turn.nodes, *turn.changed])
+def read_turn(session: AgentSession | DocumentAgentSession | None, turn: TurnResult) -> TurnReading:
+    """
+    Read what ``turn`` answered from the nodes it added or changed on
+    ``session``'s dashboard. A turn without nodes, such as a document turn,
+    never reads ``session``.
+    """
     sql = frame = None
     errors = [turn.error] if turn.error else []
+    touched = [*turn.nodes, *turn.changed]
+    if not touched:
+        # Also a DocumentAgentSession's turns, which have no dashboard.
+        return TurnReading(None, [], None, None, [], errors)
+    ops = session.ops
+    data, charts = answer_nodes(ops, touched)
     if data is not None:
         sql = node_sql(ops, data)
         try:
@@ -774,11 +793,12 @@ def snapshot_pipeline(pipeline: Pipeline) -> Pipeline:
     )
 
 
-def answer_parts(session: AgentSession, turn: TurnResult) -> AnswerParts:
+def answer_parts(session: AgentSession | DocumentAgentSession | None, turn: TurnResult) -> AnswerParts:
     """
     The parts of an ``Answer`` to ``turn``: what ``read_turn`` reads, with the
     answer node's pipeline copied and its last chart's spec, so neither is tied
     to the session's dashboard; plus the turn's usage and its tool calls as steps. Call it before ``session.close()``.
+    A turn without nodes, such as a document turn, never reads ``session``.
     """
     reading = read_turn(session, turn)
     pipeline = _node_pipeline(session.ops, reading.data) if reading.data is not None else None

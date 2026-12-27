@@ -331,6 +331,45 @@ def test_fetch_is_cached_and_refetched_once_expired(warehouse, monkeypatch):
     assert client.metric_calls == 2
 
 
+def test_a_failing_dbt_metric_keeps_the_others_cached_and_is_retried_alone(warehouse, monkeypatch):
+    client = FakeSemanticLayer(
+        [_revenue(), _revenue("broken")], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue", ORDER_DIMS)},
+        fail={"broken"},
+    )
+    metrics = read_metrics(_project(warehouse, client))
+    assert list(metrics) == ["revenue"] and list(metrics.failures) == ["broken"]
+    calls = len(client.compile_calls)
+
+    again = read_metrics(_project(warehouse, client))
+    assert list(again) == ["revenue"] and list(again.failures) == ["broken"]
+    assert client.metric_calls == 1 and len(client.compile_calls) == calls
+
+    monkeypatch.setattr(dbt_metrics, "FAILURE_TTL", 0)
+    retried = read_metrics(_project(warehouse, client))
+    assert list(retried) == ["revenue"] and list(retried.failures) == ["broken"]
+    assert client.metric_calls == 2
+    assert [c["metrics"] for c in client.compile_calls[calls:]] == [["broken"]]
+
+
+def test_tables_are_described_off_the_event_loop(warehouse, monkeypatch):
+    import asyncio
+
+    loops = []
+    get_schema = warehouse.get_schema
+
+    def described(table=None, *args, **kwargs):
+        try:
+            loops.append(asyncio.get_running_loop())
+        except RuntimeError:
+            loops.append(None)
+        return get_schema(table, *args, **kwargs)
+
+    monkeypatch.setattr(warehouse, "get_schema", described)
+    client = FakeSemanticLayer([_revenue()], {"revenue": semantic_sql("orders", "SUM(amount) AS revenue", ORDER_DIMS)})
+    assert list(read_metrics(_project(warehouse, client))) == ["revenue"]
+    assert loops and all(loop is None for loop in loops)
+
+
 def test_slow_dbt_times_out_without_holding_local_metrics(warehouse, monkeypatch):
     monkeypatch.setattr(dbt_metrics, "TIMEOUT", 0.05)
     client = FakeSemanticLayer([_revenue()], {"revenue": "SELECT 1"}, delay=1)

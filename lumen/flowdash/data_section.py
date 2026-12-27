@@ -23,9 +23,11 @@ from functools import partial
 from urllib.parse import parse_qs, quote
 
 import panel as pn
+import param
 
 from panel.viewable import Viewer
 from panel_flowdash.admin import cell
+from panel_flowdash.routing import route_path
 from panel_flowdash.sidebar import SECTION_NAV_CLASS, SidebarSection
 from panel_flowdash.ui import BREAKPOINTS, page_column
 from panel_flowdash.ui.text import escape_markdown, text_typography
@@ -178,29 +180,71 @@ class DataPage(Viewer):
         self.documents = None
         self._nav_column: pn.ui.Column | None = None
         self._path, self._search = path, search
+        self.catalog = None
+        self._context_watcher = None
         self._layout = self._build(path, search)
+        self._watch_editor_context()
 
-    def _build(self, path: str, search: str) -> pn.ui.Row:
+    def _watch_editor_context(self) -> None:
+        editor = getattr(self.app, "editor", None)
+        if not isinstance(editor, param.Parameterized) or "context" not in editor.param:
+            return
+        ref = weakref.ref(self)
+
+        def on_context(_event):
+            from .nodes import SOURCES_KEY
+
+            page = ref()
+            if page is None or page._session is None:
+                return
+            base = page.project.context or {}
+            editor_ctx = getattr(editor, "context", None) or {}
+            page.context = {**base, **editor_ctx}
+            if SOURCES_KEY in base or SOURCES_KEY in editor_ctx:
+                page.context[SOURCES_KEY] = {**(base.get(SOURCES_KEY) or {}), **(editor_ctx.get(SOURCES_KEY) or {})}
+            previous = [s.ref for s in getattr(page, "sources", ())]
+            page._read_sources({})
+            current = [s.ref for s in page.sources]
+            if page.page == "tables" and (bool(previous) != bool(current) or previous != current):
+                page.reload(keep_catalog=True)
+            else:
+                page._nav(page._query.get("source"))
+
+        watcher = editor.param.watch(on_context, "context")
+        self._context_watcher = watcher
+        if (doc := pn.state.curdoc) is not None:
+            doc.on_session_destroyed(lambda _ctx: editor.param.unwatch(watcher))
+
+    def _build(self, path: str, search: str, *, keep_catalog: bool = False) -> pn.ui.Row:
+        """
+        The page at ``path``; with ``keep_catalog`` the Tables page keeps its
+        table view, with the rows and columns it read, as a visit within the
+        section does.
+        """
+        from .nodes import SOURCES_KEY
         from .project import DOCUMENT_SESSION
         from .uploads import UPLOADS_KEY
 
         project = self.project
-        self.context = project.context or {}
+        editor = getattr(self.app, "editor", None)
+        base_ctx = project.context or {}
+        editor_ctx = getattr(editor, "context", None) or {}
+        self.context = {**base_ctx, **editor_ctx}
+        if SOURCES_KEY in base_ctx or SOURCES_KEY in editor_ctx:
+            self.context[SOURCES_KEY] = {**(base_ctx.get(SOURCES_KEY) or {}), **(editor_ctx.get(SOURCES_KEY) or {})}
         self.uploads = self.context.get(UPLOADS_KEY)
         parts = [part for part in path.strip("/").split("/") if part]
+        self._query = query = _query(search)
         self.page = "metric" if parts[:1] == ["metrics"] and len(parts) > 1 else (parts[0] if parts else "tables")
-        editor = getattr(self.app, "editor", None)
-        self._session = (getattr(editor, "context", None) or {}).get(DOCUMENT_SESSION)
+        self._session = editor_ctx.get(DOCUMENT_SESSION)
         self._documents_only = "documents" in project
-        if self._documents_only and not parts:
+        if self._documents_only and not parts and not (query.get("table") or query.get("source")):
             self.page = "documents"
         if self.documents is not None and (self.page != "documents" or self.documents.session is not self._session):
             self.documents.stop()
             self.documents = None
         self._access_dialog = None
-        self._query = query = _query(search)
-        if not self._documents_only:
-            self._read_catalog()
+        section = self._read_catalog()
         if self.page == "documents" and self._session is not None:
             from .documents_ui import DocumentsView
 
@@ -208,7 +252,9 @@ class DataPage(Viewer):
                 self.documents = DocumentsView(self._session, self.navigate)
             self.documents.show("/".join(parts[1:]))
             content = self._content(self.documents)
-        elif self._documents_only:
+        elif self._documents_only and self.page != "tables":
+            content = self._content(pn.ui.Typography("This page is unavailable."))
+        elif self._documents_only and self._session is None:
             content = self._content(pn.ui.Typography("This page is unavailable."))
         elif self.page == "metrics":
             content = self._metrics_page()
@@ -218,7 +264,7 @@ class DataPage(Viewer):
             content = self._integrations_page()
         else:
             self.page = "tables"
-            content = self._tables_page(query)
+            content = self._tables_page(query, section, keep_catalog=keep_catalog)
         if self.page != "tables" and not self._documents_only:
             self._list_sources()
         return pn.ui.Row(
@@ -234,7 +280,13 @@ class DataPage(Viewer):
             css_classes=["lumen-data-page", f"lumen-data-{self.page}"],
         )
 
-    def _read_catalog(self):
+    def _read_catalog(self) -> dict[str, t.Any] | None:
+        """Read the sources, metrics and integrations to show; returns the ``catalog:`` section, None if unreadable."""
+        if self._documents_only:
+            self._read_sources({})
+            self.statuses = []
+            self.integrations = []
+            return {}
         from .access import can_access_metric
         from .catalog import raw_section
         from .data import metric_statuses
@@ -243,14 +295,15 @@ class DataPage(Viewer):
         try:
             section = raw_section(self.project)
         except Exception:
-            section = {}
-        self._read_sources(section)
+            section = None
+        self._read_sources(section or {})
         statuses, _ = metric_statuses(self.project)
         self.statuses = [
             status for status in statuses
             if can_access_metric(status, self.context, app=self.app)
         ]
         self.integrations = visible_mcp_servers(self.project, self.app, admin=self.admin)
+        return section
 
     def _read_sources(self, section: dict[str, t.Any]) -> None:
         """
@@ -305,14 +358,15 @@ class DataPage(Viewer):
     def show(self, path: str = "", search: str = "") -> None:
         """
         Show ``/data/<path>?<search>`` in place, as a visit within the section
-        does: the nav stays and only what it shows changes.
+        does: the nav stays and only what it shows changes, and the tables
+        keep the rows and columns they read, e.g. when a source filters them.
         """
         self._path, self._search = path, search
-        self.reload()
+        self.reload(keep_catalog=True)
 
-    def reload(self) -> None:
+    def reload(self, *, keep_catalog: bool = False) -> None:
         """Draw the page again from the app's sources and project file, e.g. after a source was added."""
-        fresh = self._build(self._path, self._search)
+        fresh = self._build(self._path, self._search, keep_catalog=keep_catalog)
         with pn.io.hold():
             self._layout.param.update(objects=fresh.objects, css_classes=fresh.css_classes)
 
@@ -322,7 +376,7 @@ class DataPage(Viewer):
         the one shown, since navigating to the URL already open does nothing.
         """
         location = pn.state.location
-        current = f"/{(location.pathname or '').strip('/')}{location.search or ''}" if location is not None else None
+        current = f"{route_path(location)}{location.search or ''}" if location is not None else None
         if current is None or current.rstrip("?") == url or self._navigate is None:
             self.reload()
         else:
@@ -345,7 +399,7 @@ class DataPage(Viewer):
         settings = self.uploads.settings() if self.uploads is not None else None
         if settings is None or not settings.enabled:
             return "Admins add sources and define metrics. Adding files is off in this app."
-        if self.uploads.offered(self.app):
+        if self.uploads.offered(self.app, admin=self.admin):
             return "Admins add sources and define metrics. You can add files from Tables."
         return "Admins add sources and define metrics. Adding files is open to some people in this app."
 
@@ -394,8 +448,23 @@ class DataPage(Viewer):
         documents = {"label": "Documents", "icon": "description", "url": f"/{ROUTE}/documents"}
         if self._documents_only:
             available = self._session is not None
-            _update_menu(self._pages_menu, [documents] if available else [],
-                         (0,) if available and self.page == "documents" else None)
+            show_tables = available and (bool(self.sources) or self.page == "tables")
+            items = []
+            if show_tables:
+                items.append({
+                    "label": "Tables", "icon": "table_chart", "secondary": str(self.n_tables), "url": f"/{ROUTE}/tables",
+                })
+            if available:
+                items.append(documents)
+            if not available:
+                active_doc: tuple[int, ...] | None = None
+            elif self.page == "documents":
+                active_doc = (len(items) - 1,)
+            elif self.page == "tables" and show_tables:
+                active_doc = (0,)
+            else:
+                active_doc = None
+            _update_menu(self._pages_menu, items, active_doc)
             return self._nav_column
         nav_items = [
             {"label": "Tables", "icon": "table_chart", "secondary": str(self.n_tables), "url": f"/{ROUTE}"},
@@ -449,7 +518,10 @@ class DataPage(Viewer):
             ("Integrations", f"/{ROUTE}/integrations", self.page == "integrations"),
         ]
         if self._documents_only:
-            entries = []
+            entries = (
+                [("Tables", f"/{ROUTE}/tables", self.page == "tables")]
+                if self._session is not None and (bool(self.sources) or self.page == "tables") else []
+            )
         if self._session is not None:
             entries.append(("Documents", f"/{ROUTE}/documents", self.page == "documents"))
         buttons = []
@@ -465,15 +537,19 @@ class DataPage(Viewer):
     # ------------------------------------------------------------------
     # Tables
 
-    def _tables_page(self, query: dict[str, str]) -> pn.ui.Column:
+    def _tables_page(
+        self, query: dict[str, str], section: dict[str, t.Any] | None = None, *, keep_catalog: bool = False,
+    ) -> pn.ui.Column:
         from .access_editor import build_access_dialog
         from .catalog_admin import CatalogSettings
 
-        self.catalog = CatalogSettings(
-            self.project, editable=self.admin, app=self.app, show_add=False,
-            on_select=self._on_table, on_open=self.navigate, on_change=lambda: self._changed(f"/{ROUTE}"),
-            on_listed=self._listed,
-        )
+        kept = keep_catalog and self.catalog is not None and self.catalog.project is self.project
+        if not kept:
+            self.catalog = CatalogSettings(
+                self.project, editable=self.admin, app=self.app, show_add=False,
+                on_select=self._on_table, on_open=self.navigate, on_change=lambda: self._changed(f"/{ROUTE}"),
+                on_listed=self._listed,
+            )
         self._access_dialog = build_access_dialog(app=self.app, project=self.project) if self.admin else None
         add = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0, visible=self.catalog.may_add(),
@@ -491,12 +567,22 @@ class DataPage(Viewer):
             self.catalog.add_data()
         if not self.sources:
             return self._content(heading, self._empty(), self.catalog.upload_slot)
+        table = query.get("table") or ""
+        opens = tuple(table.split(".", 1)) if "." in table else None
+        shown = self.catalog.filter
         if (source := query.get("source")) and source in {s.ref for s in self.sources}:
             self.catalog.filter = f"source:{source}"
-        if (table := query.get("table")) and "." in table:
-            ref, name = table.split(".", 1)
-            self.catalog.open_table(ref, name)
-        self._cards_box = self._cards()
+        elif kept:
+            self.catalog.filter = "all"
+        if kept:
+            if self.catalog.selected is not None and self.catalog.selected != opens:
+                # The URL already says what to show, so the drawer closes without changing it.
+                self.catalog.close_table(notify=False)
+            if self.catalog.filter == shown:
+                self.catalog.refresh()
+        if opens is not None and self.catalog.selected != opens:
+            self.catalog.open_table(*opens)
+        self._cards_box = self._cards(section)
         return self._content(
             heading, self._cards_box, self.catalog,
             *([self._access_dialog] if self._access_dialog is not None else []),
@@ -511,6 +597,19 @@ class DataPage(Viewer):
         )
 
     def _empty(self) -> pn.ui.Paper:
+        if self._documents_only:
+            text = "No published document tables yet. Review extracted tables in Documents to publish them to Data."
+            open_docs = pn.ui.Button(
+                label="Open Documents", icon="description", variant="contained", margin=(16, 0, 0, 0), align="center",
+            )
+            open_docs.on_click(lambda _event: self.navigate(f"/{ROUTE}/documents"))
+            return pn.ui.Paper(
+                cell(f'<div class="empty">{DATABASE_SVG}<h3>No tables yet</h3><p>{esc(text)}</p></div>',
+                     stylesheets=[_EMPTY_CSS]),
+                pn.ui.Row(pn.ui.HSpacer(), open_docs, pn.ui.HSpacer(), margin=0, sizing_mode="stretch_width"),
+                variant="outlined", margin=0, sizing_mode="stretch_width", sx={"pb": 4},
+                css_classes=["lumen-data-empty"],
+            )
         if self.catalog.may_add():
             text = ("Upload a file or connect a database. Its tables show up here, and dashboards and the "
                     "assistant can read them.") if self.admin else (
@@ -533,20 +632,28 @@ class DataPage(Viewer):
             variant="outlined", margin=0, sizing_mode="stretch_width", css_classes=["lumen-data-empty"],
         )
 
-    def _card_items(self) -> list[pn.ui.Paper]:
+    def _card_items(self, section: dict[str, t.Any] | None = None) -> list[pn.ui.Paper]:
+        """The source cards, from the ``catalog:`` ``section`` when the caller read it already."""
         from panel_flowdash.project import ProjectError
 
-        from .access import describe_access, effective_source_access
+        from .access import (
+            describe_access, effective_source_access, section_access,
+        )
         from .catalog import raw_section
+        from .documents_tables import document_read
+        from .nodes import _raw_source
 
-        section: dict[str, t.Any] | None = None
-        if self.admin:
-            try:
-                section = raw_section(self.project)
-            except ProjectError:
-                section = None
+        access = None
+        if self.admin and not self._documents_only:
+            if section is None:
+                try:
+                    section = raw_section(self.project)
+                except ProjectError:
+                    section = None
+            access = section_access(section)
         cards = []
         for summary in self.sources:
+            is_doc = document_read(_raw_source(summary.ref, self.context)) is not None
             files = ", ".join(summary.files)
             line = f"{summary.kind} · {files}" if files else summary.kind
             noun = "table" if summary.tables == 1 else "tables"
@@ -556,7 +663,10 @@ class DataPage(Viewer):
                 last = f'<div class="line">Listing its tables… · {esc(summary.origin)}</div>'
             else:
                 last = f'<div class="line">{summary.tables} {noun} · {esc(summary.origin)}</div>'
-            effective = effective_source_access(summary.ref, self.context, section=section) if self.admin else None
+            effective = (
+                effective_source_access(summary.ref, self.context, section=access)
+                if self.admin and not is_doc else None
+            )
             rule_text = describe_access(effective) if effective is not None else ""
             access_line = (
                 f'<div class="line access" title="{esc(rule_text)}">Access: {esc(rule_text)}</div>' if rule_text else ""
@@ -570,7 +680,7 @@ class DataPage(Viewer):
             open_it = pn.ui.Clickable(object=body, sizing_mode="stretch_width", margin=0)
             open_it.on_click(lambda *_args, ref=summary.ref: self.navigate(f"/{ROUTE}?source={quote(ref, safe='')}"))
             parts: list[t.Any] = [open_it]
-            if self.admin:
+            if self.admin and not is_doc:
                 restricted = effective is not None and not effective.is_empty
                 access_btn = pn.ui.IconButton(
                     icon="lock" if restricted else "lock_open", size="small", margin=0,
@@ -581,7 +691,7 @@ class DataPage(Viewer):
                 access_btn.on_click(lambda _event, ref=summary.ref: self.edit_source_access(ref))
                 parts.append(access_btn)
             # Refreshing drops caches every session shares, so it is an admin's.
-            if self.admin and not summary.problem:
+            if self.admin and not is_doc and not summary.problem:
                 refresh = pn.ui.IconButton(
                     icon="refresh", size="small", margin=0,
                     description=f"Read schema and fetch metadata for {summary.ref}",
@@ -593,7 +703,7 @@ class DataPage(Viewer):
             may_manage = (
                 self.admin if summary.connection is not None
                 else summary.upload is not None and self.uploads is not None
-                and self.uploads.may_delete(summary.upload, self.app)
+                and self.uploads.may_delete(summary.upload, self.app, admin=self.admin)
             )
             if may_manage:
                 items = [{"label": "Delete upload" if summary.upload is not None else "Remove source",
@@ -617,9 +727,9 @@ class DataPage(Viewer):
             ))
         return cards
 
-    def _cards(self) -> pn.ui.FlexBox:
+    def _cards(self, section: dict[str, t.Any] | None = None) -> pn.ui.FlexBox:
         return pn.ui.FlexBox(
-            *self._card_items(), gap="12px", flex_wrap="wrap", margin=(0, 0, 16, 0), sizing_mode="stretch_width",
+            *self._card_items(section), gap="12px", flex_wrap="wrap", margin=(0, 0, 16, 0), sizing_mode="stretch_width",
             css_classes=["lumen-data-sources"],
         )
 
@@ -689,10 +799,13 @@ class DataPage(Viewer):
 
     def _on_table(self, selected: tuple[str, str] | None):
         # The URL follows the drawer, so a reload or a shared link opens it again.
+        search = f"?table={quote(f'{selected[0]}.{selected[1]}', safe='')}" if selected else ""
+        self._search = search
+        if not selected and self._documents_only and not self._path and self.page == "tables":
+            self._path = "tables"
         location = pn.state.location
         if location is None:
             return
-        search = f"?table={quote(f'{selected[0]}.{selected[1]}', safe='')}" if selected else ""
         if (location.search or "") != search:
             location.search = search
 
@@ -723,6 +836,7 @@ class DataPage(Viewer):
 
     def _metric_page(self, name: str) -> t.Any:
         from .metric_page import MetricPage
+        from .metrics_admin import MetricDrawer
 
         status = next((s for s in self.statuses if s.name == name), None)
         if status is None:
@@ -733,7 +847,7 @@ class DataPage(Viewer):
         def changed(saved: str | None):
             self.navigate(f"/{ROUTE}/metrics/{quote(saved, safe='')}" if saved else f"/{ROUTE}/metrics")
 
-        controller = self._metrics_controller(on_change=changed) if self.admin else None
+        controller = MetricDrawer(self.project, editable=True, app=self.app, on_change=changed) if self.admin else None
         self.metric = MetricPage(
             self.app, self.project, status, admin=self.admin, controller=controller, navigate=self.navigate,
         )

@@ -39,6 +39,7 @@ from panel_flowdash.admin import (
 from panel_flowdash.project import (
     Problem, Project, ProjectError, parse_project_data,
 )
+from panel_flowdash.routing import route_url
 from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, WIDTH, DataTable, chip as ui_chip,
     column_label, style_chip,
@@ -60,7 +61,7 @@ from .data import (
 )
 from .markup import esc
 from .metrics import (
-    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page,
+    DBT_KEY, DBT_ORIGIN, SECTION, dimension_types, metrics_page, table_columns,
 )
 from .metrics_edit import (
     NAME_KEY, NOT_ADMIN_PREVIEW, PREVIEW_ROWS, PREVIEW_TIMEOUT, UNSET,
@@ -330,6 +331,8 @@ class MetricEditor(Viewer):
             stylesheets=[_PREVIEW_CSS], css_classes=["flowdash-metric-preview"],
         )
         self._template = template()
+        # Counts the previews started, so only the latest one is shown.
+        self._runs = 0
         self._layout = pn.ui.Column(
             self._name,
             self._description,
@@ -400,7 +403,7 @@ class MetricEditor(Viewer):
         if source is None or not can_access_table(source, table, self._context(), app=self._app):
             return []
         try:
-            schema = {str(c): spec for c, spec in source.get_schema(table).items() if c != "__len__"}
+            schema = table_columns(source, table)
         except Exception:
             return []
         # Text columns first: the template suggests the first column as a dimension.
@@ -512,8 +515,14 @@ class MetricEditor(Viewer):
                 )
         return general
 
-    def preview(self) -> list[PreviewResult]:
-        """Run the preview of the form's definition and show it; only for an admin."""
+    def preview(self) -> list[PreviewResult] | None:
+        """
+        Run the preview of the form's definition off the event loop and show
+        it; only for an admin. Returns the results once shown, at once
+        outside a served session.
+        """
+        from .nodes import in_background
+
         if not is_admin(self._app):
             self._preview.object = f'<div class="k"><span class="error-text">{esc(NOT_ADMIN_PREVIEW)}</span></div>'
             return []
@@ -521,9 +530,23 @@ class MetricEditor(Viewer):
         if problems:
             self.show_problems(problems)
             return []
-        problems, results = preview_metric(
-            self.project, self.metric_name or "preview", spec, self._dimension.value, app=self._app,
-        )
+        name, dimension = self.metric_name or "preview", self._dimension.value
+        self._runs = run = self._runs + 1
+        outcome: list[tuple[list[Problem], list[PreviewResult]]] = []
+        self._run.loading = True
+
+        def work():
+            outcome.append(preview_metric(self.project, name, spec, dimension, app=self._app))
+
+        def done():
+            self._run.loading = False
+            if run == self._runs:
+                self._show_preview(spec, *(outcome[0] if outcome else ([Problem("The preview did not finish.")], [])))
+
+        in_background(work, done)
+        return outcome[0][1] if outcome else None
+
+    def _show_preview(self, spec: Mapping[str, t.Any], problems: list[Problem], results: list[PreviewResult]):
         general = self.show_problems(problems)
         _, dimensions = _fields(spec)
         declared = spec.get("dimensions")
@@ -542,7 +565,6 @@ class MetricEditor(Viewer):
                 )
             else:
                 self._preview.object = f'<div class="k">{preview_html(results)}</div>'
-        return results
 
     def focus(self):
         """Focus the name field."""
@@ -648,16 +670,403 @@ def _focus_after_close(widget: t.Any, guard: t.Any = None):
     pn.state.add_periodic_callback(focus, period=_FOCUS_DELAY_MS, count=1)
 
 
-class MetricsSettings(Viewer):
+class MetricDrawer(Viewer):
     """
-    The metrics: the table of the project's metrics and a drawer that edits
-    one, or only shows it unless ``editable``. ``app`` is the session's
-    app, by default the one whose admin view builds it.
+    The drawer that edits one metric, or only shows it unless ``editable``,
+    and the dialog that asks before renaming or deleting one: what a
+    metric's page offers, without ``MetricsSettings``' table. ``app`` is the
+    session's app, by default the one whose admin view builds it;
+    ``on_change`` is told the metric saved (by its name) or deleted (None).
     """
 
     editable = param.Boolean(default=True)
 
     selected = param.String(default=None, allow_None=True, doc="The metric the drawer edits; None for a new one.")
+
+    def __init__(
+        self, project: Project, editable: bool = True, app: t.Any = None,
+        on_change: t.Callable[[str | None], t.Any] | None = None, new_button: t.Any = None, **params,
+    ):
+        super().__init__(editable=editable, **params)
+        self.project = project
+        self._app = app if app is not None else current_app()
+        self._on_change = on_change
+        self._base: t.Any = UNSET
+        # The metric whose row menu takes the focus when the drawer or the dialog closes; None for New metric.
+        self._return_to: str | None = None
+        self._alert = pn.ui.Alert(
+            object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
+        )
+        # Focused once the drawer of a new metric closes.
+        self._new = new_button
+        self._editor = MetricEditor(project, editable=editable, app=self._app)
+        self._build_drawer()
+        self._build_dialog()
+        self._focus_guard = _focus_guard()
+
+    # ------------------------------------------------------------------
+    # Data
+
+    def section(self) -> dict[str, t.Any]:
+        """The ``metrics:`` section as the file has it now."""
+        try:
+            return raw_section(self.project)
+        except ProjectError as exc:
+            self._show_problems(exc.problems)
+            return {}
+
+    def usage(self) -> dict[str, list[DashboardRef]]:
+        """The dashboards this session may open that use each metric, by metric name."""
+        return metric_usage(visible_dashboards(self._app))
+
+    def _show_problems(self, problems: Sequence[Problem]):
+        self._alert.param.update(
+            object="\n\n".join(escape_markdown(p.message) for p in masked(problems)), visible=bool(problems),
+        )
+
+    def _notify(self, message: str):
+        if self._app is not None:
+            self._app.notify("success", message)
+
+    def statuses(self) -> list[MetricStatus]:
+        """Each metric of the file as it is now, with whether the app uses it."""
+        from .access import can_access_metric
+
+        statuses, general = metric_statuses(self.project)
+        self._general = general
+        context = self.project.context or {}
+        return [status for status in statuses if can_access_metric(status, context, app=self._app)]
+
+    def refresh(self):
+        """Show the project file's metrics again, e.g. once one is saved."""
+
+    def run(self, action: str | None, name: str):
+        """Carry out the row menu's ``action`` on metric ``name``."""
+        if action == "edit":
+            self.open_metric(name)
+        elif action == "duplicate":
+            self.duplicate(name)
+        elif action == "delete":
+            self.ask_delete(name)
+
+    # ------------------------------------------------------------------
+    # The drawer
+
+    def _build_drawer(self):
+        self._drawer_title = pn.ui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
+        self._drawer_subtitle = caption(HELP)
+        close = pn.ui.IconButton(icon="close", description="Close", size="small", margin=0)
+        close.on_click(lambda _event: self.close_metric())
+        self._drawer_alert = pn.ui.Alert(
+            object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
+        )
+        self._cancel = cancel = pn.ui.Button(
+            label="Cancel" if self.editable else "Done", variant="outlined", color="default", margin=0,
+        )
+        cancel.on_click(lambda _event: self.close_metric())
+        self._save = pn.ui.Button(
+            label="Save", icon="save", variant="contained", margin=0, disabled=not self.editable,
+            visible=self.editable, css_classes=["flowdash-metric-save"],
+        )
+        self._save.on_click(lambda _event: self.save())
+        head = pn.ui.Row(
+            pn.ui.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
+            close,
+            margin=0,
+            sizing_mode="stretch_width",
+            sx={"alignItems": "flex-start", "gap": "8px"},
+            styles={
+                "padding": "16px 24px 12px 24px",
+                "box-sizing": "border-box", "flex": "0 0 auto",
+            },
+        )
+        fields = pn.ui.Column(
+            self._drawer_alert,
+            self._editor,
+            margin=0,
+            sizing_mode="stretch_width",
+            sx={"gap": "12px"},
+            styles={
+                "padding": "8px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
+                "min-height": "0", "box-sizing": "border-box",
+            },
+        )
+        foot = pn.ui.Row(
+            pn.ui.HSpacer(),
+            cancel,
+            self._save,
+            margin=0,
+            sizing_mode="stretch_width",
+            sx={"gap": "8px"},
+            styles={
+                "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
+                "box-sizing": "border-box", "flex": "0 0 auto",
+            },
+        )
+        body = pn.ui.Column(
+            head, fields, foot,
+            margin=0,
+            sizing_mode="stretch_width",
+            styles={"height": "100vh", "box-sizing": "border-box"},
+            css_classes=["flowdash-admin-metric-drawer"],
+        )
+        self._drawer = pn.ui.Drawer(
+            body, anchor="right", variant="temporary", size=600, open=False,
+            sx={"maxWidth": "100vw"},
+        )
+        self._drawer.param.watch(self._on_drawer_open, "open")
+
+    def _on_drawer_open(self, event):
+        if event.new:
+            return
+        # Closed with Escape, the backdrop or a button: focus goes back to what opened it.
+        self.selected = None
+        self._base = UNSET
+        if not self._dialog.open:
+            self._restore_focus()
+
+    def _opener(self) -> t.Any:
+        """What opened the drawer or the dialog on the metric last acted on, to focus once they close."""
+        return None
+
+    def _restore_focus(self):
+        """Focus what opened the drawer or the dialog, or New metric when it is gone."""
+        target = self._opener() or self._new
+        if target is not None:
+            _focus_after_close(target, self._focus_guard)
+
+    def _set_editor_readonly(self, readonly: bool):
+        disabled = readonly or not self.editable
+        self._editor.set_readonly(disabled)
+        self._save.param.update(disabled=disabled, visible=not disabled)
+        self._cancel.label = "Done" if disabled else "Cancel"
+
+    def open_metric(self, name: str | None, spec: Mapping[str, t.Any] | None = None, title: str | None = None):
+        """Open the editor on metric ``name``, or on a new one (defined as ``spec``, if given)."""
+        section = self.section()
+        readonly_status = None
+        if name is not None and (name == DBT_KEY or name not in section):
+            readonly_status = next((s for s in self.statuses() if s.name == name and s.read_only), None)
+            if readonly_status is None:
+                return
+        self.selected = None if readonly_status is not None else name
+        self._return_to = name
+        self._base = copy.deepcopy(section[name]) if name is not None and readonly_status is None else UNSET
+        with pn.io.hold():
+            self._drawer_alert.visible = False
+            if readonly_status is not None:
+                self._drawer_title.object = escape_markdown(title or f"{name} (from {readonly_status.origin})")
+                self._drawer_subtitle.object = escape_markdown(f"Inherited from {readonly_status.origin} (read-only).")
+                self._set_editor_readonly(True)
+                self._editor.load(name or "", readonly_status.spec)
+            else:
+                self._drawer_title.object = escape_markdown(title or (
+                    "New metric" if name is None else f"Edit {name}" if self.editable else name
+                ))
+                self._drawer_subtitle.object = HELP
+                self._set_editor_readonly(False)
+                self._editor.load(name or "", section[name] if name is not None else spec)
+            self._drawer.open = True
+
+    def close_metric(self):
+        """Close the editor without saving."""
+        if self._drawer.open:
+            self._drawer.open = False
+        self.selected = None
+        self._base = UNSET
+
+    def save(self, confirmed: bool = False) -> bool:
+        """
+        Save the editor's metric off the event loop; show the problems at
+        their fields if it is refused. Renaming a metric dashboards use asks
+        first, as deleting it does, unless ``confirmed``. Returns whether it
+        was saved, at once outside a served session; False until then.
+        """
+        from .nodes import in_background
+
+        spec, problems = self._editor.spec()
+        name = self._editor.metric_name
+        original = self.selected
+        renamed = original is not None and name != original
+        used = self.usage().get(original) if not problems and renamed and not confirmed else None
+        if problems:
+            return self._saved(name, problems)
+        app, base = self._app if self.editable else None, self._base
+        outcome: list[list[Problem] | None] = []
+        self._save.loading = True
+
+        def work():
+            if used:
+                # Renaming a metric dashboards use is checked, then asked about, before it is saved.
+                outcome.append(check_metric(self.project, name, spec, original) or None)
+            else:
+                outcome.append(save_metric(self.project, name, spec, app=app, original=original, base=base))
+
+        def done():
+            self._save.loading = False
+            if not outcome:
+                self._saved(name, [Problem("The metric was not saved.")])
+            elif outcome[0] is None:
+                self.ask_rename(original, name, used)
+            else:
+                self._saved(name, outcome[0])
+
+        in_background(work, done)
+        return bool(outcome) and outcome[0] == []
+
+    def _saved(self, name: str, problems: list[Problem]) -> bool:
+        """Show why metric ``name`` was not saved, or that it was."""
+        if problems:
+            general = self._editor.show_problems(problems)
+            self._drawer_alert.param.update(
+                object=(
+                    "\n\n".join(map(escape_markdown, general)) if general
+                    else "Fix the fields marked below, then save again."
+                ),
+                visible=True,
+            )
+            return False
+        self._return_to = name
+        self.refresh()
+        self.close_metric()
+        self._notify(f"Metric {name} saved.")
+        if self._on_change is not None:
+            self._on_change(name)
+        return True
+
+    def duplicate(self, name: str):
+        """Open the editor on a new metric defined as ``name`` is, named after it."""
+        section = self.section()
+        if name == DBT_KEY or name not in section:
+            return
+        copy_name, n = f"{name}_copy", 1
+        while copy_name in section:
+            n += 1
+            copy_name = f"{name}_copy_{n}"
+        self.open_metric(None, copy.deepcopy(section[name]), title=f"Duplicate {name}")
+        _set_text(self._editor._name, copy_name)
+
+    # ------------------------------------------------------------------
+    # Deleting
+
+    def _build_dialog(self):
+        # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
+        self._pending: tuple[str, str, t.Any] | None = None
+        self._dialog_text = cell("", stylesheets=[_DIALOG_CSS])
+        self._dialog_alert = pn.ui.Alert(
+            object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
+        )
+        cancel = pn.ui.Button(label="Cancel", variant="text", color="default", margin=0)
+        cancel.on_click(lambda _event: self.cancel_delete())
+        self._confirm = pn.ui.Button(label="Delete metric", variant="contained", color="error", margin=0)
+        self._confirm.on_click(lambda _event: self.confirm())
+        self._dialog = pn.ui.Dialog(
+            pn.ui.Column(self._dialog_alert, self._dialog_text, margin=0, sizing_mode="stretch_width",
+                         sx={"gap": "12px"}),
+            actions=[cancel, self._confirm],
+            title="",
+            open=False,
+            close_on_click=True,
+            css_classes=["flowdash-admin-confirm"],
+        )
+        self._dialog.param.watch(self._on_dialog_open, "open")
+
+    def _on_dialog_open(self, event):
+        if event.new:
+            return
+        self._pending = None
+        if self._drawer.open:
+            _focus_after_close(self._editor, self._focus_guard)
+        else:
+            self._restore_focus()
+
+    @staticmethod
+    def _used_html(name: str, used: Sequence[DashboardRef], effect: str) -> str:
+        links = ", ".join(
+            f'<a href="{esc(route_url(f"/asset/{ref.dashboard_id}"))}">{esc(ref.title)}</a>' for ref in used[:10]
+        ) + (f" and {len(used) - 10} more" if len(used) > 10 else "")
+        n = len(used)
+        return (
+            f'<p class="warn"><b>{n} dashboard{"" if n == 1 else "s"} use{"s" if n == 1 else ""} '
+            f"{esc(name)}</b>: {links}. {effect}</p>"
+        )
+
+    def ask_rename(self, original: str, name: str, used: Sequence[DashboardRef]):
+        """Ask before renaming ``original``, which the dashboards ``used`` read, to ``name``."""
+        self._pending = ("rename", original, name)
+        text = self._used_html(
+            original, used,
+            f"Their metric tiles will show an error until a metric named {esc(original)} is defined again.",
+        )
+        with pn.io.hold():
+            self._dialog_alert.visible = False
+            self._dialog_text.object = f'<div class="k">{text}<p>Rename it to <b>{esc(name)}</b> anyway?</p></div>'
+            self._confirm.label = "Rename metric"
+            self._dialog.param.update(title=f"Rename metric {original}?", open=True)
+
+    def ask_delete(self, name: str):
+        """Ask before deleting ``name``, listing the dashboards that use it."""
+        section = self.section()
+        if name == DBT_KEY or name not in section:
+            return
+        used = self.usage().get(name, [])
+        self._pending = ("delete", name, copy.deepcopy(section[name]))
+        self._return_to = name
+        if used:
+            text = self._used_html(
+                name, used, "Their metric tiles will show an error until a metric of this name is defined again."
+            )
+        else:
+            text = f"<p>No dashboard uses <b>{esc(name)}</b>. The assistant stops offering it.</p>"
+        with pn.io.hold():
+            self._dialog_alert.visible = False
+            self._dialog_text.object = f'<div class="k">{text}<p>This can\'t be undone.</p></div>'
+            self._confirm.label = "Delete metric"
+            self._dialog.param.update(title=f"Delete metric {name}?", open=True)
+
+    def cancel_delete(self):
+        """Close the dialog without deleting or renaming."""
+        self._dialog.open = False
+
+    def confirm(self) -> bool:
+        """Carry out what the dialog asks about."""
+        if self._pending is None:
+            return False
+        if self._pending[0] == "rename":
+            self._dialog.open = False
+            return self.save(confirmed=True)
+        return self.confirm_delete()
+
+    def confirm_delete(self) -> bool:
+        """Delete the metric the dialog asks about."""
+        if self._pending is None or self._pending[0] != "delete":
+            return False
+        _, name, base = self._pending
+        problems = delete_metric(self.project, name, app=self._app if self.editable else None, base=base)
+        if problems:
+            self._dialog_alert.param.update(
+                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
+            )
+            return False
+        if self.selected == name:
+            self.close_metric()
+        self.refresh()
+        self._dialog.open = False
+        self._notify(f"Metric {name} deleted.")
+        if self._on_change is not None:
+            self._on_change(None)
+        return True
+
+    def __panel__(self):
+        return pn.ui.Column(self._drawer, self._dialog, self._focus_guard, margin=0)
+
+
+class MetricsSettings(MetricDrawer):
+    """
+    The metrics: the table of the project's metrics and a drawer that edits
+    one, or only shows it unless ``editable``. ``app`` is the session's
+    app, by default the one whose admin view builds it.
+    """
 
     filter = param.String(default="all", doc="""
         The chip filtering the table: ``all``, ``problems``, or ``source:<ref>`` for one source.""")
@@ -669,19 +1078,6 @@ class MetricsSettings(Viewer):
         on_open: t.Callable[[str], t.Any] | None = None, on_change: t.Callable[[str | None], t.Any] | None = None,
         new_button: t.Any = None, **params,
     ):
-        super().__init__(editable=editable, **params)
-        self.project = project
-        self._app = app if app is not None else current_app()
-        # Opens a metric's page when a row is clicked; without it the row opens the editor.
-        self._on_open = on_open
-        # Told the metric saved (by its name) or deleted (None).
-        self._on_change = on_change
-        self._base: t.Any = UNSET
-        # The metric whose row menu takes the focus when the drawer or the dialog closes; None for New metric.
-        self._return_to: str | None = None
-        self._alert = pn.ui.Alert(
-            object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
-        )
         # A host that shows its own New metric button passes it, so focus can return to it.
         if new_button is None:
             new_button = pn.ui.Button(
@@ -691,7 +1087,9 @@ class MetricsSettings(Viewer):
             toolbar_new = [new_button]
         else:
             toolbar_new = []
-        self._new = new_button
+        super().__init__(project, editable=editable, app=app, on_change=on_change, new_button=new_button, **params)
+        # Opens a metric's page when a row is clicked; without it the row opens the editor.
+        self._on_open = on_open
         self._new.on_click(lambda _event: self.open_metric(None))
         self._banner = pn.ui.Column(margin=0, sizing_mode="stretch_width", visible=False,
                                     css_classes=["flowdash-metrics-banner"])
@@ -752,10 +1150,6 @@ class MetricsSettings(Viewer):
         self._menus: set[str] = set()
         # The metrics the table shows, by name.
         self._row_ids: set[str] = set()
-        self._editor = MetricEditor(project, editable=editable, app=self._app)
-        self._build_drawer()
-        self._build_dialog()
-        self._focus_guard = _focus_guard()
         self._layout = pn.ui.Column(
             self._alert,
             self._banner,
@@ -769,42 +1163,6 @@ class MetricsSettings(Viewer):
             css_classes=["flowdash-admin-metrics-section"],
         )
         self.refresh()
-
-    # ------------------------------------------------------------------
-    # Data
-
-    def section(self) -> dict[str, t.Any]:
-        """The ``metrics:`` section as the file has it now."""
-        try:
-            return raw_section(self.project)
-        except ProjectError as exc:
-            self._show_problems(exc.problems)
-            return {}
-
-    def usage(self) -> dict[str, list[DashboardRef]]:
-        """The dashboards this session may open that use each metric, by metric name."""
-        return metric_usage(visible_dashboards(self._app))
-
-    def _show_problems(self, problems: Sequence[Problem]):
-        self._alert.param.update(
-            object="\n\n".join(escape_markdown(p.message) for p in masked(problems)), visible=bool(problems),
-        )
-
-    def _notify(self, message: str):
-        if self._app is not None:
-            self._app.notify("success", message)
-
-    # ------------------------------------------------------------------
-    # The table
-
-    def statuses(self) -> list[MetricStatus]:
-        """Each metric of the file as it is now, with whether the app uses it."""
-        from .access import can_access_metric
-
-        statuses, general = metric_statuses(self.project)
-        self._general = general
-        context = self.project.context or {}
-        return [status for status in statuses if can_access_metric(status, context, app=self._app)]
 
     def _filter_passes(self, status: MetricStatus) -> bool:
         if self.filter == "problems" and status.check == "valid":
@@ -953,299 +1311,11 @@ class MetricsSettings(Viewer):
             self._menus.add(name)
         return row
 
-    def run(self, action: str | None, name: str):
-        """Carry out the row menu's ``action`` on metric ``name``."""
-        if action == "edit":
-            self.open_metric(name)
-        elif action == "duplicate":
-            self.duplicate(name)
-        elif action == "delete":
-            self.ask_delete(name)
-
-    # ------------------------------------------------------------------
-    # The drawer
-
-    def _build_drawer(self):
-        self._drawer_title = pn.ui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
-        self._drawer_subtitle = caption(HELP)
-        close = pn.ui.IconButton(icon="close", description="Close", size="small", margin=0)
-        close.on_click(lambda _event: self.close_metric())
-        self._drawer_alert = pn.ui.Alert(
-            object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
-        )
-        self._cancel = cancel = pn.ui.Button(
-            label="Cancel" if self.editable else "Done", variant="outlined", color="default", margin=0,
-        )
-        cancel.on_click(lambda _event: self.close_metric())
-        self._save = pn.ui.Button(
-            label="Save", icon="save", variant="contained", margin=0, disabled=not self.editable,
-            visible=self.editable, css_classes=["flowdash-metric-save"],
-        )
-        self._save.on_click(lambda _event: self.save())
-        head = pn.ui.Row(
-            pn.ui.Column(self._drawer_title, self._drawer_subtitle, margin=0, sizing_mode="stretch_width"),
-            close,
-            margin=0,
-            sizing_mode="stretch_width",
-            sx={"alignItems": "flex-start", "gap": "8px"},
-            styles={
-                "padding": "16px 24px 12px 24px",
-                "box-sizing": "border-box", "flex": "0 0 auto",
-            },
-        )
-        fields = pn.ui.Column(
-            self._drawer_alert,
-            self._editor,
-            margin=0,
-            sizing_mode="stretch_width",
-            sx={"gap": "12px"},
-            styles={
-                "padding": "8px 24px 24px 24px", "overflow-y": "auto", "flex": "1 1 auto",
-                "min-height": "0", "box-sizing": "border-box",
-            },
-        )
-        foot = pn.ui.Row(
-            pn.ui.HSpacer(),
-            cancel,
-            self._save,
-            margin=0,
-            sizing_mode="stretch_width",
-            sx={"gap": "8px"},
-            styles={
-                "border-top": "1px solid var(--mui-palette-divider)", "padding": "16px 24px",
-                "box-sizing": "border-box", "flex": "0 0 auto",
-            },
-        )
-        body = pn.ui.Column(
-            head, fields, foot,
-            margin=0,
-            sizing_mode="stretch_width",
-            styles={"height": "100vh", "box-sizing": "border-box"},
-            css_classes=["flowdash-admin-metric-drawer"],
-        )
-        self._drawer = pn.ui.Drawer(
-            body, anchor="right", variant="temporary", size=600, open=False,
-            sx={"maxWidth": "100vw"},
-        )
-        self._drawer.param.watch(self._on_drawer_open, "open")
-
-    def _on_drawer_open(self, event):
-        if event.new:
-            return
-        # Closed with Escape, the backdrop or a button: focus goes back to what opened it.
-        self.selected = None
-        self._base = UNSET
-        if not self._dialog.open:
-            self._restore_focus()
-
-    def _restore_focus(self):
-        """Focus the row menu of the metric last acted on, or New metric when it is gone."""
-        opener = None
-        if self._return_to is not None and self._return_to in self._menus:
-            self._row_focus.selector = f".flowdash-admin-row-{_css_key(self._return_to)} .fd-table-menu"
-            opener = self._row_focus
-        _focus_after_close(opener or self._new, self._focus_guard)
-
-    def _set_editor_readonly(self, readonly: bool):
-        disabled = readonly or not self.editable
-        self._editor.set_readonly(disabled)
-        self._save.param.update(disabled=disabled, visible=not disabled)
-        self._cancel.label = "Done" if disabled else "Cancel"
-
-    def open_metric(self, name: str | None, spec: Mapping[str, t.Any] | None = None, title: str | None = None):
-        """Open the editor on metric ``name``, or on a new one (defined as ``spec``, if given)."""
-        section = self.section()
-        readonly_status = None
-        if name is not None and (name == DBT_KEY or name not in section):
-            readonly_status = next((s for s in self.statuses() if s.name == name and s.read_only), None)
-            if readonly_status is None:
-                return
-        self.selected = None if readonly_status is not None else name
-        self._return_to = name
-        self._base = copy.deepcopy(section[name]) if name is not None and readonly_status is None else UNSET
-        with pn.io.hold():
-            self._drawer_alert.visible = False
-            if readonly_status is not None:
-                self._drawer_title.object = escape_markdown(title or f"{name} (from {readonly_status.origin})")
-                self._drawer_subtitle.object = escape_markdown(f"Inherited from {readonly_status.origin} (read-only).")
-                self._set_editor_readonly(True)
-                self._editor.load(name or "", readonly_status.spec)
-            else:
-                self._drawer_title.object = escape_markdown(title or (
-                    "New metric" if name is None else f"Edit {name}" if self.editable else name
-                ))
-                self._drawer_subtitle.object = HELP
-                self._set_editor_readonly(False)
-                self._editor.load(name or "", section[name] if name is not None else spec)
-            self._drawer.open = True
-
-    def close_metric(self):
-        """Close the editor without saving."""
-        if self._drawer.open:
-            self._drawer.open = False
-        self.selected = None
-        self._base = UNSET
-
-    def save(self, confirmed: bool = False) -> bool:
-        """
-        Save the editor's metric; show the problems at their fields if it is
-        refused. Renaming a metric dashboards use asks first, as deleting
-        it does, unless ``confirmed``.
-        """
-        spec, problems = self._editor.spec()
-        name = self._editor.metric_name
-        original = self.selected
-        renamed = original is not None and name != original
-        if not problems and renamed and not confirmed and (used := self.usage().get(original)):
-            problems = check_metric(self.project, name, spec, original)
-            if not problems:
-                self.ask_rename(original, name, used)
-                return False
-        if not problems:
-            problems = save_metric(
-                self.project, name, spec, app=self._app if self.editable else None,
-                original=original, base=self._base,
-            )
-        if problems:
-            general = self._editor.show_problems(problems)
-            self._drawer_alert.param.update(
-                object=(
-                    "\n\n".join(map(escape_markdown, general)) if general
-                    else "Fix the fields marked below, then save again."
-                ),
-                visible=True,
-            )
-            return False
-        self._return_to = name
-        self.refresh()
-        self.close_metric()
-        self._notify(f"Metric {name} saved.")
-        if self._on_change is not None:
-            self._on_change(name)
-        return True
-
-    def duplicate(self, name: str):
-        """Open the editor on a new metric defined as ``name`` is, named after it."""
-        section = self.section()
-        if name == DBT_KEY or name not in section:
-            return
-        copy_name, n = f"{name}_copy", 1
-        while copy_name in section:
-            n += 1
-            copy_name = f"{name}_copy_{n}"
-        self.open_metric(None, copy.deepcopy(section[name]), title=f"Duplicate {name}")
-        _set_text(self._editor._name, copy_name)
-
-    # ------------------------------------------------------------------
-    # Deleting
-
-    def _build_dialog(self):
-        # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
-        self._pending: tuple[str, str, t.Any] | None = None
-        self._dialog_text = cell("", stylesheets=[_DIALOG_CSS])
-        self._dialog_alert = pn.ui.Alert(
-            object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
-        )
-        cancel = pn.ui.Button(label="Cancel", variant="text", color="default", margin=0)
-        cancel.on_click(lambda _event: self.cancel_delete())
-        self._confirm = pn.ui.Button(label="Delete metric", variant="contained", color="error", margin=0)
-        self._confirm.on_click(lambda _event: self.confirm())
-        self._dialog = pn.ui.Dialog(
-            pn.ui.Column(self._dialog_alert, self._dialog_text, margin=0, sizing_mode="stretch_width",
-                         sx={"gap": "12px"}),
-            actions=[cancel, self._confirm],
-            title="",
-            open=False,
-            close_on_click=True,
-            css_classes=["flowdash-admin-confirm"],
-        )
-        self._dialog.param.watch(self._on_dialog_open, "open")
-
-    def _on_dialog_open(self, event):
-        if event.new:
-            return
-        self._pending = None
-        if self._drawer.open:
-            _focus_after_close(self._editor, self._focus_guard)
-        else:
-            self._restore_focus()
-
-    @staticmethod
-    def _used_html(name: str, used: Sequence[DashboardRef], effect: str) -> str:
-        links = ", ".join(
-            f'<a href="/asset/{esc(ref.dashboard_id)}">{esc(ref.title)}</a>' for ref in used[:10]
-        ) + (f" and {len(used) - 10} more" if len(used) > 10 else "")
-        n = len(used)
-        return (
-            f'<p class="warn"><b>{n} dashboard{"" if n == 1 else "s"} use{"s" if n == 1 else ""} '
-            f"{esc(name)}</b>: {links}. {effect}</p>"
-        )
-
-    def ask_rename(self, original: str, name: str, used: Sequence[DashboardRef]):
-        """Ask before renaming ``original``, which the dashboards ``used`` read, to ``name``."""
-        self._pending = ("rename", original, name)
-        text = self._used_html(
-            original, used,
-            f"Their metric tiles will show an error until a metric named {esc(original)} is defined again.",
-        )
-        with pn.io.hold():
-            self._dialog_alert.visible = False
-            self._dialog_text.object = f'<div class="k">{text}<p>Rename it to <b>{esc(name)}</b> anyway?</p></div>'
-            self._confirm.label = "Rename metric"
-            self._dialog.param.update(title=f"Rename metric {original}?", open=True)
-
-    def ask_delete(self, name: str):
-        """Ask before deleting ``name``, listing the dashboards that use it."""
-        section = self.section()
-        if name == DBT_KEY or name not in section:
-            return
-        used = self.usage().get(name, [])
-        self._pending = ("delete", name, copy.deepcopy(section[name]))
-        self._return_to = name
-        if used:
-            text = self._used_html(
-                name, used, "Their metric tiles will show an error until a metric of this name is defined again."
-            )
-        else:
-            text = f"<p>No dashboard uses <b>{esc(name)}</b>. The assistant stops offering it.</p>"
-        with pn.io.hold():
-            self._dialog_alert.visible = False
-            self._dialog_text.object = f'<div class="k">{text}<p>This can\'t be undone.</p></div>'
-            self._confirm.label = "Delete metric"
-            self._dialog.param.update(title=f"Delete metric {name}?", open=True)
-
-    def cancel_delete(self):
-        """Close the dialog without deleting or renaming."""
-        self._dialog.open = False
-
-    def confirm(self) -> bool:
-        """Carry out what the dialog asks about."""
-        if self._pending is None:
-            return False
-        if self._pending[0] == "rename":
-            self._dialog.open = False
-            return self.save(confirmed=True)
-        return self.confirm_delete()
-
-    def confirm_delete(self) -> bool:
-        """Delete the metric the dialog asks about."""
-        if self._pending is None or self._pending[0] != "delete":
-            return False
-        _, name, base = self._pending
-        problems = delete_metric(self.project, name, app=self._app if self.editable else None, base=base)
-        if problems:
-            self._dialog_alert.param.update(
-                object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
-            )
-            return False
-        if self.selected == name:
-            self.close_metric()
-        self.refresh()
-        self._dialog.open = False
-        self._notify(f"Metric {name} deleted.")
-        if self._on_change is not None:
-            self._on_change(None)
-        return True
+    def _opener(self) -> t.Any:
+        if self._return_to is None or self._return_to not in self._menus:
+            return None
+        self._row_focus.selector = f".flowdash-admin-row-{_css_key(self._return_to)} .fd-table-menu"
+        return self._row_focus
 
     def __panel__(self):
         return self._layout

@@ -40,7 +40,8 @@ class Expected:
     rows: list[list[Any]] | None = field(default=None, metadata=_outcome("rows"))
     view_type: str | None = field(default=None, metadata=_architecture("view_type"))
     columns: list[str] | None = field(default=None, metadata=_outcome("columns"))
-    answer_contains: str | None = field(default=None, metadata=_outcome("answer"))
+    # Strings match literal substrings. Numbers match complete values in the answer.
+    answer_contains: str | int | float | None = field(default=None, metadata=_outcome("answer"))
     listing_contains: str | None = field(default=None, metadata=_outcome("listing"))
     chart_mark: str | None = field(default=None, metadata=_outcome("chart_mark"))
     chart_fields: dict[str, str] | None = field(default=None, metadata=_outcome("chart_fields"))

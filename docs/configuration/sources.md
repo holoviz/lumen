@@ -2,8 +2,6 @@
 
 Connect Lumen to files, databases, or data warehouses.
 
-**See also:** [Navigating the UI](../getting_started/navigating_the_ui.md) — Learn how to manage data sources from the interface.
-
 ## Quick start
 
 ``` bash title="Load a file"
@@ -50,7 +48,7 @@ ui = lmai.ExplorerUI(data=[
 
 ### Ask from a notebook
 
-A Source or Pipeline can answer questions directly with `source.ask(...)`, without the chat UI. See [Lumen in notebooks](../getting_started/lumen_in_notebooks.md).
+A Source or Pipeline can answer questions directly with `source.ask(...)`, without the chat UI. See [Ask questions in a notebook](../get-started/notebook.md).
 
 A dict passed to `lumen.read` can mix DataFrames, files, Pipelines, xarray data and a DuckDB connection; they become named tables of one source, so a question can join them. xarray data is read lazily (joined this way it loses its gridded source, see note 2 above), and a connection's tables are copied in so your database is never written to.
 
@@ -73,7 +71,7 @@ A dict passed to `lumen.read` can mix DataFrames, files, Pipelines, xarray data 
 
 ## Connecting from the admin view
 
-In a Lumen FlowDash app an admin can connect a source without YAML or code: **Admin, Sources** lists the sources connected there or from the Add data dialog, and **Connect a source** asks for a file, URL or connection string, PostgreSQL, S3 (Parquet or CSV files read by DuckDB), Snowflake or BigQuery. A kind whose package is not installed is listed with the package it needs. The connection is tested before it is saved, and once connected its tables appear in Data, the Ask chips and the catalog in every open session, without a restart.
+In a Lumen FlowDash app an admin can connect a source without YAML or code: **Admin, Sources** lists the sources connected there or from the Add data dialog, and **Connect a source** asks for a file, URL or connection string, PostgreSQL, Snowflake, BigQuery, Databricks, Azure SQL Database, Azure Synapse SQL, or S3, Azure Blob Storage and ADLS, or Google Cloud Storage (Parquet or CSV files read by DuckDB). A kind whose package is not installed is listed with the package it needs. The connection is tested before it is saved, and once connected its tables appear in Data, the Ask chips and the catalog in every open session, without a restart.
 
 Passwords, keys and service account files are stored encrypted with panel-flowdash's secret store (set `FLOWDASH_SECRET_KEY` when people sign in), never in the project file. A secret may instead be written as `${FLOWDASH_CONNECTOR_...}` to read it from the server's environment; `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` changes which variables may be read. The connections are kept in the uploads folder's manifest and connected again when the app starts.
 

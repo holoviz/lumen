@@ -15,7 +15,7 @@ from lumen.flowdash.access import (
     EffectiveAccess, InheritedRule, access_badge, access_to_dict, can_access,
     can_access_metric, can_access_source, can_access_table,
     describe_permission, effective_metric_access, effective_source_access,
-    effective_table_access, lockout_reason, normalize_access,
+    effective_table_access, lockout_reason, normalize_access, section_access,
 )
 from lumen.flowdash.access_editor import (
     build_access_editor, effective_access_html, load_access_editor,
@@ -536,3 +536,31 @@ catalog:
     admin_session = FakeSession(project, user="ana", groups=("admins",), admin=True)
     admin_view = DataPage(admin_session, project, admin=True, navigate=lambda _url: None)
     assert "Access: Inherited: Allow group hr (+1 more)" in _text(admin_view)
+
+
+@pytest.mark.parametrize("section", [
+    {},
+    {"hr": {"access": {"allow_groups": ["hr"]}}},
+    {"people": {"access": {"allow_users": ["alice"]}, "tables": {"salaries": {"access": {"deny_users": ["bob"]}}}}},
+    {"hr": {"tables": {"SALARIES": {"access": {"allow_groups": ["hr"]}}, "employees": {"assistant": False}}}},
+    # Malformed rules fail closed, parsed once or per row.
+    {"hr": {"access": {"allow_groups": 3}, "tables": {"salaries": {"access": "everyone"}}}},
+    {"hr": "not a mapping", "people": {"tables": ["salaries"]}},
+], ids=["empty", "source", "alias-and-table", "table-case", "malformed", "wrong-shapes"])
+def test_access_rules_parsed_once_say_what_the_raw_section_says(tmp_path, section):
+    project, hr = _make_project(tmp_path)
+    ctx, parsed = project.context, section_access(section)
+    assert section_access(parsed) is parsed and section_access(None) is None
+    for ref in ("hr", "people"):
+        assert effective_source_access(ref, ctx, section=parsed) == effective_source_access(ref, ctx, section=section)
+        for table in ("salaries", "employees", "SALARIES"):
+            assert (
+                effective_table_access(ref, hr, table, ctx, section=parsed)
+                == effective_table_access(ref, hr, table, ctx, section=section)
+            )
+    metrics = project.get("metrics")
+    for name in ("headcount", "payroll", "joined_report"):
+        assert (
+            effective_metric_access(metrics[name], ctx, section=parsed)
+            == effective_metric_access(metrics[name], ctx, section=section)
+        )

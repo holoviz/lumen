@@ -210,7 +210,7 @@ Agent names are case-insensitive. The "Agent" suffix is optional: `sql` = `sqlag
 
 | Flag | Purpose | Example |
 |------|---------|---------|
-| `--code-execution` | [Code execution mode](../getting_started/building_lumen_apps.md#enable-code-execution): `hidden` (default), `disabled`, `prompt`, `llm` or `allow` | `--code-execution prompt` |
+| `--code-execution` | [Code execution mode](https://lumen.holoviz.org/en/docs/1.4.0/getting_started/building_lumen_apps/#enable-code-execution): `hidden` (default), `disabled`, `prompt`, `llm` or `allow` | `--code-execution prompt` |
 | `--provider` | LLM provider | `--provider anthropic` |
 | `--api-key` | API key | `--api-key sk-...` |
 | `--model` | Default model | `--model 'qwen3.6:35b-a3b'` |
@@ -268,7 +268,7 @@ Shows all available flags including Panel server options.
 
 ### Ask about local PDFs
 
-On a trusted, single-user POSIX computer, put up to ten PDFs (10 MiB total) in `reports/`. Run this from a directory without a `flowdash.yaml`. The example uses a [running Ollama model](local_models.md).
+On a trusted, single-user POSIX computer, put up to ten PDFs (10 MiB total) in `reports/`. Run this from a directory without a `flowdash.yaml`. The example uses a [running Ollama model](../how-to/models/local-models.md).
 
 ``` bash
 pip install 'lumen[docs]'

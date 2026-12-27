@@ -19,6 +19,8 @@ class Failure(StrEnum):
     OCR_FAILED = 'ocr_failed'
     ENCRYPTED = 'encrypted'
     CORRUPT = 'corrupt'
+    ENCODING = 'encoding'
+    FORMAT = 'format'
     EMPTY = 'empty'
     PARSER = 'parser_failed'
     EXPIRED = 'lease_expired'

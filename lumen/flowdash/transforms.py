@@ -36,7 +36,10 @@ from sqlglot.optimizer.qualify import qualify
 
 from ..pipeline import Pipeline
 from ..sources.duckdb import DuckDBSource
-from ..transforms.sql import SQLLimit, SQLTransform
+from ..transforms.sql import (
+    AGGREGATE_METHODS, COUNT_COLUMN, SQLAggregate, SQLLimit, SQLOrder,
+    SQLSelect, SQLTransform, _named as _alias, _quoted_column as _column,
+)
 from ..util import as_pandas
 from .audit import query_source_of, reads_from
 from .checks import (
@@ -58,92 +61,10 @@ DERIVE_ID = "Lumen/derive"
 FRAME_DIALECT = "duckdb"
 
 # Aggregation methods by the name a node's config uses, as SQL functions.
-METHODS = {"count": "COUNT", "sum": "SUM", "mean": "AVG", "min": "MIN", "max": "MAX"}
+METHODS = AGGREGATE_METHODS
 NUMERIC_METHODS = ("sum", "mean")
-# The output column of a count without columns, which counts rows.
-COUNT_COLUMN = "count"
 
 _NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_ ]*$")
-
-
-def _column(name: str) -> exp.Column:
-    # Names come from the input's schema, which has them as the engine spells them.
-    return exp.Column(this=exp.to_identifier(name, quoted=True))
-
-
-def _alias(expression: exp.Expression, name: str) -> exp.Alias:
-    return exp.alias_(expression, exp.to_identifier(name, quoted=True))
-
-
-class SQLAggregate(SQLTransform):
-    """
-    Groups the rows by ``by`` and aggregates ``columns`` with ``method``,
-    each keeping its name, ordered by the groups. Without ``by`` the whole
-    table is one group; a count without ``columns`` counts rows into a
-    ``count`` column.
-    """
-
-    by = param.List(default=[], item_type=str)
-
-    columns = param.List(default=[], item_type=str)
-
-    method = param.Selector(default="sum", objects=list(METHODS))
-
-    transform_type: ClassVar[str] = "sql_aggregate"
-
-    def apply(self, sql_in: str) -> str:
-        function = METHODS[self.method]
-        if self.columns:
-            aggregates = [
-                _alias(exp.func(function, _column(column)), column) for column in self.columns
-            ]
-        else:
-            aggregates = [_alias(exp.Count(this=exp.Star()), COUNT_COLUMN)]
-        keys = [_column(column) for column in self.by]
-        expression = exp.select(*keys, *aggregates).from_(self._to_subquery(self.parse_sql(sql_in)))
-        if keys:
-            expression = expression.group_by(*keys).order_by(
-                *(exp.Ordered(this=key, nulls_first=False) for key in keys)
-            )
-        return self.to_sql(expression)
-
-
-class SQLOrder(SQLTransform):
-    """
-    Sorts the rows by ``by`` and keeps the first ``limit`` of them, if set.
-    Unlike ``SQLLimit`` the limit is a step of the chain, so a filter added
-    later filters the rows it kept rather than being placed before it.
-    """
-
-    by = param.List(default=[], item_type=str)
-
-    descending = param.Boolean(default=False)
-
-    limit = param.Integer(default=None, allow_None=True)
-
-    transform_type: ClassVar[str] = "sql_order"
-
-    def apply(self, sql_in: str) -> str:
-        expression = exp.select("*").from_(self._to_subquery(self.parse_sql(sql_in)))
-        if self.by:
-            expression = expression.order_by(*(
-                exp.Ordered(this=_column(column), desc=self.descending) for column in self.by
-            ))
-        if self.limit is not None:
-            expression = expression.limit(self.limit)
-        return self.to_sql(expression)
-
-
-class SQLSelect(SQLTransform):
-    """Keeps ``columns``, in that order."""
-
-    columns = param.List(default=[], item_type=str)
-
-    transform_type: ClassVar[str] = "sql_select"
-
-    def apply(self, sql_in: str) -> str:
-        subquery = self._to_subquery(self.parse_sql(sql_in))
-        return self.to_sql(exp.select(*map(_column, self.columns)).from_(subquery))
 
 
 class SQLDerive(SQLTransform):

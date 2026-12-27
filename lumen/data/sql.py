@@ -871,10 +871,7 @@ async def execute_exploration_sql(
 def _known_columns(metaset: Metaset | None, source: BaseSQLSource, table: str) -> list[str]:
     slug = f"{source.name}{SOURCE_TABLE_SEPARATOR}{table}"
     entry = metaset.catalog.get(slug) if metaset is not None else None
-    if entry is not None and entry.columns:
-        return [col.name for col in entry.columns]
-    schema = (metaset.schemas or {}).get(slug) if metaset is not None else None
-    return [key for key in (schema or {}) if key != "__len__"]
+    return [col.name for col in entry.columns] if entry is not None else []
 
 
 def build_distinct_values_sql(

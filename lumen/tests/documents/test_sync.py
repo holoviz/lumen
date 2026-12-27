@@ -322,7 +322,7 @@ async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue, 
     path = root / 'first.pdf'
     path.write_bytes(make_pdf(line('glacier'), line('ocean')))
     (root / 'link.pdf').symlink_to(path)
-    (root / 'other.txt').touch()
+    (root / 'other.bin').touch()
     collection = queue.store.create_collection(Policy(assistant=True))
     connector = LocalConnector(root)
     job = SyncJob(queue, collection, connector, trusted=True, page_size=1)
@@ -542,7 +542,7 @@ async def test_zero_retention_removes_denied_files_even_on_listing_failure(job, 
 
 async def test_resume_uses_sorted_pdf_prefix_not_raw_directory_offsets(tmp_path):
     (tmp_path / 'b').mkdir()
-    for name in ('z.pdf', 'a.txt', 'b/c.pdf', 'b/b.pdf', 'b/a.txt', 'd.pdf', '0.txt'):
+    for name in ('z.pdf', 'a.bin', 'b/c.pdf', 'b/b.pdf', 'b/a.bin', 'd.pdf', '0.bin'):
         (tmp_path / name).write_bytes(b'data')
     with LocalConnector(tmp_path) as connector:
         first = await connector.list_page(None, 2)

@@ -1,4 +1,4 @@
-"""Map isolated grid detections to visible PDFium glyphs in the published page."""
+"""Map grid detections to visible PDFium glyphs and convert explicitly reviewed cells."""
 
 import json
 import re
@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 from itertools import product
 from uuid import NAMESPACE_URL, uuid5
 
@@ -204,3 +205,56 @@ def stitch(tables: Iterable[TableCandidate]) -> Iterator[TableCandidate]:
             current = table
     if current:
         yield current
+
+
+def _convert(raw, kind):
+    if kind == 'text':
+        return raw
+    value = raw.strip()
+    if not value:
+        return None
+    if kind == 'integer' and re.fullmatch(r'[+-]?[0-9]+', value):
+        number = int(value)
+        if -(2**63) <= number < 2**63:
+            return number
+    if kind == 'decimal' and re.fullmatch(r'[+-]?[0-9]+(?:\.[0-9]+)?', value):
+        return Decimal(value)
+    if kind == 'date' and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+        return date.fromisoformat(value)
+    raise ValueError('Invalid cell.')
+
+
+def reviewed_table(candidate: TableCandidate, columns: tuple[tuple[str, str], ...]):
+    """Convert each physical column without guessing a locale, rounding or dropping rows."""
+    import pyarrow as pa
+
+    if len(columns) != len(candidate.headers) or not columns:
+        raise ValueError('Review every column.')
+    rows = candidate.data_rows
+    if not rows or any(not row for row in candidate.rows) or any(
+        len(row) != len(columns) or any(
+            cell.column != j or cell.rowspan != 1 or cell.colspan != 1 for j, cell in enumerate(row)
+        ) for row in rows
+    ):
+        raise ValueError('Only complete, unmerged data rows can be published.')
+    types = {'text': pa.string(), 'integer': pa.int64(), 'date': pa.date32()}
+    arrays = {}
+    for j, (name, kind) in enumerate(columns):
+        if kind not in (*types, 'decimal') or name in arrays:
+            raise ValueError('Specify unique names and a supported column type.')
+        values = []
+        for i, row in enumerate(rows, 1):
+            try:
+                values.append(_convert(row[j].raw, kind))
+            except ValueError as exc:
+                raise ValueError(f'Cannot convert row {i}, column {name} to {kind}.') from exc
+        if kind == 'decimal':
+            numbers = [v for v in values if v is not None]
+            scale = max((-v.as_tuple().exponent for v in numbers), default=0)
+            if scale > 38 or any(not v.is_zero() and v.adjusted() + 1 + scale > 38 for v in numbers):
+                raise ValueError(f'Column {name} exceeds decimal precision.')
+            dtype = pa.decimal128(38, scale)
+        else:
+            dtype = types[kind]
+        arrays[name] = pa.array(values, type=dtype)
+    return pa.table(arrays)

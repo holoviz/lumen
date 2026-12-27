@@ -8,7 +8,9 @@ import sys
 import time
 import traceback
 
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,28 +127,40 @@ def test_local_sql_cases_check_rows_and_tables(name):
     }[name]).values.tolist(), key=str) == sorted(expected.rows, key=str)
 
 
-def test_parallel_bird_runner_checkpoints_in_order_and_times_out(tmp_path):
-    from tests.evals.__main__ import run_all_bird
+def test_parallel_bird_runner_checkpoints_in_order_and_times_out(tmp_path, monkeypatch):
+    from tests.evals import __main__ as runner
 
     cases = [Case(name=f"case_{index}", inputs=Inputs([str(index)])) for index in range(1, 4)]
     dataset = Dataset(name="bird_test", cases=cases)
     questions = tmp_path / "questions.json"
     questions.write_text("[]")
     output = tmp_path / "result.json"
-    started = time.monotonic()
-    # The limit includes worker startup, and importing lumen in a spawned
-    # worker takes several seconds on a loaded machine.
-    summary = run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", False, 2,
-                           worker=simulated_bird_case_process, case_timeout=30)
+    wait, clock = runner.wait, [0.0]
+    delivered = []
+
+    def wait_and_expire(receivers, timeout):
+        # Once the two other workers have reported, move past the hung one's
+        # limit instead of waiting it out.
+        # A hung worker sends nothing, so only a bounded wait reaches its limit.
+        assert timeout is not None and timeout <= 1
+        readable = wait(receivers, timeout=timeout)
+        delivered.extend(readable)
+        if len(delivered) == 2:
+            clock[0] = 3600.0
+        return readable
+
+    monkeypatch.setattr(runner, "wait", wait_and_expire)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + clock[0]))
+    summary = runner.run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", False, 2,
+                                  worker=simulated_bird_case_process, case_timeout=3600)
     saved = json.loads(output.read_text())
-    assert time.monotonic() - started < 120
     assert [case["name"] for case in saved["cases"]] == [case.name for case in cases]
     assert saved["cases"][1]["assertions"] == {}
     assert "wall-clock limit" in saved["cases"][1]["error"]
     assert summary["completed"] == 3
     assert summary["unscorable"] == 1
-    assert run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", True, 2,
-                        worker=simulated_bird_case_process, case_timeout=30) == summary
+    assert runner.run_all_bird(dataset, output, questions, tmp_path, "test", "openai", "test-key", True, 2,
+                               worker=simulated_bird_case_process, case_timeout=3600) == summary
 
 
 def test_parallel_bird_runner_rejects_resume_with_other_settings(tmp_path):
@@ -193,7 +207,7 @@ def _nested_bird_score(path, sender):
 
 def test_bird_scorer_spawns_inside_case_worker(tmp_path):
     path = tmp_path / "bird.sqlite"
-    with sqlite3.connect(path):
+    with closing(sqlite3.connect(path)):
         pass
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
@@ -280,6 +294,59 @@ async def test_evaluator_rejects_wrong_result():
     assert report.cases[0].assertions["rows"].value is False
 
 
+@pytest.mark.parametrize(("name", "answer", "matches"), [
+    ("sales_followup", "The total is 35.", True),
+    ("sales_followup", "The total is **$35.00**.", True),
+    ("sales_followup", "The total is 135.", False),
+    ("sales_followup", "The total is 350.", False),
+    ("sales_followup", "The total is 35.75.", False),
+    ("sales_followup", "The total is -35.", False),
+    ("sales_followup", "The total is -$35.", False),
+    ("sales_followup", "The total is $-35.", False),
+    ("sales_followup", "The total is 0.35.", False),
+    ("sales_followup", "The total is 35,000.", False),
+    ("sales_followup", None, False),
+    ("agent_sql_chat", "Category B accounts for 120.", False),
+])
+@pytest.mark.asyncio
+async def test_numeric_answer_contains_in_sales_cases(name, answer, matches):
+    """Only a complete value in the final answer satisfies the sales check."""
+    case = next(case for case in DATASET.cases if case.name == name)
+    dataset = Dataset(name="sales", cases=[case], evaluators=[CheckResult()])
+    turns = [Turn(prompt, "success", "35", [], [], None, None, None, None, []) for prompt in case.inputs.prompts]
+    turns[-1].answer = answer
+    report = await dataset.evaluate(lambda inputs: Output(turns))
+    assert report.cases[0].assertions["answer"].value is matches
+
+
+@pytest.mark.parametrize(("expected", "answer", "matches"), [
+    ("35", "135", True),
+    ("sale", "sales", True),
+    ("sales", "Sales", False),
+    (True, "1", False),
+    (False, "0", False),
+    (35, "30-35", True),
+    (35, "30\u221235", True),
+    (-35, "30-35", False),
+    (35, "35USD", True),
+    (35, "35k", False),
+    (-1234.5, "Balance: -1,234.50", True),
+    (1234.5, "Balance: -1,234.50", False),
+    (3, "As of 2024-03-15.", False),
+    (15, "As of 2024-03-15.", False),
+    (35, "Updated at 10:35.", False),
+    (35, "Updated 2024-03-15T10:35:00, total 35.", True),
+])
+@pytest.mark.asyncio
+async def test_answer_contains(expected, answer, matches):
+    """Strings are literal substrings and numbers are compared by value."""
+    case = Case(name="answer", inputs=Inputs(["total"]), metadata=Expected(answer_contains=expected))
+    dataset = Dataset(name="answer", cases=[case], evaluators=[CheckResult()])
+    turn = Turn("total", "success", answer, [], [], None, None, None, None, [])
+    report = await dataset.evaluate(lambda inputs: Output([turn]))
+    assert report.cases[0].assertions["answer"].value is matches
+
+
 @pytest.mark.asyncio
 async def test_evaluator_accepts_unordered_rows():
     """SQL results without ORDER BY are compared as row sets."""
@@ -334,7 +401,7 @@ def test_bird_execution_accuracy_and_read_only_source(tmp_path):
     db_dir = tmp_path / "dev_databases" / "student_club"
     db_dir.mkdir(parents=True)
     path = db_dir / "student_club.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE budget (category TEXT, spent INTEGER)")
         connection.executemany("INSERT INTO budget VALUES (?, ?)", [("Food", 10), ("Food", 20), ("Other", 5)])
     questions = tmp_path / "questions.json"
@@ -365,7 +432,7 @@ def test_bird_gold_failure_is_unscorable(tmp_path):
     db_dir = tmp_path / "dev_databases" / "student_club"
     db_dir.mkdir(parents=True)
     path = db_dir / "student_club.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE budget (spent INTEGER)")
     questions = tmp_path / "questions.json"
     questions.write_text(json.dumps([{
@@ -406,7 +473,7 @@ def test_dashboard_keeps_partial_run_out_of_complete_group():
 
 def test_bird_scorer_times_out_inside_the_child(tmp_path):
     path = tmp_path / "slow.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE t (x INTEGER)")
     slow = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT COUNT(*) FROM n"
     started = time.monotonic()
@@ -476,7 +543,7 @@ def _student_club(tmp_path):
     db_dir = tmp_path / "dev_databases" / "student_club"
     db_dir.mkdir(parents=True)
     path = db_dir / "student_club.sqlite"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("CREATE TABLE budget (category TEXT, spent INTEGER)")
         connection.executemany("INSERT INTO budget VALUES (?, ?)", [("Food", 10), ("Food", 20), ("Other", 5)])
     questions = tmp_path / "questions.json"
@@ -1006,6 +1073,12 @@ def test_aggregate_prices_cache_writes_where_the_provider_charges_them():
     # Without a cache write rate the write is priced as input and a cold start costs the input rate.
     assert EVAL_PRICING.cost(_request(cached=0, written=1000)) == pytest.approx(EVAL_PRICING.cost(_request()))
     assert EVAL_PRICING.cold_surcharge(_request(cached=1000)) == pytest.approx(1000 * (0.10 - 0.01) / 1_000_000)
+
+
+def test_sonnet_56_prices_cache_reads_and_writes_separately():
+    request = _request("anthropic/claude-sonnet-5.6", cached=600, written=100)
+    expected = (300 * 2 + 600 * 0.10 + 100 * 2.50 + 10 * 10) / 1_000_000
+    assert EVAL_PRICING.cost(request) == pytest.approx(expected)
 
 
 def test_unknown_models_leave_the_cost_unknown_not_zero():

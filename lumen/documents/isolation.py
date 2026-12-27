@@ -20,6 +20,7 @@ from uuid import uuid4
 if __name__ == '__main__':
     import resource
 else:
+    from .extractors.base import OFFICE_HINT
     from .jobs import HOSTED_PROFILE, TABLES_HINT
     from .models import DocumentError, Page
     from .worker import (
@@ -29,6 +30,7 @@ else:
 
 _SANDBOX_ERROR = 125  # Podman's exit status for a runtime failure.
 _PROBE = b'lumen-podman-v1'
+_READY = _PROBE + b':text'  # Older images echo the probe without checking the text reader.
 _PROCESSES = 16
 _FILES = 64
 _SCRATCH = 64 * 1024**2
@@ -88,7 +90,10 @@ def _inside():
 
         if not (pypdf.PdfReader and pypdfium2.PdfDocument and sys.stdin.buffer.read() == _PROBE):
             sys.exit(_SANDBOX_ERROR)
-        if sys.argv[5:] == ['tables']:
+        checks = set(sys.argv[5:])
+        if not checks <= {'tables', 'office'}:
+            sys.exit(_SANDBOX_ERROR)
+        if 'tables' in checks:
             try:
                 import pdfplumber
 
@@ -96,13 +101,32 @@ def _inside():
                     sys.exit(_SANDBOX_ERROR)
                 runpy.run_path('/opt/parser/pdf_tables.py')
             except (ImportError, OSError):
-                sys.stdout.buffer.write(b'missing_extra')
+                sys.stdout.buffer.write(b'missing_tables' if len(checks) > 1 else b'missing_extra')
                 return
-        sys.stdout.buffer.write(_PROBE)
+        if 'office' in checks:
+            try:
+                import docx
+                import openpyxl
+                import pptx
+
+                if not (callable(docx.Document) and callable(pptx.Presentation) and callable(openpyxl.load_workbook)):
+                    sys.exit(_SANDBOX_ERROR)
+                runpy.run_path('/opt/parser/archives.py')
+                runpy.run_path('/opt/parser/office.py')
+            except (ImportError, OSError):
+                sys.stdout.buffer.write(b'missing_office' if len(checks) > 1 else b'missing_extra')
+                return
+        try:
+            runpy.run_path('/opt/parser/text.py')
+        except (ImportError, OSError):
+            sys.stdout.buffer.write(b'missing_text')
+            return
+        sys.stdout.buffer.write(_READY)
         return
-    if operation not in ('validate', 'page', 'ocr', 'tables'):
+    if operation not in ('validate', 'page', 'ocr', 'tables', 'text', 'office'):
         sys.exit(_SANDBOX_ERROR)
-    helper = {'tables': '/opt/parser/pdf_tables.py', 'ocr': '/opt/parser/ocr.py'}.get(operation, '/opt/parser/pdf.py')
+    script = {'tables': 'pdf_tables', 'ocr': 'ocr', 'text': 'text', 'office': 'office'}.get(operation, 'pdf')
+    helper = f'/opt/parser/{script}.py'
     sys.argv = [helper, *sys.argv[4:]]
     runpy.run_path(helper, run_name='__main__')
 
@@ -220,7 +244,7 @@ class PodmanLauncher:
                         *command, 'start', '--attach', name, **options, stdout=PIPE,
                     ))
                     process = await asyncio.shield(spawn)
-                    bound = limits.output if operation in ('page', 'ocr', 'tables') else min(limits.output, 1024)
+                    bound = limits.output if operation in ('page', 'ocr', 'tables', 'text', 'office') else min(limits.output, 1024)
                     try:
                         return await _collect(process, bound)
                     except DocumentError as exc:
@@ -236,22 +260,37 @@ class PodmanLauncher:
         except (OSError, subprocess.SubprocessError):
             raise DocumentError('containment_required', 'Cannot run or remove the rootless Podman parser.') from None
 
-    async def check(self, *, tables: bool = False) -> None:
+    async def check(self, *, tables: bool = False, office: bool = False) -> None:
         """Exercise the complete profile without exposing any document bytes."""
         message = 'Hosted ingestion disabled. Check rootless Podman, the parser image, mounts and cgroup v2 limits.'
+        checks = [name for name, enabled in (('tables', tables), ('office', office)) if enabled]
         try:
-            result = await self._run(_PROBE, 'check', 'tables') if tables else await self._run(_PROBE, 'check')
+            result = await self._run(_PROBE, 'check', *checks)
         except DocumentError as exc:
             raise DocumentError('containment_required', message) from exc
-        if tables and result == b'missing_extra':
+        if result == b'missing_tables' or (tables and not office and result == b'missing_extra'):
             raise DocumentError('missing_extra', f'{TABLES_HINT} Include pdf_tables.py in the parser image.')
-        if result != _PROBE:
+        if result == b'missing_office' or (office and not tables and result == b'missing_extra'):
+            raise DocumentError('missing_extra', f'{OFFICE_HINT} Include archives.py and office.py in the parser image.')
+        if (tables or office) and result == b'missing_extra':
+            raise DocumentError('missing_extra', f'{TABLES_HINT} {OFFICE_HINT}')
+        if result in (_PROBE, b'missing_text'):
+            raise DocumentError('missing_extra', 'Rebuild the parser image with the text reader, lxml and markdown-it-py.')
+        if result != _READY:
             raise DocumentError('containment_required', message)
 
     async def validate(self, data: bytes) -> int:
         limits = self.limits
         payload = await self._run(data, 'validate', limits.pages, limits.pixels, limits.rss)
         return _page_count(payload, limits)
+
+    async def read_text(self, data: bytes, reader: str) -> bytes:
+        async with PARSER_SLOTS.acquire(self.limits.seconds):
+            return await self._run(data, 'text', reader, self.limits.rss, math.ceil(self.limits.seconds))
+
+    async def read_office(self, data: bytes, reader: str) -> bytes:
+        async with PARSER_SLOTS.acquire(self.limits.seconds):
+            return await self._run(data, 'office', reader, self.limits.rss, math.ceil(self.limits.seconds))
 
     async def detect_tables(self, data: bytes, numbers: list[int]) -> bytes:
         args = _table_args(numbers, self.limits)

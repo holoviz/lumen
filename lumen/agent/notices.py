@@ -202,7 +202,7 @@ def why_turned_off(arguments: Mapping[str, Any], picked: Any = None, run_id: str
 
 #: The tools whose refusals raise a notice: those that read a table or a source.
 REFUSING_TOOLS = (
-    "list_tables", "describe_table", "distinct_values", "run_sql", "add_sql", "add_metric", "add_analysis",
+    "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "add_sql", "add_metric", "add_analysis",
 )
 
 

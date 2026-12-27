@@ -43,6 +43,34 @@ It times 100 searches for station IDs, then repeats the queries while another th
 p95 search latency, and peak process RSS including imports. It measures the index, not PDF
 parsing or a hosted deployment.
 
+### Optional local semantic search
+
+To compare both encoders offline, use the [model files for local semantic search](../../docs/configuration/flowdash.md#enable-local-semantic-search).
+I used `minishlab/potion-base-8M` at `bf8b056651a2c21b8d2565580b8569da283cab23` and
+`BAAI/bge-small-en-v1.5` at `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, both MIT-licensed.
+Pass the directories in that order:
+
+```bash
+pixi run -e docs-embed python -m tests.evals.benchmark_embeddings /models/potion /models/bge
+```
+
+One run on an Apple M5 Pro with Python 3.14 gave the following results. Each size includes
+the 12 PDF chunks (one denied), padded with single-window station logs. FTS5 throughput
+counts log publication. The other rates measure additional vector backfill including model
+startup and commit. Latency is p95 across the 31 labelled searches, excluding backfill.
+
+| Search | 10k chunks/s | 100k chunks/s | 10k p95 (ms) | 100k p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| FTS5 | 17,483 | 14,806 | 3.1 | 2.3 |
+| FTS5 + Potion | 29,011 | 43,666 | 5.4 | 29.9 |
+| FTS5 + BGE | 785 | 780 | 8.0 | 38.5 |
+
+On the PDFs alone and at both larger sizes, paraphrase recall@5 and MRR@10 rose from
+0.50 to 1.00 with either encoder. All 20 exact and identifier questions stayed at 1.00 on
+both metrics. But both encoders returned candidates for all five unanswerable questions,
+compared with none for FTS5. This measures retrieval, not whether an assistant would abstain.
+Check negatives on your own corpus before enabling semantic search.
+
 ## Running the local suite
 
 The local suite asks questions about small fixtures (in-memory tables, `fixtures/orders.csv` and

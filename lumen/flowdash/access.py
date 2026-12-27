@@ -106,11 +106,29 @@ FILE_READERS = frozenset({
 # The functions a Snowflake ``TABLE(...)`` may wrap that only make rows of the values they are given,
 # as ``FLATTEN`` (read as ``EXPLODE``) does. Any other, e.g. ``RESULT_SCAN`` or ``QUERY_HISTORY``, reads data
 # the source's tables do not hold.
-VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_table", "strtok_split_to_table"})
-# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, which hold
-# other people's queries and the names and statistics of every table, read as other data under access rules.
+VALUE_TABLE_FUNCTIONS = frozenset({
+    "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer", "unnest",
+    "json_tuple", "flatten", "generator", "split_to_table", "strtok_split_to_table", "string_split",
+    "open_j_s_o_n", "json_array_elements", "jsonb_array_elements", "json_array_elements_text",
+    "jsonb_array_elements_text", "json_each", "jsonb_each", "json_each_text", "jsonb_each_text",
+    "generate_series", "exploding_generate_series", "range",
+})
+# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, Databricks'
+# system.query.history or SQL Server's sys.dm_exec_requests, which hold other people's queries and the names and
+# statistics of every table, read as other data under access rules.
 METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
-METADATA_DATABASES = {"snowflake": frozenset({"snowflake"})}
+METADATA_DIALECT_SCHEMAS = {
+    "mssql": frozenset({"sys"}), "tsql": frozenset({"sys"}),
+    "clickhouse": frozenset({"system"}),
+    "duckdb": frozenset({"md_information_schema"}),
+    "mysql": frozenset({"mysql", "performance_schema", "sys"}),
+}
+_SQL_SERVER_DATABASES = frozenset({"master", "msdb", "model", "tempdb"})
+METADATA_DATABASES = {
+    "snowflake": frozenset({"snowflake"}), "databricks": frozenset({"system"}),
+    "mssql": _SQL_SERVER_DATABASES, "tsql": _SQL_SERVER_DATABASES,
+    "trino": frozenset({"system"}),
+}
 # Characters of a table name that make DuckDB read it as a file path (``FROM 'data.csv'``).
 _PATH_CHARS = frozenset("./\\*:?")
 
@@ -454,28 +472,47 @@ def access_badge(effective: EffectiveAccess) -> tuple[str, str]:
     return "Inherited", "primary"
 
 
+@dataclass(frozen=True)
+class SectionAccess:
+    """
+    The ``access:`` rules of a raw ``catalog:`` section, parsed once: a
+    view drawing a row per table passes this rather than the section, so
+    the rules are not parsed again for every row.
+    """
+
+    sources: Mapping[str, Permission] = field(default_factory=dict)
+    tables: Mapping[str, Mapping[str, Permission]] = field(default_factory=dict)
+
+
+def section_access(section: Mapping[str, t.Any] | SectionAccess | None) -> SectionAccess | None:
+    """The ``access:`` rules of the raw ``catalog:`` ``section``, parsed; None without a section."""
+    if section is None or isinstance(section, SectionAccess):
+        return section
+    source_access: dict[str, Permission] = {}
+    table_access: dict[str, dict[str, Permission]] = {}
+    for ref, spec in section.items():
+        if not isinstance(spec, Mapping):
+            continue
+        if "access" in spec:
+            perm = _raw_access_permission(spec.get("access"))
+            if not perm.is_empty:
+                source_access[str(ref)] = perm
+        tables = spec.get("tables")
+        if isinstance(tables, Mapping):
+            for tbl, settings in tables.items():
+                if isinstance(settings, Mapping) and "access" in settings:
+                    perm = _raw_access_permission(settings.get("access"))
+                    if not perm.is_empty:
+                        table_access.setdefault(str(ref), {})[str(tbl)] = perm
+    return SectionAccess(source_access, table_access)
+
+
 def _section_access_maps(
     context: Mapping[str, t.Any],
-    section: Mapping[str, t.Any] | None,
+    section: Mapping[str, t.Any] | SectionAccess | None,
 ) -> tuple[Mapping[str, Permission], Mapping[str, Mapping[str, Permission]]]:
-    if section is not None:
-        source_access: dict[str, Permission] = {}
-        table_access: dict[str, dict[str, Permission]] = {}
-        for ref, spec in section.items():
-            if not isinstance(spec, Mapping):
-                continue
-            if "access" in spec:
-                perm = _raw_access_permission(spec.get("access"))
-                if not perm.is_empty:
-                    source_access[str(ref)] = perm
-            tables = spec.get("tables")
-            if isinstance(tables, Mapping):
-                for tbl, settings in tables.items():
-                    if isinstance(settings, Mapping) and "access" in settings:
-                        perm = _raw_access_permission(settings.get("access"))
-                        if not perm.is_empty:
-                            table_access.setdefault(str(ref), {})[str(tbl)] = perm
-        return source_access, table_access
+    if (parsed := section_access(section)) is not None:
+        return parsed.sources, parsed.tables
     catalog = _catalog_of(context)
     return (
         getattr(catalog, "source_access", None) or {},
@@ -487,7 +524,7 @@ def effective_source_access(
     ref: str,
     context: Mapping[str, t.Any] | None = None,
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> EffectiveAccess:
     """The own and alias-inherited access rules applying to source ``ref``."""
     own = Permission()
@@ -506,7 +543,7 @@ def effective_table_access(
     table: str,
     context: Mapping[str, t.Any] | None = None,
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> EffectiveAccess:
     """The own and inherited access rules applying to ``table`` of source ``ref``."""
     from .nodes import _raw_source
@@ -515,6 +552,7 @@ def effective_table_access(
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
+    section = section_access(section)
     resolved = source if source is not None else _raw_source(ref, context)
     target_norm = table.strip().strip('"').lower()
     table_rules = _labelled_table_permissions(resolved, table, context, ref=ref, section=section)
@@ -545,7 +583,7 @@ def effective_metric_access(
     metric: t.Any,
     context: Mapping[str, t.Any] | None = None,
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> EffectiveAccess:
     """The own and inherited access rules applying to ``metric`` (a ``Metric``, ``MetricStatus`` or spec dict)."""
     from .data import metric_tables
@@ -555,6 +593,7 @@ def effective_metric_access(
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
+    section = section_access(section)
     target, own, source_ref = _metric_parts(metric)
     blocked_reason = _metric_file_read_reason(target, source_ref, context, section=section)
     inherited: list[InheritedRule] = []
@@ -751,7 +790,7 @@ def _labelled_source_permissions(
     context: Mapping[str, t.Any] | None = None,
     *,
     ref: str | None = None,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> list[tuple[str, Permission]]:
     """Every ``(ref, Permission)`` pair configured for ``source_or_ref`` in the catalog or ``section``."""
     from .nodes import _raw_source
@@ -789,7 +828,7 @@ def _labelled_table_permissions(
     context: Mapping[str, t.Any] | None = None,
     *,
     ref: str | None = None,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> list[tuple[str, str, Permission]]:
     """Every ``(ref, configured_table, Permission)`` tuple for ``table`` (or its legacy target) on ``source``."""
     from .nodes import _raw_source
@@ -987,7 +1026,7 @@ def _has_access_rules(
     source: Source,
     context: Mapping[str, t.Any],
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> bool:
     from .nodes import _raw_source
 
@@ -1032,6 +1071,28 @@ def rows_function(rows: t.Any) -> str:
     return _function_name(call)
 
 
+def lateral_function(lateral: t.Any) -> str | None:
+    """
+    The name of what a ``LATERAL x`` or T-SQL ``CROSS/OUTER APPLY x`` reads that is not a subquery,
+    e.g. ``read_files`` for a table function, ``dbo.payroll`` for a table. None only when ``x`` is a
+    subquery (``(SELECT ...)``, ``(VALUES ...)``), whose own tables are checked; any other shape
+    gets a name that is not a value function, so the query check refuses it and it counts as a file read.
+    """
+    from sqlglot import exp
+
+    call = lateral.this
+    if isinstance(call, exp.Subquery):
+        return None
+    if isinstance(call, exp.Dot) and isinstance(call.expression, exp.Func):
+        call = call.expression
+    if isinstance(call, exp.Func):
+        return _function_name(call)
+    if (func := call.find(exp.Func)) is not None:
+        return _function_name(func)
+    parts = [part.name for part in (call.flatten() if isinstance(call, exp.Dot) else [call])]
+    return ".".join(parts).lower() or type(call).__name__.lower()
+
+
 def file_reads(sql: str, source: Source) -> list[str]:
     """
     The file-reading table functions (``read_parquet``, ``glob``, ...), other
@@ -1046,6 +1107,7 @@ def file_reads(sql: str, source: Source) -> list[str]:
     dialect = getattr(source, "dialect", None)
     parsed = sqlglot.parse_one(sql, read=dialect)
     databases = METADATA_DATABASES.get(str(dialect or "").lower(), frozenset())
+    schemas = METADATA_SCHEMAS | METADATA_DIALECT_SCHEMAS.get(str(dialect or "").lower(), frozenset())
     found: dict[str, None] = {}
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Var):
@@ -1054,10 +1116,13 @@ def file_reads(sql: str, source: Source) -> list[str]:
             found[_function_name(table.this)] = None
         elif _PATH_CHARS & set(table.name):
             found[table.name] = None
-        elif table.db.lower() in METADATA_SCHEMAS or (table.catalog.lower() in databases and table.db):
+        elif table.db.lower() in schemas or (table.catalog.lower() in databases and table.db):
             found[".".join(part.name for part in table.parts)] = None
     for rows in parsed.find_all(exp.TableFromRows):
         if (name := rows_function(rows)) not in VALUE_TABLE_FUNCTIONS:
+            found[name] = None
+    for lateral in parsed.find_all(exp.Lateral):
+        if (name := lateral_function(lateral)) is not None and name not in VALUE_TABLE_FUNCTIONS:
             found[name] = None
     for func in parsed.find_all(exp.Func):
         if (name := _function_name(func)) in FILE_READERS:
@@ -1145,7 +1210,7 @@ def _metric_file_read_reason(
     source_ref: str | None,
     context: Mapping[str, t.Any],
     *,
-    section: Mapping[str, t.Any] | None = None,
+    section: Mapping[str, t.Any] | SectionAccess | None = None,
 ) -> str | None:
     """Why a SQL metric is denied on a restricted source due to direct file reads or unparseable SQL."""
     from .nodes import _raw_source
@@ -1381,6 +1446,7 @@ __all__ = [
     "IDENTITY_KEY",
     "EffectiveAccess",
     "InheritedRule",
+    "SectionAccess",
     "access_badge",
     "access_denied_analysis",
     "access_denied_file_reads",
@@ -1414,6 +1480,7 @@ __all__ = [
     "parse_access_spec",
     "parse_analysis_access",
     "restricted_tables",
+    "section_access",
     "session_identity",
     "session_is_admin",
     "source_permissions",

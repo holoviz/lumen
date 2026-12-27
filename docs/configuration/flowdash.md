@@ -19,17 +19,7 @@ The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connecti
 
 Ask can show a headline number as a KPI in a chat or in Explore. The card stays in the answer until you add it to a dashboard or report. In Edit, Ask puts KPIs in the dashboard's top bar or in the report as blocks. Filter controls are available only when editing a dashboard.
 
-With two models Ask shows a model picker, and the browser remembers the pick:
-
-``` bash
-lumen serve penguins.csv \
-  --agent-model openrouter:openai/gpt-6-luna=Luna \
-  --agent-model anthropic:claude-haiku-4-5=Haiku
-```
-
-A model whose provider package or API key is missing is listed disabled. With one model there is no picker. To run Ask on a model on your own machine, see [Running with local models](local_models.md).
-
-The Lumen AI explorer of Lumen 1.x is served by `lumen-ai serve` until it is retired; its options (`--provider`, `--api-key`, `--model`, `--temperature` and the like) apply only there. Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
+The Lumen AI explorer of Lumen 1.x and its `lumen-ai serve` command are removed; `lumen serve` refuses their options (`--provider`, `--api-key`, `--model`, `--temperature` and the like). Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
 
 ## Sources
 
@@ -41,20 +31,20 @@ Dashboards saved with earlier names keep working where the name is unambiguous. 
 
 ## Ask about a PDF folder in Python
 
-Install `lumen[docs]` alongside the FlowDash agent dependencies. On a POSIX machine, put up to ten trusted PDFs (10 MiB total) in `reports/`. This example uses a [local Ollama model](local_models.md) and needs no SQL source.
+Install `lumen[docs]` alongside the FlowDash agent dependencies. On a POSIX machine, put up to ten trusted PDFs (10 MiB total) in `reports/`. This example uses a [local Ollama model](../how-to/models/local-models.md) and needs no SQL source.
 
 ``` python
 import asyncio
 
 from contextlib import closing
 
-from lumen.agent import AgentSession
+from lumen.agent import DocumentAgentSession
 from lumen.documents import DocumentLibrary
 
 
 async def ask():
     with DocumentLibrary.from_folder("reports") as library, closing(
-        AgentSession(None, "ollama:gpt-oss:20b", documents=library, allow_document_text=True)
+        DocumentAgentSession("ollama:gpt-oss:20b", library, allow_document_text=True)
     ) as session:
         turn = await session.ask("What final value does the report give on page 8?")
         print(turn.error or turn.output)
@@ -65,13 +55,15 @@ async def ask():
 asyncio.run(ask())
 ```
 
-The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only and do not record raw model traces.
+The library stays on your machine, but `allow_document_text=True` lets this model receive filenames and excerpts. Leave it off unless you trust the model provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it cannot yet mask personal information in prose. Document sessions are read-only, build no dashboard and do not record raw model traces.
 
 Direct search scans five pages at a time. Search ignores case, accents and ligature differences, but the citation quotes the extracted text. For two-column pages Lumen looks for a repeated gap between columns and reads down the left column first, restarting at headings that span the gap. Running headers, footers and page numbers remain on the page but don't contribute search hits when detected.
 
 A figure citation supports **only the caption**. When `source.figure` is present, `source.figure.region` gives the nearby image or vector bounds as `(left, bottom, right, top)` in the original, unrotated PDF coordinates. The region is `None` if the match is ambiguous or missing. Check the original figure for values that don't appear in the caption.
 
 Reprocess local PDFs published under the earlier parser profile to use layout-aware search. The new reading order can change offsets. Old citations remain tied to the original extraction.
+
+Page text leaves out text a reader cannot see: invisible text (render mode 3), unless it lies over an upright, unclipped scan covering at least half the page, as OCR tools produce; transparent text; and pale, translucent or clip-only text that doesn't stand out from what is painted under or through it, where pale means any colour that renders within 40 grey levels of white and isn't strongly saturated, so pure yellow is kept. Words hyphenated across a line break are joined, which also joins a compound word split at its hyphen, so `eighty-` at a line end followed by `five` reads `eightyfive`. These changes come with a new parser profile. The next sync reprocesses previously published PDFs, and until then reads of those documents ask for a sync and search leaves them out with a partial result. Lumen only compares pale, translucent and clip-only text with its surroundings, so dark text on an equally dark background is kept, and so is text hidden under later paint, by an unrelated clip path, or by a blend mode or soft mask.
 
 A partial search, a scan that needs OCR or an unreadable PDF can leave evidence missing. Lumen verifies the quoted text and numbers against the cited passages, not the model's interpretation. Each citation includes the file version and PDF quads for the exact text. A follow-up gets the previous question and cited passages only after Lumen checks access and reopens the current versions.
 
@@ -107,7 +99,13 @@ Only set `trusted=True` for operator-trusted files. The process group limits the
 
 By default a worker runs up to two parsers, one per collection, and four concurrent input transfers. `Limits` defaults to 10 MiB per file, 500 pages, 40 million pixels per page at 72 dpi, 60 seconds, 512 MiB RSS and 8 MiB of output. The parent samples process-group RSS and each parser checks its peak before returning. Local indexing batches up to five pages under the same output limit. These are local safeguards, not hard isolation.
 
-### Sync a local or mounted PDF folder
+### Sync a local or mounted document folder
+
+Project sync and uploads accept PDFs, UTF-8 Markdown (`.md`, `.markdown`), HTML (`.html`, `.htm`), plain text (`.txt`) and, with `lumen[docs-office]`, Office Open XML documents (`.docx`, `.pptx`, `.xlsx`). **Check existing folder connections**: an empty filename filter now includes these text and Office files. Set `*.pdf, *.PDF` to keep a folder limited to PDFs. The separate direct reader, `DocumentLibrary.from_folder`, still reads PDFs only.
+
+Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per section, subject to the worker and index limits. Split longer paragraphs with blank lines. Lumen reads HTML 4 and XHTML exports as HTML, recovering visible text from mismatched tags. It doesn't load scripts, images or external resources. Remove XML entity declarations and flatten nested tables before syncing. HTML tables and Markdown pipe tables retain their physical cells for citations, without creating SQL tables.
+
+Office files (`.docx`, `.pptx`, `.xlsx`) are validated before extraction: archives with unsafe paths, symlinks, duplicate entries, macros, ActiveX controls, external relationships, XML DTD/entity declarations, excessive XML nesting, excessive sheet dimensions or zip-bomb expansion ratios are rejected without leaving active artifacts. Formulas are never executed; XLSX cells with cached values use those values, while formulas without cached results carry an `uncached_formula` review warning. Hidden runs, hidden slides, hidden shapes, hidden sheets, hidden rows and hidden columns are excluded by default, and slide speaker notes are labeled separately. Word sections/paragraphs (`docx:s1/p1`), PowerPoint slides/shapes/notes (`pptx:slide-2/shape-1`, `pptx:slide-2/notes`), and Excel sheet ranges (`xlsx:Summary!A1:D5`) keep native structural locators with no page guesses or raw Office rendering. Native Office tables and XLSX sheet-range blocks emit `TableCandidate` entries for explicit review and publication through `session.tables`, separate from ordinary Excel table uploads in **Add data**.
 
 For a folder that changes, use a dedicated collection and keep its ID for the next run. The folder can be a POSIX network mount with stable device and inode numbers. Keep the database and blobs on local disk. This example uses the trusted local `store` and `queue` above and explicitly grants the assistant access.
 
@@ -125,9 +123,9 @@ with LocalConnector("reports") as folder:
         print(asyncio.run(library.list()))
 ```
 
-Pass `library` to `AgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
+Pass `library` to `DocumentAgentSession` as in the first example. In a service, bind `PassageIndex` to the reader's session store instead of sharing the owner's index. For untrusted inputs pass `launcher=launcher` instead of `trusted=True`.
 
-If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
+If discovery pauses because the folder exceeds 10,000 files or 25 GiB, review `job.progress()` and call `await job.run(confirm=True)` to continue. Each file becomes searchable as soon as its pages or sections commit. The `ready` count includes new or restored publications, while `unchanged` includes renames with the same content. Check `partial` before concluding that a search found nothing. A failed replacement leaves the previous version readable, but a permission denial hides it immediately. Only a successful scan removes missing files. If the mount identity changes, verify the location and use a new collection.
 
 Call `await job.run(interval=3600)` from a scheduler tick to sync at most hourly. Early and overlapping ticks return `None`. When a provider asks for a retry, `job.progress().retry_at` gives the earliest retry time in Unix seconds. Cancel the task to resume from its checkpoint later. Use `job.cancel()` to abandon a scan, `job.boost(external_id)` to move a queued file ahead of others and `await job.run()` to rescan after failures.
 
@@ -139,7 +137,13 @@ Install `lumen[docs-tables]` to look for ruled tables and simple rows separated 
 
 FlowDash keeps SQL access separate from document search. In a document session, every SQL source must use a private in-memory DuckDB connection locked down with `source.lock_down([])`. This includes sources unrelated to the documents, since an open connection could read the same files. Projects without documents don't require locked connections.
 
-FlowDash doesn't publish document tables in the catalog. In a document session the assistant cannot read these tables or inspect the dashboard, even if you can.
+Detection alone never creates a source. A document manager can review extracted tables beside the original page in **Data > Documents**, check warnings and cell coordinates, override headers, column types and the table name, and explicitly click **Publish to Data** (or **Unpublish**). Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions, and the table drawer's **View source document** action jumps back to the original PDF region or structural locator. In a document session the assistant cannot read these SQL sources or inspect the dashboard, even if you can.
+
+![Extracted Tables review beside the source PDF with warnings and highlighted cell](../assets/configuration/document-table-review.png)
+
+![Published document table drawer in Data with provenance action](../assets/configuration/document-table-drawer.png)
+
+![Saved FlowDash chart and analysis over a published document table](../assets/configuration/document-table-chart.png)
 
 Each pipeline read checks the parent document version and permissions, including when it returns cached rows. Revoking access blocks new reads, but cannot recall DataFrames or numbers already delivered to other nodes. An analysis on a document table must return a frame or a pipeline over the same document rather than a view or an arbitrary object.
 
@@ -172,7 +176,57 @@ Check the original before using the suggestions. Confidence is a heuristic, not 
 
 PDFium reads the text and a separate pdfplumber process finds the grids. Locally, both read up to five pages per batch. In one quick run on Apple silicon with Python 3.14, extraction took 2.92 seconds for a generated 40-page PDF with one six-row table per page (73 ms per page, excluding indexing).
 
-The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `publish`.
+The optional `PDFTables(launcher=...)` helper is only for reprocessing files that already passed the hosted queue. It needs `pdfplumber>=0.11.7,<0.12` and `/opt/parser/pdf_tables.py` in the pinned image. Never send an upload directly to `PassageIndex.publish`.
+
+#### Optional local ML table second pass
+
+Where ruled and horizontal detection miss a borderless or merged table, an administrator can opt in to a local second pass through the Python API using `ExtractorRegistry` and `DoclingTableAdapter`. Base `lumen`, `lumen[docs]` and `lumen[docs-tables]` stay light. Install the separate `lumen[docs-ml]` extra (which uses the minimal permissive `docling-slim[convert-core,format-pdf-pypdfium2,models-local]` subset with `PyPdfiumDocumentBackend`) and preprovision local Docling model weights (`docling-project/docling-models`, licensed under `CDLA-Permissive-2.0` and `Apache-2.0`) in an absolute read-only directory. On Linux, default PyPI `torch` wheels pull proprietary NVIDIA CUDA packages, so permissive-only Linux deployments should install CPU-only PyTorch wheels (or conda-forge `pytorch-cpu`) alongside `docling-slim`.
+
+```python
+from pathlib import Path
+from lumen.documents.extractors.ml_tables import (
+    create_default_registry,
+    explain_ml_error,
+)
+from lumen.documents.jobs import PDFTables
+
+registry = create_default_registry(Path("/opt/models/docling"), enable_docling=True)
+extract = PDFTables(
+    ml_registry=registry,
+    ml_extractor="docling",
+    ml_pages={3, 8},
+)
+```
+
+Optional ML extractors are disabled by default, selected only through the Python/operator API (never from document content or entry points), and confined to explicitly requested low-confidence pages (at most 25 pages per document) under the existing process, time, memory and pixel budgets (`12,000,000` pixels at 144 dpi). The helper sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`, disables remote services and OCR/enrichment downloads, audits code and weight licenses against a permissive SPDX allowlist, and blocks copyleft PDF/layout imports.
+
+Returned boxes map into the common `TableCandidate` record with `method="ml:<name>"` and an `ml_second_pass` warning. When model text disagrees with PDFium glyphs or an overlapping pass-1 candidate, Lumen keeps the authoritative PDF text, suppresses automatic numeric coercion, and flags `conflicting_numbers`, `text_disagreement` or `uncertain_cell`. When cell-level coordinates are missing, the cell cites the table region quad with `region_citation` and empty glyph ranges. Missing weights or inference failures preserve pass-1 candidates, record an `ml_*` code on `page.table_error` (`explain_ml_error(page.table_error)`), and never auto-publish tables.
+
+Before enabling `docs-ml` for users, measure cell F1, runtime, peak memory and diagram false positives on held-out borderless fixtures with `compare_table_fixtures` and `meets_enablement_gate` (or run `LUMEN_TEST_DOCLING_WEIGHTS=/abs/path/to/weights pixi run -e docs-ml pytest lumen/tests/documents/test_ml_tables.py -k live_docling`).
+
+### Publish a reviewed table to FlowDash
+
+For a document indexed with the project's `PDFTables(launcher=...)` profile, get the session from `editor.context[DOCUMENT_SESSION]`. Review the original cells and warnings before approving a schema. This example assumes one candidate with two columns:
+
+```python
+from lumen.flowdash.project import DOCUMENT_SESSION
+
+session = editor.context[DOCUMENT_SESSION]
+review, = session.tables.candidates(document_id)
+print(review.candidate.headers, review.candidate.warnings)
+for row in review.candidate.data_rows:
+    print([(cell.page, cell.raw) for cell in row])
+
+# Only after checking the values and the document's sharing rules:
+publication = session.tables.publish(review, 'Sales 2026', [('Account', 'text'), ('Amount', 'decimal')])
+print(publication.ref, publication.table, publication.columns)
+```
+
+Use the returned ref for `Lumen/source` and the SQL name `sales_2026` in `SELECT SUM(amount) FROM sales_2026`. Each ref identifies one approval, even when two documents use the same table name. The private document database stores the Parquet bytes, reviewed schema and cell evidence together. The dashboard saves the ref, not the data or a file path. After binding, `session.tables.lineage(publication.ref).data_rows` gives the original cells in publication order, before SQL sorting or aggregation.
+
+Give every column a label and a type: `text`, signed 64-bit `integer`, `decimal` (up to 38 digits, stored and aggregated exactly in DuckDB, but SQL node and analysis results use 64-bit floats with about 15 significant digits) or `date` (`YYYY-MM-DD`). Blank non-text cells become null. Publication rejects incomplete or merged data rows, ambiguous conversions such as `1,234`, and names that collide after normalization. SQL names use lowercase ASCII letters, digits and underscores. Names starting with a digit and names DuckDB or the SQL node's parser treat as keywords get a `t_` prefix. For example, `Left` becomes `t_left` and `Force` becomes `t_force`, so you can query them without quotes.
+
+Only people who can read the parent and pass the source and table rules get a binding. Each analysis can impose additional access rules. To withdraw a table, call `session.tables.unpublish(publication.ref)`. Changing the stored collection or document sharing policy, replacing the document, deleting it or losing it during sync also withdraws the affected approvals. Restoring a document does not revive old dashboard refs. Review and publish again to get a new ref.
 
 Folder sync preserves the indexed cells when the PDF and text parser are unchanged. In FlowDash, **Needs OCR** can also mean that table detection failed on a page. Check `page.table_error` before deciding whether the scan needs OCR.
 
@@ -180,120 +234,144 @@ Folder sync preserves the indexed cells when the PDF and text parser are unchang
 
 OCR is off by default. In **Data > Documents**, open a PDF marked **Needs OCR**. If you have write access, check the page estimate, select the language and choose **Run OCR**. To recognize new and changed PDFs in a folder, select **Run local OCR on scans during sync** when connecting it. In Python, pass `ocr_language="eng"` to `SyncJob` for each sync, or call `await run_ocr(job.index, document_id, version, "eng", trusted=True)` from `lumen.documents.sync` for one trusted local publication. Use `launcher=launcher` instead of `trusted=True` for hosted files.
 
-Install Tesseract 5 and the language packs yourself. For trusted local use, put `tesseract` on PATH. For hosted use, install them in the parser image below. Install language packs in Tesseract's default data directory because the worker does not inherit `TESSDATA_PREFIX`. Lumen never downloads language data or sends images to a model. The same sharing rules apply to recognized text as to other passages.
+Install Tesseract 5 and the language packs yourself. For trusted local use, put `tesseract` on PATH. For hosted use, install them in the [hosted parser image](../how-to/share/hosted-pdf-queue.md#prepare-the-linux-host-and-build-the-parser-image). Install language packs in Tesseract's default data directory because the worker does not inherit `TESSDATA_PREFIX`. Lumen never downloads language data or sends images to a model. The same sharing rules apply to recognized text as to other passages.
 
 PDFium renders only pages with little text and substantial image coverage or unreadable encoding. Pages with no content skip OCR. If a scanned blank or photo yields no new words, Lumen keeps any native text and continues with the other pages. The index stores word boxes in original PDF coordinates. Check numbers and names against the original: `citation.ocr_confidence` gives the lowest Tesseract word score in the quote (0 to 100, not a probability), or `None` for native text.
+
+When the optional `panel-pdf` viewer supports on-demand OCR layers, the FlowDash citation inspector and **Data > Documents** preview load only the visible scanned page's OCR words after rechecking the live session, sharing policy, version and extraction, instead of sending the whole document's OCR sidecar to the browser. Switching pages or sources cancels in-flight fetches and clears previous page layers; losing access clears the viewer, any pending selection and further OCR delivery. Selecting OCR words on a rotated or zoomed page shows the OCR method and lowest word confidence, and **Ask about selection** re-resolves the exact span on the server before attaching it to a follow-up. Native PDF pages continue to use the native text layer, and older viewer versions without `ocr_text_layers` still show the authorized text excerpt.
 
 Folder sync recognizes the first 25 pages that need OCR per PDF and leaves the rest marked **Needs OCR**. For **Run OCR**, split larger files into PDFs with at most 25 such pages each. Lumen renders at 216 dpi with a limit of 12 million pixels per page, subject to the worker's lower limits and per-page timeout (60 seconds by default). If processing fails or you cancel before publication, the previous text stays searchable. Check the language pack or replace a poor scan and retry.
 
 **Upgrading:** The parser profile changed to detect scans and unreadable text, so the next sync reprocesses all previously published PDFs, even with OCR off. Rebuild the hosted parser image and update its ID before syncing.
 
-### Run a hosted PDF queue on Linux
+### Signed-in project documents
 
-Keep uploads and remote downloads out of trusted folders. Run a separate queue for hosted documents with `PodmanLauncher` and the default `trusted=False`. Only the operator can choose the trust setting, launcher path and image ID. `SQLiteStore.publish()` is for trusted inputs only. The hosted profile supports PDF validation, page reads and optional local OCR.
+For the `documents:` project-file section, folder roots, collection sharing, trash recovery, retention, rootless Podman queues, PDF range serving and remote workers, see [Enable documents for signed-in users](../how-to/share/signed-in-documents.md) and [Run a hosted PDF queue](../how-to/share/hosted-pdf-queue.md).
 
-Install rootless Podman 5.6 or later on the Linux host and use a dedicated unprivileged service account. Give it subordinate UID/GID ranges, a systemd user session with `/run/user/<uid>`, and cgroup v2 with CPU, memory, swap and PID controls delegated. Keep Podman local, with its default seccomp profile, no automatic host mounts, secrets, hooks or remote connections. The service doesn't need a privileged container socket. Trust the launcher, its configuration and the image as part of your deployment.
+#### Sync a PDF from a URL
 
-Build the image as that account from the matching Lumen checkout. Pin the base image digest and parser wheel versions in production. Don't put credentials or application state in the build context.
+Set `FLOWDASH_SECRET_KEY` and list the approved HTTPS origins in the server environment before starting the [signed-in project](../how-to/share/signed-in-documents.md). Separate origins with spaces and include each redirect destination. For example:
 
 ```bash
-podman build -t localhost/lumen-pdf -f - lumen/documents <<'EOF'
-FROM docker.io/library/python:3.14-slim
-RUN python -m pip install --no-cache-dir 'pypdf>=6.8' 'pypdfium2>=5'
-# Optional for English OCR. Install other language packs here as needed.
-RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng && rm -rf /var/lib/apt/lists/*
-COPY --chmod=0555 isolation.py extractors/pdf.py extractors/ocr.py /opt/parser/
-EOF
-export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localhost/lumen-pdf)
-# Omit LUMEN_TEST_TESSERACT if the image lacks English OCR.
-LUMEN_TEST_TESSERACT=1 pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
+export LUMEN_DOCUMENT_HTTPS_ORIGINS="https://files.example.org https://cdn.example.org"
 ```
 
-Run the integration tests under the service account before enabling uploads. Configure the full 64-character image ID in your service. Lumen never pulls an image. Reprocess the documents when you change images: a stored version names the image required to read its pages.
+The default is no remote access. To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Plain HTTP accepts neither credentials nor query strings. Never use it for private files. See [outbound policy](../how-to/share/hosted-pdf-queue.md#outbound-policy-for-remote-workers) for the network checks.
 
-```python
-import asyncio
+As a named admin, open **Data > Documents > Connect remote**. Enter one PDF URL and, for HTTPS, an optional bearer token. Choose a size limit and a manual, hourly, daily or weekly schedule. The server must return an uncompressed `application/pdf` response.
 
-from lumen.documents.isolation import PodmanLauncher
-from lumen.documents.worker import DocumentWorker
+For HTTPS, **Test connection** requests the first byte with GET so you can use a URL signed for GET. Lumen reads the total size from `Content-Range` or, if the server ignores the range, from `Content-Length` when available. For plain HTTP, it uses HEAD instead. In both cases Lumen closes the connection after reading the headers. The smaller of the chosen limit, the worker limit and 64 MiB applies even if the server doesn't report a size.
 
+If the [connection is blocked](../assets/images/web-pdf-blocked.png), check the approved origins, public address, credentials and server key. Once you see the [transfer estimate](../assets/images/web-pdf-estimate.png), choose **Save and sync** to create a private collection with assistant access off by default. Lumen stores the URL and credentials encrypted and lists the [synced file](../assets/images/web-pdf-sync.png) as `Remote document.pdf`. It doesn't follow links in the file.
 
-async def ingest(queue, target, source, image_id):
-    launcher = PodmanLauncher(image_id)
-    worker = DocumentWorker(queue, launcher=launcher)
-    await launcher.check()  # Check at service startup before accepting uploads.
-    job = await worker.enqueue(target, source, title="Report", profile=launcher.profile)
-    await worker.drain()
-    return await asyncio.to_thread(queue.progress, job)
+Use **Edit connection** to change the schedule or replace the token. A blank token keeps the saved one. A different URL or size limit requires a new connection.
+
+**Sync now** checks the file immediately. For direct HTTPS downloads, Lumen sends the previous ETag or last modification date when available. A `304 Not Modified` skips the download and parsing for an indexed file. For redirects, public HTTP and files without validators, Lumen compares the downloaded bytes. A failed transfer or parse leaves the last good version available. If sync receives 401, 403, 404 or 410, it hides the file until a successful sync.
+
+#### Sync an S3 or S3-compatible prefix
+
+Install the optional cloud connector extra on the POSIX server:
+
+```bash
+pip install 'lumen[docs-cloud]'
 ```
 
-For a running service, reuse the launcher and pass it to `DocumentLibrary(session_store, launcher=launcher)` for each authorized session. `start()` and `drain()` probe the profile before claiming jobs. If the check fails, keep ingestion disabled and check Podman, the image, the mount configuration and cgroup delegation. A missing launcher never selects a local parser for a hosted version.
+Set `FLOWDASH_SECRET_KEY` and list each approved HTTPS endpoint profile in `LUMEN_DOCUMENT_S3_PROFILES` before starting the signed-in project. Every profile must use an exact public HTTPS origin; arbitrary endpoints are not accepted in the form. For example:
 
-Each invocation gets a read-only runtime and one read-only file at `/input`, a private 64 MiB `/tmp`, and no external network. The parser runs as a non-root user without host credentials or extra descriptors. The default limits per container are one CPU, 60 seconds, 16 tasks, 512 MiB of memory with no swap and 64 open descriptors per process. The host accepts at most 1 KiB of validation output or 8 MiB per page and checks the JSON before publication or caching. Use `PodmanLauncher(image_id, limits=Limits(...))` to change the document, time, memory and output limits. `Limits.rss` sets the container memory limit. The page reader also caps its data segment (`RLIMIT_DATA`) at 512 MiB, even if you raise the container limit.
-
-Cancellation removes the container, including descendants, and deletes the staged file. After a host crash, check for leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped. The container runtime enforces its own deadline even if the worker exits.
-
-### Enable documents in a signed-in project
-
-By default a project has no document library. To enable one, use a dedicated Linux process with the contained worker above. Configure Panel sign-in with individual accounts and stable, unique user IDs. A shared password, a local system account or an admin link alone cannot identify a document owner. For single-user access without sign-in, keep using the separate `lumen serve --documents` command with trusted PDFs.
-
-Add this section to `flowdash.yaml`, replacing the paths, accounts and image ID. Keep the file and roots under operator control. Use a unique `project_id` for each library and put `storage` on private local disk outside every input folder and static mount, including those served by a reverse proxy.
-
-```yaml
-general:
-  admins: ["auth:alice"]
-documents:
-  project_id: reports
-  storage: /var/lib/lumen/private
-  image: "<64 lowercase hex characters from podman image inspect>"
-  roots:
-    annual: /mnt/approved/reports
-  limits: {max_bytes: 10485760, pages: 500}
-  access:
-    allow_users: [alice]
-    allow_groups: [finance]
-    deny_users: [former-account]
-  uploads: false
-  retention_days: 30
-  assistant_models: []
+```bash
+export LUMEN_DOCUMENT_S3_PROFILES='{
+  "aws-east": {
+    "label": "AWS S3 (us-east-1)",
+    "endpoint": "https://s3.us-east-1.amazonaws.com",
+    "region": "us-east-1"
+  },
+  "corp-s3": {
+    "label": "Corp Object Store",
+    "endpoint": "https://objects.example.org",
+    "region": "us-east-1",
+    "virtual_hosted_style": false
+  }
+}'
 ```
 
-Run `lumen serve flowdash.yaml` with your Panel sign-in options and a single Tornado process. The server checks Podman at startup and refuses session reuse, warmup, reload, extra threads, Panel's admin dashboard, session history, REST endpoints and plugins. Only `general`, `permissions`, `theme` and `users` can accompany `documents`, so serve data sources, table uploads and SQL components separately. Document uploads are off by default and separate from table uploads.
+The default is no S3 access. Lumen never reads `AWS_*` or proxy environment variables as a credential or endpoint fallback; provide explicit credentials in the form (or `${FLOWDASH_CONNECTOR_*}` references allowed by `FLOWDASH_CONNECTOR_SECRET_ENV_VARS`), or attach an operator `identity` callback in server code.
 
-When `app.editor.context["lumen.document_session"]` is present, server-side integrations can call `list()` on it to get the file metadata visible to that session. An admin can call `create_collection()` to get a private collection ID, but cannot read another person's private files. Use `create_collection(delegated=True)` for delegated credentials. These collections always stay owner-only. Use `set_policy(collection_id, Policy(readers=frozenset({"bob"})))` with `lumen.documents.policy.Policy` to invite a reader to an ordinary collection. `for_assistant(model, consent=True)` also requires a listed model, assistant permission and `assistant=True` on every applicable stored policy.
+As a named admin, open **Data > Documents > Connect remote** and choose **Amazon S3 / S3-compatible**. Pick an operator endpoint profile, enter the bucket, optional key prefix, optional comma-separated filename globs (such as `*.pdf, *.md`), explicit credentials, a per-file size limit and a schedule. Choose **Test connection** to estimate matching files and total bytes without downloading object bodies. Prefixes above 10,000 files or 25 GiB pause for confirmation after discovery.
 
-Open **Data > Documents** (`/data/documents`) to browse the files you can read. Filter by name, collection, type or status. **Direct** means the file has no saved index. Open a **Ready** PDF to read the indexed text by page, with its version and character offsets. With the optional viewer and [PDF range endpoint](#serve-pdf-ranges-to-a-viewer), Data also shows the original PDF. While a replacement is indexing or if it fails, you can still read the last good version unless access was withdrawn.
+![S3 prefix estimate in the Connect remote dialog](../assets/configuration/s3-prefix-estimate.png)
 
-As a named admin, choose **Connect folder**, an approved root alias and optionally a relative subfolder. Enter comma-separated filename patterns such as `Report*.pdf, Summary*.PDF` to narrow the recursive scan. **Estimate** counts matching PDFs and bytes without downloading files. Choose a manual, hourly, daily or weekly schedule and select **Start sync**. Each connection creates a private collection. Discovery pauses for confirmation above 10,000 files or 25 GiB. You can cancel instead and connect a smaller folder.
+Choose **Save and sync** to create a private collection with assistant access off by default. Object keys stay opaque (never interpreted as filesystem paths) and are encrypted in private checkpoints. Sync indexes each object individually so completed files are readable and searchable immediately while remaining objects are queued or awaiting retry.
 
-Only the collection's admin owner sees the queue and can pause, resume, cancel or retry it. Opening a queued file prioritizes it. **Retry failed** retries only the failed files from that scan. Use **Sync now** instead if files have changed. Pausing keeps the checkpoint across restarts. Closing the page stops progress updates, not the sync.
+![Partial S3 prefix indexing with completed files and a retryable failure](../assets/configuration/s3-partial-retry.png)
 
-#### Upload private PDFs
+Repeat sync compares ETag (including multipart ETags), version ID and byte size rather than treating an ETag as a content hash, skipping unchanged objects without downloading bytes. Conditional reads (`If-Match` and version ID when available) catch objects modified during download. Deletions are inferred only after a complete listing; a failed page preserves existing publications. A 401 or 403 response suspends the connection and hides its publications until a successful sync. Editing the endpoint profile, bucket, prefix, filters or size limit requires entering credentials again.
 
-Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
+#### Upload private documents
 
-```yaml
-  uploads:
-    groups: [finance]
-    max_bytes: 4194304
-    quota_bytes: 104857600
-```
+Configure `documents.uploads`, allowed groups, per-file byte limits and per-user quotas in [Enable documents for signed-in users](../how-to/share/signed-in-documents.md#allow-document-uploads).
 
-In **Data > Documents**, choose **Upload PDFs**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
+In **Data > Documents**, choose **Upload documents**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
 
-Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
+After each upload processing step, every open session rechecks access to each published table on the server event loop. When sizing a deployment, allow for the number of open sessions times the number of published tables.
 
-A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one PDF. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
+Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. The dialog reports failures per file so you can retry just those files.
+
+A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
+
+For text and Office documents, use **Next section** and **Previous section** to browse the extracted passages. The inspector shows the heading, slide or sheet path and a unique structural locator even when headings or slide titles repeat, and previews table candidates with their locator and review warnings. Links and markup stay inactive. Choose **Open in Data** on a chat citation to see the quoted passage.
+
+![Chat citation showing section html:4 under Annual results](../assets/configuration/document-section.png)
+
+![The same passage in Data, with its section ID and character range](../assets/configuration/document-section-data.png)
+
+![Chat citation showing a PowerPoint slide passage with its slide/shape locator](../assets/configuration/office-slide-citation.png)
+
+![Data inspector showing an Excel sheet-range table candidate with its locator and review warnings](../assets/configuration/office-sheet-range.png)
+
+Character offsets start at zero within the extracted section and exclude the end position. In Python, `section.raw_range(start, end)` maps them to the extracted block before newline normalization and removal of invisible controls. For Markdown and plain text, `section.source_range` identifies the original lines in the decoded file by character offsets. For HTML, `section.path` identifies the DOM element.
 
 #### Ask about signed-in documents
 
 To enable private chat, list each approved model under `documents.assistant_models` and pass its ID to `--agent-model` at startup. For example, set `assistant_models: ["ollama:gemma3"]` and run `lumen serve flowdash.yaml --agent-model ollama:gemma3` with your sign-in options. If a model can't load, check its ID and provider credentials. Without compatible FlowDash private chat hooks, the library remains available but chat stays off.
 
-Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual PDF before asking. Match each PDF to its collection by the first eight characters of the collection ID. Admins who manage a connected folder also see its root alias.
+Turn on **Allow assistant access** for the collection. Ask lists only documents you and the assistant can read. Pick a collection or individual document before asking. Match each document to its collection by the first eight characters of the collection ID. Admins who manage a connected folder also see its root alias.
 
 Check the model and coverage, then choose **Allow this question** to send your question, filenames and excerpts. The prompt tells you when it will also send your last question and verified passages. Lumen can reuse them only if the model, selection and permissions still match. You can change the selection in Explore or use **Documents for this chat** in the dashboard drawer. Document questions can't run SQL or edit a dashboard. Schema-only sharing and personal data masking disable document chat.
 
-Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open. Private answers aren't saved. Revocation can't recall text already sent to a model or browser.
+Small unindexed selections use direct page reads. For an indexed selection, search covers the published index and marks partial coverage if some files or pages are missing. As indexing finishes, the coverage count updates without rerunning your question. Check the numbered passages under **Sources**. A change to the selected files or their permissions clears the answer and selection. Changes to other collections leave the chat open.
+
+#### Reopen a private answer
+
+In **Chats**, reopen the conversation and select a citation number to inspect the passage. Choose **Follow up** to select the same documents, then ask your question. Check the model and approve the request again. The model gets the earlier question and the verified passages with new citation markers, not the earlier answer or tool history.
+
+FlowDash saves only a reference in the chat. Lumen keeps the question, verified answer and source locations in private project storage. Only the original reader can reopen them with the same model and access to the full selection. If you select different documents, earlier answers stay hidden until you return to the original selection.
+
+If a selected file changes or loses assistant access, even an uncited one, the answer and follow-ups that used it become unavailable. Deleting the chat removes its private records. Revocation can't recall copies already sent to a model, browser or download.
+
+If the chat fails to save, you can still inspect citations in this session. Look for **Private · Not saved** on session-only answers. These include answers in the dashboard drawer, answers without citations and chats on older FlowDash hosts without protected history. Lumen also skips saving if it detects a URL or credentials in the question or answer.
+
+#### Enable local semantic search
+
+Indexed project documents use SQLite FTS5 by default. To include related passages even when the wording differs, install one of the extras below on the POSIX server. Set `LUMEN_DOCUMENT_MODEL` to the absolute path of a trusted, read-only directory outside the project inputs and static roots. Copy the files below into that directory before starting the server, since the encoder never downloads weights.
+
+| `LUMEN_DOCUMENT_ENCODER` | Install | Model | Files in `LUMEN_DOCUMENT_MODEL` |
+| --- | --- | --- | --- |
+| `static` (default when enabled) | `lumen[docs-embed]` | `minishlab/potion-base-8M` | `tokenizer.json` and `model.safetensors` |
+| `bge` | `lumen[docs-onnx]` | `BAAI/bge-small-en-v1.5` | `tokenizer.json` and `onnx/model.onnx` copied as `model.onnx` |
+
+Restart after changing the files or settings. Unset `LUMEN_DOCUMENT_MODEL` and restart to disable semantic search. Each project with a `documents:` store runs one local encoder process. Every 30 seconds (and when table cards change) the scheduler checks for new chunks and table cards and builds vectors from stored text in batches of 32 in the background so search never blocks; projects without a document store use SQLite FTS5 lexical table search by default. If the worker can't start, check the server log. It retries after ten minutes.
+
+To also rerank fused passage and table-card candidates with a local ONNX cross-encoder in a documents project, set `LUMEN_DOCUMENT_RERANKER` to the absolute path of a read-only directory containing `tokenizer.json` and `model.onnx` (requires `lumen[docs-onnx]`). The search tool reports `hybrid+rerank` when reranking succeeds and falls back to `hybrid` on timeout or error.
+
+The search tool reports `hybrid` when it combines lexical and cosine ranks for the selected, authorized documents. It reports a `lexical:` fallback reason while the index is incomplete, if the encoder fails, if vectors and chunk IDs exceed 256 MiB per project or if semantic search takes more than two seconds. Direct PDF reads and chat model permissions don't change.
+
+Both encoders returned passages for every unanswerable question in the [offline evaluation](https://github.com/holoviz/lumen/blob/branch_2.0/tests/evals/README.md#optional-local-semantic-search). Check questions with no answer in your own documents before enabling this option.
+
+#### Attach a PDF in Explore
+
+Choose **Attach PDF** in a signed-in chat. Check who can read the destination, confirm the choice, then drop one PDF or use the file picker. The same upload groups, byte limits and quota apply as in **Data > Documents**. Choose a collection you own with assistant access already on. An admin can instead opt in to assistant access for a new private collection. You still approve each question separately.
+
+Wait for **Ready** before asking about the file. Only that upload joins the chat, even if other files have the same name. If the destination was already in scope as a collection, the chat keeps its current files as individual choices. Choose **Try again** after a failure. Click a file chip to remove it from this chat without deleting the library copy. Leaving during processing keeps the upload in the library but doesn't attach it to the next chat.
 
 #### Compare reports
 
@@ -309,89 +387,43 @@ Each value is an exact extract. Focus its numbered button to preview the passage
 
 Ask “Compare only their guidance” to narrow the last comparison without changing the selected files. Put identifiers such as “ITS-09/b” in quotes to preserve case, even if you omit the quotes in a follow-up. FlowDash checks access again and searches for the requested fields rather than sending the previous matrix back to the model. Check the passages for differences in units or reporting periods. The comparison doesn't calculate totals.
 
-#### Share and remove files
-
-Only current admins with read access can change sharing or manage assistant access. An owner who loses the admin role keeps their stored read grant but can no longer change these settings. Select a collection or open a file, then choose **Collection access**. Enter one exact sign-in ID per line. An admin can't remove their own grant while editing. To restrict one file, open **Document access**, clear **Use collection settings** and choose a subset of the collection readers. Leaving the list empty makes the file private. The project rules below still apply.
-
-**Allow assistant access** starts off. A document can turn it off even if the collection allows it. Readers can still preview the file. Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. The scheduler restarts interrupted folder scans under the new permissions, including manual scans. If the new scan exceeds the file or size limit, choose **Confirm large sync** again. A change cannot recall content a reader already received.
-
-Admins with read access can remove files. Group uploaders can also remove files from their own upload destinations and use **Trash > Purge** to free space. Choose **Remove** and confirm to withdraw a file, including its indexed text. The original in a connected folder stays in place. Sync compares the file's contents with the bytes on disk at removal, even after trash expires. Renaming the file, changing its permissions or touching its timestamps won't bring it back. If you edit the contents after removal, sync imports a new document under the collection settings. You can purge the old copy but can't restore it over the replacement. If the file was unreadable at removal or an older database has no digest, the first successful scan records the contents without importing the file.
-
-Admins with access can use **Trash** to **Restore privately** or **Purge** a file. Only admins can restore files. If the owner is a different user, they must still be a named admin whose access can be verified without group claims. Restoring a synced file requires the same readable upstream file and bytes. It creates a private version with assistant access off. Old citations stay unavailable. Sync the folder again to rebuild its index.
-
-Set `documents.retention_days` to change the 30-day recovery period for future removals and replacements. Zero disables recovery. Reopen the session after changing this setting. Existing recovery deadlines stay the same. The server cleans up unreferenced files on startup and every five minutes.
-
-#### Restrict access and schedule sync
-
-For an existing collection, add entries like these under `documents` using the actual IDs:
-
-```yaml
-  collections:
-    "0123456789abcdef0123456789abcdef": {allow_groups: [finance]}
-  documents:
-    "fedcba9876543210fedcba9876543210": {deny_users: [bob]}
-  schedule:
-    "0123456789abcdef0123456789abcdef": {root: annual, seconds: 3600}
-```
-
-The project, collection and document rules all apply. Explicit denials take precedence over admin access. Reopen the session after a policy or group change. Changing storage, input paths, parser settings or the project ID requires a restart.
-
-The server checks schedules every 30 seconds and continues folder sync after the tab closes. The owner must be named as `auth:` in `general.admins`. A detached job cannot verify that its owner is outside a denied group, so both scheduled and manual syncs require rules without group denials. Call `sync(collection_id)` on the server event loop and use `progress(collection_id)` or `cancel(collection_id)` on the owner's handle. Cancellation stops the current scan without disabling future scheduled scans.
-
-If you embed the app, pass all static directories as `static_roots` to `build_project_routes`. After forking, call `await service.start()` on the server loop and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Don't share sessions or mount an unrestricted query engine alongside this app.
-
 #### Check a citation
 
 In a signed-in chat, hover over a source number or focus it with Tab to read the exact passage and see how Lumen extracted it. Click, tap or press Enter to inspect it. Use **Previous source** and **Next source** to compare passages across files, or expand **Sources** under the answer to pick one. Closing the inspector takes you back to the answer. **Open in Data** opens that version in the document library. If the file changes or you lose access, ask again rather than following an old citation to a new version.
 
-To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the range endpoint below. If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
+To highlight the cited occurrence on its original page, install a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf) alongside Lumen, for example `python -m pip install 'lumen[docs]' /path/to/panel_pdf-*.whl`, and enable the [PDF range endpoint](../how-to/share/hosted-pdf-queue.md#serve-pdf-ranges-to-a-viewer). If the viewer is missing or the PDF fails to load, you can still read the passage as plain text while you have access.
 
-#### Serve PDF ranges to a viewer
+In Explore, select a short line in the PDF, check the quoted text and choose **Ask about selection**. Lumen matches up to 512 characters against the indexed page and the position of the text. If it can't identify one occurrence, select a more distinctive phrase. The chip previews the passage without pasting it into your draft or submitting a question. Click the chip to drop it. You can attach another PDF to compare before sending the question. After a cited answer, **Return to selected passage** reopens the highlight at the same zoom and rotation.
 
-`lumen serve` registers a same-origin PDF endpoint for hosted document projects. It requires a version of panel-flowdash with `RequestIdentityResolver`, Panel OAuth with a cookie secret unique to the deployment, and a live app session for that browser login. Use signed Bokeh sessions. Basic auth, admin links and custom authorization callbacks cannot grant access to this endpoint.
+### Authorize private Google Drive and Microsoft connections
 
-If you embed the app, register the handler separately from the page routes, before opening any sessions:
+Signed-in users can connect operator-registered Google Drive or Microsoft OneDrive and SharePoint applications using OAuth 2.0 with PKCE (`S256`). Each connection creates a strictly owner-only delegated collection (`delegated=True`) with assistant access off by default. Project admins cannot list, search, preview or share another person's delegated collection, and detached background jobs never inherit delegated user credentials.
 
-```python
-from lumen.flowdash.app import build_project_routes
-from lumen.flowdash.documents_routes import document_patterns
+Register the OAuth client in Google Cloud or Microsoft Entra ID as an operator-owned application and configure the server environment alongside `FLOWDASH_SECRET_KEY` and `RequestIdentityResolver` (via `document_patterns(service)`):
 
-prefix = "/team"
-routes, project = build_project_routes(project="flowdash.yaml", url_prefix=prefix)
-service = project.context["lumen.document_service"]
-patterns = document_patterns(service)
+| Environment variable | Meaning |
+| --- | --- |
+| `LUMEN_DOCUMENT_GOOGLE_CLIENT_ID` | Operator-owned Google OAuth client ID. Enables Google Drive authorization. |
+| `LUMEN_DOCUMENT_GOOGLE_CLIENT_SECRET` | Optional Google client secret for confidential web applications. |
+| `LUMEN_DOCUMENT_GOOGLE_MODE` | `recursive` (default, requests `drive.readonly`) or `picker` (requests `drive.file` only). |
+| `LUMEN_DOCUMENT_GOOGLE_HOSTED_DOMAIN` | Optional Google Workspace domain (`hd`) required on the verified account. |
+| `LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID` | Operator-owned Microsoft Entra client ID. Requires `LUMEN_DOCUMENT_MICROSOFT_TENANT`. |
+| `LUMEN_DOCUMENT_MICROSOFT_TENANT` | Pinned Microsoft Entra tenant GUID (UUID) or `organizations` (`common`, `consumers`, domain names and the consumer MSA tenant are refused). |
+| `LUMEN_DOCUMENT_MICROSOFT_CLIENT_SECRET` | Optional Microsoft client secret for confidential web applications. |
+| `LUMEN_DOCUMENT_MICROSOFT_MODE` | `recursive` (default, requests `Files.Read`) or `picker` (`Files.SelectedOperations.Selected`). |
+| `LUMEN_DOCUMENT_MICROSOFT_SHAREPOINT` | Set to `true` to include `Sites.Read.All` alongside `Files.Read` in `recursive` mode. |
+| `LUMEN_DOCUMENT_OAUTH_CALLBACK_ORIGINS` | Optional space-separated allowlist of exact HTTPS callback origins (for example `https://docs.example.org`). |
+
+Register the exact redirect URI with each provider, matching the server prefix and mount:
+
+```text
+https://<host><prefix><mount>/lumen/documents/oauth/google/callback
+https://<host><prefix><mount>/lumen/documents/oauth/microsoft/callback
 ```
 
-Pass `routes`, `subpaths=True`, `prefix=prefix` and `extra_patterns=patterns` to your Panel server, keeping the startup and shutdown hooks above. Bokeh adds the prefix once. Have the reverse proxy forward the prefix, original host and scheme, cookies and `Range` header. Disable proxy caching and buffering for this endpoint.
+Lumen binds each short-lived, one-use `state` and PKCE verifier to the project, live sign-in session, provider, connection reference and exact callback URL. Callbacks validate the OIDC `id_token` (`nonce`, `aud`, `azp`, `iss`, `sub` and tenant/domain) against `userinfo`, scrub query parameters from Tornado access logs, and reject write or unrecognized scopes. Each grant stores its approved capability set (`recursive` or `picker`): when only picker-selected files are approved, discovery and sync stay constrained to the selected items and folder-wide operations (`folder_sync`, `recursive_listing`, `change_feed`) are disabled.
 
-Call `content_url(document_id, version)` on the document session and give the viewer the returned URL, which looks like `/team/lumen/documents/<id>/versions/<version>/content`. If you omit `version`, Lumen selects the current publication. Keep the text preview if the method returns `None` or the viewer cannot load the PDF. Never mount the blob directory as static files.
-
-`HEAD` returns the full length. `GET` accepts one byte range (`206`), including suffix and open-ended ranges. Invalid, multiple or unsatisfiable ranges return `416`. The URL grants no access: missing, replaced, deleted and unauthorized versions all return `404`. The server rechecks access between 256 KiB chunks and closes an interrupted stream. Revocation cannot recall bytes already delivered.
-
-### Connect a remote document worker
-
-Remote providers are a server-side extension point. The project file and Data dialog don't register providers. Give each provider a dedicated collection and use the owner's scoped `SQLiteStore`, so a connection ID alone never grants access.
-
-For example, to allow a download host and its redirect target, share one policy across the worker's jobs:
-
-```python
-from lumen.documents.connectors.transport import OutboundPolicy
-
-policy = OutboundPolicy(https=["https://files.example.org", "https://cdn.example.org"])
-```
-
-The default policy allows no destinations. Origins match the scheme, host and port exactly. Each request starts on the connection's origin. The worker checks every DNS answer on every hop, connects directly to a checked public address and verifies TLS against the hostname. It ignores proxy environment variables and drops caller headers on an origin change. Only list an origin under `public_http` for public files without credentials, query strings or custom headers. HTTPS cannot redirect to HTTP.
-
-The defaults are 120 requests per minute per policy (including redirects), three redirects, 30 seconds from DNS through the last byte and 64 MiB per response. The transport accepts uncompressed GET and HEAD responses. For an SDK that opens its own sockets, pass explicit, nonblank credentials to `transport.sdk(credentials)`. The operator must install an `sdk_egress` factory for that exact HTTPS origin and enforce the destination with a network policy. The factory must disable redirects, proxies and default credential discovery, honor `timeout` and `max_bytes`, and call `before_request()` for each request. Leave the mapping empty if you cannot enforce these constraints.
-
-For a server integration, construct `lumen.flowdash.document_connections.DocumentConnections(store, project, connector, policy)` with a `lumen.flowdash.connectors.Connector` whose fields include `endpoint` and whose `build` accepts a `RemoteConnection`. Resolve credentials with `connection.credentials()` at request time and stream the body with `async for chunk in response.chunks()` inside `async with connection.transport().open("GET", url) as response`. Use only the plain display label in titles and keep provider metadata and responses out of logs.
-
-Set `FLOWDASH_SECRET_KEY` on the signed-in server. Call `save(collection, values)` on a worker thread and keep only the returned reference in configuration. `describe(collection, ref)` returns the public card; pass `bind(collection, ref)` to `SyncJob`. Locations and checkpoints are encrypted in private project storage. `${VARIABLE}` credentials follow `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` and are checked again at use. There is no ambient cloud login. To switch to operator identity, supply a location-specific `identity` callback, leave credential fields blank and pass `use_identity=True` on save. This discards the saved credentials.
-
-For a remote provider, set `RemoteItem.content_hash` to a stable content checksum such as S3 ChecksumSHA256, Azure Content-MD5 or Google Drive md5Checksum. Use an ETag only when it identifies the bytes. Sync compares this value with the last indexed checksum after removal. If the provider has no checksum, set `changed_at` to its modification time in Unix seconds. Sync then compares size and modification time, so touching a timestamp can count as a replacement. Without either value the file stays excluded.
-
-When editing with `replaces=ref`, blank secrets retain their values only if every location field is unchanged. Once you have bound a sync job, use a new collection for a different destination. Raise `PermissionError` from `stat` or `stream` to hide just that item. A `ConnectionDenied` error, including an HTTP 401 or 403 from the transport, hides the whole collection until a successful resync. A timeout or rate limit keeps the previous authorized versions available for retry.
-
+Token refreshes are serialized across coroutines and workers via a SQLite lease and rotated atomically in encrypted storage so concurrent refreshes issue one request. Disconnecting, receiving `invalid_grant` or losing provider permission immediately closes access to the collection's documents, cancels active reads and syncs, and purges stored credentials. A revoked connection stays unavailable until the same owner completes a verified reconnect to the exact same provider account, tenant and client ID.
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.
@@ -445,7 +477,7 @@ Selecting a source node shows its spec as YAML, read only, in the code panel und
 
 A SQL or metric node has one output, its `result`, and FlowDash converts it to what each input it feeds takes: a Lumen node gets the query as a pipeline, a component that takes a DataFrame gets its rows, one that takes a number, such as a KPI, gets the value of a result of one row of one number, and another SQL node's `source` gets the source plus the result as one more table. The node's output panel shows the result, with one line per connected input saying what it gets, e.g. *kpi gets 42*. Dashboards saved with the former outputs `pipeline`, `data` and `value` still load: their edges are read from `result`, converted to the form the old output had.
 
-Charts, tables, maps and grids are FlowDash's own views (`Views/VegaLite`, `Views/Table`, `Views/DeckGL`, `Views/Grid`), which take any node's output on their `data` input; Lumen adds its chart design to theirs. Dashboards, reports and project files saved with Lumen's former views (`Lumen/view`, `Lumen/table_view`, `Lumen/deckgl`) and their `pipeline` input still load, under the built-in ids.
+Charts, tables, maps and grids are FlowDash's own views (`Views/VegaLite`, `Views/Table`, `Views/DeckGL`, `Views/Grid`), which take any node's output on their `data` input; Lumen adds its chart design to theirs. `lumen serve` rewrites the dashboards, reports and chats its store saved with Lumen's former views (`Lumen/view`, `Lumen/table_view`, `Lumen/deckgl`) to the built-in views when it starts, with their `pipeline` input as `data`, and `lumen run` does the same for a dashboard file it loads.
 
 Edges between Lumen nodes carry a Lumen pipeline rather than a table of rows, so the work happens in the source's engine. A table node fetches nothing by itself. A filter node fed by a widget, say a Select on `species`, adds `WHERE "species" = 'Adelie'` and the row limit to the query the source runs, rather than Lumen filtering all rows after fetching them. A filter's value can be a single value, a list (from a MultiChoice) or a `(start, end)` range; an empty value keeps every row.
 
@@ -516,7 +548,7 @@ The agent's `list_tables` lists the app's metrics with their descriptions, forma
 
 ## What's removed in 2.0
 
-Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is no converter for 1.x YAML specs: rebuild a dashboard in the FlowDash editor, or with Lumen's agent. The Python data APIs (`Source`, `Pipeline`, the SQL transforms, `ConstantFilter`, `WidgetFilter`, `ParamFilter`, `Columns`, `Iloc`, `Range` and the views) stay, as does the Lumen AI explorer served by `lumen-ai serve`.
+Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is no converter for 1.x YAML specs: rebuild a dashboard in the FlowDash editor, or with Lumen's agent. The Python data APIs (`Source`, `Pipeline`, the SQL transforms, `ConstantFilter`, `WidgetFilter`, `ParamFilter`, `Columns`, `Iloc`, `Range` and the views) stay. The Lumen AI explorer and its `lumen-ai serve` command are removed too: ask questions in the FlowDash app's Ask or with the notebook API.
 
 | Removed | Replacement |
 | --- | --- |
@@ -532,4 +564,5 @@ Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is 
 | `Pipeline.precache` | None. Source caching (`cache_dir`, `cache_per_query`) stays. |
 | Full-table downloads in a dashboard (`Download` in a layout, CSV, JSON, XLSX and Parquet) | A node's data preview downloads its rows as CSV; reports export to HTML, PDF, DOCX, Markdown and notebooks. |
 | The REST provider (`panel serve --rest-provider lumen`, `lumen.rest.publish`) | None. |
+| The Lumen AI explorer: the `lumen-ai serve` command and its options (`--provider`, `--api-key`, `--model`, `--agents` and the rest), `ExplorerUI`, `ChatUI`, and the `lumen.ai` agents, coordinators, tools, source controls, reports, stories, embeddings and vector stores | Ask in the FlowDash app served by `lumen serve`, whose agent takes its models from `--agent-model` or the project file's `ai:` section, and the notebook API (`lumen.read(...).ask(...)`). |
 | `IntakeSource`, `IntakeSQLSource`, `IntakeDremioSource` and `IntakeDremioSQLSource` | None. Materialize the data to files or a database Lumen reads (DuckDB, SQLAlchemy, Snowflake, BigQuery). |

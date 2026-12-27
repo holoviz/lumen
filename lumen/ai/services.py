@@ -2,6 +2,8 @@ import json
 import os
 
 from abc import abstractmethod
+from collections.abc import Callable
+from typing import Any
 
 import openai
 import param
@@ -22,6 +24,56 @@ PROVIDER_ENV_VARS = {
     "openrouter": "OPENROUTER_API_KEY",
     "kilo": "KILO_API_KEY",
 }
+
+
+def from_environment(params: dict, **readers: Callable[[], Any]) -> dict[str, Callable[[], Any]]:
+    """
+    Fill each setting params does not give from the environment, leaving a
+    setting the environment does not hold at its default. Returns the readers
+    of the settings left to the environment, for ``remember_environment``.
+    """
+    taken = {}
+    for name, read in readers.items():
+        if name in params:
+            continue
+        taken[name] = read
+        if (value := read()) is not None:
+            params[name] = value
+    return taken
+
+
+def remember_environment(obj: param.Parameterized, taken: dict[str, Callable[[], Any]]) -> None:
+    """Record which of obj's settings came from the environment and the values they had, for ``refresh_environment``."""
+    tracked = obj.__dict__.setdefault("_environment", {})
+    for name, read in taken.items():
+        tracked[name] = (read, getattr(obj, name))
+
+
+def refresh_environment(obj: Any) -> None:
+    """
+    Read again, together, the settings obj took from the environment, so a
+    client made now pairs the current key with the current endpoint, never
+    a key copied at construction with an endpoint the SDK reads now. A
+    variable since unset gives the setting's default again, so a removed key
+    refuses rather than lingers. A setting changed by hand is explicit from
+    then on and kept.
+    """
+    tracked = getattr(obj, "__dict__", {}).get("_environment")
+    if not tracked:
+        return
+    updates = {}
+    for name, (read, taken) in list(tracked.items()):
+        if getattr(obj, name) != taken:
+            del tracked[name]
+            continue
+        value = read()
+        if value is None:
+            value = obj.param[name].default
+        if value != taken:
+            updates[name] = value
+            tracked[name] = (read, value)
+    if updates:
+        obj.param.update(updates)
 
 
 class ServiceMixin(param.Parameterized):
@@ -243,16 +295,12 @@ class APIKeyServiceMixin(ServiceMixin):
     api_key_env_var: str = ""
 
     def __init__(self, **params):
-        if "api_key" not in params and self.api_key_env_var:
-            # Only override when the variable is actually set. os.environ.get
-            # returns None otherwise, which overwrote subclass defaults: Ollama
-            # declares api_key="ollama" and does not accept None, so it could
-            # not be constructed at all unless OPENAI_API_KEY happened to be
-            # set, despite needing no key of its own.
-            api_key = os.environ.get(self.api_key_env_var)
-            if api_key:
-                params["api_key"] = api_key
+        taken = {}
+        if variable := self.api_key_env_var:
+            # An unset or empty variable leaves the default, e.g. Ollama's api_key="ollama"
+            taken = from_environment(params, api_key=lambda: os.environ.get(variable) or None)
         super().__init__(**params)
+        remember_environment(self, taken)
 
     def _instantiate_client_kwargs(self, **extra_kwargs) -> dict:
         kwargs = {}
@@ -316,9 +364,9 @@ class AzureMistralAIMixin(MistralAIMixin):
         The Azure Mistral endpoint URL.""")
 
     def __init__(self, **params):
-        if "endpoint" not in params:
-            params["endpoint"] = os.environ.get("AZUREAI_ENDPOINT_URL")
+        taken = from_environment(params, endpoint=lambda: os.environ.get("AZUREAI_ENDPOINT_URL"))
         super().__init__(**params)
+        remember_environment(self, taken)
 
     def _instantiate_client(self, **extra_kwargs):
         """
@@ -379,9 +427,9 @@ class AzureOpenAIMixin(OpenAIMixin):
         The Azure AI Studio endpoint.""")
 
     def __init__(self, **params):
-        if "endpoint" not in params:
-            params["endpoint"] = os.environ.get("AZUREAI_ENDPOINT_URL")
+        taken = from_environment(params, endpoint=lambda: os.environ.get("AZUREAI_ENDPOINT_URL"))
         super().__init__(**params)
+        remember_environment(self, taken)
 
     def _instantiate_client_kwargs(self, **extra_kwargs) -> dict:
         kwargs = super()._instantiate_client_kwargs()
@@ -426,10 +474,10 @@ class BedrockMixin(param.Parameterized):
     def __init__(self, **params):
         if "aws_secret_access_key" in params:
             params["api_key"] = params.pop("aws_secret_access_key")
-        if "api_key" not in params:
-            params["api_key"] = os.environ.get("AWS_SECRET_ACCESS_KEY")
-        if "aws_access_key_id" not in params:
-            params["aws_access_key_id"] = os.environ.get("AWS_ACCESS_KEY_ID")
-        if "aws_session_token" not in params:
-            params["aws_session_token"] = os.environ.get("AWS_SESSION_TOKEN")
+        taken = from_environment(
+            params, api_key=lambda: os.environ.get("AWS_SECRET_ACCESS_KEY"),
+            aws_access_key_id=lambda: os.environ.get("AWS_ACCESS_KEY_ID"),
+            aws_session_token=lambda: os.environ.get("AWS_SESSION_TOKEN"),
+        )
         super().__init__(**params)
+        remember_environment(self, taken)

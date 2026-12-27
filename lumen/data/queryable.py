@@ -157,13 +157,14 @@ def _source_sql_column_types(
     if source is None or not table:
         return {}
     conn = getattr(source, "_connection", None)
-    if conn is not None and hasattr(source, "_execute_resolving_tables") and hasattr(source, "get_sql_expr"):
+    if conn is not None and hasattr(source, "_statement") and hasattr(source, "get_sql_expr"):
         try:
             sql_expr = source.get_sql_expr(table)
             schema_sql = SQLLimit(limit=0, read=dialect, write=dialect).apply(sql_expr)
             params = getattr(source, "table_params", {}).get(table)
-            with conn.cursor() as cur:
-                res = source._execute_resolving_tables(cur, schema_sql, params)
+            # Read as the source reads it, so derived tables resolve
+            with source._statement(schema_sql) as (cur, sql):
+                res = cur.execute(sql, params) if params else cur.execute(sql)
                 return {str(d[0]): str(d[1]) for d in (res.description or ())}
         except Exception:
             return {}

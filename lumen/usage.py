@@ -45,7 +45,7 @@ class UsageCollector:
         self._lock = Lock()
 
     def __deepcopy__(self, memo):
-        # Param copies the default LLM when initializing an ExplorerUI.
+        # Param deep-copies parameter defaults, such as an LLM holding a collector.
         copied = type(self)()
         memo[id(self)] = copied
         copied._records = deepcopy(self.records, memo)
