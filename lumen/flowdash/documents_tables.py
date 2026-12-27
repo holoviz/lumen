@@ -350,6 +350,12 @@ class DocumentTables:
 
     def unpublish(self, ref: str) -> None:
         self._publications.unpublish(ref)
+        try:
+            with self._session._store.transaction(write=True) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'table_cards'").fetchone():
+                    db.execute("DELETE FROM table_cards WHERE source_ref = ?", (ref,))
+        except (DocumentError, sqlite3.Error):
+            pass
         self._changed('unpublish_table', ref)
 
     def _changed(self, action, ref):

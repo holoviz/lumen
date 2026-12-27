@@ -127,6 +127,16 @@ def cleanup_index(db: sqlite3.Connection, now: float) -> None:
                     WHERE d.deleted_at IS NULL
                 ))
         ''', (now - 3600,))
+    if (
+        _fts5(db)
+        and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'table_cards'").fetchone()
+        and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'document_tables'").fetchone()
+    ):
+        db.execute('''
+            DELETE FROM table_cards
+            WHERE source_ref LIKE 'document_%'
+              AND source_ref NOT IN (SELECT ref FROM document_tables)
+        ''')
 
 
 class Glyphs(Sequence):

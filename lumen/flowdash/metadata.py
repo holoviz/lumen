@@ -110,8 +110,10 @@ def _identity_name(app: t.Any) -> str:
 
 def _invalidate_agent_metaset(source: Source) -> None:
     from .home import forget_columns
+    from .table_cards import mark_table_cards_dirty
 
     forget_columns(source)
+    mark_table_cards_dirty(source)
     try:
         from ..agent.data import invalidate_metaset
     except Exception:

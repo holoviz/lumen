@@ -10,11 +10,12 @@ def _quoted(value: Any, default: str) -> str:
 
 
 def _node(args: dict) -> str:
-    return _quoted(args.get("name"), "a node")
+    return _quoted(args.get("node_id") or args.get("name"), "a node")
 
 
 TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "list_tables": lambda a: f"Look at {a['node']}" if a.get("node") else "Look at the tables",
+    "find_tables": lambda a: f"Search tables for {a['query']}" if a.get("query") else "Search tables",
     "describe_table": lambda a: f"Describe {_quoted(a.get('table'), 'a table')}",
     "distinct_values": lambda a: (
         f"Look up the values of {_quoted(a.get('column'), 'a column')}"
@@ -27,6 +28,7 @@ TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
     "add_chart": lambda a: f"Chart {_node(a)}",
     "add_table": lambda a: f"Show the table {_node(a)}",
     "add_map": lambda a: f"Map {_node(a)}",
+    "add_row_map": lambda a: f"Map rows of {_quoted(a.get('data'), _node(a))}",
     "add_text": lambda a: f"Write {_node(a)}",
     "update_chart": lambda a: f"Change the chart {_node(a)}",
     "add_kpi": lambda a: f"Add the KPI {_quoted(a.get('label'), _node(a))}",

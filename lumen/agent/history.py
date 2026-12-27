@@ -23,7 +23,7 @@ from pydantic_ai.messages import (
 from .citations import QUOTED, Evidence
 
 # Tools whose results only inform a query, and the tools that place or change one.
-LOOKUP_TOOLS = frozenset({"list_tables", "describe_table", "distinct_values", "run_sql", "check_data"})
+LOOKUP_TOOLS = frozenset({"list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "check_data"})
 PLACING_TOOLS = frozenset({"add_sql", "add_chart", "update_chart"})
 
 SUPERSEDED = "[Shown before a node was placed; call the tool again if you need it.]"
