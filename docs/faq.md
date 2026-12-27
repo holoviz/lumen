@@ -36,10 +36,11 @@ Yes, fully open source (BSD 3-Clause). Costs:
 
 ## Can I use Lumen offline?
 
-Yes. Install with local LLM:
+Yes, with a local Ollama server:
 
 ```bash
-pip install 'lumen[ai-llama]'
+ollama pull gpt-oss:20b
+lumen serve data.csv --agent-model ollama:gpt-oss:20b
 ```
 
 See [Choose models and providers](how-to/models/providers.md) and [Run on local models](how-to/models/local-models.md) for setup.

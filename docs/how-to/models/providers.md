@@ -12,7 +12,7 @@
 
 ## Pick a provider
 
-Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and names every model as `<provider>:<model>`. The base install includes the OpenAI client, which covers OpenAI, OpenRouter and Ollama's OpenAI-compatible server. Other cloud providers need their optional extra and API key.
+Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and names every model as `<provider>:<model>`. The base install includes the OpenAI client, which covers OpenAI, Azure OpenAI, OpenRouter and Ollama's OpenAI-compatible server. Other cloud providers need their optional extra and API key.
 
 === "OpenAI"
 
@@ -65,11 +65,12 @@ Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and names 
       --agent-model ollama:gpt-oss:20b --show
     ```
 
-OpenRouter lets you reach models from several vendors through one `OPENROUTER_API_KEY` using `openrouter:<vendor>/<model>`, such as `openrouter:openai/gpt-6-luna` or `openrouter:anthropic/claude-sonnet-5-5`.
+OpenRouter lets you reach models from several vendors through one `OPENROUTER_API_KEY` using `openrouter:<vendor>/<model>`, such as `openrouter:openai/gpt-6-luna` or `openrouter:anthropic/claude-sonnet-5.5`.
 
 | Provider | Model prefix | Install extra | Environment variable |
 | --- | --- | --- | --- |
 | OpenAI | `openai:<model>` | *(included)* | `OPENAI_API_KEY` |
+| Azure OpenAI | `azure:<deployment>` | *(included)* | `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY`, `OPENAI_API_VERSION` |
 | OpenRouter | `openrouter:<vendor>/<model>` | *(included)* | `OPENROUTER_API_KEY` |
 | Ollama (local) | `ollama:<model>` | *(included)* | *(none; optional `OLLAMA_BASE_URL` or `OLLAMA_HOST`)* |
 | Anthropic | `anthropic:<model>` | `lumen[ai-anthropic]` | `ANTHROPIC_API_KEY` |

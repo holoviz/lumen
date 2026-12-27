@@ -103,7 +103,7 @@ Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and uses `
     export GOOGLE_API_KEY="..."
     ```
 
-    Model string: `google-gla:gemini-3.8-flash`
+    Model string: `google:gemini-3.8-flash`
 
 === "Local (Ollama)"
 

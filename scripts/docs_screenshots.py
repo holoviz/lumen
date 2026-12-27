@@ -667,7 +667,7 @@ def _capture_model_picker(browser: Browser, cfg: CaptureConfig, section_dir: Pat
         env.pop("ANTHROPIC_API_KEY", None)
         cmd = [
             _lumen_bin(), "serve", PENGUINS_URL,
-            "--agent-model", f"{cfg.model}=Luna",
+            "--agent-model", "openrouter:openai/gpt-6-luna=Luna",
             "--agent-model", "ollama:gpt-oss:20b=Local",
             "--agent-model", "anthropic:claude-sonnet-5-5=Sonnet",
             "--port", str(port),
