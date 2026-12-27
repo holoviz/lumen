@@ -215,7 +215,8 @@ def add_analysis(args: Mapping[str, Any], _result: Any) -> StepText:
 
 
 def add_kpi(args: Mapping[str, Any], _result: Any) -> StepText:
-    label = _name(args.get("label"), "") or _name(args.get("column"), "") or _name(args.get("name"), "")
+    node_id = args.get("node_id", args.get("name"))
+    label = _name(args.get("label"), "") or _name(args.get("column"), "") or _name(node_id, "")
     return StepText(
         f"Added the KPI {label}" if label else "Added a KPI", summary="added a KPI", running="Adding a KPI",
         failed=f"Couldn't add the KPI {label}" if label else "Couldn't add a KPI",

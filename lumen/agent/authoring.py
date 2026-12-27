@@ -245,6 +245,13 @@ def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: li
     When data sharing withholds those columns, a refusal names only the
     fields of the spec that ``data`` lacks, never the columns it has.
     """
+    if view.view_type == "table" and isinstance(spec, dict):
+        frozen = spec.get("frozen_columns")
+        if type(frozen) is int and frozen >= 0:
+            # The stored spec and update_chart's reply would name the columns.
+            if frozen and (not data or not node_disclosure(ops, data).labels):
+                raise ValueError("Cannot expand frozen_columns without visible column names.")
+            spec = {**spec, "frozen_columns": columns[:frozen]}
     try:
         return view.check_spec(spec, columns)
     except ValueError:
@@ -754,8 +761,8 @@ def add_table(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[st
         name: snake_case name saying what the table shows; a table of this name is replaced
             by this one in its tile.
         spec: Optional table options naming the node's columns: page_size, layout,
-            show_index, header_filters, frozen_columns, hidden_columns, sorters
-            ([{"field": ..., "dir": "desc"}], dir defaults to "asc"), titles and widths.
+            show_index, header_filters, frozen_columns (column names or a count from the left),
+            hidden_columns, sorters ([{"field": ..., "dir": "desc"}], dir defaults to "asc"), titles and widths.
         formatters: How to draw a column's cells, a name or {"type": name, ...params}:
             "number" with thousands separators and "decimals" (default 0 for whole numbers,
             else 2), "money" ("symbol", "decimals"), "progress" ("min", "max"), "star",

@@ -125,6 +125,19 @@ def test_add_kpi_reuses_the_value_of_a_one_cell_sql_node(ctx, session):
     assert instance(session.ops, "capacity_kpi").value == 8.5
 
 
+def test_add_kpi_suggests_a_free_node_id_for_another_card(ctx, session):
+    schema = kpi_toolset().tools["add_kpi"].tool_def.parameters_json_schema
+    assert "node_id" in schema["required"] and "name" not in schema["properties"]
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw FROM turbines")
+    add_kpi(ctx, "totals", "headline", column="turbines")
+    with pytest.raises(ModelRetry, match="'headline' is taken.*node_id='headline_2'"):
+        add_kpi(ctx, "totals", "headline", column="capacity_kw")
+    add_kpi(ctx, "totals", "headline_2", column="capacity_kw")
+    assert top_bar(session) == ["headline", "headline_2"]
+    assert instance(session.ops, "headline").value == 5
+    assert instance(session.ops, "headline_2").value == 8500
+
+
 def test_add_kpi_splits_a_row_of_several_measures_into_one_kpi_each(ctx, session):
     session.add_sql("headline", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw, "
                                 "AVG(t_hh) AS avg_hub_height, 0.4 AS tx_share FROM turbines")
@@ -996,7 +1009,7 @@ async def test_playtest_kpis_requested_by_name_show_in_the_top_bar():
     session, _ = _layout_session(
         ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "headline", "sql": sql}),
-        ("add_kpi", {"data": "headline", "name": "kpi"}),
+        ("add_kpi", {"data": "headline", "node_id": "kpi"}),
         "Added three KPI cards in the top bar.",
     )
     try:

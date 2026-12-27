@@ -589,6 +589,16 @@ def effort(body):
 
 
 @pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
+async def test_sonnet_56_starts_at_low_effort_without_a_rejected_request():
+    model, bodies = openrouter("anthropic/claude-sonnet-5.6", refuse=lambda body: MANDATORY if effort(body) == "none" else None)
+    turn, = await ask(model, "Hi")
+
+    assert turn.error is None and turn.output == "ok"
+    assert [effort(body) for body in bodies] == ["low"]
+    assert bodies[0]["max_tokens"] == REASONING_MAX_TOKENS
+
+
+@pytest.mark.skipif(not PYDANTIC_AI_OPENAI_AVAILABLE, reason="conda-forge's instructor caps openai<3.0, below what pydantic-ai's openai support needs")
 async def test_a_model_refusing_reasoning_off_is_asked_again_at_low_effort():
     model, bodies = openrouter("z-ai/glm-9-unknown", refuse=lambda body: MANDATORY if effort(body) == "none" else None)
     first, second = await ask(model, "Hi", "Again")
@@ -884,6 +894,19 @@ async def test_set_config_checks_and_runs_sql_and_chart_specs():
     assert isinstance(result, ToolReturnPart) and "Result: 2 rows" in result.model_response_str()
     assert all(not isinstance(returned(index), ToolReturnPart) or returned(index).outcome == "retried" for index in (4, 5, 6))
     assert "COUNT(*)" in config["sql"] and turn.error is None
+
+
+@pytest.mark.parametrize("question", ["Why is the total 90?", "Is the total really 90?"])
+async def test_explanation_can_check_sql_without_placing_a_node(question):
+    answer = "Yes, the total includes cancelled orders."
+    model, requests = script(
+        [ToolCallPart("list_tables", {})],
+        [ToolCallPart("run_sql", {"sql": "SELECT SUM(amount) AS total FROM orders"})],
+        [TextPart(answer)],
+    )
+    turn, = await ask(model, question)
+    assert turn.error is None and turn.output == answer
+    assert not turn.nodes and len(requests) == 3
 
 
 async def test_an_answer_from_run_sql_alone_is_sent_back_to_be_placed():
@@ -1327,6 +1350,30 @@ async def test_add_table_shows_a_nodes_rows_and_checks_its_spec(ctx, session):
     with pytest.raises(ModelRetry, match="No node 'nothing'"):
         add_table(ctx, "nothing", "other")
     assert "other" not in _graph.nodes(session.ops)
+
+
+@pytest.mark.parametrize(("frozen", "expected"), [
+    (0, []), (1, ["region"]), (3, ["region", "total"]), (["total"], ["total"]),
+])
+async def test_add_table_freezes_columns_by_count_or_name(ctx, session, frozen, expected):
+    await add_sql(ctx, "data", "paid_by_region", BY_REGION)
+    add_table(ctx, "paid_by_region", "rows", {"frozen_columns": frozen})
+    assert _graph.config_of(session.ops, "rows")["spec"]["frozen_columns"] == expected
+
+
+def test_frozen_column_count_does_not_copy_withheld_pivot_headings_into_the_spec(ctx, session, monkeypatch):
+    monkeypatch.setattr(data_module.sharing, "share", "schema")
+    session.add_sql("pivoted", "PIVOT customers ON customer USING count(*)")
+    with pytest.raises(ModelRetry, match="visible column names"):
+        add_table(ctx, "pivoted", "rows", {"frozen_columns": 2})
+    assert "rows" not in _graph.nodes(session.ops)
+
+
+@pytest.mark.parametrize("frozen", [-1, True, 1.5])
+async def test_add_table_refuses_invalid_frozen_column_counts(ctx, session, frozen):
+    await add_sql(ctx, "data", "paid_by_region", BY_REGION)
+    with pytest.raises(ModelRetry, match="frozen_columns"):
+        add_table(ctx, "paid_by_region", "rows", {"frozen_columns": frozen})
 
 
 async def test_list_tables_lists_any_lumen_view_node(ctx, session):

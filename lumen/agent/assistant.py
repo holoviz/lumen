@@ -59,6 +59,8 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
   describe_table gives the full detail of the columns you use, and distinct_values the
   stored form of each text value you filter on. run_sql is for checks of your own; the
   user does not see its result.
+- When asked why or whether a result is really correct, check with run_sql and explain
+  in your reply without placing nodes.
 - When a metric in list_tables answers the question, place it with add_metric instead of
   writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
 - When an analysis in list_tables fits the request, run it on a data node with add_analysis.
@@ -79,7 +81,7 @@ agreed metrics); add_chart and add_table can show a SQL, metric, table or filter
   add_sql(source=<its SQL node>), and order that query yourself.
 - To join earlier results, pass their SQL nodes as a list, add_sql(source=[<node>, <node>]),
   and join their tables by name in one query.
-- Every number you state must come from a node; never compute or estimate one yourself.
+- Take numbers from nodes or, for explanations, run_sql. Never compute or estimate them yourself.
 - Meet every scope the request names, e.g. a period, place or group: filter the nodes to it, and
   never title a result with a scope its numbers do not have. A mean across groups is the mean
   over their rows, not of the groups' means. Leave groups with very few rows out of a ranking or
@@ -173,6 +175,9 @@ OPENAI_SYSTEMS = frozenset({"openai", "azure", "ollama"})
 
 def model_settings_for(model: Any) -> dict[str, Any]:
     """The agent's default settings for requests to ``model``, a pydantic-ai model."""
+    # OpenRouter requires reasoning on Sonnet 5.6 even when the model profile does not.
+    if _model_key(model) == "openrouter:anthropic/claude-sonnet-5.6":
+        return {**OTHER_MODEL_SETTINGS, "thinking": "low"}
     return dict(MODEL_SETTINGS if getattr(model, "system", None) in OPENAI_SYSTEMS else OTHER_MODEL_SETTINGS)
 
 
@@ -675,7 +680,9 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         if last is not None and last.finish_reason == "length":
             raise ModelRetry(CUT_OFF)
         if answered_from_run_sql(ctx.messages):
-            raise ModelRetry(UNPLACED)
+            prompt = ctx.prompt if isinstance(ctx.prompt, str) else ""
+            if not re.match(r"\s*(?:why\b|explain\b|(?:is|are)\b[^?!.]*\breally\b)", prompt, re.IGNORECASE):
+                raise ModelRetry(UNPLACED)
         if shape_check and needs_shape_check(ctx.messages) and not single_value(ctx.deps.ops, ctx.messages):
             raise ModelRetry(SHAPE_CHECK)
         if (message := guard.review(ctx)) is not None:

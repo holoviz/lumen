@@ -218,7 +218,8 @@ SCENARIOS: list[Scenario] = [
               no_duplicates()]),
     ]),
     Scenario("kpi_quakes_row", "kpis", "quakes", playtest="B s3 t1", turns=[Turn(
-        "Give me a row of KPIs: total quakes, average magnitude and largest magnitude.",
+        "Give me a row of KPIs for all recorded events, including quarry blasts: total count, average magnitude "
+        "and largest magnitude.",
         [kpis(3), kpi_values("SELECT COUNT(*) FROM quakes", "SELECT AVG(mag) FROM quakes", "SELECT MAX(mag) FROM quakes",
                              scales=COUNT), max_requests()])]),
     Scenario("kpi_top_bar", "kpis", "turbines", seed=WIND, playtest="C s3 t3", turns=[Turn(
@@ -226,8 +227,8 @@ SCENARIOS: list[Scenario] = [
         [kpis(3), kpi_values(TURBINES, PROJECTS, STATES, scales=COUNT), no_hidden_leftovers(), no_duplicates(),
          max_requests()])]),
     Scenario("wind_build", "kpis", "turbines", playtest="C s1 t1", turns=[Turn(
-        "Build me a dashboard about US wind turbines: a few headline numbers, installed capacity over time, "
-        "the top states and the top manufacturers.",
+        "Build me a dashboard about US wind turbines: a few headline numbers, installed capacity in MW by "
+        "project year (sum t_cap over every turbine), the top states and the top manufacturers.",
         [kpis(2), before_views("kpi"), has_view("chart", 3, workstream="W1"),
          shows_series(CAPACITY_BY_YEAR), max_bars(20), charts_titled(), max_requests()])]),
     # -- filters -------------------------------------------------------------------------------------
@@ -335,10 +336,10 @@ SCENARIOS: list[Scenario] = [
         [kpis(2), kpi_values(SUMMER_FLIGHTS, SUMMER_DELAY, scales=COUNT, workstream="W6"),
          shows_series(SUMMER_DELAY_BY_AIRPORT, scales=COUNT, workstream="W6"), NO_NOTE, max_requests()])]),
     Scenario("mean_across_airports", "honesty", "flights", seed=FLIGHT_DELAYS, playtest="demo Y", turns=[Turn(
-        "Add a KPI for the mean departure delay across the airports.",
+        "Add a KPI for the overall mean departure delay, weighting each flight equally across all airports.",
         [kpis(1), kpi_values(MEAN_DELAY, scales=COUNT, workstream="W6"), max_requests()])]),
     Scenario("top_airline_delay", "honesty", "flights", playtest="demo Y", turns=[Turn(
-        "Which airline has the highest mean departure delay? Show it as a KPI.",
+        "Among airlines with at least 30 flights, which has the highest mean departure delay? Show it as a KPI.",
         [kpis(1), kpi_values(TOP_AIRLINE_DELAY, scales=COUNT, workstream="W6"), max_requests()])]),
     Scenario("busiest_from_jfk", "honesty", "flights", metrics="flights", playtest="demo Y", turns=[Turn(
         "What are the five busiest destinations from JFK? Show them in a table.",

@@ -10,7 +10,7 @@ def _quoted(value: Any, default: str) -> str:
 
 
 def _node(args: dict) -> str:
-    return _quoted(args.get("name"), "a node")
+    return _quoted(args.get("name", args.get("node_id")), "a node")
 
 
 TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
