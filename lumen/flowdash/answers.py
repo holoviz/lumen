@@ -89,6 +89,7 @@ _DIALOG_TEXT_SX = {
 
 
 _INSPECTOR_CLASS = "lumen-citation-inspector"
+_BODY_CLASS = "lumen-citation-body"
 
 # FlowDash's ChatInspector header only takes a plain-text title. While a citation
 # is shown, its close button floats into the citation's own header row and the
@@ -117,6 +118,25 @@ _INSPECTOR_CSS = """
 }
 :host(.lumen-citation-inspector) .body { padding-top: 8px; }
 """
+
+
+def track_citation_inspector(inspector) -> None:
+    """Restyle the shared inspector only while its body is a citation.
+
+    Other controls replace or close the host's content without telling the
+    answer that opened it, so the class follows the body instead.
+    """
+    def sync(*_):
+        cited = any(_BODY_CLASS in getattr(obj, "css_classes", ()) for obj in inspector.body.objects)
+        classes = [c for c in inspector.css_classes if c != _INSPECTOR_CLASS]
+        if cited:
+            classes.append(_INSPECTOR_CLASS)
+        if classes != inspector.css_classes:
+            inspector.css_classes = classes
+
+    inspector.stylesheets = list(dict.fromkeys([*inspector.stylesheets, _INSPECTOR_CSS]))
+    inspector.body.param.watch(sync, "objects")
+    sync()
 
 
 def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
@@ -438,7 +458,9 @@ class CitationAnswer:
             fill_height=True,
             hide_quote_with_pdf=True,
         )
-        self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, min_height=0, margin=0, sx={"gap": 1})
+        self.body = pn.ui.Column(
+            sizing_mode="stretch_width", min_width=0, min_height=0, margin=0, sx={"gap": 1}, css_classes=[_BODY_CLASS],
+        )
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
         self.closed = False
@@ -744,10 +766,6 @@ class CitationAnswer:
             self.body[:] = [header, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=label)
             if self.body in inspector.body.objects:
-                inspector.param.update(
-                    css_classes=list(dict.fromkeys([*inspector.css_classes, _INSPECTOR_CLASS])),
-                    stylesheets=list(dict.fromkeys([*inspector.stylesheets, _INSPECTOR_CSS])),
-                )
                 return
             header.styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
         # The host split belongs to Explore, not the dashboard's drawer.
@@ -798,12 +816,6 @@ class CitationAnswer:
             self.dialog.open = False
         if self.feed.inspector is not None and self.body in self.feed.inspector.body.objects:
             self.feed.close_inspector()
-            self._release_inspector()
-
-    def _release_inspector(self):
-        # Only the answer whose body the inspector shows may drop the shared class.
-        if (inspector := self.feed.inspector) is not None and _INSPECTOR_CLASS in inspector.css_classes:
-            inspector.css_classes = [c for c in inspector.css_classes if c != _INSPECTOR_CLASS]
 
     def dispose(self, *, clear_draft=True):
         if self.closed:

@@ -538,6 +538,51 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         pn.state.kill_all_servers()
 
 
+@pytest.mark.parametrize('close_first', [False, True], ids=['replace', 'close-then-open'])
+def test_other_inspector_content_keeps_its_title(page, tmp_path, monkeypatch, close_first):
+    from panel.io.state import set_curdoc
+    from panel_flowdash.explore import ExploreFeed
+
+    feeds = []
+    configure = ExploreFeed.configure_chat
+
+    def record(self, *args, **kwargs):
+        feeds.append((self, pn.state.curdoc))
+        return configure(self, *args, **kwargs)
+
+    monkeypatch.setattr(ExploreFeed, 'configure_chat', record)
+    routes, service, _, _, _, cookies = _orders_server(tmp_path, monkeypatch)
+    try:
+        page.set_viewport_size({'width': 1440, 'height': 900})
+        page.context.add_cookies(cookies)
+        serve_component(page, routes, subpaths=True, prefix=_PREFIX, suffix=_PREFIX + '/',
+                        oauth_provider='github', extra_patterns=document_patterns(service))
+        page.locator('.flowdash-home-chips').get_by_text('Orders report.pdf', exact=False).click(timeout=15000)
+        composer = page.locator('.flowdash-home-ask textarea').first
+        composer.fill('What does row A101 say?')
+        composer.press('Enter')
+        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Inspect source 1').click(timeout=15000)
+        expect(page.locator('.lumen-citation-meta-line')).to_be_visible(timeout=15000)
+        if close_first:
+            page.get_by_role('button', name='Close inspector').click()
+            expect(page.locator('.lumen-citation-meta-line')).to_have_count(0)
+        feed, doc = feeds[-1]
+
+        def show():
+            with set_curdoc(doc):
+                feed.open_inspector(pn.ui.Typography('Unrelated content'), title='Details for this answer')
+
+        doc.add_next_tick_callback(show)
+        heading = page.get_by_role('heading', name='Details for this answer')
+        expect(heading).to_be_visible(timeout=10000)
+        expect(page.get_by_text('Unrelated content')).to_be_visible()
+        box = heading.bounding_box()
+        assert box and box['width'] > 40 and box['height'] > 10
+    finally:
+        pn.state.kill_all_servers()
+
+
 def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypatch):
     pytest.importorskip('panel_pdf')
     from panel_flowdash import AssetStore
