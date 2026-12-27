@@ -743,13 +743,7 @@ def filter_notes(found: TextFilter, stored: list[tuple[str, int]], complete: boo
         loose = _like_regex(found.text, True)
         if cased := [(v, n) for v, n in missed if loose.fullmatch(v)]:
             kinds.append(("that match it ignoring case", cased))
-    if core.isalpha() and len(core) > 4:
-        tokens: dict[str, list[tuple[str, int]]] = {}
-        for v, n in missed:
-            for token in dict.fromkeys(re.findall(r"\b[A-Z]{2,3}\b", v)):
-                if _abbreviates(token, core):
-                    tokens.setdefault(token, []).append((v, n))
-        kinds += [(f"with {_quoted(token)} as a word", rows) for token, rows in tokens.items()]
+    kinds += [(f"with {_quoted(token)} as a word", rows) for token, rows in _pattern_abbreviations(found, missed).items()]
     if not kinds:
         if matched or not complete:
             return []
@@ -757,14 +751,97 @@ def filter_notes(found: TextFilter, stored: list[tuple[str, int]], complete: boo
         if near := closest(core, list(counts)):
             note += f" The closest stored values: {_counted([(v, counts[v]) for v in near])}."
         return [note]
+    return [_widen_note(found.table, clause, matched, kinds, complete)]
+
+
+def _widen_note(table: str, clause: str, matched: int, kinds: list[tuple[str, list[tuple[str, int]]]],
+                complete: bool) -> str:
+    """The note telling a filter which kinds of rows holding its text in another form it misses."""
     misses = []
     for what, rows in kinds:
         examples = sorted(rows, key=lambda item: -item[1])[:EXAMPLES_SHOWN]
         misses.append(f"{sum(n for _, n in rows)} rows {what}, e.g. {', '.join(_quoted(v) for v, _ in examples)}")
     if complete:
-        return [f"{clause} matches {matched} rows of {found.table}, not the {'; nor the '.join(misses)}. {WIDEN}"]
+        return f"{clause} matches {matched} rows of {table}, not the {'; nor the '.join(misses)}. {WIDEN}"
     # Counted over the most frequent values only, so what it matches is unknown and what it misses a minimum.
-    return [f"In {found.table}, {clause} misses at least {'; and at least '.join(misses)}. {WIDEN}"]
+    return f"In {table}, {clause} misses at least {'; and at least '.join(misses)}. {WIDEN}"
+
+
+def _abbreviation_rows(rows: list[tuple[str, int]],
+                       stands_for: Callable[[str, list[str], int], bool]) -> dict[str, list[tuple[str, int]]]:
+    """
+    The rows holding a two or three letter upper case word that
+    ``stands_for`` accepts, given the row's words and its place among them,
+    by that word.
+    """
+    tokens: dict[str, list[tuple[str, int]]] = {}
+    for v, n in rows:
+        parts = re.findall(r"\w+", v)
+        places: dict[str, list[int]] = {}
+        for i, part in enumerate(parts):
+            if re.fullmatch(r"[A-Z]{2,3}", part):
+                places.setdefault(part, []).append(i)
+        for token, at in places.items():
+            if any(stands_for(token, parts, i) for i in at):
+                tokens.setdefault(token, []).append((v, n))
+    return tokens
+
+
+def _pattern_abbreviations(found: TextFilter, rows: list[tuple[str, int]]) -> dict[str, list[tuple[str, int]]]:
+    """The rows holding an abbreviation of a pattern's text, when that text is one long enough word."""
+    core = found.text.strip("%_")
+    if found.op == "=" or not (core.isalpha() and len(core) > 4):
+        return {}
+    return _abbreviation_rows(rows, lambda token, parts, i: _abbreviates(token, core))
+
+
+def _in_place_of(token: str, parts: list[str], i: int, words: list[str], at: int) -> bool:
+    """
+    Whether ``token``, word ``i`` of a stored value's ``parts``, stands for
+    word ``at`` of a filter value's ``words``: it abbreviates that word and
+    either both end their values, as 'Ridgecrest, CA' does 'Northern
+    California', or it replaces just that word, as 'NE California' does.
+    """
+    if not (words[at].isalpha() and len(words[at]) > 4 and _abbreviates(token, words[at])):
+        return False
+    if at == len(words) - 1 and i == len(parts) - 1:
+        return True
+    low = [w.lower() for w in parts]
+    return low[:i] == [w.lower() for w in words[:at]] and low[i + 1:] == [w.lower() for w in words[at + 1:]]
+
+
+def equal_notes(filters: list[TextFilter], stored: list[tuple[str, int]], complete: bool,
+                covered: Callable[[str], bool] | None = None) -> list[str]:
+    """
+    What the ``=`` and IN filters on one column miss: the rows that hold
+    an abbreviation of a word of a value they match in that word's place,
+    either at the end of both or with every other word the same (see
+    ``_in_place_of``). Holding the place keeps out short words that merely
+    share letters with one, like the NE of '11 km NE of Ridgecrest' for
+    Northern or the GE of 'GE Wind' for Gamesa. Rows ``covered`` by the
+    query's other filters on the column are not missed.
+    """
+    equal = [found for found in filters if found.op == "="]
+    if not equal or not shares_values(equal[0].column.name, [v for v, _ in stored]):
+        return []
+    match = _any_of([_matches(found) for found in equal])
+    texts = list(dict.fromkeys(found.text for found in equal if any(_matches(found)(v) for v, _ in stored)))
+    words = [re.findall(r"\w+", text) for text in texts]
+    places = [(ws, at) for ws in words for at in range(len(ws))]
+    rows = [(v, n) for v, n in stored if not (match(v) or (covered and covered(v)))]
+    tokens = _abbreviation_rows(rows, lambda token, parts, i: any(
+        _in_place_of(token, parts, i, ws, at) for ws, at in places
+    ))
+    if not tokens:
+        return []
+    found = equal[0]
+    shown = [_quoted(text) for text in texts[:CLOSEST_SHOWN]]
+    if len(texts) > CLOSEST_SHOWN:
+        shown.append(f"and {len(texts) - CLOSEST_SHOWN} more")
+    name = format_name(found.column.name)
+    clause = f"{name} = {shown[0]}" if len(texts) == 1 else f"{name} IN ({', '.join(shown)})"
+    kinds = [(f"with {_quoted(token)} as a word", rows) for token, rows in tokens.items()]
+    return [_widen_note(found.table, clause, sum(n for v, n in stored if match(v)), kinds, complete)]
 
 
 def _adapter(source: Source):
@@ -845,4 +922,7 @@ async def query_notes(source: Source, sql: str, frame: Any,
         covered = _any_of([_matches(found) for found in filters])
         for found in filters:
             notes += filter_notes(found, *values, covered=covered)
+        # Rows a pattern on the column is already told it misses are not reported again for its = filters.
+        widened = {v for found in filters for rows in _pattern_abbreviations(found, values[0]).values() for v, _ in rows}
+        notes += equal_notes(filters, *values, covered=_any_of([covered, widened.__contains__]))
     return list(dict.fromkeys(notes))
