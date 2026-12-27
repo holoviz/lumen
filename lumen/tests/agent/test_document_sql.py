@@ -833,7 +833,7 @@ def test_document_sql_authoring_is_sequential_and_tracked_only():
         if isinstance(ts, FunctionToolset) and "add_sql" in ts.tools
     ]
     assert authoring.sequential and authoring.max_retries == 3
-    assert not {"add_text", "add_metric", "add_analysis"} & set(authoring.tools)
+    assert set(authoring.tools) == {"add_sql", "add_chart", "add_table", "add_map", "update_chart"}
 
 
 async def test_set_config_cannot_edit_text_nodes(env):

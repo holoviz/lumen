@@ -582,9 +582,8 @@ _FORBIDDEN_DOC_TOOLS = _FREE_TEXT_TOOLS | frozenset({
 })
 _MARKER_RE = re.compile(r"\[\[[a-f0-9]{24}\]\]")
 _VIEW_TOOLS = frozenset({"add_chart", "add_table", "add_map", "add_kpi"})
-# Authoring tools whose results DocumentSqlGuard does not record as SQL provenance;
-# they are not offered in a document-backed chat.
-_UNTRACKED_AUTHORING_TOOLS = frozenset({"add_text", "add_metric", "add_analysis"})
+# The only authoring tools offered in a document-backed chat: the ones DocumentSqlGuard tracks.
+_DOCUMENT_SQL_AUTHORING_TOOLS = frozenset({"add_sql", "add_chart", "add_table", "add_map", "update_chart"})
 _DEFAULT_READ_ONLY_TOOLS = frozenset({
     *(t.__name__ for t in documents.DOCUMENT_TOOLS),
     "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "check_data",
@@ -600,7 +599,7 @@ class DocumentSqlDeps(FlowDashDeps):
 
 
 def _sets_free_text(ops: Any, args: Any) -> bool:
-    """Whether a set_config call targets a text or source node, or a node that cannot be resolved."""
+    """Whether a set_config call targets a text or source node."""
     name = args.get("name") if isinstance(args, dict) else None
     if not isinstance(name, str):
         return False
@@ -732,7 +731,7 @@ def create_document_sql_agent(
     data = data_toolset()
     raw_authoring = authoring_toolset()
     safe_authoring = FunctionToolset[DocumentSqlDeps](
-        [tool.function for name, tool in raw_authoring.tools.items() if name not in _UNTRACKED_AUTHORING_TOOLS],
+        [tool.function for name, tool in raw_authoring.tools.items() if name in _DOCUMENT_SQL_AUTHORING_TOOLS],
         max_retries=3, sequential=True,
     )
     kpi = kpi_toolset()
