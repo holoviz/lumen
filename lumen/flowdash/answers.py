@@ -741,15 +741,14 @@ class CitationAnswer:
             # button joins this header row instead and the title stays as the
             # inspector's accessible name.
             header.styles = {**header.styles, "padding-right": "32px"}
-            inspector.param.update(
-                css_classes=list(dict.fromkeys([*inspector.css_classes, _INSPECTOR_CLASS])),
-                stylesheets=list(dict.fromkeys([*inspector.stylesheets, _INSPECTOR_CSS])),
-            )
             self.body[:] = [header, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=label)
             if self.body in inspector.body.objects:
+                inspector.param.update(
+                    css_classes=list(dict.fromkeys([*inspector.css_classes, _INSPECTOR_CLASS])),
+                    stylesheets=list(dict.fromkeys([*inspector.stylesheets, _INSPECTOR_CSS])),
+                )
                 return
-            self._release_inspector()
             header.styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
         # The host split belongs to Explore, not the dashboard's drawer.
         close = _icon_button("close", "Close")
@@ -799,9 +798,10 @@ class CitationAnswer:
             self.dialog.open = False
         if self.feed.inspector is not None and self.body in self.feed.inspector.body.objects:
             self.feed.close_inspector()
-        self._release_inspector()
+            self._release_inspector()
 
     def _release_inspector(self):
+        # Only the answer whose body the inspector shows may drop the shared class.
         if (inspector := self.feed.inspector) is not None and _INSPECTOR_CLASS in inspector.css_classes:
             inspector.css_classes = [c for c in inspector.css_classes if c != _INSPECTOR_CLASS]
 
