@@ -60,6 +60,11 @@ sqlglot = ">=26.26.0"
 tornado = "*"
 tqdm = "*"
 
+[pypi-options.dependency-overrides]
+# The git build above is versioned from the last tag (2.5.x), below the `param >=2.6.0` that
+# panel-flowdash declares, so the PyPI solve would be unsatisfiable. It has what they need.
+param = ">=2.5.0"
+
 [pypi-dependencies]
 # pixi does not tell the PyPI solve that the git build above provides `param`, so PyPI packages
 # that need it would install Param 2.5.0 from PyPI over it. The same commit from git instead.
