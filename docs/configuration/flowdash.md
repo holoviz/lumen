@@ -560,7 +560,7 @@ Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is 
 | `$variables` references and the `Constant`, `Widget`, `Parameter` and `EnvVariable` variables | FlowDash parameters and widget nodes wired to the nodes that use them, and `${NAME}` environment expansion in the project file. |
 | The `URLQuery`, `Cookie`, `Header` and `UserInfo` session variables | None. |
 | `DateFilter`, `DatetimeFilter`, `BinFilter` and `FacetFilter` | Filter nodes and the dashboard's global filters (select, range and date range). There is no facet expansion. |
-| The pandas transforms `Aggregate`, `Astype`, `Compute`, `Corr`, `Count`, `DropNA`, `Eval`, `HistoryTransform`, `Melt`, `Pivot`, `PivotTable`, `Query`, `Rename`, `RenameAxis`, `ResetIndex`, `Sample`, `SetIndex`, `Sort`, `Stack`, `Sum`, `Unstack` and `project_lnglat` | FlowDash's Select, Sort, Aggregate, Derive and Filter transform nodes, SQL nodes, or an [analysis](analyses.md) for the rest. |
+| The pandas transforms `Aggregate`, `Astype`, `Compute`, `Corr`, `Count`, `DropNA`, `Eval`, `HistoryTransform`, `Melt`, `Pivot`, `PivotTable`, `Query`, `Rename`, `RenameAxis`, `ResetIndex`, `Sample`, `SetIndex`, `Sort`, `Stack`, `Sum`, `Unstack` and `project_lnglat` | FlowDash's Select, Sort, Aggregate, Derive and Filter transform nodes, SQL nodes, or an [analysis](../how-to/extend/analyses.md) for the rest. |
 | `Pipeline.precache` | None. Source caching (`cache_dir`, `cache_per_query`) stays. |
 | Full-table downloads in a dashboard (`Download` in a layout, CSV, JSON, XLSX and Parquet) | A node's data preview downloads its rows as CSV; reports export to HTML, PDF, DOCX, Markdown and notebooks. |
 | The REST provider (`panel serve --rest-provider lumen`, `lumen.rest.publish`) | None. |
