@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 480" width="980" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">Lumen cloud deployment architecture</title>
+  <desc id="desc">Browser users connect over HTTPS and WebSockets with session affinity to a single Lumen container on Cloud Run, signing in via an OAuth identity provider, reading secrets from Secret Manager, querying external databases, and replicating dashboards.db and .flowdash/users.db SQLite state on local disk to object storage via Litestream.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5DB3E8"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94A3B8"/>
+    </marker>
+    <style>
+      .bg { fill: #121212; }
+      .host { fill: #1A1D21; stroke: #334155; stroke-width: 1.5; stroke-dasharray: 6 4; }
+      .card { fill: #1B1E23; stroke: #334155; stroke-width: 1.25; }
+      .card-primary { fill: #132535; stroke: #5DB3E8; stroke-width: 1.75; }
+      .card-subtle { fill: #16191E; stroke: #2E3744; stroke-width: 1.25; }
+      .badge { fill: rgba(93, 179, 232, 0.18); }
+      .badge-text { font: 500 11px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #8FCBF0; letter-spacing: 0.4px; }
+      .h-host { font: 500 14px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #E6EDF3; }
+      .h-sub { font: 400 11.5px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #94A3B8; }
+      .h-card { font: 500 14px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #E6EDF3; }
+      .h-primary { font: 500 14.5px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #8FCBF0; }
+      .body { font: 400 12px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #B6C2CF; }
+      .mono { font: 400 10.5px "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #CBD5E1; }
+      .edge-label { font: 500 11px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #8FCBF0; }
+      .edge-muted { font: 400 11px Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #94A3B8; }
+      .line-primary { fill: none; stroke: #5DB3E8; stroke-width: 1.6; }
+      .line-muted { fill: none; stroke: #94A3B8; stroke-width: 1.4; }
+    </style>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="480" rx="10"/>
+
+  <!-- Center: Cloud Run / container host -->
+  <rect class="host" x="280" y="20" width="404" height="440" rx="12"/>
+  <text class="h-host" x="300" y="46">Cloud Run service (or container host)</text>
+  <text class="h-sub" x="300" y="64">Single instance (--max-instances 1) · TLS at edge</text>
+
+  <!-- Lumen container -->
+  <rect class="card-primary" x="300" y="80" width="364" height="122" rx="8"/>
+  <rect class="badge" x="576" y="92" width="76" height="20" rx="10"/>
+  <text class="badge-text" x="614" y="106" text-anchor="middle">PORT 8080</text>
+  <text class="h-primary" x="316" y="106">Lumen container</text>
+  <text class="mono" x="316" y="128">lumen serve --project /data/project/flowdash.yaml</text>
+  <text class="mono" x="316" y="146">--db-path /data/project/dashboards.db</text>
+  <text class="mono" x="316" y="164">--oauth-provider google --use-xheaders</text>
+  <text class="mono" x="316" y="182">--allow-websocket-origin &lt;host&gt;</text>
+
+  <!-- Project directory / volume -->
+  <rect class="card-subtle" x="300" y="232" width="364" height="92" rx="8"/>
+  <text class="h-card" x="316" y="256">Project directory (/data/project)</text>
+  <text class="mono" x="316" y="276">dashboards.db · .flowdash/users.db (SQLite WAL)</text>
+  <text class="body" x="316" y="294">Dashboards, reports, chats and user directory</text>
+  <text class="body" x="316" y="312">flowdash.yaml, logs, uploads: volume or external DB</text>
+
+  <!-- Litestream -->
+  <rect class="card-subtle" x="300" y="356" width="364" height="78" rx="8"/>
+  <text class="h-card" x="316" y="381">Litestream (entrypoint wrapper)</text>
+  <text class="body" x="316" y="401">Restores dashboards.db and users.db on start</text>
+  <text class="body" x="316" y="418">Ships SQLite WAL frames only (not YAML or logs)</text>
+
+  <!-- Left: Browser -->
+  <rect class="card" x="24" y="48" width="192" height="112" rx="8"/>
+  <text class="h-card" x="40" y="74">Users (browser)</text>
+  <text class="body" x="40" y="96">HTTPS page loads</text>
+  <text class="body" x="40" y="114">Bokeh WebSocket session</text>
+  <text class="body" x="40" y="132">Signed session cookie</text>
+
+  <!-- Left: Identity Provider -->
+  <rect class="card" x="24" y="216" width="192" height="106" rx="8"/>
+  <text class="h-card" x="40" y="242">Identity provider</text>
+  <text class="body" x="40" y="264">Google, GitHub or OIDC</text>
+  <text class="body" x="40" y="282">Verifies email and groups</text>
+  <text class="mono" x="40" y="302">redirect: /login</text>
+
+  <!-- Right: Secrets -->
+  <rect class="card" x="748" y="44" width="208" height="118" rx="8"/>
+  <text class="h-card" x="764" y="70">Secret Manager</text>
+  <text class="mono" x="764" y="92">PANEL_COOKIE_SECRET</text>
+  <text class="mono" x="764" y="110">PANEL_OAUTH_KEY / SECRET</text>
+  <text class="mono" x="764" y="128">PANEL_OAUTH_ENCRYPTION</text>
+  <text class="mono" x="764" y="146">FLOWDASH_SECRET_KEY · LLM</text>
+
+  <!-- Right: Data sources -->
+  <rect class="card" x="748" y="182" width="208" height="116" rx="8"/>
+  <text class="h-card" x="764" y="208">Data sources &amp; DB</text>
+  <text class="body" x="764" y="230">PostgreSQL, Snowflake,</text>
+  <text class="body" x="764" y="248">BigQuery or DuckDB files</text>
+  <text class="body" x="764" y="268">Optional SQL DB for spend,</text>
+  <text class="body" x="764" y="284">users and audit logs</text>
+
+  <!-- Right: Object storage -->
+  <rect class="card" x="748" y="334" width="208" height="110" rx="8"/>
+  <text class="h-card" x="764" y="360">Object storage bucket</text>
+  <text class="body" x="764" y="382">GCS or S3 bucket</text>
+  <text class="body" x="764" y="400">dashboards.db + users.db WAL</text>
+  <text class="body" x="764" y="418">Survives container restarts</text>
+
+  <!-- Arrows: Left <-> Center -->
+  <path class="line-primary" d="M 216 108 L 296 108" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <text class="edge-label" x="256" y="98" text-anchor="middle">HTTPS + WS</text>
+
+  <path class="line-muted" d="M 120 160 L 120 212" marker-end="url(#arrow-muted)" marker-start="url(#arrow-muted)"/>
+  <text class="edge-muted" x="130" y="190">OAuth sign-in</text>
+
+  <path class="line-muted" d="M 216 264 L 248 264 L 248 168 L 296 168" marker-end="url(#arrow-muted)"/>
+  <text class="edge-muted" x="248" y="280" text-anchor="middle">callback</text>
+
+  <!-- Arrows: Inside Center -->
+  <path class="line-primary" d="M 482 202 L 482 228" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <path class="line-muted" d="M 482 324 L 482 352" marker-end="url(#arrow-muted)" marker-start="url(#arrow-muted)"/>
+  <text class="edge-muted" x="492" y="342">SQLite WAL</text>
+
+  <!-- Arrows: Center <-> Right -->
+  <path class="line-muted" d="M 748 108 L 668 108" marker-end="url(#arrow-muted)"/>
+  <text class="edge-muted" x="708" y="98" text-anchor="middle">env vars</text>
+
+  <path class="line-primary" d="M 664 176 L 706 176 L 706 236 L 744 236" marker-end="url(#arrow)"/>
+  <text class="edge-label" x="710" y="168" text-anchor="middle">SQL</text>
+
+  <path class="line-primary" d="M 664 394 L 744 394" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+  <text class="edge-label" x="704" y="384" text-anchor="middle">replicate</text>
+</svg>
