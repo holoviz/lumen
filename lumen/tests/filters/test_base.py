@@ -1,13 +1,35 @@
-import param  # type: ignore
+import panel as pn
+import pytest
 
 from panel.util import edit_readonly
 from panel.widgets import RangeSlider
 
 from lumen.filters.base import Filter
+from lumen.state import Config, state
 
 
 def test_resolve_module_type():
     assert Filter._get_type('lumen.filters.base.Filter') is Filter
+
+
+@pytest.mark.parametrize('app_sync, filter_sync, expected_city, expected_url', [
+    (True, True, 'Paris', 'Rome'),
+    (False, True, 'Berlin', 'Paris'),
+    (True, False, 'Berlin', 'Paris'),
+])
+def test_widget_filter_sync_with_url(document, app_sync, filter_sync, expected_city, expected_url):
+    state.config = Config(sync_with_url=app_sync)
+    location = pn.state.location
+    location.search = '?city=Paris'
+
+    wfilter = Filter.from_spec(
+        {'type': 'widget', 'field': 'city', 'default': 'Berlin', 'sync_with_url': filter_sync},
+        {'example': {'city': {'type': 'string'}}}
+    )
+    assert wfilter.value == expected_city
+
+    wfilter.panel.value = 'Rome'
+    assert location.query_params['city'] == expected_url
 
 
 def test_widget_filter_link_unthrottled():
