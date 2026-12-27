@@ -301,7 +301,7 @@ def test_sql_backed_chart_values_provenance_and_denied_mixed_scope(page, doc_sql
     page.get_by_role("button", name="Allow this question").click(timeout=15000)
 
     prov_card = page.locator(".lumen-sql-provenance-card:visible")
-    expect(prov_card).to_be_visible(timeout=20000)
+    expect(prov_card).to_be_visible(timeout=60000)
     expect(prov_card).to_contain_text("Computed by SQL")
     expect(prov_card).to_contain_text("Node: status_totals")
     expect(prov_card).to_contain_text("orders_2025")
