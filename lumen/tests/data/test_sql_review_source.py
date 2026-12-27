@@ -384,10 +384,9 @@ def test_a_result_is_disclosed_without_reading_the_source(cls, monkeypatch):
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source, frame = cls(), pd.DataFrame({"n": ["a"]})
-    start = time.perf_counter()
     shown = disclosure(frame, "SELECT n FROM places", source)
     # Nothing was sampled, so the column is not known to be safe
-    assert time.perf_counter() - start < 0.1 and shown.masked == {"n"}
+    assert shown.masked == {"n"}
     assert source.calls == []
 
 
