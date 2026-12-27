@@ -463,8 +463,21 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         # Compact meta line: human-readable table cell, no hashes or internal IDs; full details in tooltip.
         meta = page.locator('.lumen-citation-meta-line').first
         expect(meta).to_have_text('Orders report.pdf · p. 1 · table cell, row 2, column 4')
-        inspector = page.locator('dialog[aria-label="Source 1 of 1"]')
+        inspector = page.locator('dialog[aria-label="Orders report.pdf · p. 1 · table cell, row 2, column 4"]')
         inspector_text = inspector.inner_text()
+        assert 'Source 1 of 1' not in inspector_text and '1 of 1' not in inspector_text
+        expect(page.locator('.lumen-citation-position')).to_have_count(0)
+
+        # One header row: meta, Open in Data and the inspector's close button share a line.
+        close = inspector.get_by_role('button', name='Close inspector')
+        meta_box, data_box, close_box = meta.bounding_box(), open_data.bounding_box(), close.bounding_box()
+        assert meta_box and data_box and close_box
+        for box in (data_box, close_box):
+            assert abs((box['y'] + box['height'] / 2) - (meta_box['y'] + meta_box['height'] / 2)) <= 6
+        assert data_box['x'] + data_box['width'] <= close_box['x'] + 1
+        header_box = inspector.locator('.lumen-citation-header').bounding_box()
+        assert header_box and header_box['y'] + header_box['height'] <= reader.bounding_box()['y'] + 1
+        assert header_box['y'] - inspector.bounding_box()['y'] <= 16
         for forbidden in ('Collection', key[:8], candidate_id[:8], 'r2:c4', orders.document_id[:8]):
             assert forbidden not in inspector_text
 
@@ -517,6 +530,8 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         assert 300 <= dlg_box['width'] <= 410
         assert meta_box['height'] <= 30
         assert btn_box['x'] + btn_box['width'] <= dlg_box['x'] + dlg_box['width'] + 1
+        close_box = close.bounding_box()
+        assert close_box and btn_box['x'] + btn_box['width'] <= close_box['x'] + 1
         assert narrow_scroll <= 2
         _shot(page, 'lci-explore-narrow')
     finally:
@@ -558,12 +573,12 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         answer = page.locator('.fd-private-answer:visible')
         answer.get_by_role('button', name='Inspect source 1').click(timeout=15000)
 
-        dialog = page.get_by_role('dialog', name='Source 1 of 2')
+        dialog = page.get_by_role('dialog', name='Field notes.pdf · p. 8')
         expect(dialog).to_be_visible(timeout=15000)
         reader = dialog.locator('.pdf-reader')
         expect(reader.get_by_role('button', name='Citation 1')).to_be_in_viewport(timeout=15000)
 
-        # One header row with title + prev/next/Open in Data/Close icon buttons.
+        # One header row: meta, "1 of 2", prev/next, Open in Data and Close.
         prev_btn = dialog.get_by_role('button', name='Previous source')
         next_btn = dialog.get_by_role('button', name='Next source')
         data_btn = dialog.get_by_role('button', name='Open in Data')
@@ -576,9 +591,14 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         close_box = close_btn.bounding_box()
         assert header_box and close_box and header_box['height'] <= 44
         assert (header_box['x'] + header_box['width']) - (close_box['x'] + close_box['width']) <= 8
+        expect(dialog.locator('.lumen-citation-position')).to_have_text('1 of 2')
+        expect(dialog.get_by_text('Source 1 of 2')).to_have_count(0)
 
         meta = dialog.locator('.lumen-citation-meta-line').first
         expect(meta).to_have_text('Field notes.pdf · p. 8')
+        meta_box = meta.bounding_box()
+        assert meta_box and meta_box['y'] >= header_box['y'] and (
+            meta_box['y'] + meta_box['height'] <= header_box['y'] + header_box['height'] + 1)
         expect(dialog.locator('pre').filter(has_text='Final measurement')).to_have_count(0)
 
         # PDF viewer fills the dialog height with no outer scroll bar.
@@ -590,10 +610,11 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
 
         # Switch to source 2 (table cell) and check no hashes/IDs leak into visible text.
         next_btn.click()
-        dialog2 = page.get_by_role('dialog', name='Source 2 of 2')
+        dialog2 = page.get_by_role('dialog', name='Orders report.pdf · p. 1 · table cell, row 2, column 4')
         expect(dialog2).to_be_visible(timeout=15000)
         reader2 = dialog2.locator('.pdf-reader')
         expect(reader2.get_by_role('button', name='Citation 2')).to_be_in_viewport(timeout=15000)
+        expect(dialog2.locator('.lumen-citation-position')).to_have_text('2 of 2')
         meta2 = dialog2.locator('.lumen-citation-meta-line').first
         expect(meta2).to_have_text('Orders report.pdf · p. 1 · table cell, row 2, column 4')
         dialog_text = dialog2.inner_text()

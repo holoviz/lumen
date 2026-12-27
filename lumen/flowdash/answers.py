@@ -88,6 +88,37 @@ _DIALOG_TEXT_SX = {
 }
 
 
+_INSPECTOR_CLASS = "lumen-citation-inspector"
+
+# FlowDash's ChatInspector header only takes a plain-text title. While a citation
+# is shown, its close button floats into the citation's own header row and the
+# title is kept only for screen readers.
+_INSPECTOR_CSS = """
+:host(.lumen-citation-inspector) header {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  padding: 6px 12px 0 0;
+  border-bottom: none;
+}
+:host(.lumen-citation-inspector) h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+:host(.lumen-citation-inspector) header button {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  font-size: 1.25rem;
+}
+:host(.lumen-citation-inspector) .body { padding-top: 8px; }
+"""
+
+
 def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
     return pn.ui.IconButton(
         icon=icon,
@@ -683,46 +714,48 @@ class CitationAnswer:
             sx={"& .MuiTooltip-tooltip": {"whiteSpace": "pre-line"}},
             styles={"flex": "1 1 0%", "min-width": "0", "overflow": "hidden"},
         )
-        buttons = self._action_buttons(number)
-        title = f"Source {number} of {len(self.citations)}"
-        if self.selection.run.surface == "explore" and self.feed.inspector is not None and self.feed.shown:
-            bar = pn.ui.Row(
-                meta,
-                *buttons,
-                sizing_mode="stretch_width",
-                min_width=0,
-                margin=0,
-                css_classes=["lumen-citation-bar"],
-                styles={"align-items": "center", "gap": "4px", "flex-wrap": "nowrap"},
-            )
-            self.body[:] = [bar, *choice, self.preview.layout]
-            self.feed.open_inspector(self.body, title=title)
-            if self.body in self.feed.inspector.body.objects:
-                return
-        # The host split belongs to Explore, not the dashboard's drawer.
-        meta.styles = {"flex": "0 0 auto", "min-width": "0", "overflow": "hidden"}
-        close = _icon_button("close", "Close")
-        close.on_click(lambda _: self.close())
-        header = pn.ui.Row(
-            text_typography(
-                title,
-                variant="subtitle1",
-                margin=0,
+        label = _inspector_meta(citation, doc)
+        actions = self._action_buttons(number)
+        if len(self.citations) > 1:
+            actions.insert(0, text_typography(
+                f"{number} of {len(self.citations)}",
+                variant="body2",
+                color="text.secondary",
+                margin=(0, 4),
                 align="center",
-                sizing_mode="stretch_width",
-                min_width=0,
-                sx={"fontWeight": 500},
-                styles={"flex": "1 1 auto", "min-width": "0"},
-            ),
-            *buttons,
-            close,
+                css_classes=["lumen-citation-position"],
+                styles={"flex": "0 0 auto", "white-space": "nowrap"},
+            ))
+        header = pn.ui.Row(
+            meta,
+            *actions,
             sizing_mode="stretch_width",
             min_width=0,
             margin=0,
             css_classes=["lumen-citation-header"],
             styles={"align-items": "center", "gap": "4px", "flex-wrap": "nowrap"},
         )
-        self.body[:] = [header, meta, *choice, self.preview.layout]
+        inspector = self.feed.inspector
+        if self.selection.run.surface == "explore" and inspector is not None and self.feed.shown:
+            # The host's plain-text title would add a row of its own, so its close
+            # button joins this header row instead and the title stays as the
+            # inspector's accessible name.
+            header.styles = {**header.styles, "padding-right": "32px"}
+            inspector.param.update(
+                css_classes=list(dict.fromkeys([*inspector.css_classes, _INSPECTOR_CLASS])),
+                stylesheets=list(dict.fromkeys([*inspector.stylesheets, _INSPECTOR_CSS])),
+            )
+            self.body[:] = [header, *choice, self.preview.layout]
+            self.feed.open_inspector(self.body, title=label)
+            if self.body in inspector.body.objects:
+                return
+            self._release_inspector()
+            header.styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
+        # The host split belongs to Explore, not the dashboard's drawer.
+        close = _icon_button("close", "Close")
+        close.on_click(lambda _: self.close())
+        header.append(close)
+        self.body[:] = [header, *choice, self.preview.layout]
         if self.dialog is None:
             self.dialog = pn.ui.Dialog(
                 self.body,
@@ -737,7 +770,7 @@ class CitationAnswer:
             self.view.append(self.dialog)
         self.dialog.param.update(
             title="",
-            label=title,
+            label=label,
             sx=_DIALOG_PDF_SX if showing_pdf else _DIALOG_TEXT_SX,
             open=True,
         )
@@ -766,6 +799,11 @@ class CitationAnswer:
             self.dialog.open = False
         if self.feed.inspector is not None and self.body in self.feed.inspector.body.objects:
             self.feed.close_inspector()
+        self._release_inspector()
+
+    def _release_inspector(self):
+        if (inspector := self.feed.inspector) is not None and _INSPECTOR_CLASS in inspector.css_classes:
+            inspector.css_classes = [c for c in inspector.css_classes if c != _INSPECTOR_CLASS]
 
     def dispose(self, *, clear_draft=True):
         if self.closed:
