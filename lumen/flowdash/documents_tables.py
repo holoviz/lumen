@@ -736,16 +736,20 @@ def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str
             raise ValueError("Joining across sources requires SQL node results.")
         ordinary_tables: list[str] = []
         ordinary_stmts: list[str] = []
+        unparsed = False
         for table, sql in results.items():
             exp_root, statement = expand(sql, src)
             key = (id(exp_root), statement)
             clash = next((name for name in tables_data if name.lower() == table.lower()), None)
-            if clash is not None and tables_data[clash][0] != key:
-                raise ValueError(
-                    f"Two inputs hold different results named {table!r}; give one of their SQL nodes another table name."
-                )
+            if clash is not None:
+                if tables_data[clash][0] != key:
+                    raise ValueError(
+                        f"Two inputs hold different results named {table!r}; give one of their SQL nodes another table name."
+                    )
+                continue
             if not document_read(src):
                 from .access import sql_access_denial
+                from .catalog import hidden_reads, hidden_tables
 
                 if sql_access_denial(statement, exp_root, context, identity=identity):
                     raise PermissionError(DENIED)
@@ -757,16 +761,27 @@ def join_document_sources(sources: Sequence[BaseSQLSource], context: Mapping[str
 
                     listed = set(exp_root.get_tables())
                     parsed = sqlglot.parse_one(statement, read=getattr(exp_root, "dialect", None))
-                    ordinary_tables.extend(listed_reads(parsed, listed))
+                    reads = list(listed_reads(parsed, listed))
                 except Exception:
-                    ordinary_tables.extend(exp_root.get_tables())
+                    unparsed = True
+                    reads = list(exp_root.get_tables())
+                ordinary_tables.extend(reads)
+                if active_document_sql() is not None:
+                    try:
+                        hidden = hidden_reads(statement, exp_root, hidden_tables(exp_root, context))
+                    except Exception:  # cleanup: ignore[blind-except] Fail closed when the query cannot be parsed.
+                        hidden = True
+                    if hidden:
+                        raise PermissionError(DENIED)
             with checked_read(src, context):
                 frame = exp_root.execute(statement)
             tables_data[table] = (key, frame)
         if not document_read(src):
             if not can_access_source(root, context, identity=identity):
                 raise PermissionError(DENIED)
-            used_tables = tuple(dict.fromkeys(ordinary_tables)) or tuple(root.get_tables())
+            used_tables = tuple(dict.fromkeys(ordinary_tables))
+            if unparsed:
+                used_tables = tuple(dict.fromkeys((*used_tables, *root.get_tables())))
             if any(not can_access_table(root, t, context, identity=identity) for t in used_tables):
                 raise PermissionError(DENIED)
             for stmt in ordinary_stmts or [""]:

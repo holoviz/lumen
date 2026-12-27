@@ -8,6 +8,7 @@ import re
 from collections.abc import Collection, Sequence
 from typing import Any
 
+from panel.io.state import set_curdoc
 from panel_flowdash.agent import (
     LAYOUT_TOOLS, DashboardToolCalls, ExplorationOps, FlowDashDeps,
     create_agent as create_flowdash_agent,
@@ -22,9 +23,10 @@ from pydantic_ai.exceptions import (
 )
 from pydantic_ai.messages import (
     ModelMessage, ModelRequest, ModelResponse, TextPart, ThinkingPart,
-    ToolCallPart, UserPromptPart,
+    ToolCallPart, ToolReturn, UserPromptPart,
 )
 
+from ..flowdash import SOURCE_ID
 from . import _graph, documents
 from .authoring import (
     EMBED_ID, CheckedConfig, _refused, authoring_toolset,
@@ -580,6 +582,9 @@ _FORBIDDEN_DOC_TOOLS = _FREE_TEXT_TOOLS | frozenset({
 })
 _MARKER_RE = re.compile(r"\[\[[a-f0-9]{24}\]\]")
 _VIEW_TOOLS = frozenset({"add_chart", "add_table", "add_map", "add_kpi"})
+# Authoring tools whose results DocumentSqlGuard does not record as SQL provenance;
+# they are not offered in a document-backed chat.
+_UNTRACKED_AUTHORING_TOOLS = frozenset({"add_text", "add_metric", "add_analysis"})
 _DEFAULT_READ_ONLY_TOOLS = frozenset({
     *(t.__name__ for t in documents.DOCUMENT_TOOLS),
     "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "check_data",
@@ -592,6 +597,18 @@ class DocumentSqlDeps(FlowDashDeps):
     def __init__(self, ops: Any, *, document_turn: documents.DocumentTurn | None = None, **kwargs: Any):
         super().__init__(ops=ops, **kwargs)
         self.document_turn = document_turn
+
+
+def _sets_free_text(ops: Any, args: Any) -> bool:
+    """Whether a set_config call targets a text or source node, or a node that cannot be resolved."""
+    name = args.get("name") if isinstance(args, dict) else None
+    if not isinstance(name, str):
+        return False
+    try:
+        component = _graph.component_of(ops, name)
+    except StopIteration:
+        return False
+    return component in _graph.TEXT_FIELDS or component == SOURCE_ID
 
 
 def _has_forbidden_copy(args: Any) -> bool:
@@ -640,6 +657,8 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
             return "Refused: free-text edits derived from document evidence are not allowed."
         if name in _FORBIDDEN_DOC_TOOLS:
             return f"Refused: {name} is not allowed in a document-backed chat."
+        if name == "set_config" and _sets_free_text(ctx.deps.ops, args):
+            return "Refused: set_config cannot edit text or source nodes in a document-backed chat."
         if name not in self._read_only:
             if _has_forbidden_copy(args):
                 return "Refused: persistent edits cannot copy secrets, URLs or raw document evidence markers."
@@ -657,19 +676,20 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
                         "Refused: explicit user confirmation is required before applying a persistent edit "
                         "derived from document evidence."
                     )
-        with document_sql_grant(turn.sql_grant):
+        with document_sql_grant(turn.sql_grant), set_curdoc(getattr(ctx.deps.ops, "_document_sql_doc", None)):
             try:
                 await turn.listing()
                 result = await handler(args)
             except documents.DocumentError as exc:
                 turn.errors.add(exc.code)
                 result = {"status": "error", "reason": exc.code}
+        text = result.return_value if isinstance(result, ToolReturn) else result
         if isinstance(result, dict) and "status" in result:
             turn.outcomes[ctx.tool_call_id] = result["status"]
         elif (
-            isinstance(result, str)
-            and not _refused(result)
-            and refusal_of(result, ctx.tool_call_id, turn.run_id) is None
+            isinstance(text, str)
+            and not _refused(text)
+            and refusal_of(text, ctx.tool_call_id, getattr(ctx, "run_id", None) or turn.run_id) is None
             and isinstance(args, dict)
         ):
             node_name = args.get("name")
@@ -712,8 +732,8 @@ def create_document_sql_agent(
     data = data_toolset()
     raw_authoring = authoring_toolset()
     safe_authoring = FunctionToolset[DocumentSqlDeps](
-        [tool.function for name, tool in raw_authoring.tools.items() if name != "add_text"],
-        max_retries=2,
+        [tool.function for name, tool in raw_authoring.tools.items() if name not in _UNTRACKED_AUTHORING_TOOLS],
+        max_retries=3, sequential=True,
     )
     kpi = kpi_toolset()
     text = DOCUMENT_SQL_INSTRUCTIONS + (f"\n{instructions}" if instructions else "")

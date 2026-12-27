@@ -28,8 +28,10 @@ from uuid import uuid4
 
 import panel as pn
 
+from bokeh.document import Document as BokehDocument
 from bokeh.embed.bundle import extension_dirs
 from bokeh.settings import settings
+from panel.io.state import set_curdoc
 from panel_agents import RunState, events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner
 from panel_flowdash import FlowDash, MemoryAssetStore
@@ -1952,9 +1954,9 @@ class _DocumentChat:
         for text in (run.question, turn.verified, run.model_id):
             if '://' in text or redact_secrets(text) != text:
                 return False
-        for prov in turn.sql_results.values():
-            if '://' in prov.sql or redact_secrets(prov.sql) != prov.sql:
-                return False
+        provenance = json.dumps(saved_turns._serialize_provenance(turn.sql_results), ensure_ascii=False)
+        if '://' in provenance or redact_secrets(provenance) != provenance:
+            return False
         saved_turns.save(self.session._store, ref, run.identity.user, run.model_id, request.model,
                          self._all_scope_ids(run.scope), selection.documents, run.question, turn,
                          sql_deps=selection.sql_deps)
@@ -2374,6 +2376,12 @@ class _DocumentChat:
         attachments = self.attachments if run.surface == 'explore' else None
         if attachments and attachments.wait_for_upload(run):
             return None
+        files = self.selection(run)
+        mention = attachments.take(run, files) if attachments else None
+        previous, self.previous = self.previous, None
+        followup, self.followup = self.followup, None
+        if prior := self._views.pop(run.surface, None):
+            prior.dispose(clear_draft=False)
         scope = Scope.of(run.scope, self.app.editor.context)
         if scope is None:
             self.app._notify("info", "Pick an available document, collection or table to ask about.")
@@ -2381,12 +2389,6 @@ class _DocumentChat:
         if scope.denied:
             self.app._notify("warning", "Selected data is unavailable in this scope.")
             return None
-        files = self.selection(run)
-        mention = attachments.take(run, files) if attachments else None
-        previous, self.previous = self.previous, None
-        followup, self.followup = self.followup, None
-        if prior := self._views.pop(run.surface, None):
-            prior.dispose(clear_draft=False)
         sql_deps = self.sql_dependencies(scope)
         if not files and not scope.document_refs and not scope.ordinary_refs:
             self.app._notify("info", "Pick an available document, collection or table to ask about.")
@@ -2666,18 +2668,23 @@ class _PrivateRequest:
             ephemeral_store = MemoryAssetStore()
             ephemeral_chat = ephemeral_store.create_asset(run.identity.user, "Private SQL", kind=CHAT_KIND)
             set_chat_scope(ephemeral_chat, list(run.scope))
-            # Share the live editor context so bound document sources, ACL and session stay live.
-            sql_editor = FlowDash(
-                components=chat.app.editor.components,
-                include_builtin_components=False,
-                user=run.identity.user, store=ephemeral_store, dashboard=ephemeral_chat,
-                notifications=False, history=False,
-            )
+            # Build the private editor under its own Document: FlowDash registers itself as the
+            # current session's editor and schedules work on the session's document, which must
+            # stay with the live editor. The context is shared so bound sources, ACL and session stay live.
+            detached = BokehDocument()
+            with set_curdoc(detached):
+                sql_editor = FlowDash(
+                    components=chat.app.editor.components,
+                    include_builtin_components=False,
+                    user=run.identity.user, store=ephemeral_store, dashboard=ephemeral_chat,
+                    notifications=False, history=False,
+                )
             sql_editor.context = chat.app.editor.context
             # Keep scope resolution consistent with chat.turns.scopes for this ephemeral chat asset.
             chat.turns.scopes[ephemeral_chat.asset_id] = tuple(run.scope)
             ops = DashboardOps(sql_editor)
             ops._ephemeral_document_sql = True
+            ops._document_sql_doc = detached
             selection.sql_editor = sql_editor
             selection.sql_ops = ops
             agent = create_document_sql_agent(model)

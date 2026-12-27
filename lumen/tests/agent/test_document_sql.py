@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
+import weakref
 
 from io import BytesIO
 from types import SimpleNamespace
@@ -15,15 +17,20 @@ duckdb = pytest.importorskip("duckdb")
 pytest.importorskip("pypdfium2")
 pytest.importorskip("pypdf")
 
+from bokeh.document import Document as BokehDocument
+from panel.io.state import set_curdoc
 from panel_flowdash import AssetModel, FlowDash
 from panel_flowdash.agent import DashboardOps
 from panel_flowdash.auth import Identity, Permission
+from panel_flowdash.editor import _SESSION_EDITORS, current_dashboard
 from panel_flowdash.home import DataChip, set_chat_scope
 from pydantic_ai.messages import (
     ModelResponse, TextPart, ToolCallPart, ToolReturnPart,
 )
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
+from lumen.agent import _graph
+from lumen.agent._graph import HEADING_ID
 from lumen.agent.assistant import (
     UNPLACED, DocumentSqlDeps, create_document_agent,
     create_document_sql_agent,
@@ -36,6 +43,7 @@ from lumen.agent.documents import (
 )
 from lumen.agent.notices import review_document_table, review_needed_notice
 from lumen.data.sharing import sharing
+from lumen.documents import DocumentError
 from lumen.documents.coords import quad
 from lumen.documents.index import PassageIndex
 from lumen.documents.jobs import PDFTables
@@ -483,7 +491,7 @@ async def test_identifier_collisions_and_mixed_scope_joined_result(env):
         refs = {(s.ref, s.table, s.document_id) for s in prov.sources}
         assert (pub_a.ref, "orders_2025", env.v_orders.document_id) in refs
         assert ("crm", "orders_2025", None) in refs
-        # Ordinary-source provenance must never leak ACL-denied crm.secrets (B2).
+        # Ordinary-source provenance must never leak ACL-denied crm.secrets.
         crm_prov = turn.sql_results["crm_regions"]
         assert {(s.ref, s.table) for s in crm_prov.sources} == {("crm", "orders_2025")}
         assert ("crm", "secrets") not in {(s.ref, s.table) for s in source_provenance(crm, env.bob.editor.context)}
@@ -718,7 +726,7 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
         resolved = await host.document_chat.resolve(refs[0], None)
         assert resolved is not None and "93.20" in resolved.answer.text.replace("\\", "")
 
-        # Prior-answer reuse: follow-up turn reuses verified prior SQL context while dependencies hold (B6).
+        # Prior-answer reuse: follow-up turn reuses verified prior SQL context while dependencies hold.
         host.document_chat.followup = refs[0]
         steps.extend([
             ("list_tables", {}),
@@ -758,8 +766,6 @@ async def test_protected_turn_tracks_all_dependencies_for_replay_and_revocation(
 
 @pytest.mark.parametrize("tool_name,tool_args", [
     ("add_sql", {"source": "PUB", "name": "q1", "sql": "SELECT SUM(amount) FROM orders_2025"}),
-    ("add_metric", {"metric": "revenue", "name": "m1"}),
-    ("add_analysis", {"analysis": "summary", "data": "q1", "name": "a1"}),
     ("add_chart", {"data": "q1", "name": "c1", "spec": {"mark": "bar"}}),
     ("add_table", {"data": "q1", "name": "t1"}),
     ("add_map", {"data": "q1", "name": "mp1", "spec": {"mark": "point"}}),
@@ -810,6 +816,102 @@ async def test_all_non_read_only_tools_enforce_confirmation_and_copy_checks(env,
         library2.close()
 
 
+def test_document_sql_authoring_is_sequential_and_tracked_only():
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.toolsets import FunctionToolset
+
+    def walk(toolset):
+        yield toolset
+        for attr in ("wrapped", "toolsets"):
+            inner = getattr(toolset, attr, None)
+            for item in inner if isinstance(inner, list) else [inner] if inner is not None else []:
+                yield from walk(item)
+
+    agent = create_document_sql_agent(TestModel())
+    authoring, = [
+        ts for top in agent.toolsets for ts in walk(top)
+        if isinstance(ts, FunctionToolset) and "add_sql" in ts.tools
+    ]
+    assert authoring.sequential and authoring.max_retries == 3
+    assert not {"add_text", "add_metric", "add_analysis"} & set(authoring.tools)
+
+
+async def test_set_config_cannot_edit_text_nodes(env):
+    env.bob.editor.dashboard = AssetModel(asset_id="dash", user_id="bob", title="Persistent", kind="dashboard")
+    env.bob.ops.add_node(HEADING_ID, {"text": "Revenue"}, name="h1")
+    replies: list[str] = []
+    model, _ = _scripted([
+        ("set_config", {"name": "h1", "config": {"text": "Revenue is 183.20"}}),
+        lambda payload, _: (replies.append(str(payload)) or "NO_ANSWER"),
+    ])
+    library, turn = _make_turn(env.bob, model, "Edit heading.", confirm_edit=lambda *_: True)
+    try:
+        await turn.listing()
+        await create_document_sql_agent(model).run(
+            "Edit heading.", deps=DocumentSqlDeps(ops=env.bob.ops, document_turn=turn), run_id=turn.run_id,
+        )
+        assert "cannot edit text or source nodes" in replies[0]
+        assert _graph.config_of(env.bob.ops, "h1")["text"] == "Revenue"
+    finally:
+        library.close()
+
+
+async def test_revoked_sql_grant_makes_the_turn_stale(env):
+    model, _ = _scripted([])
+    library, turn = _make_turn(env.bob, model, "Sum orders.", allowed_refs={"ref"})
+    try:
+        await turn.listing()
+        assert await turn.current()
+        turn.sql_grant = DocumentSqlGrant(allowed_refs=frozenset({"ref"}), check=lambda: False)
+        assert not await turn.current()
+    finally:
+        library.close()
+
+
+async def test_preview_withholds_unquotable_cells_and_fails_on_stale_pages(env, monkeypatch):
+    found = {}
+
+    def preview(data, _):
+        found["cid"] = data["tables"][0]["candidate_id"]
+        return ("preview_document_table", {"document_id": env.v_orders.document_id, "candidate_id": found["cid"]})
+
+    def keep(data, _):
+        found["preview"] = data
+        return "NO_ANSWER"
+
+    async def unquotable(*args, **kwargs):
+        return None
+
+    model, _ = _scripted([("list_document_tables", {}), preview, keep])
+    library, turn = _make_turn(env.bob, model, "Show the table.")
+    monkeypatch.setattr(turn, "resolve_cell", unquotable)
+    try:
+        await turn.listing()
+        await create_document_agent(model).run("Show the table.", deps=DocumentDeps(turn), run_id=turn.run_id)
+        cells = [cell for row in found["preview"]["rows"] for cell in row["cells"]]
+        assert cells and all(cell["quotable"] is False and "value" not in cell for cell in cells)
+    finally:
+        library.close()
+
+    model, _ = _scripted([])
+    library, turn = _make_turn(env.bob, model, "Show the table.")
+    try:
+        await turn.listing()
+        _, candidate, *_ = (await turn.document_tables(env.v_orders.document_id))[0]
+        cell = candidate.data_rows[0][0]
+        assert await turn.resolve_cell(env.v_orders.document_id, candidate, cell, 1, 1, "Order") is not None
+        read = IndexedLibrary.read
+
+        async def stale_read(self, document_id, page):
+            return dataclasses.replace(await read(self, document_id, page), version="v-stale")
+
+        monkeypatch.setattr(IndexedLibrary, "read", stale_read)
+        with pytest.raises(DocumentError):
+            await turn.resolve_cell(env.v_orders.document_id, candidate, cell, 1, 1, "Order")
+    finally:
+        library.close()
+
+
 def test_joined_document_source_catalog_hidden_sharing_and_collisions(env):
     rev_a, = env.alice.session.tables.candidates(env.v_orders.document_id)
     rev_b, = env.alice.session.tables.candidates(env.v_other.document_id)
@@ -830,24 +932,44 @@ def test_joined_document_source_catalog_hidden_sharing_and_collisions(env):
     grant = DocumentSqlGrant(allowed_refs=frozenset({pub_a.ref, pub_b.ref}), check=lambda: True)
     with document_sql_grant(grant):
         assert assistant_allows_document_source(joined, env.bob.editor.context) is True
-        # Hiding second contributor p2 in Catalog.hidden must block the joined source (B4).
+        # Hiding second contributor p2 in Catalog.hidden must block the joined source.
         env.bob.editor.context[CATALOG_KEY] = Catalog(hidden={pub_b.ref: frozenset({pub_b.table})})
         assert assistant_allows_document_source(s_b, env.bob.editor.context) is False
         assert assistant_allows_document_source(joined, env.bob.editor.context) is False
         env.bob.editor.context[CATALOG_KEY] = Catalog()
-        # Sharing policy enforced directly inside assistant_allows_document_source (B4).
+        # Sharing policy enforced directly inside assistant_allows_document_source.
         with sharing.param.update(share="schema"):
             assert assistant_allows_document_source(joined, env.bob.editor.context) is False
         with sharing.param.update(share="sample", mask_pii=True):
             assert assistant_allows_document_source(joined, env.bob.editor.context) is False
 
-    # Same-SQL collision across different sources raises ValueError instead of overwriting (B5).
+    # Same-SQL collision across different sources raises ValueError instead of overwriting.
     dup_doc = derive(s_a, "dup", "SELECT * FROM orders_2025")
     dup_crm = derive(crm, "dup", "SELECT * FROM orders_2025")
     with pytest.raises(ValueError, match="different results named 'dup'"):
         join_document_sources([dup_doc, dup_crm], env.bob.editor.context)
 
-    # SQL keyword result table names work safely when quoted (B5).
+    # The same result named with different case is copied once.
+    same_a = derive(s_a, "Orders", "SELECT * FROM orders_2025")
+    same_b = derive(s_a, "orders", "SELECT * FROM orders_2025")
+    assert list(join_document_sources([same_a, same_b], env.bob.editor.context).tables) == ["Orders"]
+
+    # A query that reads no table does not need access to every table of its source.
+    env.bob.editor.context[CATALOG_KEY] = Catalog(
+        table_access={"crm": {"orders_2025": Permission.from_spec(deny_users=["bob"])}},
+    )
+    constant = derive(crm, "constant", "SELECT 1 AS one")
+    join_document_sources([d_a, constant], env.bob.editor.context)
+    env.bob.editor.context[CATALOG_KEY] = Catalog()
+
+    # An ordinary input reading a catalog-hidden table is refused before it runs in a document-SQL turn.
+    env.bob.editor.context[CATALOG_KEY] = Catalog(hidden={"crm": frozenset({"orders_2025"})})
+    hidden = derive(crm, "hidden_rows", "SELECT * FROM orders_2025")
+    with document_sql_grant(grant), pytest.raises(PermissionError):
+        join_document_sources([d_a, hidden], env.bob.editor.context)
+    env.bob.editor.context[CATALOG_KEY] = Catalog()
+
+    # SQL keyword result table names work safely when quoted.
     for kw in ("select", "group", "order"):
         d_kw = derive(s_a, kw, "SELECT * FROM orders_2025")
         d_reg = derive(crm, "regions", "SELECT * FROM orders_2025")
@@ -868,11 +990,11 @@ async def test_scope_edge_cases_sql_deps_and_document_tables_status(env):
     )
     env.bob.session.tables.refresh()
 
-    # S1: Missing/unpublished source ref populates scope.denied.
+    # Missing/unpublished source ref populates scope.denied.
     missing_scope = Scope.of(["nonexistent_ref::orders_2025"], env.bob.editor.context)
     assert missing_scope.denied == ("nonexistent_ref::orders_2025",)
 
-    # S1: Mixed scope with document chip + ordinary chip does NOT auto-expose unselected published tables.
+    # Mixed scope with document chip + ordinary chip does NOT auto-expose unselected published tables.
     mixed_scope = Scope.of(
         [DOCUMENT_PREFIX + env.v_orders.document_id, chip_id("crm", "regions")],
         env.bob.editor.context,
@@ -880,7 +1002,7 @@ async def test_scope_edge_cases_sql_deps_and_document_tables_status(env):
     assert not mixed_scope.document_refs
     assert mixed_scope.ordinary_refs == frozenset({"crm"})
 
-    # S4: Catalog-hidden published table reports status='assistant_disabled', not 'needs_review'.
+    # Catalog-hidden published table reports status='assistant_disabled', not 'needs_review'.
     env.bob.editor.context[CATALOG_KEY] = Catalog(hidden={pub_a.ref: frozenset({pub_a.table})})
     model, _ = _scripted([
         ("list_document_tables", {"document_id": env.v_orders.document_id}),
@@ -897,7 +1019,7 @@ async def test_scope_edge_cases_sql_deps_and_document_tables_status(env):
         library.close()
         env.bob.editor.context[CATALOG_KEY] = Catalog()
 
-    # S4: review_document_table rejects path traversal and mismatched versions.
+    # review_document_table rejects path traversal and mismatched versions.
     navigated = []
     feed = SimpleNamespace(editor=env.alice.editor, page_actions={"navigate": navigated.append})
     for bad_doc, bad_ver in (
@@ -919,13 +1041,13 @@ async def test_distinct_values_escaping_multirange_cells_markdown_and_code_fence
     env.bob.session.tables.refresh()
     src = env.bob.editor.context[SOURCES_KEY][pub.ref]
 
-    # S3: _document_distinct_values runs async with timeout and escapes LIKE wildcards.
+    # _document_distinct_values runs async with timeout and escapes LIKE wildcards.
     res_wild = await _document_distinct_values(src, "orders_2025", "status", like="%")
     assert "No distinct values found" in res_wild
     res_paid = await _document_distinct_values(src, "orders_2025", "status", like="pai")
     assert "'Paid': 3" in res_paid
 
-    # S3: resolve_cell refuses discontiguous multi-range cells crossing adjacent column text.
+    # resolve_cell refuses discontiguous multi-range cells crossing adjacent column text.
     model, _ = _scripted(["NO_ANSWER"])
     library, turn = _make_turn(env.bob, model, "Check cell.")
     try:
@@ -948,14 +1070,14 @@ async def test_distinct_values_escaping_multirange_cells_markdown_and_code_fence
     finally:
         library.close()
 
-    # N3: cited_mixed_answer rejects autolinks, reference links, and raw HTML.
+    # cited_mixed_answer rejects autolinks, reference links, and raw HTML.
     prov = {"n1": SqlProvenance(node="n1", sql="SELECT 1")}
     assert cited_mixed_answer("See <https://evil.invalid>", {}, prov) is None
     assert cited_mixed_answer("See [click][1]\n\n[1]: https://evil.invalid", {}, prov) is None
     assert cited_mixed_answer('See <a href="https://evil.invalid">link</a>', {}, prov) is None
     assert cited_mixed_answer("Total is 93.20.", {}, prov) is not None
 
-    # B1: sql_result_view uses code_block so triple backticks cannot break out of the SQL fence.
+    # sql_result_view uses code_block so triple backticks cannot break out of the SQL fence.
     injected_sql = "SELECT '```\\n<script>alert(1)</script>\\n```' AS x"
     card = sql_result_view([SqlProvenance(node="n1", sql=injected_sql)])
     sql_typos = [t for t in card.select(lambda o: hasattr(o, "object") and "SELECT" in str(o.object))]
@@ -1018,7 +1140,7 @@ async def test_sqlite_triggers_invalidate_sql_deps_on_doc_and_collection_changes
         chat = host.store.create_asset("bob", "SQL only", kind="chat")
         host._load_dashboard_sync(chat.asset_id)
 
-        # Select ONLY pub_b table chip (no PDF chip): unselected parent PDF stays out of selection.documents (S1).
+        # Select ONLY pub_b table chip (no PDF chip): unselected parent PDF stays out of selection.documents.
         host.document_chat.set_scope([DataChip(id=chip_id(pub_b.ref, pub_b.table), label=pub_b.table)])
         steps.extend([
             ("list_tables", {}),
@@ -1043,14 +1165,14 @@ async def test_sqlite_triggers_invalidate_sql_deps_on_doc_and_collection_changes
         assert len(refs) == 1 and refs[0] is not None
         assert host.document_chat.saved(refs[0]) is not None
 
-        # S2: Updating collection B's policy revokes the saved SQL turn in SQLite even though turn_inputs is empty!
+        # Updating collection B's policy revokes the saved SQL turn in SQLite even though turn_inputs is empty!
         owner.set_policy(col_b, Policy(readers=frozenset({"bob"}), assistant=False))
         with owner._store.transaction() as db:
             rows = db.execute("SELECT key FROM document_turns WHERE key = ?", (refs[0].key,)).fetchall()
         assert rows == []
 
         # Also test source-level ordinary sql_dependencies excludes denied tables,
-        # and ordinary-only confined scope runs cleanly in a document project (S1).
+        # and ordinary-only confined scope runs cleanly in a document project.
         crm = _confined_duckdb({
             "regions": "SELECT 'North' AS region",
             "secrets": "SELECT 'TOP_SECRET' AS secret",
@@ -1069,11 +1191,18 @@ async def test_sqlite_triggers_invalidate_sql_deps_on_doc_and_collection_changes
             "There is 1 region.",
         ])
         watcher2 = slot.param.watch(auto_confirm, "objects")
+        live_doc = BokehDocument()
+        _SESSION_EDITORS[live_doc] = weakref.ref(host.editor)
         try:
-            await host.agent_session.explore_runner.run("How many regions are there?")
+            with set_curdoc(live_doc):
+                await host.agent_session.explore_runner.run("How many regions are there?")
+                # The private SQL editor must not take over the live session's editor.
+                assert current_dashboard() is host.editor
         finally:
             slot.param.unwatch(watcher2)
-        assert any(n["name"] == "reg_cnt" for n in host.document_chat._views["explore"].sql_ops.nodes())
+        sql_ops = host.document_chat._views["explore"].sql_ops
+        assert any(n["name"] == "reg_cnt" for n in sql_ops.nodes())
+        assert sql_ops._document_sql_doc is not live_doc
         assert v_a.document_id != v_b.document_id
     finally:
         host.editor.context[DOCUMENT_SESSION].close()

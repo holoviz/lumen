@@ -1283,7 +1283,7 @@ def test_passages_keeps_detected_tables_at_row_granularity(mode):
     if mode in ('both', 'cells_only'):
         assert total_anchor.cell == rows[-1][0]
         assert total_anchor.candidate_id == 'tbl-1'
-        assert Citation.from_anchor(total_anchor, 'report.pdf').source_method == 'Table cell'
+        assert Citation.from_anchor(total_anchor, 'report.pdf').source_method == 'Table cell (tbl-1:r5:c1)'
 
     us_source = Citation.from_anchor(anchors[2], 'report.pdf')
     marker = '[[0123456789abcdef01234567]]'

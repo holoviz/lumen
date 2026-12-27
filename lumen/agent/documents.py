@@ -85,6 +85,13 @@ _ERROR_REASONS = {
     'Choose 1 to 8 documents and 1 to 8 topics.': 'Choose 1 to 8 documents and 1 to 8 topics.',
     'Use distinct IDs and distinct nonblank topics up to 512 characters.': 'Use distinct documents and nonblank topics.',
     'Copy quoted identifiers exactly.': 'Quoted identifiers must match exactly.',
+    'No matching table candidate in this document.': 'That table is not in the document.',
+    'Use a non-negative offset and positive limit.': 'Requested rows are outside the table.',
+    'Use a 1-based data row number.': 'Requested row is outside the table.',
+    'Use a 1-based column index or an unambiguous header name.': 'Requested column is ambiguous.',
+    'Specify a 1-based column index or header name.': 'Requested column was not given.',
+    'Cell has no quotable visible text.': 'That table cell has no text to quote.',
+    'Context limit.': 'The document context limit was reached.',
     'missing_extra': 'PDF support is not installed.',
     'corrupt': 'Could not read the PDF file.',
     'needs_ocr': 'Scanned page needs OCR.',
@@ -431,7 +438,7 @@ async def preview_document_table(
                 row_cells.append({
                     'cell_id': cell_id(candidate.candidate_id, cell),
                     'row': r_idx + 1, 'column': c_idx + 1, 'header': header,
-                    'value': cell.raw[:MAX_CELL_QUOTE_CHARS],
+                    'quotable': False,
                 })
         entry = {'row': r_idx + 1, 'cells': row_cells}
         cost = _size(entry) + 2
@@ -600,6 +607,8 @@ class DocumentTurn:
         """Recheck exposed files before sending the model another copy of a tool result."""
         if 'comparison_changed' in self.errors:
             return False
+        if self.sql_grant is not None and not self.sql_grant.check():
+            return False
         if self.titles is None:
             return True
         try:
@@ -710,7 +719,7 @@ class DocumentTurn:
             if (page.document_id, page.version, page.extraction_id) != (
                 candidate.document_id, candidate.version, candidate.extraction_id
             ):
-                return None
+                raise DocumentError('changed', STALE)
             if len(cell.ranges) == 1:
                 start, end = cell.ranges[0]
             elif all(
