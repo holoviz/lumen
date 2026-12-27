@@ -1,13 +1,16 @@
 """Tools that validate a query, chart, table or map before placing it on the dashboard as a node."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import math
+import re
 
 from collections.abc import Mapping
 from typing import Any, Literal
 
+import pandas as pd
 import sqlglot
 
 from panel_flowdash.agent import ExplorationOps, FlowDashDeps, OperationError
@@ -37,13 +40,13 @@ from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import (
     default_table, metric_query, result_table, sql_node_statement,
 )
-from ..flowdash.results import expand, merge
+from ..flowdash.results import expand, merge, root_of
 from ..pipeline import Pipeline
 from ..sources.base import Source
 from ..util import as_pandas
 from . import _graph
 from ._graph import (
-    DIVIDER_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS,
+    DIVIDER_ID, EMBED_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS, _Placed,
 )
 from .data import (
     _sources_by_name, lineage_refusal, looked_at, metric_shown, name_problems,
@@ -828,6 +831,317 @@ def add_map(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[str,
 # Metres per pixel at the equator at zoom 0, where deck.gl draws the world 512 pixels wide.
 _EQUATOR_METRES_PER_PIXEL = 40_075_016.686 / 512
 
+_ROW_MAP_SAMPLE_BOUNDS = (1, 50_000)
+_ROW_MAP_DEFAULT_SAMPLE_SIZE = 10_000
+_ROW_MAP_METHODS = ("auto", "pca", "umap")
+_ROW_MAP_CONFIG_DEFAULTS: dict[str, Any] = {
+    "columns": [],
+    "text_columns": [],
+    "row_key": "",
+    "method": "auto",
+    "sample_size": _ROW_MAP_DEFAULT_SAMPLE_SIZE,
+}
+_ROW_MAP_MAX_CATEGORIES = 12
+_ROW_MAP_MAX_ONE_HOT = 32
+_ROW_MAP_MAX_AUTO_COLUMNS = 20
+_ID_COLUMN = re.compile(r"(?:^|_)(?:id|uuid|guid|key|index|row_key)$", re.IGNORECASE)
+
+
+def has_row_map(ops: Any = None) -> bool:
+    """
+    Whether the installed FlowDash (and, when given, ``ops``'s editor)
+    offers ``Data/EmbedAndProject`` and ``Views/DeckGL`` for row maps.
+    """
+    if ops is None:
+        try:
+            from panel_flowdash.widgets import BUILTIN_COMPONENTS
+        except ImportError:
+            return False
+        return EMBED_ID in BUILTIN_COMPONENTS and DECKGL_ID in BUILTIN_COMPONENTS
+    if hasattr(ops, "_placeable_specs"):
+        ids = {spec.component_id for spec in ops._placeable_specs(components=(EMBED_ID, DECKGL_ID))}
+        return EMBED_ID in ids and DECKGL_ID in ids
+    specs = getattr(getattr(ops, "editor", None), "component_specs", None) or {}
+    return EMBED_ID in specs and DECKGL_ID in specs
+
+
+def _check_sample_size(sample_size: Any) -> None:
+    if (
+        isinstance(sample_size, bool)
+        or not isinstance(sample_size, int)
+        or not (_ROW_MAP_SAMPLE_BOUNDS[0] <= sample_size <= _ROW_MAP_SAMPLE_BOUNDS[1])
+    ):
+        lo, hi = _ROW_MAP_SAMPLE_BOUNDS
+        raise ModelRetry(f"sample_size must be an integer between {lo} and {hi:,}.")
+
+
+def _is_datetime_series(series: pd.Series) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series) or pd.api.types.is_timedelta64_dtype(series):
+        return True
+    if isinstance(series.dtype, pd.PeriodDtype):
+        return True
+    if series.dtype == object:
+        sample = series.dropna().head(5)
+        if len(sample) and all(hasattr(v, "year") and hasattr(v, "month") and hasattr(v, "day") for v in sample):
+            return True
+    return False
+
+
+def _sensible_columns(
+    frame: pd.DataFrame, *, row_key: str | None = None, category: str | None = None,
+    masked: frozenset[str] = frozenset(),
+) -> list[str]:
+    """
+    Pick informative feature columns for ``Data/EmbedAndProject`` when none
+    were named: numeric and low-cardinality categorical columns, skipping
+    masked PII columns, constant columns, datetimes, high-cardinality text,
+    unhashable nested columns, obvious unique IDs and ``row_key`` (and
+    ``category`` when other features exist, so clusters are not trivially
+    separated by the colour label).
+    """
+    excluded = {c for c in (row_key,) if c} | set(masked)
+    numeric: list[str] = []
+    categorical: list[tuple[int, str]] = []
+    fallback: list[str] = []
+    hashable: list[str] = []
+    for col in frame.columns:
+        if col in excluded:
+            continue
+        series = frame[col]
+        non_null = int(series.notna().sum())
+        if non_null == 0:
+            continue
+        try:
+            nunique = int(series.nunique(dropna=True))
+        except TypeError:
+            continue
+        hashable.append(col)
+        if nunique <= 1:
+            continue
+        if col != category:
+            fallback.append(col)
+        if _is_datetime_series(series):
+            continue
+        if _ID_COLUMN.search(str(col)) and nunique >= max(2, int(0.9 * non_null)):
+            continue
+        if col == category:
+            continue
+        if pd.api.types.is_numeric_dtype(series):
+            numeric.append(col)
+        elif nunique <= _ROW_MAP_MAX_ONE_HOT:
+            categorical.append((nunique, col))
+    if numeric or categorical:
+        ordered = [*numeric, *(col for _, col in sorted(categorical))]
+        chosen_set = set(ordered[:_ROW_MAP_MAX_AUTO_COLUMNS])
+        return [c for c in frame.columns if c in chosen_set]
+    return (fallback or hashable)[:_ROW_MAP_MAX_AUTO_COLUMNS]
+
+
+def _projected_columns(ops, name: str) -> list[str] | None:
+    """The column names of a ``Data/EmbedAndProject`` node's ``projected`` output, or None."""
+    try:
+        projected = _graph.output(ops, name, "projected")
+    except OperationError:
+        return None
+    if projected is None or not hasattr(projected, "schema"):
+        return None
+    try:
+        return [c for c in projected.schema() if c != "__len__"]
+    except Exception:
+        return None
+
+
+async def add_row_map(
+    ctx: RunContext[FlowDashDeps],
+    data: str,
+    name: str,
+    columns: list[str] | None = None,
+    text_columns: list[str] | None = None,
+    category: str | None = None,
+    row_key: str | None = None,
+    method: Literal["auto", "pca", "umap"] = "auto",
+    sample_size: int | None = None,
+) -> str:
+    """Place an Embed and project node and its datashaded row map to explore table structure, clusters or outliers.
+
+    Standardizes numeric columns and encodes categorical columns (with optional local text
+    embeddings via text_columns), projects rows into 2D (UMAP when installed, else PCA), and
+    connects the projected output to a Cartesian DatashaderLayer DeckGL map that joins FlowDash's
+    linked selections.
+
+    Args:
+        data: SQL, metric, table or filter node whose rows to project (not a source table).
+        name: snake_case name for the row map view; a map of this name is updated in place.
+        columns: Feature columns to project. Omit to automatically pick informative numeric and
+            low-cardinality categorical columns, skipping IDs, constants and datetimes.
+        text_columns: Optional free-text columns to embed with model2vec instead of one-hot
+            encoding (requires panel-flowdash[embeddings]).
+        category: Optional low-cardinality column (at most 12 distinct values) to colour points
+            and show a clickable legend, e.g. species or region.
+        row_key: Optional unique, non-null column identifying each row so brushes link to other
+            views of the original data; leave empty to generate row numbers.
+        method: Projection method: "auto" (UMAP when installed, else PCA), "pca" or "umap".
+        sample_size: Maximum rows to project (1 to 50,000; default 10,000).
+    """
+    ops = ctx.deps.ops
+    if not has_row_map(ops):
+        return "Not available: this FlowDash does not offer Embed and project for a row map."
+    category = category or None
+    row_key = row_key or None
+    if sample_size is not None:
+        _check_sample_size(sample_size)
+    port = _upstream_port(ctx.deps, data)
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
+    try:
+        pipeline = _graph.output(ops, data, port)
+    except OperationError as exc:
+        raise ModelRetry(str(exc)) from exc
+    if not isinstance(pipeline, Pipeline):
+        raise ModelRetry(
+            f"{data!r} has no Lumen pipeline output to project; pass the name of a SQL, metric, table or filter node."
+        )
+    available = pipeline_columns(pipeline)
+    shown = node_disclosure(ops, data)
+    requested_cols = list(dict.fromkeys(columns or []))
+    requested_text = list(dict.fromkeys(text_columns or []))
+    referenced = [*requested_cols, *requested_text, *([category] if category else []), *([row_key] if row_key else [])]
+    if missing := sorted(set(referenced) - set(available)):
+        have = f" Available columns: {', '.join(available)}." if shown.labels else ""
+        raise ModelRetry(f"Unknown column(s) {', '.join(map(repr, missing))} on {data!r}.{have}")
+
+    frame: pd.DataFrame | None = None
+    if category is not None or not (requested_cols or requested_text):
+        limit = row_ceiling(ops.editor)
+        source = getattr(pipeline, "source", None)
+        root = root_of(source) if source is not None else None
+        try:
+            if getattr(source, "_thread_bound", False) or getattr(root, "_thread_bound", False):
+                raw = fetch(pipeline, limit)
+            else:
+                raw = await asyncio.to_thread(fetch, pipeline, limit)
+            frame = as_pandas(raw)
+        except Exception as exc:
+            raise ModelRetry(model_error(exc)) from exc
+
+    if category is not None and frame is not None and len(frame):
+        try:
+            n_cats = int(frame[category].dropna().nunique())
+        except TypeError as exc:
+            raise ModelRetry(
+                f"category {category!r} holds unhashable values (such as lists or structs); "
+                "pick a scalar column or omit category."
+            ) from exc
+        if n_cats < 1 or n_cats > _ROW_MAP_MAX_CATEGORIES:
+            detail = (
+                f"has {n_cats} distinct values" if shown.values and category not in shown.masked
+                else "has too many or no distinct values"
+            )
+            raise ModelRetry(
+                f"category {category!r} {detail}; a datashaded row map supports 1 to {_ROW_MAP_MAX_CATEGORIES} "
+                "distinct categories. Pick a lower-cardinality column or omit category."
+            )
+
+    if requested_cols or requested_text:
+        chosen_cols = requested_cols or requested_text
+    else:
+        assert frame is not None
+        chosen_cols = _sensible_columns(frame, row_key=row_key, category=category, masked=shown.masked)
+        if not chosen_cols:
+            raise ModelRetry(
+                f"{data!r} has no suitable feature columns to project; select columns with add_sql or pass columns."
+            )
+
+    change = _taken(ops, name, DECKGL_ID)
+    proj_config: dict[str, Any] = {
+        "columns": chosen_cols,
+        "text_columns": requested_text,
+        "row_key": row_key or "",
+        "method": method,
+        "sample_size": _ROW_MAP_DEFAULT_SAMPLE_SIZE if sample_size is None else sample_size,
+    }
+
+    existing_proj = None
+    if change:
+        upstream = _graph.upstream(ops, name)
+        if upstream is not None and _graph.component_of(ops, upstream) == EMBED_ID:
+            readers = _graph.reading(ops, f"{upstream}.projected")
+            if readers == [name] or isinstance(ops, ExplorationOps):
+                existing_proj = upstream
+
+    placed = _Placed(ops)
+    proj_target = existing_proj or _graph.free_name(ops, f"{name}_projection")
+    try:
+        if existing_proj is not None:
+            proj_before = _graph.config_of(ops, existing_proj)
+            restore_proj = {k: proj_before.get(k, _ROW_MAP_CONFIG_DEFAULTS[k]) for k in proj_config}
+            proj_target = placed.edit(existing_proj, "data", [f"{data}.{port}"], proj_config, restore_proj)
+        else:
+            placed.node(EMBED_ID, proj_config, proj_target)
+            placed.connect(f"{data}.{port}", f"{proj_target}.data")
+
+        await _graph.settled(ops, proj_target)
+        projected = _graph.output(ops, proj_target, "projected")
+        if projected is None:
+            raise OperationError(f"{proj_target!r} produced no projection.")
+        projection = getattr(projected, "projection", None)
+        x_col, y_col = projection.position if projection is not None else ("x", "y")
+        projected_cols = [c for c in projected.schema() if c != "__len__"]
+
+        layer: dict[str, Any] = {
+            "@@type": "DatashaderLayer",
+            "coordinates": "cartesian",
+            "getPosition": f"@@=[{x_col}, {y_col}]",
+        }
+        if category is not None:
+            layer["category"] = category
+        spec = _checked_spec(ops, data, _graph.view_kind(DECKGL_ID), {"layers": [layer]}, projected_cols)
+
+        if change:
+            map_before = _graph.config_of(ops, name)
+            target = placed.edit(
+                name, "data", [f"{proj_target}.projected"], {"spec": spec}, {"spec": map_before.get("spec", {})},
+            )
+        else:
+            placed.node(DECKGL_ID, {"spec": spec}, name)
+            placed.connect(f"{proj_target}.projected", f"{name}.data")
+            target = name
+    except PermissionError:
+        placed.rollback()
+        raise
+    except (OperationError, ValueError, ImportError) as exc:
+        placed.rollback()
+        message = str(exc)
+        if not shown.labels:
+            message = "Could not build the row map with these settings."
+        elif "panel-flowdash[umap]" in message:
+            message = f"{message} Retry with method='pca' or method='auto'."
+        elif "panel-flowdash[embeddings]" in message:
+            message = f"{message} Omit text_columns to project without model2vec embeddings."
+        raise ModelRetry(message) from exc
+    except BaseException:
+        placed.rollback()
+        raise
+
+    verb = "Changed" if change else "Placed"
+    note = getattr(projection, "note", "Exploratory: distances and cluster sizes are not meaningful.")
+    if not shown.labels:
+        return f"{verb} row map {target!r} (via projection {proj_target!r}) of {data!r}. {note}"
+
+    used = list(dict.fromkeys([*chosen_cols, *requested_text]))
+    details = [f"columns {', '.join(used)}"]
+    if requested_text:
+        details.append(f"text embeddings on {', '.join(requested_text)}")
+    if category:
+        details.append(f"coloured by {category}")
+    if row_key:
+        details.append(f"row key {row_key}")
+    result = (
+        f"{verb} row map {target!r} (via projection {proj_target!r}) of {data!r} using {'; '.join(details)}. "
+        f"{note} Tell the user which columns were used and that the map is exploratory."
+    )
+    return result
+
 
 def _radius_note(spec: dict[str, Any], view: dict[str, Any]) -> str | None:
     """
@@ -1035,7 +1349,12 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
     except OperationError as exc:
         raise ModelRetry(str(exc)) from exc
     # Without data to read, the spec's fields cannot be checked, but what it may hold still is.
-    columns = pipeline_columns(pipeline) if isinstance(pipeline, Pipeline) else sorted(view.spec_fields(spec))
+    if isinstance(pipeline, Pipeline):
+        columns = pipeline_columns(pipeline)
+    elif data and _graph.component_of(ops, data) == EMBED_ID and (projected := _projected_columns(ops, data)) is not None:
+        columns = projected
+    else:
+        columns = sorted(view.spec_fields(spec))
     try:
         spec = _checked_spec(ops, data, view, spec, columns)
     except ValueError as exc:
@@ -1081,18 +1400,25 @@ def _keep_followers_table(ops, name: str, before: dict[str, Any], config: dict[s
     )
 
 
+async def _offer_row_map(ctx: RunContext[FlowDashDeps], tool_def):
+    return tool_def if has_row_map(ctx.deps.ops) else None
+
+
 def authoring_toolset() -> FunctionToolset[FlowDashDeps]:
     """
     The authoring tools: add_sql, add_metric, add_analysis, add_chart, add_table,
-    add_map, add_text and update_chart. Each runs alone, as the calls of one response
-    change the same graph: e.g. update_chart waits for an add_sql adding the
-    column a new layer shows, and two add_sql calls do not place a source
-    node at once. The data tools, which only read, still run in parallel.
+    add_map, add_row_map (when FlowDash offers Embed and project), add_text and
+    update_chart. Each runs alone, as the calls of one response change the same
+    graph: e.g. update_chart waits for an add_sql adding the column a new layer
+    shows, and two add_sql calls do not place a source node at once. The data
+    tools, which only read, still run in parallel.
     """
-    return FunctionToolset[FlowDashDeps](
+    tools = FunctionToolset[FlowDashDeps](
         [add_sql, add_metric, add_analysis, add_chart, add_table, add_map, add_text, update_chart],
         max_retries=3, sequential=True,
     )
+    tools.add_function(add_row_map, prepare=_offer_row_map)
+    return tools
 
 
 def _refused(result: Any) -> bool:
@@ -1111,10 +1437,17 @@ def _check_wiring(ops, output: Any, target: Any) -> None:
     if not isinstance(output, str) or not isinstance(target, str) or "." not in target:
         return
     name, _, port = target.rpartition(".")
-    if name not in _graph.nodes(ops) or (component := _graph.component_of(ops, name)) not in (SQL_ID, TABLE_ID):
+    if name not in _graph.nodes(ops):
         return
+    component = _graph.component_of(ops, name)
     spec = ops.editor.component_specs.get(component)
-    if (spec.resolve_name(port) if spec is not None else port) != "source":
+    resolved_port = spec.resolve_name(port) if spec is not None else port
+    if component == EMBED_ID and resolved_port == "data":
+        src_node = output.rsplit(".", 1)[0]
+        if src_node in _graph.nodes(ops) and (refusal := lineage_refusal(ops, src_node)):
+            raise ModelRetry(refusal)
+        return
+    if component not in (SQL_ID, TABLE_ID) or resolved_port != "source":
         return
     if component == TABLE_ID:
         if not (table := _graph.config_of(ops, name).get("table")):
@@ -1140,6 +1473,50 @@ def _check_wiring(ops, output: Any, target: Any) -> None:
             raise ModelRetry(refusal)
     except (OperationError, ValueError, sqlglot.errors.SqlglotError) as exc:
         raise ModelRetry(f"{name!r} cannot read {output}: {format_error(exc)}") from exc
+
+
+def _check_embed_config(ops, name: str, config: dict[str, Any]) -> None:
+    """
+    Check ``set_config`` on a ``Data/EmbedAndProject`` node: refuse when its
+    upstream reads data kept from the assistant, validate ``sample_size``,
+    ``method``, and column field types, and check referenced columns against
+    upstream columns while respecting ``node_disclosure``.
+    """
+    upstream = _graph.upstream(ops, name)
+    if upstream and (refusal := lineage_refusal(ops, upstream)):
+        raise ModelRetry(refusal)
+    if "sample_size" in config:
+        _check_sample_size(config["sample_size"])
+    if "method" in config and config["method"] not in _ROW_MAP_METHODS:
+        raise ModelRetry(f"method must be one of {', '.join(map(repr, _ROW_MAP_METHODS))}.")
+    referenced: list[str] = []
+    for key in ("columns", "text_columns"):
+        if key not in config:
+            continue
+        val = config[key]
+        if not isinstance(val, list) or not all(isinstance(c, str) for c in val):
+            raise ModelRetry(f"{key} must be a list of column names.")
+        referenced.extend(val)
+    if "row_key" in config:
+        rk = config["row_key"]
+        if rk is not None and not isinstance(rk, str):
+            raise ModelRetry("row_key must be a column name string.")
+        if rk:
+            referenced.append(rk)
+    if not referenced or not upstream:
+        return
+    port = _graph.pipeline_port(ops, upstream)
+    try:
+        pipeline = _graph.output(ops, upstream, port) if port else None
+    except OperationError:
+        pipeline = None
+    if not isinstance(pipeline, Pipeline):
+        return
+    available = pipeline_columns(pipeline)
+    shown = node_disclosure(ops, upstream)
+    if missing := sorted(set(referenced) - set(available)):
+        have = f" Available columns: {', '.join(available)}." if shown.labels else ""
+        raise ModelRetry(f"Unknown column(s) {', '.join(map(repr, missing))} on {upstream!r}.{have}")
 
 
 class CheckedConfig(AbstractCapability[FlowDashDeps]):
@@ -1179,11 +1556,20 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
             except OperationError:
                 pipeline = None
             if isinstance(pipeline, Pipeline):
+                columns = pipeline_columns(pipeline)
+            elif data and _graph.component_of(ops, data) == EMBED_ID:
+                columns = _projected_columns(ops, data)
+            else:
+                columns = None
+            if columns is not None:
                 try:
-                    config = {**config, "spec": _checked_spec(ops, data, view, config["spec"], pipeline_columns(pipeline))}
+                    config = {**config, "spec": _checked_spec(ops, data, view, config["spec"], columns)}
                 except ValueError as exc:
                     raise ModelRetry(str(exc)) from exc
             return await handler({**args, "config": config})
+        if component == EMBED_ID:
+            _check_embed_config(ops, name, config)
+            return await handler(args)
         if component == ANALYSIS_ID:
             merged = {**_graph.config_of(ops, name), **config}
             analysis_name = merged.get("analysis")

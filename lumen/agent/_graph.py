@@ -521,6 +521,96 @@ def pipeline_port(ops: DashboardOps, name: str) -> str | None:
 # FlowDash's built-in text components and the config field holding each one's text.
 HEADING_ID, MARKDOWN_ID, DIVIDER_ID = "Text/Heading", "Text/Markdown", "Text/Divider"
 TEXT_FIELDS = {HEADING_ID: "text", MARKDOWN_ID: "text", DIVIDER_ID: "label"}
+# FlowDash's Embed and project node, feature-detected from the installed FlowDash.
+EMBED_ID = "Data/EmbedAndProject"
+
+
+class _Placed:
+    """The nodes, edges and edits a tool applied so far, undone in reverse order when a later step fails."""
+
+    def __init__(self, ops):
+        self.ops = ops
+        self.undo: list[Any] = []
+
+    def node(self, component: str, config: dict[str, Any], name: str) -> str:
+        self.ops.add_node(component, config, name=name)
+        self.undo.append(lambda: self.ops.remove_node(name))
+        return name
+
+    def connect(self, source: str, target: str, transform: list[dict[str, Any]] | None = None) -> None:
+        self.ops.connect(source, target, transform)
+        self.undo.append(lambda: self.ops.disconnect(source, target))
+
+    def rewire(self, source: str, target: str, new: str) -> None:
+        self.ops.disconnect(source, target)
+        self.undo.append(lambda: self.ops.connect(source, target))
+        self.connect(new, target)
+
+    def edit(
+        self,
+        name: str,
+        port: str,
+        sources: list[str],
+        config: dict[str, Any],
+        restore: dict[str, Any],
+    ) -> str:
+        """
+        Rewire ``name.port`` to ``sources`` and apply ``config``, returning the edited
+        node (``name``, or the copy ``ExplorationOps`` made of an earlier answer).
+        Registers rollback before mutating so a failure mid-rewire, in ``set_config``,
+        or in a later step removes any copies made or restores wiring before config.
+        """
+        before_nodes = set(nodes(self.ops))
+        before_wired = feeding_all(self.ops, f"{name}.{port}")
+        state: dict[str, Any] = {"target": name, "config_changed": False}
+
+        def _undo() -> None:
+            created = [n for n in nodes(self.ops) if n not in before_nodes]
+            if created:
+                for copy_name in reversed(created):
+                    if copy_name not in nodes(self.ops):
+                        continue
+                    try:
+                        copy_iid = self.ops.instance_id(copy_name)
+                    except (OperationError, KeyError, AttributeError):
+                        copy_iid = copy_name
+                    self.ops.remove_node(copy_name)
+                    for mapping in getattr(self.ops, "_copies", {}).values():
+                        for orig, copy_id in list(mapping.items()):
+                            if copy_id in (copy_name, copy_iid):
+                                mapping.pop(orig, None)
+                return
+            target = state["target"]
+            current = feeding_all(self.ops, f"{target}.{port}")
+            if current != before_wired:
+                for p in current:
+                    self.ops.disconnect(p, f"{target}.{port}")
+                for p in before_wired:
+                    self.ops.connect(p, f"{target}.{port}")
+            if state["config_changed"]:
+                self.ops.set_config(target, restore)
+
+        self.undo.append(_undo)
+        current = feeding_all(self.ops, f"{name}.{port}")
+        if current != sources:
+            for p in current:
+                self.ops.disconnect(p, f"{name}.{port}")
+            for p in sources:
+                self.ops.connect(p, f"{name}.{port}")
+            state["target"] = edited(self.ops, name, before_nodes)
+        self.ops.set_config(name, config)
+        state["config_changed"] = True
+        target = edited(self.ops, name, before_nodes)
+        state["target"] = target
+        return target
+
+    def rollback(self) -> None:
+        for step in reversed(self.undo):
+            try:
+                step()
+            except (OperationError, KeyError, ValueError):
+                pass
+        self.undo.clear()
 
 
 # The run of the operations' latest edit and the copies panel-flowdash's ``ExplorationOps``

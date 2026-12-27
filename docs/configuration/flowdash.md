@@ -405,6 +405,35 @@ To highlight the cited occurrence on its original page, install a wheel from [pa
 
 In Explore, select a short line in the PDF, check the quoted text and choose **Ask about selection**. Lumen matches up to 512 characters against the indexed page and the position of the text. If it can't identify one occurrence, select a more distinctive phrase. The chip previews the passage without pasting it into your draft or submitting a question. Click the chip to drop it. You can attach another PDF to compare before sending the question. After a cited answer, **Return to selected passage** reopens the highlight at the same zoom and rotation.
 
+### Authorize private Google Drive and Microsoft connections
+
+Signed-in users can connect operator-registered Google Drive or Microsoft OneDrive and SharePoint applications using OAuth 2.0 with PKCE (`S256`). Each connection creates a strictly owner-only delegated collection (`delegated=True`) with assistant access off by default. Project admins cannot list, search, preview or share another person's delegated collection, and detached background jobs never inherit delegated user credentials.
+
+Register the OAuth client in Google Cloud or Microsoft Entra ID as an operator-owned application and configure the server environment alongside `FLOWDASH_SECRET_KEY` and `RequestIdentityResolver` (via `document_patterns(service)`):
+
+| Environment variable | Meaning |
+| --- | --- |
+| `LUMEN_DOCUMENT_GOOGLE_CLIENT_ID` | Operator-owned Google OAuth client ID. Enables Google Drive authorization. |
+| `LUMEN_DOCUMENT_GOOGLE_CLIENT_SECRET` | Optional Google client secret for confidential web applications. |
+| `LUMEN_DOCUMENT_GOOGLE_MODE` | `recursive` (default, requests `drive.readonly`) or `picker` (requests `drive.file` only). |
+| `LUMEN_DOCUMENT_GOOGLE_HOSTED_DOMAIN` | Optional Google Workspace domain (`hd`) required on the verified account. |
+| `LUMEN_DOCUMENT_MICROSOFT_CLIENT_ID` | Operator-owned Microsoft Entra client ID. Requires `LUMEN_DOCUMENT_MICROSOFT_TENANT`. |
+| `LUMEN_DOCUMENT_MICROSOFT_TENANT` | Pinned Microsoft Entra tenant GUID (UUID) or `organizations` (`common`, `consumers`, domain names and the consumer MSA tenant are refused). |
+| `LUMEN_DOCUMENT_MICROSOFT_CLIENT_SECRET` | Optional Microsoft client secret for confidential web applications. |
+| `LUMEN_DOCUMENT_MICROSOFT_MODE` | `recursive` (default, requests `Files.Read`) or `picker` (`Files.SelectedOperations.Selected`). |
+| `LUMEN_DOCUMENT_MICROSOFT_SHAREPOINT` | Set to `true` to include `Sites.Read.All` alongside `Files.Read` in `recursive` mode. |
+| `LUMEN_DOCUMENT_OAUTH_CALLBACK_ORIGINS` | Optional space-separated allowlist of exact HTTPS callback origins (for example `https://docs.example.org`). |
+
+Register the exact redirect URI with each provider, matching the server prefix and mount:
+
+```text
+https://<host><prefix><mount>/lumen/documents/oauth/google/callback
+https://<host><prefix><mount>/lumen/documents/oauth/microsoft/callback
+```
+
+Lumen binds each short-lived, one-use `state` and PKCE verifier to the project, live sign-in session, provider, connection reference and exact callback URL. Callbacks validate the OIDC `id_token` (`nonce`, `aud`, `azp`, `iss`, `sub` and tenant/domain) against `userinfo`, scrub query parameters from Tornado access logs, and reject write or unrecognized scopes. Each grant stores its approved capability set (`recursive` or `picker`): when only picker-selected files are approved, discovery and sync stay constrained to the selected items and folder-wide operations (`folder_sync`, `recursive_listing`, `change_feed`) are disabled.
+
+Token refreshes are serialized across coroutines and workers via a SQLite lease and rotated atomically in encrypted storage so concurrent refreshes issue one request. Disconnecting, receiving `invalid_grant` or losing provider permission immediately closes access to the collection's documents, cancels active reads and syncs, and purges stored credentials. A revoked connection stays unavailable until the same owner completes a verified reconnect to the exact same provider account, tenant and client ID.
 ## Metrics
 
 A metric is a named, described query over one of the app's sources, defined once in the `metrics:` section of the project file, `flowdash.yaml`, and shared by every dashboard and the agent. The file is panel-flowdash's project file: Lumen registers its `metrics:` section, and sections nothing registered are ignored with a warning, so the app's other settings live in the same file.

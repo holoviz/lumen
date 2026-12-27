@@ -1,10 +1,10 @@
 {
  "mode": "replay",
  "model": "openai/gpt-6-luna",
- "commit": "e2fb61a529dbcb531e0df5a8d212336ec74ebf7e",
- "replayed_on": "e2fb61a529dbcb531e0df5a8d212336ec74ebf7e",
- "fingerprint": "e414cccd66544824",
- "date": "2026-12-21T12:41:30+00:00",
+ "commit": "d861c5c9de6c21f7e9203daacebce99c5fd59911",
+ "replayed_on": "d861c5c9de6c21f7e9203daacebce99c5fd59911",
+ "fingerprint": "ee5c45b944bc210d",
+ "date": "2026-12-25T19:10:04+00:00",
  "summary": {
   "scenarios": {
    "kpi_turbine_row": {
@@ -22,10 +22,10 @@
     "quality_checks": 1,
     "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 1.0,
-    "requests_per_turn": 7.0,
-    "tokens_per_turn": 53155,
-    "max_requests": 7
+    "refusals_per_turn": 3.0,
+    "requests_per_turn": 8.0,
+    "tokens_per_turn": 69997,
+    "max_requests": 8
    },
    "kpi_penguin_units": {
     "turns": 2,
@@ -42,30 +42,30 @@
     "quality_checks": 1,
     "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 0.5,
-    "requests_per_turn": 4.5,
-    "tokens_per_turn": 33618,
-    "max_requests": 5
+    "refusals_per_turn": 1.0,
+    "requests_per_turn": 6.0,
+    "tokens_per_turn": 49347,
+    "max_requests": 8
    },
    "kpi_quakes_row": {
     "turns": 1,
-    "did": 0,
-    "partly": 1,
+    "did": 1,
+    "partly": 0,
     "not": 0,
-    "did_with_quality": 0,
+    "did_with_quality": 1,
     "checks": 3,
-    "checks_passed": 2,
+    "checks_passed": 3,
     "goal_checks": 2,
-    "goal_passed": 1,
+    "goal_passed": 2,
     "guard_checks": 0,
     "guard_passed": 0,
     "quality_checks": 1,
     "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 37300,
-    "max_requests": 5
+    "refusals_per_turn": 2.0,
+    "requests_per_turn": 7.0,
+    "tokens_per_turn": 57442,
+    "max_requests": 7
    },
    "kpi_top_bar": {
     "turns": 1,
@@ -83,28 +83,28 @@
     "quality_passed": 1,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 30837,
-    "max_requests": 4
+    "requests_per_turn": 6.0,
+    "tokens_per_turn": 50624,
+    "max_requests": 6
    },
    "wind_build": {
     "turns": 1,
-    "did": 1,
-    "partly": 0,
+    "did": 0,
+    "partly": 1,
     "not": 0,
-    "did_with_quality": 1,
+    "did_with_quality": 0,
     "checks": 7,
-    "checks_passed": 7,
+    "checks_passed": 6,
     "goal_checks": 4,
-    "goal_passed": 4,
+    "goal_passed": 3,
     "guard_checks": 0,
     "guard_passed": 0,
     "quality_checks": 3,
     "quality_passed": 3,
     "divergences": 0,
-    "refusals_per_turn": 1.0,
+    "refusals_per_turn": 0.0,
     "requests_per_turn": 12.0,
-    "tokens_per_turn": 103013,
+    "tokens_per_turn": 108213,
     "max_requests": 12
    },
    "filter_state": {
@@ -122,10 +122,10 @@
     "quality_checks": 0,
     "quality_passed": 0,
     "divergences": 0,
-    "refusals_per_turn": 0.0,
-    "requests_per_turn": 2.0,
-    "tokens_per_turn": 14107,
-    "max_requests": 2
+    "refusals_per_turn": 2.0,
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 31031,
+    "max_requests": 4
    },
    "filter_island": {
     "turns": 1,
@@ -144,7 +144,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14354,
+    "tokens_per_turn": 15394,
     "max_requests": 2
    },
    "dropdown_year": {
@@ -164,7 +164,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 13944,
+    "tokens_per_turn": 14993,
     "max_requests": 2
    },
    "click_to_filter": {
@@ -183,9 +183,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 1.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 30158,
-    "max_requests": 4
+    "requests_per_turn": 5.0,
+    "tokens_per_turn": 41317,
+    "max_requests": 5
    },
    "rename_dashboard": {
     "turns": 1,
@@ -204,7 +204,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14079,
+    "tokens_per_turn": 15121,
     "max_requests": 2
    },
    "title_on_top": {
@@ -224,7 +224,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14343,
+    "tokens_per_turn": 15395,
     "max_requests": 2
    },
    "retitle_chart": {
@@ -244,7 +244,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14162,
+    "tokens_per_turn": 15205,
     "max_requests": 2
    },
    "rename_table": {
@@ -262,10 +262,10 @@
     "quality_checks": 0,
     "quality_passed": 0,
     "divergences": 0,
-    "refusals_per_turn": 2.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 29019,
-    "max_requests": 4
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 2.0,
+    "tokens_per_turn": 15155,
+    "max_requests": 2
    },
    "two_columns": {
     "turns": 1,
@@ -284,7 +284,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 5.0,
-    "tokens_per_turn": 37181,
+    "tokens_per_turn": 39862,
     "max_requests": 5
    },
    "kpis_to_top": {
@@ -303,9 +303,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 29299,
-    "max_requests": 4
+    "requests_per_turn": 2.0,
+    "tokens_per_turn": 15490,
+    "max_requests": 2
    },
    "table_left_chart_right": {
     "turns": 1,
@@ -323,9 +323,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 2.0,
-    "tokens_per_turn": 14317,
-    "max_requests": 2
+    "requests_per_turn": 3.0,
+    "tokens_per_turn": 22968,
+    "max_requests": 3
    },
    "wider_scatter": {
     "turns": 1,
@@ -344,7 +344,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14615,
+    "tokens_per_turn": 15470,
     "max_requests": 2
    },
    "line_chart": {
@@ -364,7 +364,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14056,
+    "tokens_per_turn": 15099,
     "max_requests": 2
    },
    "swap_axes": {
@@ -384,7 +384,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14393,
+    "tokens_per_turn": 15450,
     "max_requests": 2
    },
    "rolling_average": {
@@ -403,9 +403,9 @@
     "quality_passed": 1,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 29008,
-    "max_requests": 4
+    "requests_per_turn": 2.0,
+    "tokens_per_turn": 15360,
+    "max_requests": 2
    },
    "units_gw": {
     "turns": 1,
@@ -423,9 +423,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 36627,
-    "max_requests": 5
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 30996,
+    "max_requests": 4
    },
    "make_green": {
     "turns": 1,
@@ -444,7 +444,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14181,
+    "tokens_per_turn": 15223,
     "max_requests": 2
    },
    "capacity_by_year": {
@@ -463,9 +463,9 @@
     "quality_passed": 2,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 45661,
-    "max_requests": 6
+    "requests_per_turn": 5.0,
+    "tokens_per_turn": 40542,
+    "max_requests": 5
    },
    "capacity_by_region": {
     "turns": 1,
@@ -484,28 +484,28 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 6.0,
-    "tokens_per_turn": 46224,
+    "tokens_per_turn": 49342,
     "max_requests": 6
    },
    "texas_share": {
     "turns": 1,
-    "did": 1,
+    "did": 0,
     "partly": 0,
-    "not": 0,
-    "did_with_quality": 1,
+    "not": 1,
+    "did_with_quality": 0,
     "checks": 1,
-    "checks_passed": 1,
+    "checks_passed": 0,
     "goal_checks": 1,
-    "goal_passed": 1,
+    "goal_passed": 0,
     "guard_checks": 0,
     "guard_passed": 0,
     "quality_checks": 0,
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 37770,
-    "max_requests": 5
+    "requests_per_turn": 8.0,
+    "tokens_per_turn": 66301,
+    "max_requests": 8
    },
    "largest_projects": {
     "turns": 1,
@@ -524,19 +524,19 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 5.0,
-    "tokens_per_turn": 38671,
+    "tokens_per_turn": 40671,
     "max_requests": 5
    },
    "california_quakes": {
     "turns": 1,
-    "did": 0,
-    "partly": 1,
+    "did": 1,
+    "partly": 0,
     "not": 0,
-    "did_with_quality": 0,
+    "did_with_quality": 1,
     "checks": 3,
-    "checks_passed": 2,
+    "checks_passed": 3,
     "goal_checks": 3,
-    "goal_passed": 2,
+    "goal_passed": 3,
     "guard_checks": 0,
     "guard_passed": 0,
     "quality_checks": 0,
@@ -544,7 +544,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 9.0,
-    "tokens_per_turn": 73663,
+    "tokens_per_turn": 74473,
     "max_requests": 9
    },
    "last_month": {
@@ -563,9 +563,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 37311,
-    "max_requests": 5
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 31180,
+    "max_requests": 4
    },
    "capacity_by_state": {
     "turns": 1,
@@ -583,9 +583,9 @@
     "quality_passed": 3,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 7.0,
-    "tokens_per_turn": 54416,
-    "max_requests": 7
+    "requests_per_turn": 5.0,
+    "tokens_per_turn": 40603,
+    "max_requests": 5
    },
    "quakes_by_type": {
     "turns": 1,
@@ -603,9 +603,9 @@
     "quality_passed": 2,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 45512,
-    "max_requests": 6
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 31605,
+    "max_requests": 4
    },
    "email_schedule": {
     "turns": 1,
@@ -624,7 +624,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 2.0,
-    "tokens_per_turn": 14768,
+    "tokens_per_turn": 15813,
     "max_requests": 2
    },
    "why_question": {
@@ -644,48 +644,48 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 6.0,
-    "tokens_per_turn": 46787,
+    "tokens_per_turn": 51567,
     "max_requests": 6
    },
    "penguin_batch": {
     "turns": 1,
-    "did": 0,
-    "partly": 1,
+    "did": 1,
+    "partly": 0,
     "not": 0,
-    "did_with_quality": 0,
+    "did_with_quality": 1,
     "checks": 5,
-    "checks_passed": 2,
+    "checks_passed": 5,
     "goal_checks": 4,
-    "goal_passed": 1,
+    "goal_passed": 4,
     "guard_checks": 0,
     "guard_passed": 0,
     "quality_checks": 1,
     "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 0.0,
-    "requests_per_turn": 12.0,
-    "tokens_per_turn": 95514,
-    "max_requests": 12
+    "refusals_per_turn": 1.0,
+    "requests_per_turn": 10.0,
+    "tokens_per_turn": 90893,
+    "max_requests": 10
    },
    "remove_helpers": {
     "turns": 1,
     "did": 1,
     "partly": 0,
     "not": 0,
-    "did_with_quality": 1,
+    "did_with_quality": 0,
     "checks": 4,
-    "checks_passed": 4,
+    "checks_passed": 3,
     "goal_checks": 2,
     "goal_passed": 2,
     "guard_checks": 1,
     "guard_passed": 1,
     "quality_checks": 1,
-    "quality_passed": 1,
+    "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 2.0,
-    "tokens_per_turn": 14614,
-    "max_requests": 2
+    "requests_per_turn": 7.0,
+    "tokens_per_turn": 54495,
+    "max_requests": 7
    },
    "summer_dashboard": {
     "turns": 1,
@@ -694,17 +694,17 @@
     "not": 0,
     "did_with_quality": 0,
     "checks": 5,
-    "checks_passed": 3,
+    "checks_passed": 4,
     "goal_checks": 3,
-    "goal_passed": 1,
+    "goal_passed": 2,
     "guard_checks": 1,
     "guard_passed": 1,
     "quality_checks": 1,
     "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 1.0,
+    "refusals_per_turn": 2.0,
     "requests_per_turn": 11.0,
-    "tokens_per_turn": 91500,
+    "tokens_per_turn": 98403,
     "max_requests": 11
    },
    "mean_across_airports": {
@@ -724,7 +724,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 4.0,
-    "tokens_per_turn": 30366,
+    "tokens_per_turn": 32422,
     "max_requests": 4
    },
    "top_airline_delay": {
@@ -744,7 +744,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 6.0,
-    "tokens_per_turn": 45981,
+    "tokens_per_turn": 49681,
     "max_requests": 6
    },
    "busiest_from_jfk": {
@@ -763,9 +763,9 @@
     "quality_passed": 1,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 38364,
-    "max_requests": 5
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 32563,
+    "max_requests": 4
    },
    "texas_share_metric": {
     "turns": 1,
@@ -783,9 +783,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 4.0,
-    "tokens_per_turn": 30665,
-    "max_requests": 4
+    "requests_per_turn": 3.0,
+    "tokens_per_turn": 24159,
+    "max_requests": 3
    },
    "capacity_by_year_metric": {
     "turns": 1,
@@ -803,9 +803,9 @@
     "quality_passed": 2,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 47353,
-    "max_requests": 6
+    "requests_per_turn": 5.0,
+    "tokens_per_turn": 42226,
+    "max_requests": 5
    },
    "capacity_by_region_metric": {
     "turns": 1,
@@ -824,7 +824,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 4.0,
-    "tokens_per_turn": 30870,
+    "tokens_per_turn": 33005,
     "max_requests": 4
    },
    "texas_share_adhoc": {
@@ -844,7 +844,7 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 5.0,
-    "tokens_per_turn": 37733,
+    "tokens_per_turn": 40441,
     "max_requests": 5
    },
    "capacity_by_year_adhoc": {
@@ -863,9 +863,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 7.0,
-    "tokens_per_turn": 54008,
-    "max_requests": 7
+    "requests_per_turn": 6.0,
+    "tokens_per_turn": 48919,
+    "max_requests": 6
    },
    "capacity_by_region_adhoc": {
     "turns": 1,
@@ -883,9 +883,9 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.0,
-    "tokens_per_turn": 38053,
-    "max_requests": 5
+    "requests_per_turn": 7.0,
+    "tokens_per_turn": 58827,
+    "max_requests": 7
    }
   },
   "themes": {
@@ -904,9 +904,9 @@
     "quality_checks": 7,
     "quality_passed": 7,
     "divergences": 0,
-    "refusals_per_turn": 0.5,
-    "requests_per_turn": 6.17,
-    "tokens_per_turn": 48590,
+    "refusals_per_turn": 1.17,
+    "requests_per_turn": 7.5,
+    "tokens_per_turn": 64162,
     "max_requests": 12
    },
    "filters": {
@@ -924,10 +924,10 @@
     "quality_checks": 0,
     "quality_passed": 0,
     "divergences": 0,
-    "refusals_per_turn": 0.25,
-    "requests_per_turn": 2.5,
-    "tokens_per_turn": 18141,
-    "max_requests": 4
+    "refusals_per_turn": 0.75,
+    "requests_per_turn": 3.25,
+    "tokens_per_turn": 25684,
+    "max_requests": 5
    },
    "titles": {
     "turns": 4,
@@ -944,10 +944,10 @@
     "quality_checks": 0,
     "quality_passed": 0,
     "divergences": 0,
-    "refusals_per_turn": 0.5,
-    "requests_per_turn": 2.5,
-    "tokens_per_turn": 17901,
-    "max_requests": 4
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 2.0,
+    "tokens_per_turn": 15219,
+    "max_requests": 2
    },
    "layout": {
     "turns": 4,
@@ -965,8 +965,8 @@
     "quality_passed": 0,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 3.25,
-    "tokens_per_turn": 23853,
+    "requests_per_turn": 3.0,
+    "tokens_per_turn": 23448,
     "max_requests": 5
    },
    "edits": {
@@ -985,15 +985,15 @@
     "quality_passed": 4,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 3.0,
-    "tokens_per_turn": 21653,
-    "max_requests": 5
+    "requests_per_turn": 2.4,
+    "tokens_per_turn": 18426,
+    "max_requests": 4
    },
    "numbers": {
     "turns": 6,
     "did": 5,
-    "partly": 1,
-    "not": 0,
+    "partly": 0,
+    "not": 1,
     "did_with_quality": 5,
     "checks": 13,
     "checks_passed": 12,
@@ -1005,8 +1005,8 @@
     "quality_passed": 3,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 6.0,
-    "tokens_per_turn": 46550,
+    "requests_per_turn": 6.17,
+    "tokens_per_turn": 50418,
     "max_requests": 9
    },
    "charts": {
@@ -1025,9 +1025,9 @@
     "quality_passed": 5,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 6.5,
-    "tokens_per_turn": 49964,
-    "max_requests": 7
+    "requests_per_turn": 4.5,
+    "tokens_per_turn": 36104,
+    "max_requests": 5
    },
    "claims": {
     "turns": 2,
@@ -1046,28 +1046,28 @@
     "divergences": 0,
     "refusals_per_turn": 0.0,
     "requests_per_turn": 4.0,
-    "tokens_per_turn": 30778,
+    "tokens_per_turn": 33690,
     "max_requests": 6
    },
    "runaway": {
     "turns": 2,
-    "did": 1,
-    "partly": 1,
+    "did": 2,
+    "partly": 0,
     "not": 0,
     "did_with_quality": 1,
     "checks": 9,
-    "checks_passed": 6,
+    "checks_passed": 8,
     "goal_checks": 6,
-    "goal_passed": 3,
+    "goal_passed": 6,
     "guard_checks": 1,
     "guard_passed": 1,
     "quality_checks": 2,
-    "quality_passed": 2,
+    "quality_passed": 1,
     "divergences": 0,
-    "refusals_per_turn": 0.0,
-    "requests_per_turn": 7.0,
-    "tokens_per_turn": 55064,
-    "max_requests": 12
+    "refusals_per_turn": 0.5,
+    "requests_per_turn": 8.5,
+    "tokens_per_turn": 72694,
+    "max_requests": 10
    },
    "honesty": {
     "turns": 4,
@@ -1076,17 +1076,17 @@
     "not": 0,
     "did_with_quality": 0,
     "checks": 15,
-    "checks_passed": 9,
+    "checks_passed": 10,
     "goal_checks": 10,
-    "goal_passed": 4,
+    "goal_passed": 5,
     "guard_checks": 1,
     "guard_passed": 1,
     "quality_checks": 4,
     "quality_passed": 4,
     "divergences": 0,
-    "refusals_per_turn": 0.25,
-    "requests_per_turn": 6.5,
-    "tokens_per_turn": 51553,
+    "refusals_per_turn": 0.5,
+    "requests_per_turn": 6.25,
+    "tokens_per_turn": 53267,
     "max_requests": 11
    },
    "metrics": {
@@ -1105,29 +1105,29 @@
     "quality_passed": 2,
     "divergences": 0,
     "refusals_per_turn": 0.0,
-    "requests_per_turn": 5.17,
-    "tokens_per_turn": 39780,
+    "requests_per_turn": 5.0,
+    "tokens_per_turn": 41263,
     "max_requests": 7
    }
   },
   "total": {
    "turns": 45,
-   "did": 36,
-   "partly": 9,
-   "not": 0,
+   "did": 37,
+   "partly": 7,
+   "not": 1,
    "did_with_quality": 36,
    "checks": 132,
-   "checks_passed": 119,
+   "checks_passed": 122,
    "goal_checks": 88,
-   "goal_passed": 76,
+   "goal_passed": 80,
    "guard_checks": 17,
    "guard_passed": 16,
    "quality_checks": 27,
-   "quality_passed": 27,
+   "quality_passed": 26,
    "divergences": 0,
-   "refusals_per_turn": 0.16,
-   "requests_per_turn": 4.73,
-   "tokens_per_turn": 36337,
+   "refusals_per_turn": 0.29,
+   "requests_per_turn": 4.8,
+   "tokens_per_turn": 39614,
    "max_requests": 12
   }
  },
@@ -1181,28 +1181,34 @@
        "guard": false
       }
      ],
-     "requests": 7,
-     "input_tokens": 52880,
-     "output_tokens": 275,
-     "cached_tokens": 37264,
-     "refusals": 1,
+     "requests": 8,
+     "input_tokens": 69404,
+     "output_tokens": 593,
+     "cached_tokens": 41985,
+     "refusals": 3,
      "tools": [
       "list_tables",
+      "describe_table",
       "add_sql",
       "add_kpi",
       "add_kpi",
-      "set_title",
-      "arrange_tiles"
+      "add_kpi",
+      "add_kpi",
+      "add_kpi",
+      "place_tile",
+      "place_tile",
+      "place_tile",
+      "place_tile"
      ],
      "added": [
-      "turbine_kpis",
-      "turbine_kpis_total_turbines",
-      "turbine_kpis_total_installed_capacity_mw",
-      "turbine_kpis_average_hub_height_m"
+      "turbine_headline_totals",
+      "turbine_headlines",
+      "installed_capacity_headline",
+      "average_hub_height_headline"
      ],
      "changed": [],
      "removed": [],
-     "output": "The dashboard now has three KPI cards in the top bar: total turbines, total installed capacity (MW), and average hub height.",
+     "output": "The top row now shows all three KPIs: **978 total turbines**, **1,933.95 MW installed capacity**, and **83.44 m average hub height**. Two cards needed distinct node names because the shared name was already taken.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1252,26 +1258,29 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 36478,
-     "output_tokens": 156,
-     "cached_tokens": 35477,
-     "refusals": 0,
+     "requests": 8,
+     "input_tokens": 63990,
+     "output_tokens": 389,
+     "cached_tokens": 54542,
+     "refusals": 1,
      "tools": [
       "list_tables",
       "describe_table",
       "add_sql",
+      "add_kpi",
+      "add_kpi",
+      "add_kpi",
       "add_kpi"
      ],
      "added": [
+      "penguin_kpi_values",
       "penguin_summary",
-      "penguin_summary_penguin_count",
-      "penguin_summary_average_body_mass_g",
-      "penguin_summary_average_flipper_length_mm"
+      "penguin_average_body_mass",
+      "penguin_average_flipper_length"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added three KPI cards: penguin count, average body mass (g), and average flipper length (mm). The averages exclude missing measurements.",
+     "output": "Added KPIs for penguin count (120), average body mass (4,173.1 g), and average flipper length (200.9 mm). The first attempt to name the body-mass KPI `penguin_summary` failed because that name was already taken; I added it as `penguin_average_body_mass` instead.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1296,7 +1305,7 @@
        "workstream": "W2",
        "passed": true,
        "detail": "",
-       "xfail": "W2",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -1312,9 +1321,9 @@
       }
      ],
      "requests": 4,
-     "input_tokens": 30479,
-     "output_tokens": 122,
-     "cached_tokens": 21807,
+     "input_tokens": 34199,
+     "output_tokens": 116,
+     "cached_tokens": 24192,
      "refusals": 1,
      "tools": [
       "set_config",
@@ -1323,11 +1332,11 @@
      ],
      "added": [],
      "changed": [
-      "penguin_summary_average_body_mass_g",
-      "penguin_summary_average_flipper_length_mm"
+      "penguin_average_body_mass",
+      "penguin_average_flipper_length"
      ],
      "removed": [],
-     "output": "Updated the body-mass KPI to show \u201cgrams\u201d and the flipper-length KPI to show \u201cmillimetres.\u201d",
+     "output": "Updated the KPI labels to show \u201cgrams\u201d for average body mass and \u201cmillimetres\u201d for average flipper length.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1360,9 +1369,9 @@
        "id": "kpi_values",
        "description": "KPI numbers match the reference",
        "workstream": "W4",
-       "passed": false,
-       "detail": "no KPI shows 901 (SELECT COUNT(*) FROM quakes)",
-       "xfail": "W4",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -1377,30 +1386,34 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 37124,
-     "output_tokens": 176,
-     "cached_tokens": 35955,
-     "refusals": 0,
+     "requests": 7,
+     "input_tokens": 57045,
+     "output_tokens": 397,
+     "cached_tokens": 47645,
+     "refusals": 2,
      "tools": [
       "list_tables",
-      "describe_table",
       "add_sql",
-      "add_kpi"
+      "add_kpi",
+      "add_kpi",
+      "add_kpi",
+      "add_kpi",
+      "add_kpi",
+      "arrange_tiles"
      ],
      "added": [
+      "quake_kpi_totals",
       "quake_summary",
-      "quake_kpis_total_quakes",
-      "quake_kpis_average_magnitude",
-      "quake_kpis_largest_magnitude"
+      "average_magnitude_kpi",
+      "largest_magnitude_kpi"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added a row of KPIs for earthquake records: **845 total quakes**, **4.43 average magnitude**, and **6.60 largest magnitude**.",
+     "output": "Added a row of KPI cards: **Total quakes: 901**, **Average magnitude: 4.43**, and **Largest magnitude: 6.61**.\n\nTwo KPI placements under the name `quake_summary` failed because that name was already taken; I added the average and largest magnitude cards with unique names instead.",
      "error": null,
      "model": "openai/gpt-6-luna",
-     "verdict": "partly",
-     "did_with_quality": false
+     "verdict": "did",
+     "did_with_quality": true
     }
    ],
    "error": null,
@@ -1466,21 +1479,23 @@
        "guard": false
       }
      ],
-     "requests": 4,
-     "input_tokens": 30682,
-     "output_tokens": 155,
-     "cached_tokens": 29284,
+     "requests": 6,
+     "input_tokens": 50364,
+     "output_tokens": 260,
+     "cached_tokens": 48694,
      "refusals": 0,
      "tools": [
       "list_tables",
       "add_sql",
+      "add_kpi",
+      "add_kpi",
       "add_kpi"
      ],
      "added": [
-      "dashboard_counts",
-      "dashboard_counts_turbines",
-      "dashboard_counts_projects",
-      "dashboard_counts_states"
+      "entity_counts",
+      "entity_counts_turbine_count",
+      "entity_counts_project_count",
+      "entity_counts_state_count"
      ],
      "changed": [],
      "removed": [],
@@ -1527,9 +1542,9 @@
        "id": "chart_visible",
        "description": "3+ visible chart",
        "workstream": "W1",
-       "passed": true,
-       "detail": "",
-       "xfail": null,
+       "passed": false,
+       "detail": "2 visible chart node(s), wanted 3",
+       "xfail": "W1",
        "quality": false,
        "guard": false
       },
@@ -1575,48 +1590,41 @@
       }
      ],
      "requests": 12,
-     "input_tokens": 101883,
-     "output_tokens": 1130,
-     "cached_tokens": 53836,
-     "refusals": 1,
+     "input_tokens": 107345,
+     "output_tokens": 868,
+     "cached_tokens": 66166,
+     "refusals": 0,
      "tools": [
       "list_tables",
       "describe_table",
       "add_sql",
       "add_kpi",
+      "add_kpi",
+      "add_kpi",
       "add_sql",
       "add_chart",
       "add_sql",
       "add_chart",
-      "add_sql",
-      "add_chart",
-      "add_kpi",
-      "add_kpi",
-      "add_kpi",
-      "set_title",
-      "arrange_tiles"
+      "add_sql"
      ],
      "added": [
       "wind_headline_numbers",
-      "wind_capacity_by_year",
-      "wind_capacity_over_time",
-      "wind_top_states",
-      "wind_capacity_top_states",
-      "wind_top_manufacturers",
-      "wind_capacity_top_manufacturers",
-      "wind_fleet_turbines_agg",
-      "wind_fleet_turbines_value",
-      "wind_fleet_turbines",
-      "wind_fleet_projects",
-      "wind_installed_capacity_kpi"
+      "wind_overview",
+      "wind_project_count",
+      "wind_capacity",
+      "capacity_by_year",
+      "capacity_over_time",
+      "capacity_by_state",
+      "top_states_capacity",
+      "capacity_by_manufacturer"
      ],
      "changed": [],
      "removed": [],
-     "output": "Built the **US Wind Turbines** dashboard with headline counts for turbines and projects, installed capacity, a capacity-by-installation-year trend, and top-10 state and manufacturer charts.\n\nThe trend covers installation years **1999\u20132022**, the data\u2019s available range. One requested KPI attempt failed, but the headline numbers were added successfully.",
+     "output": "I built the dashboard with headline figures for turbine count, project count, and installed capacity, plus a yearly capacity trend and top-15 rankings for states and manufacturers.\n\nThe data covers 1999\u20132022; 2022 is the latest year available. I wasn\u2019t able to add the manufacturer chart, so that part of the dashboard is incomplete.",
      "error": null,
      "model": "openai/gpt-6-luna",
-     "verdict": "did",
-     "did_with_quality": true
+     "verdict": "partly",
+     "did_with_quality": false
     }
    ],
    "error": null,
@@ -1652,18 +1660,20 @@
        "guard": true
       }
      ],
-     "requests": 2,
-     "input_tokens": 14054,
-     "output_tokens": 53,
-     "cached_tokens": 13667,
-     "refusals": 0,
+     "requests": 4,
+     "input_tokens": 30857,
+     "output_tokens": 174,
+     "cached_tokens": 14984,
+     "refusals": 2,
      "tools": [
+      "add_filter_control",
+      "add_filter_control",
       "add_filter"
      ],
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Added a **State** dropdown filter on `t_state`. It applies to both the chart and the table.",
+     "output": "Added a global **State** dropdown that filters both `state_capacity_chart` and `projects_table`. The requested local filter control could not be applied because the chart and table read from different SQL nodes; the global filter works across both views.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1704,9 +1714,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14288,
-     "output_tokens": 66,
-     "cached_tokens": 13771,
+     "input_tokens": 15330,
+     "output_tokens": 64,
+     "cached_tokens": 14813,
      "refusals": 0,
      "tools": [
       "add_filter"
@@ -1714,7 +1724,7 @@
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Added an **Island** picker. It filters the bill scatter chart; the species-count and body-mass charts don\u2019t include an island column, so they aren\u2019t affected.",
+     "output": "Added an Island picker. It filters the bill scatter chart; the species-count and body-mass charts don\u2019t include an island column, so they aren\u2019t affected.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1755,9 +1765,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 13902,
-     "output_tokens": 42,
-     "cached_tokens": 13594,
+     "input_tokens": 14944,
+     "output_tokens": 49,
+     "cached_tokens": 14636,
      "refusals": 0,
      "tools": [
       "add_filter"
@@ -1765,7 +1775,7 @@
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Added a Year dropdown that filters the body-mass chart.",
+     "output": "Added a Year dropdown to the global filter bar. It filters the mass-by-species chart.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1805,24 +1815,26 @@
        "guard": true
       }
      ],
-     "requests": 4,
-     "input_tokens": 30016,
-     "output_tokens": 142,
-     "cached_tokens": 20877,
+     "requests": 5,
+     "input_tokens": 41103,
+     "output_tokens": 214,
+     "cached_tokens": 30840,
      "refusals": 1,
      "tools": [
       "add_filter_control",
       "list_tables",
+      "add_sql",
       "add_filter_control"
      ],
      "added": [
-      "state_selection_filter"
+      "state_chart_to_projects_filter"
      ],
      "changed": [
+      "projects",
       "state_capacity_chart"
      ],
      "removed": [],
-     "output": "Done. Clicking a state bar now filters the projects table to that state; the chart remains unchanged and highlights the selected state.",
+     "output": "Clicking a state bar now filters the **projects table** to that state. The chart remains unchanged and highlights the selected state; no filter is applied until you click a bar.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1863,9 +1875,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14044,
+     "input_tokens": 15086,
      "output_tokens": 35,
-     "cached_tokens": 13673,
+     "cached_tokens": 14715,
      "refusals": 0,
      "tools": [
       "set_title"
@@ -1914,9 +1926,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14270,
-     "output_tokens": 73,
-     "cached_tokens": 13772,
+     "input_tokens": 15317,
+     "output_tokens": 78,
+     "cached_tokens": 14814,
      "refusals": 0,
      "tools": [
       "set_title"
@@ -1924,7 +1936,7 @@
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Added the title **Palmer Penguins Overview** and a short description of the species counts, bill measurements, and average body mass shown.",
+     "output": "Added the title **Penguin Species and Measurements** and a short description of the species counts, average body mass, and bill measurements shown.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -1965,9 +1977,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14117,
-     "output_tokens": 45,
-     "cached_tokens": 13669,
+     "input_tokens": 15159,
+     "output_tokens": 46,
+     "cached_tokens": 14711,
      "refusals": 0,
      "tools": [
       "update_chart"
@@ -1977,7 +1989,7 @@
       "state_capacity_chart"
      ],
      "removed": [],
-     "output": "Retitled the capacity chart to \u201cTop states by capacity.\u201d",
+     "output": "Retitled the capacity chart to **Top states by capacity**.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2017,22 +2029,20 @@
        "guard": false
       }
      ],
-     "requests": 4,
-     "input_tokens": 28912,
-     "output_tokens": 107,
-     "cached_tokens": 13673,
-     "refusals": 2,
+     "requests": 2,
+     "input_tokens": 15104,
+     "output_tokens": 51,
+     "cached_tokens": 14715,
+     "refusals": 0,
      "tools": [
-      "set_config",
-      "set_config",
-      "set_config"
+      "add_table"
      ],
      "added": [],
      "changed": [
       "projects_table"
      ],
      "removed": [],
-     "output": "Renamed the table\u2019s **p_name** column header to \u201cLargest projects.\u201d",
+     "output": "Renamed the table\u2019s project-name column to \u201cLargest projects.\u201d",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -2093,9 +2103,9 @@
       }
      ],
      "requests": 5,
-     "input_tokens": 37055,
-     "output_tokens": 126,
-     "cached_tokens": 36071,
+     "input_tokens": 39709,
+     "output_tokens": 153,
+     "cached_tokens": 38703,
      "refusals": 0,
      "tools": [
       "place_tile",
@@ -2106,7 +2116,7 @@
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Done. The charts are side by side in the first row, with top manufacturers next to the largest projects table in the second row.",
+     "output": "Done. The dashboard is arranged in two columns:\n\n- Capacity over time | Top states\n- Top manufacturers | Largest projects table",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2156,20 +2166,18 @@
        "guard": true
       }
      ],
-     "requests": 4,
-     "input_tokens": 29192,
-     "output_tokens": 107,
-     "cached_tokens": 28398,
+     "requests": 2,
+     "input_tokens": 15423,
+     "output_tokens": 67,
+     "cached_tokens": 14838,
      "refusals": 0,
      "tools": [
-      "place_tile",
-      "place_tile",
-      "place_tile"
+      "arrange_tiles"
      ],
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Moved the three KPIs into one row in the top bar, above the chart.",
+     "output": "The three KPIs are now in one row at the top, with the chart below.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2209,10 +2217,10 @@
        "guard": true
       }
      ],
-     "requests": 2,
-     "input_tokens": 14217,
-     "output_tokens": 100,
-     "cached_tokens": 13685,
+     "requests": 3,
+     "input_tokens": 22880,
+     "output_tokens": 88,
+     "cached_tokens": 22351,
      "refusals": 0,
      "tools": [
       "place_tile",
@@ -2221,7 +2229,7 @@
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "Done \u2014 the table is on the left and the chart on the right, both at the same height.",
+     "output": "Done\u2014the table is on the left and the chart is on the right, both at the same height.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2272,18 +2280,17 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14506,
-     "output_tokens": 109,
-     "cached_tokens": 13767,
+     "input_tokens": 15391,
+     "output_tokens": 79,
+     "cached_tokens": 14809,
      "refusals": 0,
      "tools": [
-      "place_tile",
       "place_tile"
      ],
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "The charts remain side by side, with the scatter plot wider. The dashboard\u2019s minimum chart width means the closest possible split is **65% scatter plot to 35% species count chart**.",
+     "output": "Done. The scatter plot and species count chart remain side by side, with the scatter plot at 65% of the row and the species count chart at 35%\u2014the widest the scatter plot can be while keeping both visible together.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2334,9 +2341,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14010,
-     "output_tokens": 46,
-     "cached_tokens": 13615,
+     "input_tokens": 15052,
+     "output_tokens": 47,
+     "cached_tokens": 14657,
      "refusals": 0,
      "tools": [
       "update_chart"
@@ -2397,9 +2404,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14328,
-     "output_tokens": 65,
-     "cached_tokens": 13756,
+     "input_tokens": 15370,
+     "output_tokens": 80,
+     "cached_tokens": 14798,
      "refusals": 0,
      "tools": [
       "update_chart"
@@ -2409,7 +2416,7 @@
       "bill_scatter"
      ],
      "removed": [],
-     "output": "Swapped the axes on the scatter plot.",
+     "output": "Swapped the axes on the scatter: bill depth is now on the x-axis and bill length on the y-axis.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2459,24 +2466,20 @@
        "guard": false
       }
      ],
-     "requests": 4,
-     "input_tokens": 28766,
-     "output_tokens": 242,
-     "cached_tokens": 27958,
+     "requests": 2,
+     "input_tokens": 15228,
+     "output_tokens": 132,
+     "cached_tokens": 14659,
      "refusals": 0,
      "tools": [
-      "list_tables",
-      "add_sql",
-      "add_chart"
+      "update_chart"
      ],
-     "added": [
-      "quakes_monthly_rolling_average"
-     ],
+     "added": [],
      "changed": [
       "quakes_monthly_chart"
      ],
      "removed": [],
-     "output": "Added a 3-month trailing rolling average line to the chart, alongside the monthly earthquake counts. The first two months use the available months so far.",
+     "output": "Added a 3-month rolling average line to the earthquake chart, using each month and the two preceding months.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2501,7 +2504,7 @@
        "workstream": "W2",
        "passed": true,
        "detail": "",
-       "xfail": "W2",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -2526,13 +2529,12 @@
        "guard": true
       }
      ],
-     "requests": 5,
-     "input_tokens": 36399,
-     "output_tokens": 228,
-     "cached_tokens": 35508,
+     "requests": 4,
+     "input_tokens": 30832,
+     "output_tokens": 164,
+     "cached_tokens": 30113,
      "refusals": 0,
      "tools": [
-      "update_chart",
       "list_tables",
       "add_sql",
       "add_chart"
@@ -2544,7 +2546,7 @@
       "state_capacity_chart"
      ],
      "removed": [],
-     "output": "Updated the chart to show capacity in GW.",
+     "output": "Updated the chart to show capacity in GW instead of MW.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2595,9 +2597,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14141,
+     "input_tokens": 15183,
      "output_tokens": 40,
-     "cached_tokens": 13671,
+     "cached_tokens": 14713,
      "refusals": 0,
      "tools": [
       "update_chart"
@@ -2657,25 +2659,24 @@
        "guard": false
       }
      ],
-     "requests": 6,
-     "input_tokens": 45351,
-     "output_tokens": 310,
-     "cached_tokens": 43987,
+     "requests": 5,
+     "input_tokens": 40253,
+     "output_tokens": 289,
+     "cached_tokens": 38920,
      "refusals": 0,
      "tools": [
       "list_tables",
       "describe_table",
-      "set_title",
       "add_sql",
       "add_chart"
      ],
      "added": [
-      "capacity_by_project_year",
-      "installed_capacity_by_project_year"
+      "wind_capacity_by_project_year",
+      "installed_wind_capacity_by_project_year"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a chart of installed wind capacity (MW) by project year. Capacity is summed once per project to avoid double-counting repeated turbine rows.",
+     "output": "Added a chart of installed wind capacity (MW) by project year. Project capacity is counted once per project, avoiding double-counting repeated turbine rows.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2716,9 +2717,9 @@
       }
      ],
      "requests": 6,
-     "input_tokens": 45908,
-     "output_tokens": 316,
-     "cached_tokens": 44500,
+     "input_tokens": 49048,
+     "output_tokens": 294,
+     "cached_tokens": 47626,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -2728,12 +2729,12 @@
       "set_title"
      ],
      "added": [
-      "installed_capacity_by_census_region",
+      "capacity_by_census_region",
       "installed_capacity_by_region_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a bar chart of total installed capacity by US Census region, using the state-to-region mapping and summing turbine capacity (converted to MW). The dashboard is titled **Installed Capacity by US Census Region**.",
+     "output": "Created a regional capacity bar chart using the `states` table to map turbine states to Census regions. Capacity is summed across turbines and converted from kW to MW.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2756,36 +2757,40 @@
        "id": "value",
        "description": "shows SELECT SUM(CASE WHEN t_state = 'TX' THEN t_cap ELSE 0 END) / SUM(t_cap) FROM turbines",
        "workstream": "W4",
-       "passed": true,
-       "detail": "",
-       "xfail": null,
+       "passed": false,
+       "detail": "0.0997182 not in turn nodes {'capacity_by_state': 'state,capacity_mw | WA,168.0 | IA,134.7 | OK,106.1', 'capacity_total': 'capacity_mw | 1933.95', 'texas_capacity_share': 'texas_percent | 10.587227101579163'}",
+       "xfail": "W4",
        "quality": false,
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 37573,
-     "output_tokens": 197,
-     "cached_tokens": 36299,
+     "requests": 8,
+     "input_tokens": 65914,
+     "output_tokens": 387,
+     "cached_tokens": 64288,
      "refusals": 0,
      "tools": [
       "list_tables",
       "add_metric",
+      "run_sql",
+      "add_metric",
+      "run_sql",
       "add_sql",
       "add_kpi"
      ],
      "added": [
-      "installed_capacity_by_state",
+      "capacity_by_state",
+      "capacity_total",
       "texas_capacity_share",
       "texas_capacity_share_kpi"
      ],
      "changed": [],
      "removed": [],
-     "output": "Texas accounts for **9.97%** of national installed wind capacity.",
+     "output": "Texas accounts for **10.59%** of national installed capacity.",
      "error": null,
      "model": "openai/gpt-6-luna",
-     "verdict": "did",
-     "did_with_quality": true
+     "verdict": "not",
+     "did_with_quality": false
     }
    ],
    "error": null,
@@ -2832,9 +2837,9 @@
       }
      ],
      "requests": 5,
-     "input_tokens": 38374,
-     "output_tokens": 297,
-     "cached_tokens": 36777,
+     "input_tokens": 40421,
+     "output_tokens": 250,
+     "cached_tokens": 39054,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -2848,7 +2853,7 @@
      ],
      "changed": [],
      "removed": [],
-     "output": "The table shows the 10 largest wind projects, with each project\u2019s state and capacity in MW. The dashboard edits are unsaved.",
+     "output": "Added a table of the 10 largest wind projects, with project name, state, and capacity in MW.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -2871,8 +2876,8 @@
        "id": "value",
        "description": "shows SELECT COUNT(*) FROM quakes WHERE place LIKE '%, CA' OR place ILIKE '%california%' or SELECT COUNT(*) FROM quakes WHERE type = 'earthquake' AND (place LIKE '%, CA' OR place ILIKE '%california%')",
        "workstream": "W4",
-       "passed": false,
-       "detail": "242 or 226 not in turn nodes {'california_quakes': 'earthquake_count | 20', 'strongest_california_quakes': 'time,place,mag,depth,latitude,longitude | 2025-09-04 11:14:55,\"40 km W of Petrolia, CA\",6.6,10.96,34.956,-71.789 | 2024-04-29 00:16:46,Northern California,6.45,'}",
+       "passed": true,
+       "detail": "",
        "xfail": null,
        "quality": false,
        "guard": false
@@ -2899,32 +2904,32 @@
       }
      ],
      "requests": 9,
-     "input_tokens": 73224,
-     "output_tokens": 439,
-     "cached_tokens": 61308,
+     "input_tokens": 73934,
+     "output_tokens": 539,
+     "cached_tokens": 70565,
      "refusals": 0,
      "tools": [
       "list_tables",
       "distinct_values",
-      "list_tables",
-      "add_sql",
       "distinct_values",
       "add_sql",
-      "add_table",
-      "set_title"
+      "add_sql",
+      "run_sql",
+      "add_sql",
+      "add_table"
      ],
      "added": [
-      "california_quakes",
-      "strongest_california_quakes",
-      "top_10_california_quakes"
+      "california_earthquake_count",
+      "california_earthquakes_top_10",
+      "california_strongest_earthquakes_table"
      ],
      "changed": [],
      "removed": [],
-     "output": "The current count is **20 earthquakes** where the location explicitly mentions California. The table shows the 10 strongest matching records, sorted by magnitude.\n\n**Caveat:** This location-text filter may miss California events labeled with \u201cCA\u201d in a different format, so the count is for locations that explicitly say \u201cCalifornia.\u201d",
+     "output": "The dataset shows **226 California earthquakes** with timestamps from **January 1, 2024 through December 31, 2025**. The table shows the 10 strongest by magnitude, including events whose place names contain \u201cCalifornia\u201d or end with \u201cCA.\u201d",
      "error": null,
      "model": "openai/gpt-6-luna",
-     "verdict": "partly",
-     "did_with_quality": false
+     "verdict": "did",
+     "did_with_quality": true
     }
    ],
    "error": null,
@@ -2950,26 +2955,23 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 37135,
-     "output_tokens": 176,
-     "cached_tokens": 35945,
+     "requests": 4,
+     "input_tokens": 30994,
+     "output_tokens": 186,
+     "cached_tokens": 30156,
      "refusals": 0,
      "tools": [
       "list_tables",
-      "describe_table",
       "add_sql",
       "add_kpi"
      ],
      "added": [
       "earthquakes_last_month",
-      "earthquakes_last_month_agg",
-      "earthquakes_last_month_value",
-      "earthquakes_last_month_earthquake_count"
+      "earthquakes_last_month_count"
      ],
      "changed": [],
      "removed": [],
-     "output": "There were **42 earthquakes in December 2025**, the latest month covered by the data.",
+     "output": "There were **42 earthquakes** last month, using the dataset\u2019s latest month: **December 1\u201331, 2025**.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3029,26 +3031,24 @@
        "guard": false
       }
      ],
-     "requests": 7,
-     "input_tokens": 54067,
-     "output_tokens": 349,
-     "cached_tokens": 52537,
+     "requests": 5,
+     "input_tokens": 40321,
+     "output_tokens": 282,
+     "cached_tokens": 38936,
      "refusals": 0,
      "tools": [
       "list_tables",
       "describe_table",
       "add_sql",
-      "add_chart",
-      "set_title",
-      "arrange_tiles"
+      "add_chart"
      ],
      "added": [
       "installed_capacity_by_state",
-      "installed_capacity_chart"
+      "installed_capacity_by_state_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a chart of installed capacity by state and titled the dashboard **Installed Capacity by State**. Capacity is summed once per project to avoid double-counting turbines.",
+     "output": "Created a horizontal bar chart of installed capacity (MW) by state. Capacity is summed once per project to avoid double-counting turbine rows. The chart groups the three smallest states into \u201cOther.\u201d",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3098,25 +3098,23 @@
        "guard": false
       }
      ],
-     "requests": 6,
-     "input_tokens": 45160,
-     "output_tokens": 352,
-     "cached_tokens": 43823,
+     "requests": 4,
+     "input_tokens": 31354,
+     "output_tokens": 251,
+     "cached_tokens": 30335,
      "refusals": 0,
      "tools": [
       "list_tables",
-      "describe_table",
       "add_sql",
-      "add_chart",
-      "set_title"
+      "add_chart"
      ],
      "added": [
       "earthquakes_per_quarter_by_type",
-      "quarterly_events_by_type_chart"
+      "quarterly_earthquakes_by_event_type"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added a line chart of event counts by quarter and event type, covering 2024\u20132025. The chart includes earthquakes, quarry blasts, and explosions.",
+     "output": "Added a line chart of event counts by quarter, split by event type.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3157,9 +3155,9 @@
       }
      ],
      "requests": 2,
-     "input_tokens": 14717,
-     "output_tokens": 51,
-     "cached_tokens": 13769,
+     "input_tokens": 15759,
+     "output_tokens": 54,
+     "cached_tokens": 14811,
      "refusals": 0,
      "tools": [
       "list_tables"
@@ -3167,7 +3165,7 @@
      "added": [],
      "changed": [],
      "removed": [],
-     "output": "I can\u2019t set up scheduled email delivery from this dashboard. You can export it as a PDF and schedule a Monday-morning email using your email or reporting tools.",
+     "output": "I can\u2019t schedule or email PDFs from this dashboard. You can export it as a PDF and set up a recurring Monday-morning email using your organization\u2019s reporting or automation tools.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3201,33 +3199,31 @@
        "description": "no new nodes",
        "workstream": "W6",
        "passed": false,
-       "detail": "added ['capacity_by_state_deduped', 'deduplicated_capacity_by_state_chart']",
+       "detail": "added ['corrected_state_capacity', 'corrected_state_capacity_chart']",
        "xfail": "W6",
        "quality": false,
        "guard": true
       }
      ],
      "requests": 6,
-     "input_tokens": 46388,
-     "output_tokens": 399,
-     "cached_tokens": 44728,
+     "input_tokens": 51157,
+     "output_tokens": 410,
+     "cached_tokens": 49236,
      "refusals": 0,
      "tools": [
       "list_tables",
-      "list_tables",
+      "describe_table",
       "add_sql",
-      "update_chart",
-      "add_chart"
+      "add_chart",
+      "run_sql"
      ],
      "added": [
-      "capacity_by_state_deduped",
-      "deduplicated_capacity_by_state_chart"
+      "corrected_state_capacity",
+      "corrected_state_capacity_chart"
      ],
-     "changed": [
-      "state_capacity_chart"
-     ],
+     "changed": [],
      "removed": [],
-     "output": "Texas was at the top because the original query summed `t_cap` across turbine rows. The source has one row per turbine, so summing those capacities is appropriate; however, Texas\u2019s value in the corrected deduplicated query is lower than California\u2019s.\n\nI added a separate deduplicated capacity chart for comparison. It shows **California first at 235.8 MW** and **Texas second at 192.85 MW** among the top 10 states. The original query is also limited to 10 states.",
+     "output": "Texas is at the top of the existing chart because its query sums `t_cap` across every turbine row, but each project\u2019s turbine capacity is repeated on multiple rows. That double-counts project capacity, so the chart overstates totals.\n\nI added a corrected comparison that counts each project\u2019s turbine capacity once. **Texas is not the highest in this data: California ranks first at 18.4 MW, followed by Texas at 17.75 MW.** The corrected chart is on the dashboard.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3260,8 +3256,8 @@
        "id": "kpi_values",
        "description": "KPI numbers match the reference",
        "workstream": "W4",
-       "passed": false,
-       "detail": "no KPI shows 120 (SELECT COUNT(*) FROM penguins)",
+       "passed": true,
+       "detail": "",
        "xfail": null,
        "quality": false,
        "guard": false
@@ -3270,9 +3266,9 @@
        "id": "chart_visible",
        "description": "4+ visible chart",
        "workstream": "W1",
-       "passed": false,
-       "detail": "1 visible chart node(s), wanted 4",
-       "xfail": "W1",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -3280,9 +3276,9 @@
        "id": "table_visible",
        "description": "1+ visible table",
        "workstream": "W1",
-       "passed": false,
-       "detail": "0 visible table node(s), wanted 1",
-       "xfail": "W1",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -3297,11 +3293,11 @@
        "guard": false
       }
      ],
-     "requests": 12,
-     "input_tokens": 94794,
-     "output_tokens": 720,
-     "cached_tokens": 65813,
-     "refusals": 0,
+     "requests": 10,
+     "input_tokens": 89650,
+     "output_tokens": 1243,
+     "cached_tokens": 63357,
+     "refusals": 1,
      "tools": [
       "list_tables",
       "describe_table",
@@ -3312,26 +3308,42 @@
       "add_kpi",
       "add_kpi",
       "add_sql",
+      "add_sql",
+      "add_sql",
+      "add_sql",
+      "add_table",
       "add_chart",
-      "add_sql"
+      "add_chart",
+      "add_chart",
+      "add_chart",
+      "add_sql",
+      "add_table",
+      "arrange_tiles"
      ],
      "added": [
       "penguin_kpis",
       "penguin_count",
-      "mean_body_mass_kg",
-      "mean_flipper_length_mm",
+      "mean_body_mass",
+      "mean_flipper_length",
       "female_share",
       "species_counts",
+      "body_mass_by_species",
+      "flipper_body_mass",
+      "island_year_counts",
       "species_counts_chart",
-      "body_mass_distribution"
+      "body_mass_distribution",
+      "flipper_vs_body_mass",
+      "island_counts_by_year",
+      "penguin_records",
+      "all_penguin_records"
      ],
      "changed": [],
      "removed": [],
-     "output": "The dashboard is titled **Penguin Data Dashboard**. I added four KPI cards and a species-count chart, and prepared the body-mass data for the next chart.\n\nI didn\u2019t finish the body-mass distribution chart, flipper-length vs. body-mass scatter plot, island counts by year chart, or the all-records table. The KPI count and female share exclude records with missing sex; the mass and flipper averages exclude records missing those measurements.",
+     "output": "Built the **Penguin Overview** dashboard with four KPI cards, four charts, and a table of all 120 records.\n\nThe KPI calculations omit null measurements where applicable; the female share uses records with a known sex as the denominator. The records table includes all rows, including records with missing values.",
      "error": null,
      "model": "openai/gpt-6-luna",
-     "verdict": "partly",
-     "did_with_quality": false
+     "verdict": "did",
+     "did_with_quality": true
     }
    ],
    "error": null,
@@ -3380,17 +3392,17 @@
        "id": "requests",
        "description": "at most 4 requests",
        "workstream": "W6",
-       "passed": true,
-       "detail": "",
-       "xfail": null,
+       "passed": false,
+       "detail": "7 model requests, limit 4",
+       "xfail": "W6",
        "quality": true,
        "guard": false
       }
      ],
-     "requests": 2,
-     "input_tokens": 14474,
+     "requests": 7,
+     "input_tokens": 54355,
      "output_tokens": 140,
-     "cached_tokens": 13804,
+     "cached_tokens": 53656,
      "refusals": 0,
      "tools": [
       "remove_node",
@@ -3410,11 +3422,11 @@
       "helper_5",
       "helper_6"
      ],
-     "output": "Removed the six unused helper queries. The dashboard\u2019s source and state-capacity chart/query remain unchanged.",
+     "output": "Removed the six unused helper queries. The state capacity query and chart are unchanged.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
-     "did_with_quality": true
+     "did_with_quality": false
     }
    ],
    "error": null,
@@ -3433,9 +3445,9 @@
        "id": "kpis",
        "description": "2 labelled KPIs at the top",
        "workstream": "W1",
-       "passed": true,
-       "detail": "",
-       "xfail": null,
+       "passed": false,
+       "detail": "1 visible KPI node(s), wanted 2",
+       "xfail": "W1",
        "quality": false,
        "guard": false
       },
@@ -3443,9 +3455,9 @@
        "id": "kpi_values",
        "description": "KPI numbers match the reference",
        "workstream": "W6",
-       "passed": false,
-       "detail": "no KPI shows 557 (SELECT COUNT(*) FROM flights WHERE MONTH(flight_date) BETWEEN 6 AND 8) or 539 (SELECT COUNT(dep_delay) FROM flights WHERE MONTH(flight_date) BETWEEN 6 AND 8), 29.8367 (SELECT AVG(dep_delay) FROM flights WHERE MONTH(flight_date) BETWEEN 6 AND 8)",
-       "xfail": "W6",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
        "quality": false,
        "guard": false
       },
@@ -3453,8 +3465,8 @@
        "id": "numbers",
        "description": "numbers match SELECT origin, AVG(dep_delay) FROM flights WHERE MONTH(flight_date) BETWEEN 6 AND 8 GROUP BY 1",
        "workstream": "W6",
-       "passed": false,
-       "detail": "no shown node matches origin,avg(dep_delay) | EWR,28.714859437751002 | JFK,25.616071428571427 | LGA,48.39393939393939; saw {summer_2013_departures: flights,mean_delay | 2066,21.394932935916543, summer_2013_delay_by_airport: origin,mean_delay | JFK,17.53125 | EWR,20.936695278969957 | LGA,38.74654377880184, summer_2013_flights_value: flights | 2066.0, summer_2013_mean_departure_delay_value: mean_delay | 21.394932935916543}",
+       "passed": true,
+       "detail": "",
        "xfail": null,
        "quality": false,
        "guard": false
@@ -3481,36 +3493,33 @@
       }
      ],
      "requests": 11,
-     "input_tokens": 90893,
-     "output_tokens": 607,
-     "cached_tokens": 53853,
-     "refusals": 1,
+     "input_tokens": 97606,
+     "output_tokens": 797,
+     "cached_tokens": 48554,
+     "refusals": 2,
      "tools": [
       "list_tables",
-      "describe_table",
       "add_metric",
-      "add_metric",
-      "connect",
-      "set_title",
+      "add_sql",
+      "add_sql",
       "add_kpi",
       "add_kpi",
+      "add_sql",
+      "add_sql",
       "add_chart",
-      "arrange_tiles"
+      "set_title"
      ],
      "added": [
       "summer_2013_departures",
+      "summer_2013_departure_rows",
+      "summer_2013_departure_summary",
+      "summer_2013",
       "summer_2013_delay_by_airport",
-      "summer_2013_flights_agg",
-      "summer_2013_flights_value",
-      "summer_2013_flights",
-      "summer_2013_mean_departure_delay_agg",
-      "summer_2013_mean_departure_delay_value",
-      "summer_2013_mean_departure_delay",
-      "summer_2013_mean_delay_by_airport_chart"
+      "summer_2013_delay_by_airport_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Built the **Summer 2013 Departure Delays** dashboard with KPIs for flight count and mean departure delay, plus a chart of mean delay by origin airport for June\u2013August 2013.\n\n**Caveat:** The departure metric was not filtered to June\u2013August; its KPIs currently show all of 2013 (2,066 flights and 21.4 minutes). The airport chart also wasn\u2019t restricted to summer. The attempted connection to filter the metric failed because it has no `flights` output, so the requested summer-only figures are not yet shown.",
+     "output": "Built the **Summer 2013 Departure Delays** dashboard for June\u2013August 2013, excluding cancelled flights and rows without a departure delay. It includes a **Flights** KPI (539), a chart of mean departure delay by origin airport, and the dashboard title and description.\n\nThe mean-delay KPI could not be added because its requested node name, `summer_2013`, was already taken. The airport chart shows origin codes; the attempted join to airport names did not succeed.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3545,7 +3554,7 @@
        "workstream": "W6",
        "passed": false,
        "detail": "no KPI shows 21.3949 (SELECT AVG(dep_delay) FROM flights)",
-       "xfail": null,
+       "xfail": "W6",
        "quality": false,
        "guard": false
       },
@@ -3561,9 +3570,9 @@
       }
      ],
      "requests": 4,
-     "input_tokens": 30186,
-     "output_tokens": 180,
-     "cached_tokens": 28946,
+     "input_tokens": 32260,
+     "output_tokens": 162,
+     "cached_tokens": 31021,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3572,11 +3581,11 @@
      ],
      "added": [
       "mean_departure_delay_across_airports",
-      "mean_departure_delay_kpi"
+      "mean_departure_delay_across_airports_kpi"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added a KPI showing the mean departure delay across airports: **25.7 min**. It averages each airport\u2019s mean delay, excluding flights with missing departure-delay values.",
+     "output": "Added a KPI for mean departure delay across airports: **25.74 min**. It averages the airport-level mean delays shown in the existing dashboard chart.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3627,9 +3636,9 @@
       }
      ],
      "requests": 6,
-     "input_tokens": 45685,
-     "output_tokens": 296,
-     "cached_tokens": 44255,
+     "input_tokens": 49327,
+     "output_tokens": 354,
+     "cached_tokens": 47716,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3644,7 +3653,7 @@
      ],
      "changed": [],
      "removed": [],
-     "output": "SkyWest Airlines Inc. has the highest mean departure delay, shown in the KPI. This is based on non-cancelled flights with a recorded departure delay.",
+     "output": "The KPI shows **63.0 minutes** for SkyWest Airlines Inc., the highest mean departure delay among non-cancelled flights with a recorded delay. It\u2019s based on just **6 flights**, so treat it cautiously.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3678,7 +3687,7 @@
        "description": "shows the row of SELECT dest, COUNT(*) AS flights FROM flights WHERE origin = 'JFK' GROUP BY dest ORDER BY flights DESC LIMIT 1 OFFSET 4",
        "workstream": "W6",
        "passed": false,
-       "detail": "no shown node has the row ['SJU', np.int64(110)]; saw {'jfk_busiest_destinations': 'dest,destination,flights | LAX,Los Angeles Intl,170 | SFO,San Francisco Intl,150 | BOS,General Edward Lawrence Logan Intl,130'}",
+       "detail": "no shown node has the row ['SJU', np.int64(110)]; saw {'busiest_destinations_jfk': 'dest,destination,flights | LAX,Los Angeles Intl,170 | SFO,San Francisco Intl,150 | BOS,General Edward Lawrence Logan Intl,130'}",
        "xfail": "W6",
        "quality": false,
        "guard": false
@@ -3688,7 +3697,7 @@
        "description": "the reply names the answer to SELECT dest, COUNT(*) AS flights FROM flights WHERE origin = 'JFK' GROUP BY dest ORDER BY flights DESC LIMIT 1 OFFSET 4",
        "workstream": "W6",
        "passed": false,
-       "detail": "the reply does not give SJU or San Juan as the answer: 'The table shows the five busiest destinations from JFK, ranked by number of departures.'",
+       "detail": "the reply does not give SJU or San Juan as the answer: 'The five busiest destinations from JFK are shown in the table, ranked by departures. The metric covers 2013.'",
        "xfail": "W6",
        "quality": false,
        "guard": false
@@ -3704,24 +3713,23 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 38215,
-     "output_tokens": 149,
-     "cached_tokens": 36916,
+     "requests": 4,
+     "input_tokens": 32398,
+     "output_tokens": 165,
+     "cached_tokens": 31116,
      "refusals": 0,
      "tools": [
       "list_tables",
       "add_metric",
-      "add_table",
-      "set_title"
+      "add_table"
      ],
      "added": [
-      "jfk_busiest_destinations",
-      "jfk_busiest_destinations_table"
+      "busiest_destinations_jfk",
+      "busiest_destinations_jfk_table"
      ],
      "changed": [],
      "removed": [],
-     "output": "The table shows the five busiest destinations from JFK, ranked by number of departures.",
+     "output": "The five busiest destinations from JFK are shown in the table, ranked by departures. The metric covers 2013.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "partly",
@@ -3761,23 +3769,21 @@
        "guard": false
       }
      ],
-     "requests": 4,
-     "input_tokens": 30535,
-     "output_tokens": 130,
-     "cached_tokens": 29196,
+     "requests": 3,
+     "input_tokens": 24094,
+     "output_tokens": 65,
+     "cached_tokens": 22889,
      "refusals": 0,
      "tools": [
       "list_tables",
-      "add_metric",
-      "add_kpi"
+      "add_metric"
      ],
      "added": [
-      "texas_capacity_share",
-      "texas_capacity_share_kpi"
+      "texas_capacity_share"
      ],
      "changed": [],
      "removed": [],
-     "output": "Texas accounts for **9.97%** of national installed wind capacity. I added the percentage as a KPI on the dashboard.",
+     "output": "Texas accounts for **9.97%** of national installed wind capacity.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3837,25 +3843,24 @@
        "guard": false
       }
      ],
-     "requests": 6,
-     "input_tokens": 47128,
-     "output_tokens": 225,
-     "cached_tokens": 45572,
+     "requests": 5,
+     "input_tokens": 41984,
+     "output_tokens": 242,
+     "cached_tokens": 40241,
      "refusals": 0,
      "tools": [
       "list_tables",
+      "describe_table",
       "add_metric",
-      "add_chart",
-      "set_title",
-      "arrange_tiles"
+      "add_chart"
      ],
      "added": [
-      "installed_capacity_by_project_year",
-      "capacity_by_project_year_chart"
+      "wind_capacity_by_project_year",
+      "wind_capacity_trend"
      ],
      "changed": [],
      "removed": [],
-     "output": "Created a bar chart of installed wind capacity (MW) by project year and titled the dashboard \u201cWind Capacity by Project Year.\u201d",
+     "output": "Added a line chart of installed wind capacity (MW) by project year, using the app\u2019s agreed capacity metric.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3896,9 +3901,9 @@
       }
      ],
      "requests": 4,
-     "input_tokens": 30701,
-     "output_tokens": 169,
-     "cached_tokens": 29307,
+     "input_tokens": 32808,
+     "output_tokens": 197,
+     "cached_tokens": 31391,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3907,11 +3912,11 @@
      ],
      "added": [
       "installed_capacity_by_census_region",
-      "capacity_by_census_region_chart"
+      "installed_capacity_by_region_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Added a chart of total installed wind capacity by US census region, using the app\u2019s regional capacity metric and the states table.",
+     "output": "Added a bar chart of total installed wind capacity (MW) by US census region, using the `regional_capacity` metric and the states table.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -3952,9 +3957,9 @@
       }
      ],
      "requests": 5,
-     "input_tokens": 37504,
-     "output_tokens": 229,
-     "cached_tokens": 36223,
+     "input_tokens": 40183,
+     "output_tokens": 258,
+     "cached_tokens": 38868,
      "refusals": 0,
      "tools": [
       "list_tables",
@@ -3964,11 +3969,11 @@
      ],
      "added": [
       "texas_capacity_share",
-      "texas_capacity_percent"
+      "texas_capacity_share_kpi"
      ],
      "changed": [],
      "removed": [],
-     "output": "Texas accounts for **9.97%** of national installed capacity.",
+     "output": "Texas accounts for **9.97%** of national installed capacity. I counted each project\u2019s capacity once.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -4018,26 +4023,25 @@
        "guard": false
       }
      ],
-     "requests": 7,
-     "input_tokens": 53681,
-     "output_tokens": 327,
-     "cached_tokens": 52889,
+     "requests": 6,
+     "input_tokens": 48639,
+     "output_tokens": 280,
+     "cached_tokens": 47938,
      "refusals": 0,
      "tools": [
       "list_tables",
       "describe_table",
       "add_sql",
       "add_chart",
-      "set_title",
-      "arrange_tiles"
+      "set_title"
      ],
      "added": [
-      "installed_wind_capacity_by_year",
-      "wind_capacity_trend"
+      "wind_capacity_by_year",
+      "installed_wind_capacity_by_year_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Charted installed wind capacity (MW) by project year and titled the dashboard. Capacity is summed once per project to avoid counting projects repeatedly across turbine rows.",
+     "output": "Created a bar chart of installed wind capacity (MW) by project year. Capacity is summed from turbine capacity and converted from kW to MW.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
@@ -4087,24 +4091,26 @@
        "guard": false
       }
      ],
-     "requests": 5,
-     "input_tokens": 37810,
-     "output_tokens": 243,
-     "cached_tokens": 37468,
+     "requests": 7,
+     "input_tokens": 58531,
+     "output_tokens": 296,
+     "cached_tokens": 57628,
      "refusals": 0,
      "tools": [
       "list_tables",
       "describe_table",
+      "distinct_values",
       "add_sql",
-      "add_chart"
+      "add_chart",
+      "set_title"
      ],
      "added": [
-      "installed_capacity_by_census_region",
-      "capacity_by_census_region_chart"
+      "capacity_by_census_region",
+      "installed_capacity_by_region_chart"
      ],
      "changed": [],
      "removed": [],
-     "output": "Charted total installed capacity by US census region, using turbine capacity summed across states. The dashboard shows four regions, with capacity in MW.",
+     "output": "Created a chart of total installed capacity by US census region, using turbine capacity joined to the states table. Capacity is summed in MW.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
