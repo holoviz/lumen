@@ -554,11 +554,20 @@ class SQLLimit(SQLTransform):
         """``apply`` on ``sql_in`` already parsed, for a caller that reads the parsed statement too."""
         if self.limit is None:
             return sql_in
-        if existing_limit := parsed_expression.args.get("limit"):
-            if existing_limit.expression and int(existing_limit.expression.this) < self.limit:
-                # if existing limit is less than the new limit
-                # do not modify the original query
-                return sql_in
+        existing_limit = parsed_expression.args.get("limit")
+        if existing_limit is not None:
+            limit_expr = existing_limit.expression
+            if isinstance(limit_expr, SQLLiteral) and limit_expr.is_int:
+                if int(limit_expr.this) < self.limit:
+                    # if existing limit is less than the new limit
+                    # do not modify the original query
+                    return sql_in
+            elif not (isinstance(limit_expr, Column) and limit_expr.name.upper() == "ALL"):
+                # Non-literal dynamic limits (e.g. LIMIT ?, LIMIT 5 + 5) may be
+                # smaller at runtime than self.limit; wrap so the smaller cap holds.
+                subquery = self._to_subquery(parsed_expression)
+                expression = select("*").from_(subquery).limit(self.limit)
+                return self.to_sql(expression)
 
         # Limiting in place keeps the query engines quote in error messages
         # identical to the one that was written.

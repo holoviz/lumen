@@ -244,6 +244,18 @@ def test_sql_limit_mssql_aliases_derived_table():
     assert result == expected
 
 
+def test_sql_limit_handles_non_literal_limits():
+    assert SQLLimit.apply_to("SELECT * FROM TABLE LIMIT ALL", limit=10) == "SELECT * FROM TABLE LIMIT 10"
+    assert (
+        SQLLimit.apply_to("SELECT * FROM TABLE LIMIT ?", limit=10)
+        == "SELECT * FROM (SELECT * FROM TABLE LIMIT ?) AS subquery LIMIT 10"
+    )
+    assert (
+        SQLLimit.apply_to("SELECT * FROM TABLE LIMIT 5 + 5", limit=10)
+        == "SELECT * FROM (SELECT * FROM TABLE LIMIT 5 + 5) AS subquery LIMIT 10"
+    )
+
+
 def test_sql_columns():
     result = SQLColumns.apply_to("SELECT * FROM TABLE", columns=["A", "B"])
     expected = "SELECT A, B FROM (SELECT * FROM TABLE) AS subquery"
