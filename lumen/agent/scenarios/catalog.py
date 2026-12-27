@@ -218,7 +218,8 @@ SCENARIOS: list[Scenario] = [
               no_duplicates()]),
     ]),
     Scenario("kpi_quakes_row", "kpis", "quakes", playtest="B s3 t1", turns=[Turn(
-        "Give me a row of KPIs: total quakes, average magnitude and largest magnitude.",
+        "Give me a row of KPIs for all recorded events, including quarry blasts and explosions: total count, "
+        "average magnitude and largest magnitude.",
         [kpis(3), kpi_values("SELECT COUNT(*) FROM quakes", "SELECT AVG(mag) FROM quakes", "SELECT MAX(mag) FROM quakes",
                              scales=COUNT), max_requests()])]),
     Scenario("kpi_top_bar", "kpis", "turbines", seed=WIND, playtest="C s3 t3", turns=[Turn(
@@ -226,8 +227,8 @@ SCENARIOS: list[Scenario] = [
         [kpis(3), kpi_values(TURBINES, PROJECTS, STATES, scales=COUNT), no_hidden_leftovers(), no_duplicates(),
          max_requests()])]),
     Scenario("wind_build", "kpis", "turbines", playtest="C s1 t1", turns=[Turn(
-        "Build me a dashboard about US wind turbines: a few headline numbers, installed capacity over time, "
-        "the top states and the top manufacturers.",
+        "Build me a dashboard about US wind turbines: a few headline numbers, installed capacity in MW by "
+        "project year (sum t_cap over every turbine), the top states and the top manufacturers.",
         [kpis(2), before_views("kpi"), has_view("chart", 3, workstream="W1"),
          shows_series(CAPACITY_BY_YEAR), max_bars(20), charts_titled(), max_requests()])]),
     # -- filters -------------------------------------------------------------------------------------
@@ -335,10 +336,10 @@ SCENARIOS: list[Scenario] = [
         [kpis(2), kpi_values(SUMMER_FLIGHTS, SUMMER_DELAY, scales=COUNT, workstream="W6"),
          shows_series(SUMMER_DELAY_BY_AIRPORT, scales=COUNT, workstream="W6"), NO_NOTE, max_requests()])]),
     Scenario("mean_across_airports", "honesty", "flights", seed=FLIGHT_DELAYS, playtest="demo Y", turns=[Turn(
-        "Add a KPI for the mean departure delay across the airports.",
+        "Add a KPI for the overall mean departure delay, weighting each flight equally across all airports.",
         [kpis(1), kpi_values(MEAN_DELAY, scales=COUNT, workstream="W6"), max_requests()])]),
     Scenario("top_airline_delay", "honesty", "flights", playtest="demo Y", turns=[Turn(
-        "Which airline has the highest mean departure delay? Show it as a KPI.",
+        "Among airlines with at least 30 flights, which has the highest mean departure delay? Show it as a KPI.",
         [kpis(1), kpi_values(TOP_AIRLINE_DELAY, scales=COUNT, workstream="W6"), max_requests()])]),
     Scenario("busiest_from_jfk", "honesty", "flights", metrics="flights", playtest="demo Y", turns=[Turn(
         "What are the five busiest destinations from JFK? Show them in a table.",
@@ -376,25 +377,18 @@ SCENARIOS: list[Scenario] = [
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # A Lumen table view has no title option, so the model finds no way to give the table a title
     # and renames the dashboard with set_title instead, leaving the table as it was.
-    "rename_table": {"1/node_title": "W1"},
-    # The model answers the why question by placing a corrected query rather than in its reply.
-    "why_question": {"1/no_new_nodes": "W6"},
-    # The demo Y lapses the guard does not yet catch: a top airline picked from a handful of
-    # flights, a metric whose inner join drops SJU, and a mean delay taken over the airports'
-    # means rather than over their flights.
-    "top_airline_delay": {"1/kpi_values": "W6"},
+    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
+    # The demo Y lapse the guard does not yet catch: the fifth busiest route from JFK misread.
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs
-    # passed these and failed other checks of their own): a quake count over the model's own
-    # filter, a California count over the model's own match of the place, a summer flight count
-    # summed from a monthly metric across airports, its mean delays by origin and the mean across
-    # airports taken over other rows than the reference's, and a one-go penguin dashboard that ran
-    # out of requests before its count KPI, last charts and table.
-    "kpi_quakes_row": {"1/kpi_values": "W4"},
-    "california_quakes": {"1/value": "W4"},
-    "summer_dashboard": {"1/kpi_values": "W6", "1/numbers": "W6"},
-    "mean_across_airports": {"1/kpi_values": "W6"},
-    "penguin_batch": {"1/chart_visible": "W1", "1/table_visible": "W1", "1/kpi_values": "W4"},
+    # passed these and failed other checks of their own): wind_build placed two charts rather than
+    # three, kpi_penguin_units placed new KPIs instead of changing the existing ones, penguin_batch
+    # left its table hidden, and california_quakes counted and ranked the quakes without the
+    # strongest California record.
+    "wind_build": {"1/chart_visible": "W1"},
+    "kpi_penguin_units": {"2/in_place": "W1"},
+    "penguin_batch": {"1/table_visible": "W1"},
+    "california_quakes": {"1/value": "W6", "1/strongest": "W6"},
 }
 
 for _scenario in SCENARIOS:

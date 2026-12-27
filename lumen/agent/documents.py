@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 
 from collections.abc import Awaitable, Callable
@@ -52,6 +53,30 @@ STALE = 'Document access or contents changed. Ask again to read the current file
 UNVERIFIED = 'I could not verify the answer against the passages I read.'
 FAILED = 'Document request failed.'
 CANCELLED = 'Run cancelled.'
+
+# Fixed, user-readable reasons for failed document tool steps. Only strings from
+# this allowlist reach the chat step UI so document text and model arguments never do.
+_ERROR_REASONS = {
+    'Use 1 to 512 characters.': 'Search query must be between 1 and 512 characters.',
+    'unavailable': 'That document is not available in this chat.',
+    'Text sections have no pages. Cite the complete text chunk.': 'Text sections do not have page numbers.',
+    'No such page. For text sections, cite passages from search_documents.': 'That page does not exist in the document.',
+    'Invalid page offset.': 'Requested position is outside the page.',
+    'Use a marker from this run.': 'Passage reference was not from this run.',
+    'Cite the complete text chunk.': 'Text sections must be cited as a whole.',
+    'Use an exact visible quote and a start offset for repeated text.': 'The quote did not match a single visible span.',
+    'Quote outside the returned passage.': 'The quote was outside the passage that was read.',
+    'Include the whole number in the quote.': 'The quote cut off part of a number.',
+    'Use the current comparison.': 'Only one comparison can run per turn.',
+    'Choose 1 to 8 documents and 1 to 8 topics.': 'Choose 1 to 8 documents and 1 to 8 topics.',
+    'Use distinct IDs and distinct nonblank topics up to 512 characters.': 'Use distinct documents and nonblank topics.',
+    'Copy quoted identifiers exactly.': 'Quoted identifiers must match exactly.',
+    'missing_extra': 'PDF support is not installed.',
+    'corrupt': 'Could not read the PDF file.',
+    'needs_ocr': 'Scanned page needs OCR.',
+    'changed': 'The documents changed while reading.',
+    'limit': 'Document exceeds the size limit.',
+}
 
 
 def _target(model):
@@ -130,7 +155,29 @@ async def read_passage(ctx: RunContext[DocumentDeps], document_id: str, page: in
         turn.errors.add(data.status)
     if start < 0 or start > len(data.text):
         return {'status': 'error', 'reason': 'Invalid page offset.'}
-    return turn.deliver(passages(data, start), status=data.status, page_count=data.page_count)
+    return turn.deliver(
+        passages(data, start), status=data.status, page_count=data.page_count,
+        read_key=(document_id, page), read_start=start,
+    )
+
+
+def _resolve_quote(page, source, quote: str, start: int | None):
+    try:
+        return page.resolve(quote, start=start)
+    except ValueError:
+        span = page.text[source.start:source.end]
+        if start is not None or not quote.strip() or len(quote) > 1024 or quote in span:
+            raise
+    # Allow a space in the requested quote to match a line break inside the returned passage.
+    parts = quote.split(' ')
+    if len(parts) < 2:
+        raise ValueError('No exact match for quote.')
+    pattern = re.compile(r'(?:[ \t]*\r?\n[ \t]*| )'.join(map(re.escape, parts)))
+    matches = list(pattern.finditer(span))
+    if len(matches) != 1:
+        raise ValueError('Use an exact visible quote and a start offset for repeated text.')
+    offset = source.start + matches[0].start()
+    return page.resolve(page.text[offset:source.start + matches[0].end()], start=offset)
 
 
 async def quote_passage(ctx: RunContext[DocumentDeps], marker: str, quote: str, start: int | None = None) -> dict:
@@ -142,11 +189,13 @@ async def quote_passage(ctx: RunContext[DocumentDeps], marker: str, quote: str, 
     if isinstance(source, TextEvidence):
         return {'status': 'error', 'reason': 'Cite the complete text chunk.'}
     page = await turn.library.read(source.document_id, source.page)
+    if page.version != source.version:
+        return {'status': 'error', 'reason': 'Quote outside the returned passage.'}
     try:
-        anchor = page.resolve(quote, start=start)
+        anchor = _resolve_quote(page, source, quote, start)
     except ValueError:
         return {'status': 'error', 'reason': 'Use an exact visible quote and a start offset for repeated text.'}
-    if page.version != source.version or anchor.start < source.start or anchor.end > source.end:
+    if anchor.start < source.start or anchor.end > source.end:
         return {'status': 'error', 'reason': 'Quote outside the returned passage.'}
     if cuts_number(page, anchor):
         return {'status': 'error', 'reason': 'Include the whole number in the quote.'}
@@ -294,8 +343,10 @@ class DocumentTurn:
         self.searches: dict[str, Search] = {}
         self.titles: dict[str, str] | None = None
         self.errors: set[str] = set()
+        self._truncated_reads: dict[tuple[str, int], int] = {}
         self.outside: set[str] = set()
         self.outcomes: dict[str, str] = {}
+        self.outcome_reasons: dict[str, str] = {}
         self.retried = False
         self.prompt = prompt
         self.exact_topics: set[str] = set()
@@ -365,13 +416,15 @@ class DocumentTurn:
                 row.update(evidence='caption_only', figure_region=item.figure.region)
         return row, citation
 
-    def deliver(self, anchors=(), *, documents=False, **fields):
+    def deliver(self, anchors=(), *, documents=False, read_key: tuple[str, int] | None = None,
+                read_start: int = 0, **fields):
         result = {'status': 'ok', 'truncated': False, **fields}
         key = 'documents' if documents else 'passages'
         rows = result[key] = []
         budget = min(12_000, self.limit - self.spent)
         used = _size(result) + 10  # Allow for changing 'ok' to 'incomplete'.
         issued = {}
+        dropped_start: int | None = None
         for item in self.titles if documents else anchors:
             if documents:
                 row = {'document_id': item, 'title': self.titles[item]}
@@ -379,12 +432,22 @@ class DocumentTurn:
                 row, citation = self.passage(item)
             used += _size(row) + 2
             if used > budget:
-                self.errors.add('truncated')
+                if read_key is None:
+                    self.errors.add('truncated')
+                else:
+                    dropped_start = item.start
                 result.update(status='incomplete', truncated=True)
                 break
             rows.append(row)
             if not documents:
                 issued[row['marker']] = citation
+        if read_key is not None:
+            if dropped_start is not None:
+                previous = self._truncated_reads.get(read_key)
+                if previous is None or read_start <= previous:
+                    self._truncated_reads[read_key] = dropped_start
+            elif read_key in self._truncated_reads and read_start <= self._truncated_reads[read_key]:
+                del self._truncated_reads[read_key]
         self.evidence.update(issued)
         self.spent += _size(result)
         return result
@@ -431,11 +494,12 @@ class DocumentTurn:
 
     def limitation(self):
         messages = []
-        if self.errors:
+        errors = self.errors | ({'truncated'} if self._truncated_reads else set())
+        if errors:
             reasons = {'needs_ocr': 'scanned pages need OCR', 'missing_extra': 'install lumen[docs] to read PDF pages',
                        'truncated': 'truncated results', 'corrupt': 'corrupt PDF',
                        'partial': 'partial search coverage', 'index_unavailable': 'search index unavailable'}
-            details = ', '.join(reasons.get(e, e) for e in sorted(self.errors))
+            details = ', '.join(reasons.get(e, e) for e in sorted(errors))
             messages.append(f'I could not finish reading the {self.source_label}: {details}.')
         if any(search.more for search in self.searches.values()):
             messages.append('The search is incomplete. There are more pages to read.')
@@ -500,6 +564,8 @@ class DocumentRequests(AbstractCapability[DocumentDeps]):
             turn.errors.add(exc.code)
             result = {'status': 'error', 'reason': exc.code}
         turn.outcomes[ctx.tool_call_id] = result['status']
+        if result['status'] == 'error' and (reason := _ERROR_REASONS.get(result.get('reason', ''))):
+            turn.outcome_reasons[ctx.tool_call_id] = reason
         return result
 
 
