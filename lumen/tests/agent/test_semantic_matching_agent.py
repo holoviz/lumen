@@ -25,7 +25,9 @@ from lumen.agent.controls import add_filter_control
 from lumen.agent.data import (
     LOOKING_TOOLS, data_toolset, distinct_values, match_values, suggest_joins,
 )
-from lumen.agent.facts import find_value_mismatches
+from lumen.agent.facts import (
+    _indexed_values, find_value_mismatches, query_notes,
+)
 from lumen.agent.history import LOOKUP_TOOLS
 from lumen.agent.labels import TOOL_LABELS
 from lumen.agent.notices import REFUSING_TOOLS
@@ -37,7 +39,9 @@ from lumen.flowdash import (
     Catalog, bind_source,
 )
 from lumen.flowdash.access import IDENTITY_KEY
-from lumen.flowdash.choices import match_filter_value, suggest_filter_values
+from lumen.flowdash.choices import (
+    _distinct_future, match_filter_value, suggest_filter_values,
+)
 from lumen.flowdash.home import chip_id
 from lumen.flowdash.table_cards import TABLE_CARDS_KEY, project_table_cards
 from lumen.pipeline import Pipeline
@@ -224,6 +228,26 @@ async def test_suggest_joins_and_match_values_enforce_access_scope_and_pii(monke
         pii_src.close()
 
 
+def test_suggest_joins_with_a_missing_table_does_not_pair_same_named_tables():
+    a_src = DuckDBSource.from_df({'orders': pd.DataFrame({'country': ['US', 'DE'], 'revenue_usd': [100.0, 200.0]})})
+    b_src = DuckDBSource.from_df({'orders': pd.DataFrame({'country': ['US', 'DE'], 'revenue_usd': [90.0, 180.0]})})
+    ed = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bind_source(ed, a_src, 'a')
+    bind_source(ed, b_src, 'b')
+    try:
+        mgr = project_table_cards(ed.context)
+        mgr.sync(ed.context)
+        both = mgr.suggest_joins(ed.context, tables=['orders'])
+        assert both.joins or both.unions
+        res = mgr.suggest_joins(ed.context, tables=['orders', 'nonexistent'], sync=False)
+        assert res.missing_tables == ('nonexistent',)
+        assert res.joins == () and res.unions == ()
+    finally:
+        ed.dispose()
+        a_src.close()
+        b_src.close()
+
+
 def test_suggest_joins_and_match_values_fail_closed_on_mid_call_revocation():
     pub_src = DuckDBSource.from_df({
         'orders': pd.DataFrame({'country': ['US', 'DE'], 'revenue_usd': [100.0, 200.0]}),
@@ -261,6 +285,49 @@ def test_suggest_joins_and_match_values_fail_closed_on_mid_call_revocation():
         ed.dispose()
         pub_src.close()
         sec_src.close()
+
+
+async def test_indexed_values_enforce_table_acl_freshness_and_pii_masking():
+    src = DuckDBSource.from_df({
+        'cities': pd.DataFrame({'city': ['New York, NY', 'Boston, MA'], 'email': ['a@x.com', 'b@y.org']}),
+        'secret_tbl': pd.DataFrame({'city': ['Secret City, SC', 'Hidden Town, HT']}),
+    })
+    catalog = Catalog(table_access={'s': {'secret_tbl': Permission.from_spec(allow_users=['alice'])}})
+    alice = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    bob = FlowDash(components=COMPONENTS, notifications=False, history=False)
+    alice.context[CATALOG_KEY] = bob.context[CATALOG_KEY] = catalog
+    alice.context[IDENTITY_KEY] = Identity(user='alice')
+    bob.context[IDENTITY_KEY] = Identity(user='bob')
+    bind_source(alice, src, 's')
+    bind_source(bob, src, 's')
+    empty = pd.DataFrame({'city': pd.Series(dtype='object')})
+    sql = "SELECT city FROM secret_tbl WHERE city = 'Secret City'"
+    try:
+        shared = project_table_cards(alice.context)
+        shared.sync(alice.context)
+        shared.values.upsert_column('s', 'secret_tbl', 'city', [('Secret City, SC', 10), ('Hidden Town, HT', 5)])
+        shared.values.upsert_column('s', 'cities', 'email', [('a@x.com', 1), ('b@y.org', 1)])
+        bob.context[TABLE_CARDS_KEY] = shared
+
+        assert _indexed_values(src, 'secret_tbl', 'city', bob.context) is None
+        assert await find_value_mismatches(src, sql, empty, lambda _t: None, context=bob.context) == []
+        notes = await query_notes(src, sql, empty, lambda _t: None, context=bob.context)
+        assert not any('Secret City, SC' in note for note in notes)
+        assert _indexed_values(src, 'secret_tbl', 'city', alice.context) is not None
+        found = await find_value_mismatches(src, sql, empty, lambda _t: None, context=alice.context)
+        assert [m.matched_value for m in found] == ['Secret City, SC']
+
+        with sharing.param.update(mask_pii=True):
+            assert _indexed_values(src, 'cities', 'email', alice.context) is None
+        assert _indexed_values(src, 'cities', 'email', alice.context) is not None
+
+        # Refreshing the source makes the index stale until the next sync.
+        src.clear_cache()
+        assert _indexed_values(src, 'secret_tbl', 'city', alice.context) is None
+    finally:
+        alice.dispose()
+        bob.dispose()
+        src.close()
 
 
 def test_filter_choices_enforce_acl_upstream_filters_and_freshness():
@@ -367,8 +434,17 @@ def test_filter_node_and_choices_resolve_fuzzy_values():
         ops.add_node(FILTER_ID, {'field': 'city'}, name='city_filter')
         ops.connect('orders_tbl.pipeline', 'city_filter.pipeline')
 
-        # Typing 'NYC' into FilterNode filters to 'New York, NY' rows instead of empty!
         filter_node = editor.node_component(ops.instance_id('city_filter'))
+        pipeline = ops.node_output('orders_tbl.pipeline')
+
+        # Without known values the node matches nothing and runs no query of its own.
+        filter_node.value = 'NYC'
+        assert filter_node.matched_values == []
+        assert len(ops.node_output('city_filter.filtered').data) == 0
+
+        # Once the inspector has read the distinct values, 'NYC' resolves to 'New York, NY'.
+        _distinct_future(pipeline, 'city').result(timeout=10)
+        filter_node.value = ''
         filter_node.value = 'NYC'
         filtered = ops.node_output('city_filter.filtered')
         df = filtered.data
@@ -387,7 +463,6 @@ def test_filter_node_and_choices_resolve_fuzzy_values():
         assert len(ops.node_output('city_filter.filtered').data) == 0
 
         # Direct helper functions match_filter_value & suggest_filter_values.
-        pipeline = ops.node_output('orders_tbl.pipeline')
         resolved, pairs = match_filter_value(pipeline, 'state', 'Californa', context=editor.context)
         assert resolved == 'California' and pairs == [('Californa', 'California')]
         suggested = suggest_filter_values(pipeline, 'country', 'UK', context=editor.context)
@@ -705,3 +780,23 @@ async def test_agent_scenario_suggest_joins_confirmed_with_run_sql_before_placin
     finally:
         session.close()
         source.close()
+
+
+def test_distinct_values_use_stats_computed_after_the_last_refresh(monkeypatch):
+    from lumen.data.stats import ColumnStats, TableStats, get_stats_store
+    from lumen.flowdash import table_cards
+
+    src = DuckDBSource.from_df({'t': pd.DataFrame({'city': ['Live City']})})
+    cached = TableStats(table='t', computed_at=100.0, columns=[
+        ColumnStats(name='city', kind='string', distinct=1, values=[['Cached City', 1]], values_complete=True),
+    ])
+    profiler = get_stats_store().profiler
+    store = SimpleNamespace(get=lambda source, table: cached, profiler=profiler)
+    monkeypatch.setattr(table_cards, 'get_stats_store', lambda: store)
+    try:
+        fetch = table_cards._fetch_distinct_column_values
+        assert fetch(src, 't', 'city')[0] == [('Cached City', 1)]
+        assert fetch(src, 't', 'city', stale_before=50.0)[0] == [('Cached City', 1)]
+        assert fetch(src, 't', 'city', stale_before=150.0)[0] == [('Live City', 1)]
+    finally:
+        src.close()

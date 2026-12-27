@@ -31,8 +31,8 @@ from ..data.relations import listed_reads
 from ..data.sharing import shares_values, sharing
 from ..data.sql import Disclosure
 from ..data.stats import (
-    EXACT, ColumnStats, TableStats, format_name, format_value, get_adapter,
-    get_stats_store, quote_identifier,
+    EXACT, SCHEMA, ColumnStats, TableStats, format_name, format_value,
+    get_adapter, get_stats_store, quote_identifier,
 )
 from ..documents.value_index import match_value_candidates
 from ..sources.base import Source
@@ -820,15 +820,15 @@ class MissedValueMatch:
     candidates: tuple[tuple[str, int], ...] = ()
 
 
-def _indexed_values(
-    source: Source,
-    table: str,
-    column: str,
-    context: Mapping[str, Any] | None,
-) -> tuple[list[tuple[str, int]], bool, Any] | None:
-    """Look up indexed categorical values from the project ValueIndex if present in ``context``."""
+def _value_index(source: Source, table: str, context: Mapping[str, Any] | None) -> tuple[Any, str, list[str]] | None:
+    """
+    The project's table cards, ``source``'s ref and the cards the session
+    may read, or None unless it may read ``table`` and the index is fresh
+    for ``source``.
+    """
     if not context:
         return None
+    from ..flowdash.access import can_access_source, can_access_table
     from ..flowdash.nodes import SOURCES_KEY
     from ..flowdash.table_cards import TABLE_CARDS_KEY, ProjectTableCards
 
@@ -839,21 +839,48 @@ def _indexed_values(
     source_ref = next((ref for ref, src in sources.items() if src is source), None)
     if source_ref is None:
         return None
-    entry = manager.values.get_values(source_ref, table, column)
+    if not (can_access_source(source, context) and can_access_table(source, table, context)):
+        return None
+    if not manager.is_source_fresh(source_ref, source, context):
+        return None
+    allowed = manager.allowed_cards_for(context, source_filter=source_ref, assistant=True, include_documents=False)
+    return manager, source_ref, allowed
+
+
+def _indexed_values(
+    source: Source,
+    table: str,
+    column: str,
+    context: Mapping[str, Any] | None,
+) -> tuple[list[tuple[str, int]], bool, Any] | None:
+    """The categorical values of ``column`` indexed in the project's ``ValueIndex``, when they may be shared."""
+    if (found := _value_index(source, table, context)) is None:
+        return None
+    manager, source_ref, allowed = found
+    entry = manager.values.get_values(source_ref, table, column, allowed_cards=allowed)
     if entry is None:
         return None
     values, complete, _ = entry
+    if not shares_values(column, [v for v, _ in values[:25]]):
+        return None
     return values, complete, manager.index.semantic
 
 
-def _fallback_table_stats(source: Source, table: str) -> TableStats | None:
-    """Minimal schema-only ``TableStats`` so text filters are still checked before ``metaset`` runs."""
-    try:
-        schema = source.get_schema(table)
-    except Exception:
-        return None
+def _fallback_table_stats(source: Source, table: str, context: Mapping[str, Any] | None = None) -> TableStats | None:
+    """
+    Schema-only ``TableStats`` for an unprofiled table, so its text filters
+    can be checked against indexed values: from the schema ``source``
+    already holds in memory, else from the columns the ``ValueIndex`` has
+    values for. It never queries the source, and its ``SCHEMA`` method
+    keeps it from passing as an exact profile.
+    """
+    schema = (getattr(source, "_schema_cache", None) or {}).get(table)
     if not isinstance(schema, Mapping):
-        return None
+        found = _value_index(source, table, context)
+        if found is None:
+            return None
+        manager, source_ref, allowed = found
+        schema = {name: {"type": "string"} for name in manager.values.indexed_columns(source_ref, table, allowed_cards=allowed)}
     cols = []
     for name, spec in schema.items():
         if name == "__len__" or not isinstance(spec, Mapping):
@@ -866,7 +893,7 @@ def _fallback_table_stats(source: Source, table: str) -> TableStats | None:
             else "other"
         )
         cols.append(ColumnStats(name=str(name), kind=kind, type=raw_type))
-    return TableStats(table=table, method=EXACT, columns=cols) if cols else None
+    return TableStats(table=table, method=SCHEMA, columns=cols) if cols else None
 
 
 async def _value_exists(source: Source, table: str, column: str, found: TextFilter) -> bool | None:
@@ -918,11 +945,15 @@ async def find_value_mismatches(
     thread_bound = getattr(source, "_thread_bound", False)
     listed = _listed(source) if thread_bound else await asyncio.to_thread(_listed, source)
     tables = _read_tables(tree, listed)
+    if context is not None:
+        from ..flowdash.access import can_access_table
     stats: dict[str, TableStats] = {}
     for table in set(tables.values()):
+        if context is not None and not can_access_table(source, table, context):
+            return []
         found = stats_of(table)
         if found is None:
-            found = _fallback_table_stats(source, table) if thread_bound else await asyncio.to_thread(_fallback_table_stats, source, table)
+            found = await asyncio.to_thread(_fallback_table_stats, source, table, context)
         if found is not None:
             stats[table] = found
     if not stats:
@@ -939,11 +970,13 @@ async def find_value_mismatches(
         indexed = await asyncio.to_thread(_indexed_values, source, table, col_name, context) if context else None
         if indexed is not None:
             values, complete, semantic = indexed
-        else:
-            loaded = await stored_values(source, table, filters[0].column, stats.get(table))
+        elif stats[table].method == EXACT:
+            loaded = await stored_values(source, table, filters[0].column, stats[table])
             if loaded is None:
                 continue
             values, complete = loaded
+        else:
+            continue
         if not values or not shares_values(col_name, [v for v, _ in values]):
             continue
         counts = dict(values)
@@ -1016,7 +1049,7 @@ async def query_notes(source: Source, sql: str, frame: Any,
             stats[table] = found
             has_profile.add(table)
         elif context is not None:
-            fallback = _fallback_table_stats(source, table) if thread_bound else await asyncio.to_thread(_fallback_table_stats, source, table)
+            fallback = await asyncio.to_thread(_fallback_table_stats, source, table, context)
             if fallback is not None:
                 stats[table] = fallback
     lineage = Lineage(tree, source, stats, dialect, tables=tables)

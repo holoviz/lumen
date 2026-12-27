@@ -463,6 +463,13 @@ class LocalReranker:
             self._lock.release()
 
 
+# The card tables backfilled, which _backfill_cards interpolates into SQL.
+_CARD_TABLES = frozenset({
+    ('table_cards', 'table_card_dense', 'table_card_vectors', 'card_row_id'),
+    ('column_cards', 'column_card_dense', 'column_card_vectors', 'col_row_id'),
+})
+
+
 class SemanticIndex:
     """Shared project model, with no cached queries, session permissions or results."""
 
@@ -569,6 +576,8 @@ class SemanticIndex:
         fk_column: str,
     ) -> bool:
         """Backfill dense vectors for any card rows missing embeddings under ``fingerprint``."""
+        if (cards_table, dense_table, vectors_table, fk_column) not in _CARD_TABLES:
+            raise ValueError(f'Unknown card tables {cards_table!r}')
         with store.transaction() as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (cards_table,)).fetchone():
                 return False

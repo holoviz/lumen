@@ -86,6 +86,39 @@ def test_detect_unit_mismatch_matrix(unit_a, unit_b, should_flag, dim):
         assert mm is None
 
 
+@pytest.mark.parametrize(('query', 'stored'), [
+    ('India', ['Indianapolis', 'Boston']),
+    ('Mar', ['Maryland', 'Massachusetts']),
+    ('cat', ['United Catastrophe', 'Boston']),
+])
+def test_short_prefix_or_substring_is_suggested_but_not_auto_matched(query, stored):
+    res = match_value_candidates(query, [(v, 1) for v in stored], complete=True)
+    assert res.matches and res.matches[0].value == stored[0]
+    assert res.best is None
+
+
+@pytest.mark.parametrize('values', [
+    [('a', 3), ('b', 2), ('c', 1)],
+    [('a', 3), ('x' * 1000, 2)],
+])
+def test_value_index_marks_a_column_with_dropped_values_incomplete(values):
+    index = ValueIndex(max_values_per_column=2)
+    try:
+        index.upsert_column('s', 't', 'col', values, complete=True)
+        _, complete, _ = index.get_values('s', 't', 'col')
+        assert complete is False
+    finally:
+        index.close()
+
+
+def test_knots_name_suffix_and_declared_unit_agree():
+    card_a = TableCard(make_card_id('s', 't1'), 's', 't1', columns=(ColumnCard('wind_speed_knots', 'DOUBLE'),))
+    card_b = TableCard(make_card_id('s', 't2'), 's', 't2', columns=(ColumnCard('wind_speed', 'DOUBLE', 'knots'),))
+    rec_a, = column_cards_from_table(card_a)
+    rec_b, = column_cards_from_table(card_b)
+    assert detect_unit_mismatch(rec_a, rec_b) is None
+
+
 def test_canonical_unit_recognizes_common_symbols():
     assert canonical_unit('$') == ('currency', 'USD')
     assert canonical_unit('€') == ('currency', 'EUR')
@@ -398,9 +431,17 @@ def test_column_card_suggest_respects_withheld_samples_and_cross_source_mismatch
         col_index.close()
 
 
-def test_column_card_suggest_scales_to_100_tables_fast():
-    import time
+def test_column_card_suggest_bounds_pair_work_on_100_tables(monkeypatch):
+    from lumen.documents import column_cards
 
+    scored = []
+    similarity = column_cards._feature_similarity
+
+    def counting(a, b):
+        scored.append(1)
+        return similarity(a, b)
+
+    monkeypatch.setattr(column_cards, '_feature_similarity', counting)
     col_index = ColumnCardIndex()
     try:
         cards = [
@@ -417,19 +458,17 @@ def test_column_card_suggest_scales_to_100_tables_fast():
         col_index.sync_source('wh', cards)
         allowed = [c.card_id for c in cards]
 
-        t0 = time.monotonic()
         res_capped = col_index.suggest(allowed_cards=allowed, limit=5)
-        elapsed_capped = time.monotonic() - t0
-        assert elapsed_capped < 2.0
+        # 800 metric columns share one description token: scoring them pairwise would be 319,600 pairs.
+        assert len(scored) < 5000
         assert res_capped.truncated is True
         assert res_capped.total_tables == 100
         assert res_capped.tables_considered == 80
         assert 'pass tables=[...]' in format_column_suggestions(res_capped)
 
-        t1 = time.monotonic()
+        scored.clear()
         res_full = col_index.suggest(allowed_cards=allowed, limit=5, max_unscoped_tables=100)
-        elapsed_full = time.monotonic() - t1
-        assert elapsed_full < 2.0
+        assert len(scored) < 5000
         assert res_full.truncated is False
         assert any({j.left_table, j.right_table} == {'tbl_000', 'tbl_001'} for j in res_full.joins)
     finally:

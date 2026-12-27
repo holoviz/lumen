@@ -7,6 +7,8 @@ import re
 from collections.abc import Collection, Sequence
 from typing import Any
 
+import sqlglot
+
 from panel_flowdash.agent import (
     LAYOUT_TOOLS, DashboardToolCalls, FlowDashDeps,
     create_agent as create_flowdash_agent,
@@ -495,7 +497,7 @@ async def value_mismatch_retry(ops: Any, messages: list[ModelMessage]) -> str | 
 
     try:
         root, statement = expand(str(sql), pipeline.source)
-    except Exception:
+    except (ValueError, sqlglot.errors.SqlglotError):
         root, statement = pipeline.source, str(sql)
     mismatches = await find_value_mismatches(
         root, statement, frame, _stats_of(root), shown, context=ops.editor.context,

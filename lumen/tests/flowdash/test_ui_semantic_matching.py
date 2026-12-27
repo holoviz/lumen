@@ -18,6 +18,7 @@ from lumen.filters.base import Filter
 from lumen.flowdash import (
     COMPONENTS, FILTER_ID, TABLE_ID, VIEW_ID, bind_source,
 )
+from lumen.flowdash.choices import _distinct_future
 from lumen.sources.duckdb import DuckDBSource
 
 KPI_SPEC = {
@@ -77,6 +78,7 @@ def test_filter_node_fuzzy_value_renders_matched_rows_in_flowdash(page):
     ops.connect("orders_tbl.pipeline", "city_filter.pipeline")
     ops.connect("city_filter.filtered", "kpi.data")
     filter_node = editor.node_component(ops.instance_id("city_filter"))
+    _distinct_future(ops.node_output("orders_tbl.pipeline"), "city").result(timeout=10)
     filter_node.value = "NYC"
     kpi = editor.node_component(ops.instance_id("kpi"))
     editor.mode = "dashboard"

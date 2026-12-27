@@ -441,27 +441,29 @@ def score_value_pair(query: str, candidate: str) -> tuple[float, str]:
     c_tokens = _TOKEN_RE.findall(c_norm)
     c_head_tokens = _TOKEN_RE.findall(c_head) if c_head else c_tokens
 
-    # Exact prefix / multi-token containment (e.g. "San Fran" -> "San Francisco, CA").
+    # Exact prefix / multi-token containment (e.g. "San Fran" -> "San Francisco, CA"). The
+    # score reaches AUTO_MATCH_MIN_SCORE only once the query covers half of the candidate
+    # (or 60% for containment), so "India" only suggests "Indianapolis".
     if len(q_norm) >= 3:
         if c_head and c_head.startswith(q_norm):
             ratio = len(q_norm) / max(len(c_head), 1)
-            return round(0.80 + 0.11 * ratio, 4), 'prefix'
+            return round(0.70 + 0.20 * ratio, 4), 'prefix'
         if c_norm.startswith(q_norm):
             ratio = len(q_norm) / max(len(c_norm), 1)
-            return round(0.79 + 0.11 * ratio, 4), 'prefix'
+            return round(0.69 + 0.20 * ratio, 4), 'prefix'
         if q_tokens and all(
             any(ct.startswith(qt) for ct in c_head_tokens) for qt in q_tokens
         ):
-            coverage = len(q_tokens) / max(len(c_head_tokens), 1)
-            return round(0.78 + 0.12 * coverage, 4), 'prefix'
+            coverage = sum(map(len, q_tokens)) / max(sum(map(len, c_head_tokens)), 1)
+            return round(0.68 + 0.20 * coverage, 4), 'prefix'
 
     # Whole-word containment (e.g. "Northern California" inside "offshore Northern California").
     if len(q_norm) >= 3 and re.search(rf'(?<!\w){re.escape(q_norm)}(?!\w)', c_norm):
         coverage = len(q_norm) / max(len(c_norm), 1)
-        return round(0.76 + 0.12 * coverage, 4), 'substring'
+        return round(0.68 + 0.20 * coverage, 4), 'substring'
     if len(c_norm) >= 4 and re.search(rf'(?<!\w){re.escape(c_norm)}(?!\w)', q_norm):
         coverage = len(c_norm) / max(len(q_norm), 1)
-        return round(0.75 + 0.12 * coverage, 4), 'substring'
+        return round(0.67 + 0.20 * coverage, 4), 'substring'
 
     # Typo / edit distance against both full normalized text and primary head.
     best_edit = _edit_similarity(q_norm, c_norm)
@@ -681,19 +683,24 @@ class ValueIndex:
         """Store or refresh bounded distinct values for one categorical column. Returns True if written."""
         cleaned: list[tuple[str, int]] = []
         seen: set[str] = set()
+        dropped = False
         for raw_val, raw_count in values:
             text = str(raw_val).strip()
-            if not text or len(text) > MAX_VALUE_CHARS or text in seen:
+            if not text or text in seen:
+                continue
+            if len(text) > MAX_VALUE_CHARS or len(cleaned) >= self.max_values_per_column:
+                dropped = True
+                if len(cleaned) >= self.max_values_per_column:
+                    break
                 continue
             seen.add(text)
             cleaned.append((text, max(0, int(raw_count))))
-            if len(cleaned) >= self.max_values_per_column:
-                break
         if not cleaned:
             self.remove_column(source_ref, table_name, column_name)
             return False
 
-        is_complete = bool(complete) and (total_distinct is None or total_distinct <= len(cleaned))
+        # A list missing any stored value is not exhaustive, whatever the caller said.
+        is_complete = bool(complete) and not dropped and (total_distinct is None or total_distinct <= len(cleaned))
         distinct_total = len(cleaned) if total_distinct is None else max(len(cleaned), int(total_distinct))
         fp = fingerprint or hashlib.sha256(
             json.dumps([distinct_total, is_complete, cleaned], ensure_ascii=False).encode('utf-8')
@@ -809,6 +816,25 @@ class ValueIndex:
                 (meta['id'],),
             ).fetchall()
             return [(str(r['value']), int(r['row_count'])) for r in rows], bool(meta['complete']), int(meta['total_distinct'])
+
+    def indexed_columns(
+        self,
+        source_ref: str,
+        table_name: str,
+        *,
+        allowed_cards: Collection[str] | None = None,
+    ) -> list[str]:
+        """The columns of ``table_name`` with indexed values, if authorized."""
+        if allowed_cards is not None and make_card_id(source_ref, table_name) not in allowed_cards:
+            return []
+        with self._db.transaction() as db:
+            if not _installed(db):
+                return []
+            rows = db.execute(
+                'SELECT column_name FROM categorical_columns WHERE source_ref = ? AND table_name = ? ORDER BY column_name',
+                (source_ref, table_name),
+            ).fetchall()
+        return [str(r['column_name']) for r in rows]
 
     def match(
         self,

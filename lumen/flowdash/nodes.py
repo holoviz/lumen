@@ -3139,7 +3139,9 @@ class FilterNode(PipelineNode):
             if filter_value(value) and (isinstance(value, str) or (isinstance(value, list) and any(isinstance(v, str) for v in value))):
                 from .choices import match_filter_value
 
-                value, matched = match_filter_value(pipeline, self.field, value, context=self._context)
+                value, matched = match_filter_value(
+                    pipeline, self.field, value, context=self._context, allow_live=False,
+                )
                 self.matched_values = matched
             pipeline = filtered_pipeline(pipeline, self.field, value, limit)
         if self.selection is not None and not self.selection.empty:

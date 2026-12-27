@@ -415,8 +415,14 @@ def _pipeline_distinct_strings(
     pipeline: Pipeline,
     field: str,
     context: Mapping[str, Any] | None = None,
+    allow_live: bool = True,
 ) -> tuple[list[tuple[str, int]], bool]:
-    """Distinct string values for ``field`` and whether the list is complete."""
+    """
+    Distinct string values for ``field`` and whether the list is complete.
+
+    Without ``allow_live`` only values already indexed or already read by
+    ``filter_choices`` are used, so no query runs.
+    """
     from .nodes import SOURCES_KEY
     from .table_cards import TABLE_CARDS_KEY, ProjectTableCards
 
@@ -431,7 +437,11 @@ def _pipeline_distinct_strings(
             entry = manager.values.get_values(source_ref, pipeline.table, field, allowed_cards=allowed)
             if entry is not None:
                 return entry[0], entry[1]
-    vals = distinct_values(pipeline, field)
+    if allow_live:
+        vals = distinct_values(pipeline, field)
+    else:
+        with _DISTINCT_LOCK:
+            vals = _DISTINCT.get(pipeline, {}).get(field)
     if not vals:
         return [], False
     return [(v, 1) for v in vals if isinstance(v, str)], True
@@ -466,11 +476,14 @@ def match_filter_value(
     value: Any,
     *,
     context: Mapping[str, Any] | None = None,
+    allow_live: bool = True,
 ) -> tuple[Any, list[tuple[str, str]]]:
     """Resolve fuzzy string filter value(s) to real stored values when unambiguous.
 
     Returns ``(resolved_value, matches)`` where ``matches`` lists ``(original, matched)``
     pairs for any value that was resolved from user text to a stored value.
+    Without ``allow_live`` it matches only against values already known, so
+    it never queries the source.
     """
     if not isinstance(pipeline, Pipeline) or value is None:
         return value, []
@@ -488,7 +501,7 @@ def match_filter_value(
     else:
         return value, []
 
-    stored, complete = _pipeline_distinct_strings(pipeline, field, context=context)
+    stored, complete = _pipeline_distinct_strings(pipeline, field, context=context, allow_live=allow_live)
     if not stored or not complete:
         return value, []
     exact = {v for v, _ in stored}

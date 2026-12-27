@@ -15,6 +15,7 @@ import logging
 import re
 import sqlite3
 import threading
+import time
 import weakref
 
 from collections.abc import Callable, Mapping, Sequence
@@ -601,36 +602,41 @@ def _fetch_distinct_column_values(
     column: str,
     *,
     limit: int = MAX_VALUES_PER_COLUMN,
-    prefer_live: bool = False,
+    stale_before: float | None = None,
     allow_live: bool = True,
 ) -> tuple[list[tuple[str, int]], bool, int] | None:
-    """Read bounded distinct values and row counts for one column from cached stats or SQL."""
+    """
+    Read bounded distinct values and row counts for one column from cached
+    stats or SQL. On a SQL source, stats computed before ``stale_before``
+    (the source's last refresh) are ignored in favour of a live read.
+    """
     if not shares_values(column):
         return None
-    if not prefer_live or not isinstance(source, BaseSQLSource):
-        stats_store = get_stats_store()
-        try:
-            tstats = stats_store.get(source, table)
-        except Exception:  # cleanup: ignore[blind-except] Best-effort cached stats lookup.
-            tstats = None
-        if tstats is not None:
-            cstats = next((c for c in tstats.columns if c.name == column), None)
-            if cstats is not None:
-                if cstats.distinct is not None and cstats.distinct > MAX_CARDINALITY_INDEX:
+    if not isinstance(source, BaseSQLSource):
+        stale_before = None
+    stats_store = get_stats_store()
+    try:
+        tstats = stats_store.get(source, table)
+    except Exception:  # cleanup: ignore[blind-except] Best-effort cached stats lookup.
+        tstats = None
+    if tstats is not None and (stale_before is None or tstats.computed_at >= stale_before):
+        cstats = next((c for c in tstats.columns if c.name == column), None)
+        if cstats is not None:
+            if cstats.distinct is not None and cstats.distinct > MAX_CARDINALITY_INDEX:
+                return None
+            if cstats.values and all(isinstance(n, int) for _, n in cstats.values):
+                pairs = [
+                    (str(v).strip(), int(n))
+                    for v, n in cstats.values
+                    if v is not None and str(v).strip() and len(str(v).strip()) <= MAX_VALUE_CHARS
+                ]
+                if not pairs:
                     return None
-                if cstats.values and all(isinstance(n, int) for _, n in cstats.values):
-                    pairs = [
-                        (str(v).strip(), int(n))
-                        for v, n in cstats.values
-                        if v is not None and str(v).strip() and len(str(v).strip()) <= MAX_VALUE_CHARS
-                    ]
-                    if not pairs:
-                        return None
-                    if sharing.mask_pii and looks_like_pii(column, [v for v, _ in pairs[:25]]):
-                        return None
-                    complete = bool(cstats.values_complete) and len(pairs) <= limit
-                    total = int(cstats.distinct) if cstats.distinct is not None else len(pairs)
-                    return pairs[:limit], complete, total
+                if sharing.mask_pii and looks_like_pii(column, [v for v, _ in pairs[:25]]):
+                    return None
+                complete = bool(cstats.values_complete) and len(pairs) <= limit
+                total = int(cstats.distinct) if cstats.distinct is not None else len(pairs)
+                return pairs[:limit], complete, total
 
     if allow_live and isinstance(source, BaseSQLSource):
         try:
@@ -688,7 +694,7 @@ class ProjectTableCards:
         self.columns = ColumnCardIndex(index._db, semantic=index.semantic)
         self.values = ValueIndex(index._db, semantic=index.semantic)
         self._versions: dict[str, str] = {}
-        self._refreshed_sources: set[str] = set()
+        self._refreshed_sources: dict[str, float] = {}
         self._lock = threading.RLock()
         self._kick_backfill = kick_backfill
 
@@ -729,11 +735,11 @@ class ProjectTableCards:
         """
         if not shares_values():
             self.values.remove_source(source_ref)
-            self._refreshed_sources.discard(source_ref)
+            self._refreshed_sources.pop(source_ref, None)
             return
         if refreshed:
             self.values.remove_source(source_ref)
-            self._refreshed_sources.add(source_ref)
+            self._refreshed_sources[source_ref] = time.time()
             return
         self.values.prune_source_tables(source_ref, [c.card_id for c in cards])
         if len(cards) > _BULK_THRESHOLD:
@@ -838,7 +844,7 @@ class ProjectTableCards:
                     removed += self.index.remove_source(old_ref)
                     self.columns.remove_source(old_ref)
                     self.values.remove_source(old_ref)
-                    self._refreshed_sources.discard(old_ref)
+                    self._refreshed_sources.pop(old_ref, None)
                     del self._versions[old_ref]
 
         if (added or updated or removed) and self.index.semantic is not None:
@@ -1050,7 +1056,8 @@ class ProjectTableCards:
                             focus_set.append(cid)
                 else:
                     missing_tables.append(req)
-            if not focus_set or (len(requested) >= 2 and missing_tables and len(focus_set) < 2):
+            matched_requests = len(requested) - len(missing_tables)
+            if not focus_set or (len(requested) >= 2 and missing_tables and matched_requests < 2):
                 return ColumnSuggestionsResult(missing_tables=tuple(missing_tables))
             focus_cards = focus_set
 
@@ -1076,7 +1083,7 @@ class ProjectTableCards:
             if src is None:
                 return None
             fetched = _fetch_distinct_column_values(
-                src, table_name, column_name, prefer_live=(source_ref in self._refreshed_sources),
+                src, table_name, column_name, stale_before=self._refreshed_sources.get(source_ref),
             )
             if fetched is None:
                 return None
@@ -1172,7 +1179,7 @@ class ProjectTableCards:
             src = live_sources.get(source_ref)
             if src is not None:
                 fetched = _fetch_distinct_column_values(
-                    src, table, column, prefer_live=(source_ref in self._refreshed_sources),
+                    src, table, column, stale_before=self._refreshed_sources.get(source_ref),
                 )
                 if fetched is not None:
                     pairs, complete, total_distinct = fetched

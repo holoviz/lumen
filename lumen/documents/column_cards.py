@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 # Maximum tables scanned when ``suggest()`` is called without ``focus_cards``.
 MAX_UNSCOPED_TABLES = 80
 # Maximum dense neighbors retrieved per column when prefiltering with embeddings.
+_GENERIC_BUCKET_MIN = 32
 _DENSE_TOP_K = 24
 _CANDIDATE_MIN_SIM = 0.45
 
@@ -560,7 +561,7 @@ def format_column_suggestions(
     *,
     include_samples: bool = True,
 ) -> str:
-    """Render join/union suggestions and unit warnings for the agent, emphasizing verification."""
+    """Render join/union suggestions and unit warnings for the agent."""
     missing_note = ''
     if result.missing_tables:
         missing_note = (
@@ -1023,8 +1024,12 @@ class ColumnCardIndex:
                     return False
             return True
 
+        # A description token, unit or sample shared by many columns says little and would
+        # cost a quadratic number of pairs, so unscoped scans skip such buckets; exact
+        # names and concepts always count.
+        max_generic = max(_GENERIC_BUCKET_MIN, len(table_ids) // 2)
         candidate_pairs: set[tuple[int, int]] = set()
-        for bucket in postings.values():
+        for (signal, _), bucket in postings.items():
             if len(bucket) < 2:
                 continue
             if focus_t_indices is not None and len(focus_t_indices) == 1:
@@ -1037,6 +1042,8 @@ class ColumnCardIndex:
                         if col_table_idx[ib] != ta:
                             candidate_pairs.add((ia, ib) if ia < ib else (ib, ia))
             else:
+                if signal not in ('n', 'c') and len(bucket) > max_generic:
+                    continue
                 for pos, ia in enumerate(bucket):
                     ta = col_table_idx[ia]
                     for ib in bucket[pos + 1:]:
