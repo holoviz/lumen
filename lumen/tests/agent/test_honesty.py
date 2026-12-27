@@ -285,6 +285,7 @@ def test_lumen_tools_have_step_labels():
             assert text and text[0].isupper() and "None" not in text, (name, text)
     assert TOOL_LABELS["add_sql"]({"name": "sales"}) == "Query sales"
     assert TOOL_LABELS["add_kpi"]({"name": "kpi_revenue", "label": "Revenue"}) == "Add the KPI Revenue"
+    assert TOOL_LABELS["add_kpi"]({"node_id": "revenue", "name": None}) == "Add the KPI revenue"
 
 
 def test_lumen_step_labels_are_registered_with_flowdash():

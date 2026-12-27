@@ -46,7 +46,7 @@ Click a source badge, press <kbd>Enter</kbd> while it is focused, or expand **So
 
 ### Highlight PDF pages with `panel-pdf`
 
-To render the original PDF and highlight the exact occurrence, install `panel-pdf` alongside Lumen (`pip install 'lumen[docs]'` or a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf)) and enable the [PDF range endpoint](../../configuration/flowdash.md#serve-pdf-ranges-to-a-viewer). When `panel-pdf` is missing or the PDF fails to load, the inspector falls back to the verified plain-text passage while you still have access.
+To render the original PDF and highlight the exact occurrence, install `panel-pdf` alongside Lumen (`pip install 'lumen[docs]'` or a wheel from [panel-pdf](https://github.com/panel-extensions/panel-pdf)) and enable the [PDF range endpoint](../share/hosted-pdf-queue.md#serve-pdf-ranges-to-a-viewer). When `panel-pdf` is missing or the PDF fails to load, the inspector falls back to the verified plain-text passage while you still have access.
 
 For scanned PDFs, when `panel-pdf` supports on-demand OCR layers (`ocr_text_layers`), the inspector loads only the visible page's OCR words after rechecking live permissions, version and extraction. Switching pages clears previous layers and cancels in-flight requests; losing access clears the viewer immediately.
 
@@ -124,7 +124,7 @@ Look for **Private · Not saved** on session-only answers that you can still ins
 - [Add PDFs to a project](add-pdfs.md) for uploading files, folder sync and OCR.
 - [Ask and check an answer](check-an-answer.md) for checking SQL answers, steps and traces.
 - [Read tables from PDFs](read-pdf-tables.md) for extracting and publishing tabular data from PDFs.
-- [Serve PDF ranges to a viewer](../../configuration/flowdash.md#serve-pdf-ranges-to-a-viewer) for configuring the same-origin PDF range endpoint.
+- [Serve PDF ranges to a viewer](../share/hosted-pdf-queue.md#serve-pdf-ranges-to-a-viewer) for configuring the same-origin PDF range endpoint.
 
 !!! flowdash "In FlowDash's docs"
     Signed-in chats, private history boundaries and data-handling guarantees come from FlowDash. See [Data Handling](https://panel-extensions.github.io/panel-flowdash/trust/data-handling/) and [Security Model](https://panel-extensions.github.io/panel-flowdash/trust/security-model/).

@@ -8,7 +8,7 @@
 <p class="lead">Upload files, connect local folders or remote stores, schedule background syncs, run local OCR on scanned PDFs and optionally enable local semantic search in a signed-in Lumen project.</p>
 
 !!! note "Before you start"
-    You have a signed-in Lumen project with `documents:` configured in `flowdash.yaml` and a running parser image. See [Enable documents in a signed-in project](../../configuration/flowdash.md#enable-documents-in-a-signed-in-project) and [Run a hosted PDF queue on Linux](../../configuration/flowdash.md#run-a-hosted-pdf-queue-on-linux). For single-user chat over a local PDF folder without sign-in, use [Chat with a folder of PDFs](../../get-started/documents.md).
+    You have a signed-in Lumen project with `documents:` configured in `flowdash.yaml` and a running parser image. See [Enable documents in a signed-in project](../share/signed-in-documents.md) and [Run a hosted PDF queue on Linux](../share/hosted-pdf-queue.md). For single-user chat over a local PDF folder without sign-in, use [Chat with a folder of PDFs](../../get-started/documents.md).
 
 ## Browse the documents list
 
@@ -29,7 +29,7 @@ Text files can contain up to 4 MiB, 10,000 sections and 50,000 characters per se
 
 Office files (`.docx`, `.pptx`, `.xlsx`) are validated before extraction: archives with unsafe paths, symlinks, duplicate entries, macros, ActiveX controls, external relationships, XML DTD/entity declarations, excessive XML nesting, excessive sheet dimensions or zip-bomb expansion ratios are rejected without leaving active artifacts. Formulas are never executed; XLSX cells with cached values use those values, while formulas without cached results carry an `uncached_formula` review warning. Hidden runs, hidden slides, hidden shapes, hidden sheets, hidden rows and hidden columns are excluded by default, and slide speaker notes are labeled separately.
 
-Open any **Ready** file to read its indexed pages or sections with version and character offsets. With `panel-pdf` and the [PDF range endpoint](../../configuration/flowdash.md#serve-pdf-ranges-to-a-viewer), Data also previews the original PDF. While a replacement is indexing or if it fails, the last good version stays readable unless access was withdrawn.
+Open any **Ready** file to read its indexed pages or sections with version and character offsets. With `panel-pdf` and the [PDF range endpoint](../share/hosted-pdf-queue.md#serve-pdf-ranges-to-a-viewer), Data also previews the original PDF. While a replacement is indexing or if it fails, the last good version stays readable unless access was withdrawn.
 
 ## Upload documents
 
@@ -75,7 +75,7 @@ Discovery pauses for confirmation above 10,000 files or 25 GiB; choose **Confirm
 - **Retry failed** retries only the failed files from that scan; use **Sync now** when source files have changed.
 - Pausing keeps the checkpoint across server restarts, and closing the page stops UI progress updates without stopping the background sync.
 
-You can also declare folder schedules in `flowdash.yaml` under `documents.schedule:`; see [Restrict access and schedule sync](../../configuration/flowdash.md#restrict-access-and-schedule-sync).
+You can also declare folder schedules in `flowdash.yaml` under `documents.schedule:`; see [Restrict access and schedule sync](../share/signed-in-documents.md#restrict-collections-and-schedule-sync-in-yaml).
 
 ## Connect a remote PDF URL or S3 prefix
 
@@ -89,7 +89,7 @@ Both remote connectors require `FLOWDASH_SECRET_KEY` in the server environment s
     export LUMEN_DOCUMENT_HTTPS_ORIGINS="https://files.example.org https://cdn.example.org"
     ```
 
-    To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Plain HTTP accepts neither credentials nor query strings; never use it for private files. See [Connect a remote document worker](../../configuration/flowdash.md#connect-a-remote-document-worker) for outbound transport checks.
+    To allow a public file over plain HTTP, list its origin separately in `LUMEN_DOCUMENT_PUBLIC_HTTP_ORIGINS`. Plain HTTP accepts neither credentials nor query strings; never use it for private files. See [Connect a remote document worker](../share/hosted-pdf-queue.md#outbound-policy-for-remote-workers) for outbound transport checks.
 
     As a named admin, open **Data > Documents > Connect remote**, enter one PDF URL, an optional bearer token (HTTPS only), a size limit and a sync schedule. The server must return an uncompressed `application/pdf` response.
 
@@ -173,7 +173,7 @@ To rerank fused passage and table-card candidates with a local ONNX cross-encode
 
 - [Check a citation](check-a-citation.md) to preview source numbers, inspect PDFs and compare reports.
 - [Read tables from PDFs](read-pdf-tables.md) to review extracted tables and publish them to Data.
-- [Enable documents in a signed-in project](../../configuration/flowdash.md#enable-documents-in-a-signed-in-project) and [Share and remove files](../../configuration/flowdash.md#share-and-remove-files) for collection access, trash and retention.
+- [Enable documents in a signed-in project](../share/signed-in-documents.md) and [Share and remove files](../share/signed-in-documents.md#share-collections-and-individual-files) for collection access, trash and retention.
 
 !!! flowdash "In FlowDash's docs"
     Document libraries rely on FlowDash sign-in, private sessions and access controls. See [Data Handling](https://panel-extensions.github.io/panel-flowdash/trust/data-handling/), [Security Model](https://panel-extensions.github.io/panel-flowdash/trust/security-model/) and [Manage Permissions](https://panel-extensions.github.io/panel-flowdash/how-to/manage-permissions/).

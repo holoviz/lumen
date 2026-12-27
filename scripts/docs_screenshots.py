@@ -436,7 +436,14 @@ def _capture_local_documents(browser: Browser, cfg: CaptureConfig, section_dir: 
 
 
 @contextmanager
-def _hosted_document_demo(cfg: CaptureConfig, *, uploads: bool = False, user: str = "bob"):
+def _hosted_document_demo(
+    cfg: CaptureConfig,
+    *,
+    uploads: bool = False,
+    user: str = "bob",
+    access: dict | None = None,
+    with_agent: bool = True,
+):
     """Serve a temporary signed-in document project populated with ``examples/documents/``.
 
     Private scaffolding lives in this one helper because hosted ``ProjectDocuments``
@@ -514,8 +521,8 @@ def _hosted_document_demo(cfg: CaptureConfig, *, uploads: bool = False, user: st
             "project_id": "usgs-minerals",
             "storage": str(tmp_path / "private"),
             "image": hashlib.sha256(b"docs-screenshots").hexdigest(),
-            "access": {"allow_users": ["alice", "bob"]},
-            "assistant_models": [cfg.model],
+            "access": access or {"allow_users": ["alice", "bob"]},
+            "assistant_models": [cfg.model] if with_agent else [],
         }
         if uploads:
             docs_cfg["uploads"] = True
@@ -534,7 +541,7 @@ def _hosted_document_demo(cfg: CaptureConfig, *, uploads: bool = False, user: st
             routes, project = build_project_routes(
                 project=project_yaml,
                 project_dir=tmp_path,
-                agent_model=cfg.model,
+                agent_model=cfg.model if with_agent else None,
                 db_path=tmp_path / "chat.db",
                 url_prefix=prefix,
             )
@@ -898,13 +905,185 @@ def capture_chat(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+def _capture_access_views(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Share: Analyst (ana) vs viewer (victor) Data > Tables views on nyc_flights."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "dashboards.db"
+        subprocess.run(
+            [sys.executable, "seed.py", "--db", str(db_path)],
+            cwd=NYC_FLIGHTS, check=True, stdout=subprocess.DEVNULL,
+        )
+        env = dict(os.environ)
+        env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_MCP_STDIO_COMMANDS"] = f"{sys.executable} mcp_server.py"
+        cmd = [
+            _lumen_bin(), "serve", "data/flights", "data/weather.db",
+            "--project", "flowdash.yaml",
+            "--db-path", str(db_path),
+            "--basic-auth", "demo_users.json",
+            "--cookie-secret", secrets.token_urlsafe(32),
+            "--port", str(port),
+            "--address", "127.0.0.1",
+        ]
+        with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env):
+            for persona, username, password, expected_rows in (
+                ("analyst", "ana", "ana-demo", 6),
+                ("viewer", "victor", "victor-demo", 4),
+            ):
+                login_ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
+                )
+                login_page = login_ctx.new_page()
+                _login_basic_auth(login_page, base, username, password)
+                cookies = login_ctx.cookies()
+                login_ctx.close()
+
+                for scheme in ("light", "dark"):
+                    ctx = browser.new_context(
+                        viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                    )
+                    ctx.add_cookies(cookies)
+                    page = ctx.new_page()
+                    page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
+                    expect(page.get_by_role("row")).to_have_count(expected_rows, timeout=45_000)
+                    expect(page.get_by_text("336,776", exact=False).first).to_be_visible(timeout=45_000)
+                    _apply_scheme(page, scheme)
+                    written.append(
+                        save_webp(page, section_dir / f"access-{persona}-{scheme}.webp", cfg.quality)
+                    )
+                    ctx.close()
+    return written
+
+
+def _capture_collection_access(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Share: Collection access editor in Data > Documents for a signed-in admin."""
+    written: list[Path] = []
+    with _hosted_document_demo(
+        cfg,
+        user="alice",
+        access={"allow_users": ["alice", "bob"], "allow_groups": ["finance"]},
+        with_agent=False,
+    ) as (base, cookies):
+        for scheme in ("light", "dark"):
+            ctx = browser.new_context(
+                viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+            )
+            ctx.add_cookies(cookies)
+            page = ctx.new_page()
+            page.goto(f"{base}/data/documents", wait_until="domcontentloaded")
+            doc_btn = page.get_by_role("button", name="usgs-mcs2025-rare-earths.pdf").first
+            doc_btn.wait_for(state="visible", timeout=45_000)
+            doc_btn.click()
+            access_btn = page.get_by_role("button", name="Collection access").first
+            access_btn.wait_for(state="visible", timeout=30_000)
+            access_btn.click()
+            expect(page.get_by_role("textbox", name="Reader IDs")).to_be_visible(timeout=20_000)
+            expect(page.get_by_text("Effective access", exact=False).first).to_be_visible(timeout=20_000)
+            _apply_scheme(page, scheme)
+            written.append(
+                save_webp(page, section_dir / f"collection-access-{scheme}.webp", cfg.quality)
+            )
+            ctx.close()
+    return written
+
+
+def _capture_model_picker(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Models: Ask home with the multi-model picker open (enabled, local and disabled entries)."""
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    written: list[Path] = []
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ)
+        # No request is sent to the provider; a placeholder key lets the picker list
+        # the OpenRouter default as available while leaving Anthropic unavailable.
+        env.setdefault("OPENROUTER_API_KEY", "sk-or-placeholder")
+        env.pop("ANTHROPIC_API_KEY", None)
+        cmd = [
+            _lumen_bin(), "serve", PENGUINS_URL,
+            "--agent-model", "openrouter:openai/gpt-6-luna=Luna",
+            "--agent-model", "ollama:gpt-oss:20b=Local",
+            "--agent-model", "anthropic:claude-sonnet-5-5=Sonnet",
+            "--port", str(port),
+            "--address", "127.0.0.1",
+            "--db-path", str(Path(tmp) / "dashboards.db"),
+        ]
+        with launch_server(cmd, cwd=Path(tmp), url=f"{base}/", env=env):
+            # Trigger background table stats on a throwaway load so both light and dark
+            # captures show the row and column counts consistently.
+            warm_ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE)
+            warm_page = warm_ctx.new_page()
+            warm_page.goto(f"{base}/", wait_until="domcontentloaded")
+            warm_page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+            warm_page.wait_for_timeout(3000)
+            warm_ctx.close()
+
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(
+                    viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme,
+                )
+                page = ctx.new_page()
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                page.get_by_placeholder(re.compile("Ask a question", re.I)).first.wait_for(timeout=45_000)
+                page.wait_for_timeout(2000)
+                _apply_scheme(page, scheme)
+                picker = page.get_by_role("button", name=re.compile(r"^Model:", re.I)).first
+                picker.wait_for(state="visible", timeout=30_000)
+                picker.click()
+                page.get_by_role("listbox", name=re.compile("Model", re.I)).first.wait_for(
+                    state="visible", timeout=15_000,
+                )
+                page.wait_for_timeout(800)
+                written.append(save_webp(page, section_dir / f"model-picker-{scheme}.webp", cfg.quality))
+                ctx.close()
+    return written
+
+
+def capture_share(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Share, permissions and deploy how-to guides."""
+    section_dir = cfg.out_dir / "share"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("access"):
+                written.extend(_capture_access_views(browser, cfg, section_dir))
+            if cfg.want("collection-access"):
+                written.extend(_capture_collection_access(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
+def capture_models(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Configure models how-to guides."""
+    section_dir = cfg.out_dir / "models"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("model-picker"):
+                written.extend(_capture_model_picker(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
+    "share": capture_share,
+    "models": capture_models,
     "chat": capture_chat,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
     "get-started": frozenset({"penguins", "nyc", "notebook", "docs-local", "docs-citations"}),
+    "share": frozenset({"access", "collection-access"}),
+    "models": frozenset({"model-picker"}),
     "chat": frozenset({"answer-steps", "documents-ui", "citations"}),
 }
 

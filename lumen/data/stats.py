@@ -36,10 +36,12 @@ import json
 import math
 import os
 import re
+import struct
 import threading
 import time
 import uuid
 import weakref
+import zoneinfo
 
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -98,6 +100,123 @@ _FILE_ARG_RE = re.compile(r"""read_\w+\s*\(\s*\[?\s*['"]([^'"]+)['"]""", re.IGNO
 
 #: Marks a part of a table StatsAdapter.pin() left to be read live.
 _UNPINNED = object()
+
+#: Marks a bound parameter value that cannot be compared canonically.
+_UNVERIFIABLE = object()
+
+_NUMPY_SCALAR_TYPES = (
+    np.bool_,
+    np.integer,
+    np.float16,
+    np.float32,
+    np.float64,
+    np.datetime64,
+    np.timedelta64,
+    np.str_,
+    np.bytes_,
+)
+
+
+def _canonical_tz(tz: dt.tzinfo | None) -> Any:
+    if tz is None:
+        return None
+    cls = type(tz)
+    if cls is dt.timezone:
+        offset = tz.utcoffset(None)
+        return (dt.timezone, offset.days, offset.seconds, offset.microseconds, tz.tzname(None))
+    if cls is zoneinfo.ZoneInfo and isinstance(tz.key, str):
+        return (zoneinfo.ZoneInfo, tz.key)
+    return _UNVERIFIABLE
+
+
+def _canonical_binding(value: Any, _seen: set[int] | None = None) -> Any:
+    """
+    A type-tagged, hashable canonical form of `value` for exact binding
+    comparison, preserving IEEE-754 float bits, Decimal scale/sign and
+    NumPy scalar types, or `_UNVERIFIABLE` for unsupported types or cycles.
+    Only stdlib `datetime.timezone` and `zoneinfo.ZoneInfo` timezones are
+    verified; third-party `tzinfo` implementations (such as `pytz` or
+    `dateutil`, which pandas 2.x produces for string timezones) return
+    `_UNVERIFIABLE` by design so unverifiable bindings fail safe.
+    """
+    cls = type(value)
+    if cls is type(None):
+        return (cls, None)
+    if cls is bool or cls is int or cls is str or cls is bytes:
+        return (cls, value)
+    if cls is float:
+        return (float, struct.pack("!d", value))
+    if cls is bytearray:
+        return (bytearray, bytes(value))
+    if cls is decimal.Decimal:
+        return (decimal.Decimal, value.as_tuple())
+    if cls is dt.date:
+        return (dt.date, value.year, value.month, value.day)
+    if cls is dt.time:
+        tz = _canonical_tz(value.tzinfo)
+        if tz is _UNVERIFIABLE:
+            return _UNVERIFIABLE
+        return (dt.time, value.hour, value.minute, value.second, value.microsecond, value.fold, tz)
+    if cls is dt.datetime:
+        tz = _canonical_tz(value.tzinfo)
+        if tz is _UNVERIFIABLE:
+            return _UNVERIFIABLE
+        return (
+            dt.datetime, value.year, value.month, value.day,
+            value.hour, value.minute, value.second, value.microsecond, value.fold, tz,
+        )
+    if cls is dt.timedelta:
+        return (dt.timedelta, value.days, value.seconds, value.microseconds)
+    if cls is uuid.UUID:
+        return (uuid.UUID, value.bytes)
+    if value is pd.NaT:
+        return (cls,)
+    if cls is pd.Timestamp:
+        tz = _canonical_tz(value.tzinfo)
+        if tz is _UNVERIFIABLE:
+            return _UNVERIFIABLE
+        raw = value.asm8
+        return (pd.Timestamp, raw.dtype.str, raw.tobytes(), value.fold, tz)
+    if cls is pd.Timedelta:
+        raw = value.asm8
+        return (pd.Timedelta, raw.dtype.str, raw.tobytes())
+    if cls.__module__ == "numpy" and isinstance(value, _NUMPY_SCALAR_TYPES):
+        return (cls, value.dtype.str, value.tobytes())
+    if cls in (list, tuple, dict, set, frozenset):
+        obj_id = id(value)
+        if _seen is None:
+            _seen = set()
+        if obj_id in _seen:
+            return _UNVERIFIABLE
+        _seen.add(obj_id)
+        try:
+            if cls is list or cls is tuple:
+                items = []
+                for item in value:
+                    canon = _canonical_binding(item, _seen)
+                    if canon is _UNVERIFIABLE:
+                        return _UNVERIFIABLE
+                    items.append(canon)
+                return (cls, tuple(items))
+            if cls is dict:
+                pairs = []
+                for k, v in value.items():
+                    ck = _canonical_binding(k, _seen)
+                    cv = _canonical_binding(v, _seen)
+                    if ck is _UNVERIFIABLE or cv is _UNVERIFIABLE:
+                        return _UNVERIFIABLE
+                    pairs.append((ck, cv))
+                return (dict, tuple(pairs))
+            items = []
+            for item in value:
+                canon = _canonical_binding(item, _seen)
+                if canon is _UNVERIFIABLE:
+                    return _UNVERIFIABLE
+                items.append(canon)
+            return (cls, frozenset(items))
+        finally:
+            _seen.discard(obj_id)
+    return _UNVERIFIABLE
 
 
 @dataclass
@@ -394,22 +513,24 @@ class StatsAdapter:
         Fix the definition, relation and bindings of `table` this adapter
         reads to their current values, so a change to the source while the
         table is profiled cannot mix two versions of it. Returns False when
-        the source changed while it was read, so the pin may be inconsistent.
+        the source changed while it was read, or its bindings cannot be
+        compared canonically, so the pin may be inconsistent or unverifiable.
         Unless `relation`, only the definition and bindings are pinned, which
         is all a cache key needs, and the relation is read live.
         """
         def bindings():
             params = self.params(table)
             try:
-                return copy.deepcopy(params), None
+                copied = copy.deepcopy(params)
             except Exception:
-                # Uncopyable bindings may change in place: an object that
-                # differs between the two reads makes the pin inconsistent,
-                # while the driver still receives the bindings themselves.
-                return params, object()
+                # Uncopyable bindings may change in place: _UNVERIFIABLE makes
+                # the pin inconsistent while the driver still receives the
+                # bindings themselves.
+                return params, _UNVERIFIABLE
+            return copied, _canonical_binding(copied)
 
         self._pins.pop(table, None)
-        definition, (params, uncopyable) = self.definition(table), bindings()
+        definition, (params, params_key) = self.definition(table), bindings()
         if relation:
             # Read once between the two reads of what they derive from, so
             # they match the pinned definition whenever those reads agree.
@@ -420,10 +541,14 @@ class StatsAdapter:
                 rel = e
         else:
             bare = rel = _UNPINNED
-        again, (params_again, uncopyable_again) = self.definition(table), bindings()
-        self._pins[table] = (definition, bare, rel, params)
+        again, (_, params_again_key) = self.definition(table), bindings()
+        self._pins[table] = (definition, bare, rel, params, params_key)
         try:
-            return bool((definition, params, uncopyable) == (again, params_again, uncopyable_again))
+            return bool(
+                definition == again
+                and params_key is not _UNVERIFIABLE
+                and params_key == params_again_key
+            )
         except Exception:
             return False
 
@@ -491,6 +616,11 @@ class StatsAdapter:
         if (pinned := self._pinned(table, 3)) is not _UNPINNED:
             return pinned
         return (getattr(self.source, "table_params", None) or {}).get(table) or None
+
+    def params_key(self, table: str):
+        if (pinned := self._pinned(table, 4)) is not _UNPINNED:
+            return pinned
+        return _canonical_binding(self.params(table))
 
     # Dialect -------------------------------------------------------------------
 
@@ -2159,9 +2289,10 @@ class _Pending(Future):
     with the request it computes for TableStatsStore.is_current().
     """
 
-    def __init__(self, request: tuple | None):
+    def __init__(self, request: tuple | None, *, bound: bool = False):
         super().__init__()
         self.request = request
+        self.bound = bound
         self.set_running_or_notify_cancel()
 
     def follow(self, future: Future) -> _Pending:
@@ -2184,12 +2315,13 @@ class _Flight:
     caller that runs it, so callers queued behind a slot never profile again.
     """
 
-    __slots__ = ("claimed", "future", "generation")
+    __slots__ = ("claimed", "future", "generation", "owners")
 
     def __init__(self, generation: tuple):
         self.generation = generation
         self.future: Future = Future()
         self.claimed = False
+        self.owners = 0
 
 
 #: Profiling runs here rather than in the event loop's default executor,
@@ -2395,12 +2527,15 @@ class TableStatsStore(param.Parameterized):
 
     def _request(self, snapshot: _Snapshot, generation: tuple) -> tuple | None:
         """
-        What a computation from `snapshot` profiles: its key, bindings and
-        generation, or None when the snapshot cannot tell.
+        What a computation from `snapshot` profiles: its key, canonical
+        bindings and generation, or None when the snapshot cannot tell.
         """
         if not snapshot.consistent:
             return None
-        return snapshot.key, snapshot.adapter.params(snapshot.key[1]), generation
+        params_key = snapshot.adapter.params_key(snapshot.key[1])
+        if params_key is _UNVERIFIABLE:
+            return None
+        return snapshot.key, params_key, generation
 
     def is_current(self, source: Source, table: str, pending: Future) -> bool:
         """
@@ -2412,7 +2547,8 @@ class TableStatsStore(param.Parameterized):
             return False
         try:
             snapshot = self._snapshot(source, table, key_only=True)
-            return bool(self._request(snapshot, self._generation(snapshot.key)) == request)
+            current = self._request(snapshot, self._generation(snapshot.key))
+            return current is not None and bool(current == request)
         except Exception:
             return False
 
@@ -2603,8 +2739,10 @@ class TableStatsStore(param.Parameterized):
             return cached
         # Callers that miss while a computation for the same key and
         # generation runs wait for its result, cached or not.
-        flight = self._flight(key)
-        if not self._claim(flight):
+        with self._lock:
+            flight = self._flight(key)
+            claimed = self._claim(flight)
+        if not claimed:
             return flight.future.result()
         return self._fly(source, table, snapshot, flight)
 
@@ -2641,12 +2779,12 @@ class TableStatsStore(param.Parameterized):
             if stats is None:
                 stats = self._miss(source, table, snapshot, flight.generation)
         except BaseException as e:
+            # Released before resolving, so a waiter that wakes sees the flight gone.
+            self._release(key, flight)
             flight.future.set_exception(e)
             raise
-        else:
-            flight.future.set_result(stats)
-        finally:
-            self._release(key, flight)
+        self._release(key, flight)
+        flight.future.set_result(stats)
         return stats
 
     def _miss(self, source: Source, table: str, snapshot: _Snapshot, generation: tuple) -> TableStats:
@@ -2740,14 +2878,16 @@ class TableStatsStore(param.Parameterized):
             return self._compute(source, table, snapshot), None
         key = snapshot.key
         if snapshot.bound:
-            pending = _Pending(self._request(snapshot, self._generation(key)))
+            pending = _Pending(self._request(snapshot, self._generation(key)), bound=True)
             pending.follow(_PROFILE_EXECUTOR.submit(self._compute, source, table, snapshot))
         else:
             # Joined or claimed here, before anything is queued: a pool
             # worker never waits for a flight run by a job queued behind it.
-            flight = self._flight(key)
-            pending = _Pending(self._request(snapshot, flight.generation))
-            if self._claim(flight):
+            with self._lock:
+                flight = self._flight(key)
+                claimed = self._claim(flight)
+            pending = _Pending(self._request(snapshot, flight.generation), bound=False)
+            if claimed:
                 self._launch(source, table, snapshot, flight)
             pending.follow(flight.future)
         try:
@@ -2815,13 +2955,41 @@ class TableStatsStore(param.Parameterized):
                 if task is None or task.done() or task.get_loop() is not loop:
                     # Reserved before the task queues for a slot, so a caller
                     # that misses meanwhile runs it or waits for its result.
-                    flight = self._flight(key)
-                    task = loop.create_task(self._run(source, table, snapshot, key, flight))
-                    self._tasks[key] = task
+                    task = self._schedule_task(loop, source, table, snapshot, key)
             futures[table] = task
         return ready, futures
 
-    async def _run(self, source, table, snapshot, key, flight=None):
+    def _schedule_task(
+        self, loop: asyncio.AbstractEventLoop, source: Source, table: str, snapshot: _Snapshot, key: tuple
+    ) -> asyncio.Future:
+        """Reserve a flight and start `_run` on `loop`, releasing if cancelled before starting."""
+        with self._lock:
+            flight = self._flight(key)
+            flight.owners += 1
+            released = False
+
+            def release_owner(done_task: asyncio.Future | None = None) -> None:
+                nonlocal released
+                with self._lock:
+                    if done_task is not None and self._tasks.get(key) is done_task:
+                        self._tasks.pop(key, None)
+                    if released:
+                        return
+                    released = True
+                    flight.owners -= 1
+                    if not flight.claimed and flight.owners == 0:
+                        self._release(key, flight)
+
+            try:
+                task = loop.create_task(self._run(source, table, snapshot, key, flight, release_owner))
+            except BaseException:
+                release_owner()
+                raise
+            self._tasks[key] = task
+            task.add_done_callback(release_owner)
+            return task
+
+    async def _run(self, source, table, snapshot, key, flight=None, release_owner=None):
         """
         Compute `table`, running `flight` if no other caller claimed it
         first, or else waiting for its result without taking a slot.
@@ -2859,12 +3027,8 @@ class TableStatsStore(param.Parameterized):
                 # A loop that closed before the task ran closes this
                 # coroutine outside any loop; _schedule replaces the task
                 current = None
-            with self._lock:
-                if current is not None and self._tasks.get(key) is current:
-                    self._tasks.pop(key, None)
-                if flight is not None and not flight.claimed:
-                    # Cancelled while queued: nobody waits on an unclaimed flight.
-                    self._release(key, flight)
+            if release_owner is not None:
+                release_owner(current)
 
     async def ensure(
         self, source: Source, tables: list[str], timeout: float | None = None

@@ -139,7 +139,7 @@ When configured, Decide nodes run through `decide_rows`:
 
 ## See also
 
-- [Choose models and providers](../../configuration/llm_providers.md) for configuring `ai.providers` and API keys.
+- [Choose models and providers](../models/providers.md) for configuring `ai.providers` and API keys.
 - [Ask and check an answer](check-an-answer.md) for interactive Q&A over tables.
 
 !!! flowdash "In FlowDash's docs"

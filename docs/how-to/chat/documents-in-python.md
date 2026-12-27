@@ -38,7 +38,7 @@ async def ask():
 asyncio.run(ask())
 ```
 
-Replace the model string with a [local Ollama model](../../configuration/local_models.md) such as `"ollama:gpt-oss:20b"` to keep all document text on your machine.
+Replace the model string with a [local Ollama model](../models/local-models.md) such as `"ollama:gpt-oss:20b"` to keep all document text on your machine.
 
 The library stays local, but `allow_document_text=True` authorizes that model to receive filenames and excerpts; leave it `False` unless you trust the provider. Lumen also requires `sharing.share == "sample"` and `sharing.mask_pii == False` because it does not mask personal information in free-form prose. Document sessions are read-only, build no dashboard and withhold raw model traces and tool payloads.
 
@@ -87,7 +87,7 @@ print(queue.progress(job))
 ```
 
 !!! warning "Trust and containment"
-    Pass `trusted=True` only for operator-trusted local files. The worker's process group bounds a parser's lifetime, **not its access to the host**. Uploads and remote files require a contained launcher (`PodmanLauncher`); without one, untrusted jobs fail with `containment_required`. See [Run a hosted PDF queue on Linux](../../configuration/flowdash.md#run-a-hosted-pdf-queue-on-linux).
+    Pass `trusted=True` only for operator-trusted local files. The worker's process group bounds a parser's lifetime, **not its access to the host**. Uploads and remote files require a contained launcher (`PodmanLauncher`); without one, untrusted jobs fail with `containment_required`. See [Run a hosted PDF queue on Linux](../share/hosted-pdf-queue.md).
 
 In a server, construct `DocumentWorker` **after fork**, once per project owner, with a thread-safe permission callback that checks live permissions (never a fixed grant). Start it on the running event loop with `worker.start()`, supervise its task, `await worker.stop()` at shutdown, call `await worker.enqueue(...)` to bound staging I/O, offload synchronous store and queue calls via `asyncio.to_thread`, and schedule `store.cleanup()` periodically. Never start workers inside browser sessions.
 
@@ -158,7 +158,7 @@ For text and Office sections, character offsets are zero-based and end-exclusive
 
 - [Chat with a folder of PDFs](../../get-started/documents.md) for the CLI and notebook tutorial.
 - [Read tables from PDFs](read-pdf-tables.md) for table extraction and cell citations.
-- [Run a hosted PDF queue on Linux](../../configuration/flowdash.md#run-a-hosted-pdf-queue-on-linux) and [Connect a remote document worker](../../configuration/flowdash.md#connect-a-remote-document-worker) for production containment and remote connectors.
+- [Run a hosted PDF queue on Linux](../share/hosted-pdf-queue.md) and [Connect a remote document worker](../share/hosted-pdf-queue.md#outbound-policy-for-remote-workers) for production containment and remote connectors.
 
 !!! flowdash "In FlowDash's docs"
     Document privacy rules align with FlowDash's data-handling and security model. See [Data Handling](https://panel-extensions.github.io/panel-flowdash/trust/data-handling/) and [Security Model](https://panel-extensions.github.io/panel-flowdash/trust/security-model/).
