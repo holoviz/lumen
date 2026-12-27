@@ -239,12 +239,30 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
 
 
-def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
+def _view_columns(ops, data: str | None, pipeline) -> list[str] | None:
+    if isinstance(pipeline, Pipeline):
+        return pipeline_columns(pipeline)
+    if data and _graph.component_of(ops, data) == EMBED_ID:
+        return _projected_columns(ops, data)
+    return None
+
+
+def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: list[str] | None) -> dict[str, Any]:
     """
     ``view.check_spec`` of ``spec`` against node ``data``'s ``columns``.
     When data sharing withholds those columns, a refusal names only the
     fields of the spec that ``data`` lacks, never the columns it has.
     """
+    if view.view_type == "table" and isinstance(spec, dict):
+        frozen = spec.get("frozen_columns")
+        if type(frozen) is int and frozen >= 0:
+            # The stored spec and update_chart's reply would name the columns.
+            if frozen and (columns is None or not data or not node_disclosure(ops, data).labels):
+                raise ValueError("Cannot expand frozen_columns without visible column names.")
+            spec = {**spec, "frozen_columns": columns[:frozen] if columns is not None else []}
+    if columns is None:
+        # Spec fields suffice for structural checks, but cannot tell us the order of the data's columns.
+        columns = sorted(view.spec_fields(spec))
     try:
         return view.check_spec(spec, columns)
     except ValueError:
@@ -754,8 +772,8 @@ def add_table(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[st
         name: snake_case name saying what the table shows; a table of this name is replaced
             by this one in its tile.
         spec: Optional table options naming the node's columns: page_size, layout,
-            show_index, header_filters, frozen_columns, hidden_columns, sorters
-            ([{"field": ..., "dir": "desc"}], dir defaults to "asc"), titles and widths.
+            show_index, header_filters, frozen_columns (column names or a count from the left),
+            hidden_columns, sorters ([{"field": ..., "dir": "desc"}], dir defaults to "asc"), titles and widths.
         formatters: How to draw a column's cells, a name or {"type": name, ...params}:
             "number" with thousands separators and "decimals" (default 0 for whole numbers,
             else 2), "money" ("symbol", "decimals"), "progress" ("min", "max"), "star",
@@ -1348,13 +1366,7 @@ def update_chart(ctx: RunContext[FlowDashDeps], name: str, changes: dict[str, An
         pipeline = _graph.output(ops, data, port) if port else None
     except OperationError as exc:
         raise ModelRetry(str(exc)) from exc
-    # Without data to read, the spec's fields cannot be checked, but what it may hold still is.
-    if isinstance(pipeline, Pipeline):
-        columns = pipeline_columns(pipeline)
-    elif data and _graph.component_of(ops, data) == EMBED_ID and (projected := _projected_columns(ops, data)) is not None:
-        columns = projected
-    else:
-        columns = sorted(view.spec_fields(spec))
+    columns = _view_columns(ops, data, pipeline)
     try:
         spec = _checked_spec(ops, data, view, spec, columns)
     except ValueError as exc:
@@ -1555,13 +1567,8 @@ class CheckedConfig(AbstractCapability[FlowDashDeps]):
                 pipeline = _graph.output(ops, data, port) if port else None
             except OperationError:
                 pipeline = None
-            if isinstance(pipeline, Pipeline):
-                columns = pipeline_columns(pipeline)
-            elif data and _graph.component_of(ops, data) == EMBED_ID:
-                columns = _projected_columns(ops, data)
-            else:
-                columns = None
-            if columns is not None:
+            columns = _view_columns(ops, data, pipeline)
+            if columns is not None or view.view_type == "table":
                 try:
                     config = {**config, "spec": _checked_spec(ops, data, view, config["spec"], columns)}
                 except ValueError as exc:

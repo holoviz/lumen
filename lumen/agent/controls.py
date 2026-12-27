@@ -15,7 +15,7 @@ import pandas as pd
 import sqlglot
 
 from panel_flowdash.agent import FlowDashDeps, OperationError, offered_in
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_ai import FunctionToolset, ModelRetry, RunContext
 
 from ..data.sharing import sharing
@@ -61,10 +61,15 @@ Decimals = Annotated[int, Field(ge=0, le=MAX_DECIMALS)]
 KPI_FILTERS = "KPI cards do not follow the global filter bar's filters; tell the user if the dashboard has one."
 
 
-def _free(ops, *names: str) -> None:
-    taken = [name for name in names if name in _graph.nodes(ops)]
-    if taken:
-        raise ModelRetry(f"{', '.join(map(repr, taken))} is taken; pick another name.")
+def _free(ops, *names: str, kpi: str | None = None) -> None:
+    existing = set(_graph.nodes(ops))
+    taken = [name for name in names if name in existing]
+    if not taken:
+        return
+    if kpi is not None:
+        free = _graph.free_name(ops, kpi, *(name.removeprefix(kpi) for name in names))
+        raise ModelRetry(f"{taken[0]!r} is taken; use node_id={free!r}. Each add_kpi call needs a unique node ID.")
+    raise ModelRetry(f"{', '.join(map(repr, taken))} is taken; pick another name.")
 
 
 def _pipeline(ops, data: str, port: str) -> Pipeline:
@@ -144,9 +149,9 @@ def _scalar(frame: Any, column: str) -> Any:
 
 
 def add_kpi(
-    ctx: RunContext[FlowDashDeps], data: str, name: str, column: str | None = None,
-    aggregate: Aggregate | None = None, label: str = "", unit: str = "", decimals: Decimals | None = None,
-    format: str = "", distinct_by: str | list[str] | None = None,
+    ctx: RunContext[FlowDashDeps], data: str, name: Annotated[str, Field(validation_alias=AliasChoices("node_id", "name"))],
+    column: str | None = None, aggregate: Aggregate | None = None, label: str = "", unit: str = "",
+    decimals: Decimals | None = None, format: str = "", distinct_by: str | list[str] | None = None,
 ) -> str:
     """Show a headline number as a KPI card in the dashboard's top bar.
 
@@ -161,8 +166,8 @@ def add_kpi(
 
     Args:
         data: Name of the SQL, metric, table or filter node holding the number (a node name, not a source table).
-        name: Descriptive snake_case node name; with one KPI per column, or a name of the node read,
-            each is named <name>_<column>.
+        name: Unique snake_case node ID, not the label. Use a different ID for each call.
+            For several KPIs from one row, call once without column or label for <node_id>_<column> IDs.
         column: The numeric column to show; leave out for every numeric column of a one-row node, or to count rows.
         aggregate: How to reduce the column over the node's rows; leave out when the node has one row.
             For a median or a count of distinct values, aggregate in a SQL node and show its number.
@@ -244,7 +249,7 @@ def add_kpi(
         helpers = [*([f"{name}_per_key"] if keys else []), f"{name}_agg", f"{name}_value"]
     else:
         helpers = [] if component in (SQL_ID, METRIC_ID) or "data" in _outputs(ops, data) else [f"{name}_rows"]
-    _free(ops, *names, *helpers)
+    _free(ops, *names, *helpers, kpi=name)
 
     placed = _Placed(ops)
     try:
