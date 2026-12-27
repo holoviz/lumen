@@ -552,6 +552,7 @@ async def test_upload_uses_contained_office_reader_and_rejects_cleanly(queue, mo
 
 @posix
 def test_office_helper_skips_optional_numpy_and_pandas_imports():
+    # The memory limit is not under test; free-threaded builds reserve more address space than 512 MiB at import time.
     data = make_xlsx(include_merged=False, include_uncached_formula=False)
     driver = (
         'import runpy, sys\n'
@@ -560,7 +561,7 @@ def test_office_helper_skips_optional_numpy_and_pandas_imports():
         '        if name in ("numpy", "pandas") or name.startswith(("numpy.", "pandas.")):\n'
         '            raise SystemExit(99)\n'
         'sys.meta_path.insert(0, _Forbid())\n'
-        'sys.argv = [sys.argv[1], "office", "xlsx", str(512 * 1024**2), "60"]\n'
+        'sys.argv = [sys.argv[1], "office", "xlsx", str(4 * 1024**3), "60"]\n'
         'runpy.run_path(sys.argv[0], run_name="__main__")\n'
     )
     proc = subprocess.run(
