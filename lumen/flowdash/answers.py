@@ -100,7 +100,7 @@ _INSPECTOR_CSS = """
   top: 0;
   right: 0;
   z-index: 1;
-  padding: 6px 12px 0 0;
+  padding: 4px 12px 0 0;
   border-bottom: none;
 }
 :host(.lumen-citation-inspector) h2 {
