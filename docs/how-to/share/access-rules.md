@@ -36,7 +36,7 @@ catalog:
 
 metrics:
   fleet_age:
-    description: Departures and delays by the decade the aircraft was built.
+    description: Departures and delays by the decade the aircraft was built. Uses the restricted planes registry.
     source: flights
     sql: |
       SELECT CAST(FLOOR(p.year / 10) * 10 AS INTEGER) AS decade_built,
@@ -54,7 +54,7 @@ analyses:
     access: {allow_groups: [analysts]}
 ```
 
-If you embed Lumen in Python with `build_routes`, you can also pass `analysis_access={"delay_profile": {"allow_groups": ["analysts"]}}` alongside `analyses=ANALYSES` (otherwise `build_routes` reads the `analyses:` section of `flowdash.yaml`).
+This configuration is based on `examples/flowdash/nyc_flights`: the example puts the `catalog:` and `metrics:` rules above in `flowdash.yaml` and passes `analysis_access={"delay_profile": {"allow_groups": ["analysts"]}}` from `examples/flowdash/nyc_flights/analyses.py` to `build_routes`. Adding the `analyses:` section in `flowdash.yaml` applies the same rule declaratively when `analysis_access` is not passed in code.
 
 ## How rules are evaluated
 
@@ -75,14 +75,14 @@ Rules inherit down the data hierarchy so a derived resource cannot bypass a rest
 
 ## Compare what an analyst and a viewer see
 
-Using the rules above from `examples/flowdash/nyc_flights`, `ana` belongs to `analysts` and `ops-admins`, while `victor` belongs to `viewers`.
+In `examples/flowdash/nyc_flights`, `ana` is both an analyst and the project admin (`general.admins: [auth:ana]`, groups `analysts` and `ops-admins`), while `victor` belongs to `viewers`.
 
-When `ana` opens **Data > Tables**, she sees both served sources (`flights` and `weather`), all five tables including `planes`, the access badges (`Allow group analysts`) and admin controls to edit access rules or toggle assistant visibility.
+When `ana` opens **Data > Tables**, she sees both served sources (`flights` and `weather`), all five tables including `planes`, the access badges (`Allow group analysts`) and the admin controls to edit access rules or toggle assistant visibility.
 
 <figure class="lumen-figure" markdown>
-![Data Tables view signed in as analyst ana showing both flights and weather sources, the planes table, and Allow group analysts access badges](../../assets/images/share/access-analyst-light.webp#only-light){ .lumen-shot }
-![Data Tables view signed in as analyst ana showing both flights and weather sources, the planes table, and Allow group analysts access badges](../../assets/images/share/access-analyst-dark.webp#only-dark){ .lumen-shot }
-<figcaption>Signed in as <code>ana</code> (analysts, ops-admins): both sources and all five tables are visible, with access badges on restricted resources.</figcaption>
+![Data Tables view signed in as analyst and admin ana showing both flights and weather sources, the planes table, and Allow group analysts access badges](../../assets/images/share/access-analyst-light.webp#only-light){ .lumen-shot }
+![Data Tables view signed in as analyst and admin ana showing both flights and weather sources, the planes table, and Allow group analysts access badges](../../assets/images/share/access-analyst-dark.webp#only-dark){ .lumen-shot }
+<figcaption>Signed in as <code>ana</code> (analyst and admin: <code>analysts</code>, <code>ops-admins</code>): both sources and all five tables are visible, with access badges and admin controls.</figcaption>
 </figure>
 
 When `victor` opens **Data > Tables**, Lumen hides the `weather` source and the `planes` table completely. On **Data > Metrics**, `fleet_age` is hidden too, and the assistant cannot list or query any restricted table or metric on his behalf.
@@ -109,7 +109,7 @@ python check.py
 python check.py --as victor
 ```
 
-```text
+```text title="Output (abridged)"
 == airport-operations.yaml: ok
 == carrier-scorecard.yaml: ok, 1 node(s) refused by access rules as expected
   issue: nodes.fleet.config: The app defines no metric `fleet_age`; its metrics are: `departures`, `carrier_ranking`, `busiest_routes`.
@@ -119,7 +119,7 @@ python check.py --as victor
   issue: nodes.profile.config: The app defines no analysis `delay_profile` available to this session.
 ```
 
-Both commands exit `0` when only the expected restricted nodes are refused, and exit `1` on any unexpected validation or runtime failure.
+Each refused node also prints a JSON details line (omitted above). Both commands exit `0` when only the expected restricted nodes are refused, and exit `1` on any unexpected validation or runtime failure.
 
 !!! tip "Restrict dashboards alongside data"
     Data rules prevent unauthorized queries even if someone opens a dashboard that uses restricted sources. To hide the dashboard itself from viewers, also set dashboard-level permissions in FlowDash's Share dialog or when seeding dashboards.

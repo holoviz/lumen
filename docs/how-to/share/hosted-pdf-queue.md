@@ -39,7 +39,7 @@ export LUMEN_TEST_PARSER_IMAGE=$(podman image inspect --format '{{.Id}}' localho
 LUMEN_TEST_TESSERACT=1 pytest --timeout=90 lumen/tests/documents/test_isolation.py -k linux
 ```
 
-Run the Linux isolation tests under the service account before accepting uploads. Configure the full 64-character lowercase hex image ID (not a tag) in `flowdash.yaml` or `PodmanLauncher`: Lumen never pulls images (`--pull=never`). When you rebuild the parser image, reprocess stored documents because each published version records the exact image ID needed to read its pages.
+Run the Linux isolation tests under the service account before accepting uploads. Include `extractors/text.py` in the parser image even for PDF-only folders because the startup check requires it. Configure the full 64-character lowercase hex image ID (not a tag) in `flowdash.yaml` or `PodmanLauncher`: Lumen never pulls images (`--pull=never`). When you rebuild the parser image, reprocess stored documents because each published version records the exact image ID needed to read its pages.
 
 ## Run a worker with `PodmanLauncher`
 
@@ -78,7 +78,7 @@ Each parser invocation runs inside a fresh container with:
 
 Customize file, page, time, memory and output ceilings with `PodmanLauncher(image_id, limits=Limits(...))` from `lumen.documents.worker` (or under `documents.limits` in `flowdash.yaml`). The page reader also caps its data segment (`RLIMIT_DATA`) at 512 MiB even if you raise `Limits.rss`.
 
-Cancelling a job removes the container (including descendants) and deletes the staged input file. After an unclean host crash, inspect and remove any leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped.
+Cancelling a job removes the container (including descendants) and deletes the staged input file. The container runtime enforces its own deadline even if the worker exits. After an unclean host crash, inspect and remove any leftover `lumen-parser-*` containers and staging directories under `/tmp` as the service account while workers are stopped.
 
 ## Serve PDF ranges to a viewer
 
@@ -135,7 +135,7 @@ Construct `DocumentConnections(store, project, connector, policy)` from `lumen.f
 - Call `save(collection, values)` on a worker thread and store only the returned reference. `describe(collection, ref)` returns the public card; pass `bind(collection, ref)` to `SyncJob`. Locations and checkpoints are encrypted in private project storage.
 - Resolve credentials at request time with `connection.credentials()` and stream response bodies with `async for chunk in response.chunks()` inside `async with connection.transport().open("GET", url) as response`. Keep provider metadata and responses out of logs.
 - `${VARIABLE}` references honor `FLOWDASH_CONNECTOR_SECRET_ENV_VARS` and are rechecked on use (there is no ambient cloud login). For operator-managed identity, pass a location-specific `identity` callback, leave credential fields blank and pass `use_identity=True` on save.
-- Set `RemoteItem.content_hash` to a stable content checksum (such as S3 `ChecksumSHA256`, Azure `Content-MD5` or Drive `md5Checksum`), or set `changed_at` (Unix seconds) when no checksum exists so sync can detect changes after a file is removed.
+- Set `RemoteItem.content_hash` to a stable content checksum (such as S3 `ChecksumSHA256`, Azure `Content-MD5` or Drive `md5Checksum`; use an ETag only when it identifies the bytes), or set `changed_at` (Unix seconds) when no checksum exists so sync can detect changes after a file is removed. Without either value, a removed file stays excluded.
 - Raise `PermissionError` from `stat` or `stream` to hide one item; `ConnectionDenied` (including HTTP `401` or `403`) hides the whole collection until a successful resync. Timeouts and rate limits keep previous authorized versions readable for retry.
 
 When editing a saved connection with `replaces=ref`, blank secrets keep their saved values only if every location field is unchanged. To point at a different destination after binding a sync job, create a new collection.

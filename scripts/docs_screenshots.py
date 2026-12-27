@@ -684,9 +684,9 @@ def _capture_access_views(browser: Browser, cfg: CaptureConfig, section_dir: Pat
             "--address", "127.0.0.1",
         ]
         with launch_server(cmd, cwd=NYC_FLIGHTS, url=f"{base}/", env=env):
-            for persona, username, password in (
-                ("analyst", "ana", "ana-demo"),
-                ("viewer", "victor", "victor-demo"),
+            for persona, username, password, expected_rows in (
+                ("analyst", "ana", "ana-demo", 6),
+                ("viewer", "victor", "victor-demo", 4),
             ):
                 login_ctx = browser.new_context(
                     viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light",
@@ -703,8 +703,8 @@ def _capture_access_views(browser: Browser, cfg: CaptureConfig, section_dir: Pat
                     ctx.add_cookies(cookies)
                     page = ctx.new_page()
                     page.goto(f"{base}/data/tables", wait_until="domcontentloaded")
-                    page.get_by_text("flights", exact=False).first.wait_for(timeout=45_000)
-                    page.wait_for_timeout(4000)
+                    expect(page.get_by_role("row")).to_have_count(expected_rows, timeout=45_000)
+                    expect(page.get_by_text("336,776", exact=False).first).to_be_visible(timeout=45_000)
                     _apply_scheme(page, scheme)
                     written.append(
                         save_webp(page, section_dir / f"access-{persona}-{scheme}.webp", cfg.quality)
@@ -736,7 +736,7 @@ def _capture_collection_access(browser: Browser, cfg: CaptureConfig, section_dir
             access_btn.wait_for(state="visible", timeout=30_000)
             access_btn.click()
             expect(page.get_by_role("textbox", name="Reader IDs")).to_be_visible(timeout=20_000)
-            page.wait_for_timeout(1500)
+            expect(page.get_by_text("Effective access", exact=False).first).to_be_visible(timeout=20_000)
             _apply_scheme(page, scheme)
             written.append(
                 save_webp(page, section_dir / f"collection-access-{scheme}.webp", cfg.quality)

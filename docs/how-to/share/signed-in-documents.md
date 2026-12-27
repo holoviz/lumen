@@ -94,7 +94,7 @@ Select a collection or open a file in **Data > Documents**, then choose **Collec
 
 To narrow one file inside a shared collection, open **Document access**, clear **Use collection settings** and pick a subset of the collection's readers (or leave the list empty to make the file private). A document can also turn off **Allow assistant access** even while the collection allows it; readers can still preview the file.
 
-Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. The scheduler restarts interrupted folder scans under the new permissions (including manual scans); if a restarted scan exceeds the discovery limit, confirm it again. A permission change cannot recall content a reader has already received.
+Saving a change stops outstanding work under the previous permissions and refreshes other open tabs. The scheduler restarts interrupted folder scans under the new permissions (including manual scans); if a restarted scan exceeds the discovery limit, choose **Confirm large sync** again. A permission change cannot recall content a reader has already received.
 
 ## Remove files, recover from trash and set retention
 
@@ -102,9 +102,9 @@ Admins with read access can remove files. Group uploaders can also remove files 
 
 Choose **Remove** and confirm to withdraw a file and its indexed text:
 
-- For connected folders, the original file on disk stays in place. Sync compares the file's content digest against the bytes at removal even after trash expires, so renaming the file or touching its timestamps does not re-import it. Editing its contents imports a new document under the collection's settings.
-- In **Trash**, admins with access can choose **Restore privately** or **Purge**. Restoring creates a private version with assistant access off; old citations stay unavailable, and restoring a synced file requires the same readable upstream file and bytes. If the owner is another user, they must still be a named admin whose access can be verified without group claims.
-- Set `documents.retention_days` (default `30`, valid `0` to `36500`) to control the recovery window for future removals and replacements. Setting `0` disables recovery. Existing recovery deadlines do not change; the server cleans up unreferenced files on startup and every five minutes.
+- For connected folders, the original file on disk stays in place. Sync compares the file's content digest against the bytes at removal even after trash expires, so renaming the file, changing its permissions or touching its timestamps does not re-import it. Editing its contents imports a new document under the collection's settings; you can purge the old copy, but you cannot restore it over the replacement. If the file was unreadable at removal or an older database has no digest, the first successful scan records the contents without importing the file.
+- In **Trash**, admins with access can choose **Restore privately** or **Purge**. Only admins can restore files. Restoring creates a private version with assistant access off, old citations stay unavailable, and restoring a synced file requires the same readable upstream file and bytes (sync the folder again to rebuild its index). If the owner is another user, they must still be a named admin whose access can be verified without group claims.
+- Set `documents.retention_days` (default `30`, valid `0` to `36500`) to control the recovery window for future removals and replacements. Setting `0` disables recovery. Reopen the session after changing this setting. Existing recovery deadlines do not change, and the server cleans up unreferenced files on startup and every five minutes.
 
 ## Restrict collections and schedule sync in YAML
 
@@ -129,10 +129,10 @@ The server checks schedules every 30 seconds and continues folder syncs after th
 When `app.editor.context["lumen.document_session"]` is present, server-side integrations can interact with the session's scoped handle:
 
 - `session.list()` returns file metadata visible to that session.
-- `session.create_collection()` creates a private collection for an admin (pass `delegated=True` for owner-only collections backed by delegated credentials).
+- `session.create_collection()` creates a private collection for an admin, though an admin cannot read another person's private files (pass `delegated=True` for owner-only collections backed by delegated credentials).
 - `session.set_policy(collection_id, Policy(readers=frozenset({"bob"})))` updates collection sharing using `lumen.documents.policy.Policy`.
 - `session.for_assistant(model, consent=True)` returns an assistant reader only when `model` is listed in `documents.assistant_models`, the user has assistant permission and `assistant=True` is set on every applicable stored policy.
-- `session.sync(collection_id)` starts a sync on the server event loop, and `session.progress(collection_id)` / `session.cancel(collection_id)` inspect or stop the current scan without disabling future scheduled runs.
+- Call `session.sync(collection_id)` on the server event loop, and call `session.progress(collection_id)` or `session.cancel(collection_id)` on the owner's handle. Cancellation stops the current scan without disabling future scheduled runs.
 
 When embedding the app with `build_project_routes`, pass every static directory as `static_roots=...`, then call `await service.start()` on the server loop after forking and `await service.close()` on shutdown, where `service = project.context["lumen.document_service"]`. Do not share sessions or mount an unrestricted SQL engine alongside a documents app.
 

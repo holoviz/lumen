@@ -318,20 +318,13 @@ Repeat sync compares ETag (including multipart ETags), version ID and byte size 
 
 #### Upload private documents
 
-Set `documents.uploads: true` for admins only. To set byte limits or allow specific groups, use a mapping under `documents`. Omit `groups` to keep uploads admin-only. If you list groups, even admins must belong to one. The project access rules still apply.
-
-```yaml
-  uploads:
-    groups: [finance]
-    max_bytes: 4194304
-    quota_bytes: 104857600
-```
+Configure `documents.uploads`, allowed groups, per-file byte limits and per-user quotas in [Enable documents for signed-in users](../how-to/share/signed-in-documents.md#allow-document-uploads).
 
 In **Data > Documents**, choose **Upload documents**. Check the destination before dropping files or opening the file picker. A drop starts the upload immediately. The default creates one private collection with assistant access off. You can also choose a collection you own, except for delegated collections and connected sources. New files inherit that collection's readers and assistant settings. Uploading never sends text to a model or grants model consent.
 
 After each upload processing step, every open session rechecks access to each published table on the server event loop. When sizing a deployment, allow for the number of open sessions times the number of published tables.
 
-Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. `uploads.max_bytes` defaults to 4 MiB and cannot exceed it. A lower `limits.max_bytes` still applies. The default 100 MiB per-user quota counts pending uploads and retained versions in upload collections, including trash. Synced folders and connected sources do not count. The dialog reports failures per file so you can retry just those files.
+Each drop accepts up to 10 files and buffers at most 8 MiB in the browser. The dialog reports failures per file so you can retry just those files.
 
 A second drop creates new files even if the names match. To update a file, choose **Replace** on its row and drop one file. A failed replacement leaves the current version readable. Files appear as **Queued** or **Indexing** until processing finishes. If you disconnect, reopen **Documents** with the same account to resume pending work after the previous worker's lease expires.
 
