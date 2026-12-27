@@ -77,7 +77,7 @@ Questions are suggested from your tables. Each answer is kept as a chat, with it
 
 ![A chat answer quoting a PDF with a numbered source and its citation popover](assets/images/landing/document-citation.webp){ .lumen-shot--dim }
 
-<p class="lumen-card__title" markdown>[Chat with your documents](configuration/flowdash.md#enable-documents-in-a-signed-in-project)</p>
+<p class="lumen-card__title" markdown>[Chat with your documents](how-to/share/signed-in-documents.md)</p>
 
 Ask about PDFs and get numbered sources. Every quote is checked against the page it cites.
 
@@ -213,7 +213,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-shield-account-outline:</span>Share, permissions and deploy</p>
 <p markdown>Access rules per source, table and metric; sign-in; a cloud deploy.</p>
-<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Deploy](how-to/share/deploy.md)</p>
+<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Sign in](how-to/share/sign-in.md) [Deploy](how-to/share/deploy.md)</p>
 </div>
 
 <div class="lumen-card" markdown>

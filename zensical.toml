@@ -33,6 +33,9 @@ nav = [
     ]},
     {"Share, permissions and deploy" = [
       {"Control who sees which data" = "how-to/share/access-rules.md"},
+      {"Sign in and share" = "how-to/share/sign-in.md"},
+      {"Enable documents for signed-in users" = "how-to/share/signed-in-documents.md"},
+      {"Run a hosted PDF queue" = "how-to/share/hosted-pdf-queue.md"},
       {"Deploy to a cloud host" = "how-to/share/deploy.md"}
     ]},
     {"Models" = [
