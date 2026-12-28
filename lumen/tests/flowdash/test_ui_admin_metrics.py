@@ -17,6 +17,7 @@ from playwright.sync_api import expect
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.contracts import METRIC_ID
 from lumen.flowdash.project import PROJECT_FILE, load_project
+from lumen.tests.flowdash._dialogs import assert_footer
 
 ROWS = [
     ("Alta", "CA", 2010, 6.0, 3000),
@@ -221,6 +222,7 @@ def test_renaming_a_metric_dashboards_use_asks_first_and_returns_focus_to_its_ro
     expect(dialog).to_contain_text("1 dashboard uses fleet", timeout=15000)
     expect(dialog).to_contain_text("Fleet overview")
     assert list(_metrics(tmp_path)) == ["fleet"]
+    assert_footer(dialog, "Rename metric", destructive=True)
 
     dialog.get_by_role("button", name="Rename metric").click()
     expect(drawer).to_be_hidden()
