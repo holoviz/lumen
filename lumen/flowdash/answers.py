@@ -53,10 +53,15 @@ _SENTENCE_END = re.compile(r"(?<=[^\s.])\.(\s|$)")
 _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 
 
+_ACTION_SIZE = "28px"
+_ACTION_ICON_SIZE = "18px"
+_ACTION_GAP = "4px"
+
+# The size, icon size and colour of FlowDash's own panel header buttons.
 _ACTION_ICON_SX = {
     "color": "text.secondary",
-    "width": "28px",
-    "height": "28px",
+    "width": _ACTION_SIZE,
+    "height": _ACTION_SIZE,
     "p": 0,
     "flexShrink": 0,
 }
@@ -93,30 +98,52 @@ _BODY_CLASS = "lumen-citation-body"
 
 # FlowDash's ChatInspector header only takes a plain-text title. While a citation
 # is shown, its close button floats into the citation's own header row and the
-# title is kept only for screen readers.
-_INSPECTOR_CSS = """
-:host(.lumen-citation-inspector) header {
+# title is kept only for screen readers. The host draws its close glyph as text, so the
+# button takes the Material close icon and the size of the row's IconButtons.
+_INSPECTOR_CSS = f"""
+:host(.{_INSPECTOR_CLASS}) header {{
   position: absolute;
-  top: 0;
-  right: 0;
+  top: 8px;
+  right: 16px;
   z-index: 1;
-  padding: 4px 12px 0 0;
+  padding: 0;
   border-bottom: none;
-}
-:host(.lumen-citation-inspector) h2 {
+}}
+:host(.{_INSPECTOR_CLASS}) h2 {{
   position: absolute;
   width: 1px;
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
-}
-:host(.lumen-citation-inspector) header button {
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  font-size: 1.25rem;
-}
-:host(.lumen-citation-inspector) .body { padding-top: 8px; }
+}}
+:host(.{_INSPECTOR_CLASS}) header button {{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 {_ACTION_SIZE};
+  width: {_ACTION_SIZE};
+  height: {_ACTION_SIZE};
+  padding: 0;
+  font-size: 0;
+  color: var(--mui-palette-text-secondary);
+}}
+:host(.{_INSPECTOR_CLASS}) header button:focus-visible {{
+  outline: none;
+  background: var(--mui-palette-action-focus);
+}}
+:host(.{_INSPECTOR_CLASS}) header button::after {{
+  content: "close";
+  font-family: "Material Icons";
+  font-size: {_ACTION_ICON_SIZE};
+  font-weight: normal;
+  line-height: 1;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+  font-feature-settings: "liga";
+  -webkit-font-smoothing: antialiased;
+}}
+:host(.{_INSPECTOR_CLASS}) .body {{ padding-top: 8px; }}
 """
 
 
@@ -145,7 +172,7 @@ def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
         description=label,
         aria_label=label,
         size="small",
-        icon_size="18px",
+        icon_size=_ACTION_ICON_SIZE,
         margin=0,
         sx=_ACTION_ICON_SX,
         **kwargs,
@@ -755,14 +782,15 @@ class CitationAnswer:
             min_width=0,
             margin=0,
             css_classes=["lumen-citation-header"],
-            styles={"align-items": "center", "gap": "4px", "flex-wrap": "nowrap"},
+            sx={"alignItems": "center", "gap": _ACTION_GAP, "flexWrap": "nowrap"},
+            styles={"min-height": _ACTION_SIZE},
         )
         inspector = self.feed.inspector
         if self.selection.run.surface == "explore" and inspector is not None and self.feed.shown:
             # The host's plain-text title would add a row of its own, so its close
             # button joins this header row instead and the title stays as the
             # inspector's accessible name.
-            header.styles = {**header.styles, "padding-right": "32px"}
+            header.styles = {**header.styles, "padding-right": f"calc({_ACTION_SIZE} + {_ACTION_GAP})"}
             self.body[:] = [header, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=label)
             if self.body in inspector.body.objects:

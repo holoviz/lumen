@@ -345,6 +345,34 @@ def _extract_orders_table(stream, version):
         number += 1
 
 
+_ACTION_METRICS = """buttons => buttons.map(button => {
+  const rect = button.getBoundingClientRect()
+  const span = button.querySelector('.material-icons')
+  const icon = span ? getComputedStyle(span) : getComputedStyle(button, '::after')
+  return {
+    x: rect.x, y: rect.y, width: rect.width, height: rect.height, disabled: button.disabled,
+    size: icon.fontSize, family: icon.fontFamily, color: icon.color,
+  }
+})"""
+
+
+def _assert_header_actions(header, actions, meta):
+    """The header's icon buttons share one size, icon, colour and gap, centred on the meta line."""
+    handles = [action.element_handle() for action in actions]
+    metrics = header.page.evaluate(_ACTION_METRICS, handles)
+    meta_box = meta.bounding_box()
+    centre = meta_box['y'] + meta_box['height'] / 2
+    first = metrics[-1]
+    for item in metrics:
+        assert (item['width'], item['height']) == (first['width'], first['height']) == (28, 28), metrics
+        assert item['size'] == first['size'] == '18px', metrics
+        assert 'Material Icons' in item['family'], metrics
+        assert item['disabled'] or item['color'] == first['color'], metrics
+        assert abs(item['y'] + item['height'] / 2 - centre) <= 1, (metrics, meta_box)
+    gaps = [b['x'] - (a['x'] + a['width']) for a, b in zip(metrics, metrics[1:], strict=False)]
+    assert all(abs(gap - 4) <= 1 for gap in gaps), gaps
+
+
 def _orders_server(tmp_path, monkeypatch, *, multi_source=False):
     monkeypatch.chdir(tmp_path)
     secret = os.urandom(24).hex()
@@ -472,10 +500,10 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         close = inspector.get_by_role('button', name='Close inspector')
         meta_box, data_box, close_box = meta.bounding_box(), open_data.bounding_box(), close.bounding_box()
         assert meta_box and data_box and close_box
-        for box in (data_box, close_box):
-            assert abs((box['y'] + box['height'] / 2) - (meta_box['y'] + meta_box['height'] / 2)) <= 6
         assert data_box['x'] + data_box['width'] <= close_box['x'] + 1
-        header_box = inspector.locator('.lumen-citation-header').bounding_box()
+        header = inspector.locator('.lumen-citation-header')
+        _assert_header_actions(header, [open_data, close], meta)
+        header_box = header.bounding_box()
         assert header_box and header_box['y'] + header_box['height'] <= reader.bounding_box()['y'] + 1
         assert header_box['y'] - inspector.bounding_box()['y'] <= 16
         for forbidden in ('Collection', key[:8], candidate_id[:8], 'r2:c4', orders.document_id[:8]):
@@ -510,6 +538,7 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         expect(page.locator('.mui-dark').first).to_be_visible(timeout=10000)
         expect(meta).to_be_visible()
         expect(reader.get_by_role('button', name='Citation 1')).to_be_visible()
+        _assert_header_actions(header, [open_data, close], meta)
         _shot(page, 'lci-explore-dark')
         page.get_by_role('button', name='Toggle theme').click()
         page.mouse.move(0, 0)
@@ -641,6 +670,8 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
 
         meta = dialog.locator('.lumen-citation-meta-line').first
         expect(meta).to_have_text('Field notes.pdf · p. 8')
+        dialog_header = dialog.locator('.lumen-citation-header')
+        _assert_header_actions(dialog_header, [prev_btn, next_btn, data_btn, close_btn], meta)
         meta_box = meta.bounding_box()
         assert meta_box and meta_box['y'] >= header_box['y'] and (
             meta_box['y'] + meta_box['height'] <= header_box['y'] + header_box['height'] + 1)
@@ -670,7 +701,19 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         expect(page.get_by_role('tooltip').filter(has_text=f'{candidate_id}:r2:c4')).to_be_visible(timeout=5000)
         page.mouse.move(0, 0)
 
+        # The modal dialog blocks the header's theme toggle, so reopen it in dark mode.
         dialog2.get_by_role('button', name='Close').click()
         expect(dialog2).to_be_hidden()
+        page.get_by_role('button', name='Toggle theme').click()
+        page.mouse.move(0, 0)
+        expect(page.locator('.mui-dark').first).to_be_visible(timeout=10000)
+        answer.get_by_role('button', name='Inspect source 1').click(timeout=15000)
+        expect(dialog).to_be_visible(timeout=15000)
+        expect(reader.get_by_role('button', name='Citation 1')).to_be_in_viewport(timeout=15000)
+        _assert_header_actions(dialog_header, [prev_btn, next_btn, data_btn, close_btn], meta)
+        _shot(page, 'lci-dialog-dark')
+
+        close_btn.click()
+        expect(dialog).to_be_hidden()
     finally:
         pn.state.kill_all_servers()
