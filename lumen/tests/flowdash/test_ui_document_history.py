@@ -53,6 +53,37 @@ def test_failed_chat_write_keeps_the_citation_usable(page, reports_chat, monkeyp
     expect(page.get_by_text('Annual revenue increased by 8%.', exact=True)).to_be_visible()
 
 
+def test_disposing_a_live_answer_keeps_the_open_inspector_header(page, reports_chat):
+    routes, _, _, _ = reports_chat
+    live = _ask(page, routes)
+    page.reload()
+    saved = page.locator('.fd-protected-turns:visible')
+    expect(saved).to_contain_text('How did revenue change?', timeout=20000)
+    saved.get_by_role('button', name='Follow up').click()
+    prompt = page.get_by_placeholder(re.compile('Ask a follow-up')).filter(visible=True)
+    prompt.fill('What was the increase?')
+    prompt.press('Enter')
+    page.get_by_role('button', name='Allow this question').click()
+    expect(live).to_contain_text('Revenue increased', timeout=15000)
+    saved.get_by_role('button', name='Inspect source 1').first.click()
+    meta = page.locator('.lumen-citation-meta-line')
+    expect(meta).to_have_count(1)
+    close = page.get_by_role('button', name='Close').filter(visible=True).first
+    expect(close).to_be_visible()
+    open_data = page.get_by_role('button', name='Open in Data').filter(visible=True).first
+
+    def row_tops():
+        return [round(loc.bounding_box()['y']) for loc in (meta, open_data, close)]
+
+    before = row_tops()
+    prompt = page.get_by_placeholder(re.compile('Ask a follow-up')).filter(visible=True)
+    prompt.fill('And the margin?')
+    prompt.press('Enter')
+    expect(page.get_by_role('button', name='Allow this question')).to_be_visible(timeout=10000)
+    expect(meta).to_have_count(1)
+    assert row_tops() == before
+
+
 def test_reload_inspect_follow_up_and_revoke(page, reports_chat):
     routes, calls, owner, _ = reports_chat
     live = _ask(page, routes)
@@ -61,7 +92,7 @@ def test_reload_inspect_follow_up_and_revoke(page, reports_chat):
     saved = page.locator('.fd-protected-turns:visible')
     expect(saved).to_contain_text('How did revenue change?', timeout=20000)
     saved.get_by_role('button', name='Inspect source 1').click()
-    expect(page.get_by_text('Page 1 · PDF text', exact=False)).to_be_visible()
+    expect(page.locator('.lumen-citation-meta-line').first).to_have_text('Annual report.pdf · p. 1')
     expect(page.get_by_text('Annual revenue increased by 8%.', exact=True)).to_be_visible()
     scope._shot(page, 'history')
     assert len(calls) == 2
@@ -78,11 +109,11 @@ def test_reload_inspect_follow_up_and_revoke(page, reports_chat):
     page.reload()
     expect(saved.get_by_role('button', name='Inspect source 1')).to_have_count(2, timeout=20000)
     saved.get_by_role('button', name='Inspect source 1').last.click()
-    expect(page.get_by_text('Page 1 · PDF text', exact=False)).to_be_visible()
+    expect(page.locator('.lumen-citation-meta-line').first).to_have_text('Annual report.pdf · p. 1')
     owner.delete(next(d.document_id for d in owner.list() if d.title == 'Forecast.pdf'))
     unavailable = saved.get_by_text('Private answer unavailable')
     expect(unavailable).to_have_count(2, timeout=10000)
-    expect(page.get_by_text('Page 1 · PDF text', exact=False)).to_have_count(0)
+    expect(page.locator('.lumen-citation-meta-line')).to_have_count(0)
     page.reload()
     expect(unavailable).to_have_count(2, timeout=20000)
     expect(page.get_by_text(re.compile('How did revenue|What was the increase|Revenue increased'))).to_have_count(0)

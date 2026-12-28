@@ -36,6 +36,9 @@ from panel_flowdash.ui import (
     BREAKPOINTS, COLUMN_ICON_CSS, DataTable, chip as ui_chip, column_icon_html,
     column_type, style_chip,
 )
+from panel_flowdash.ui.dialogs import (
+    cancel_button, make_dialog, primary_button,
+)
 from panel_flowdash.ui.text import escape_markdown
 from panel_flowdash.value_text import error_text
 
@@ -1349,21 +1352,12 @@ class CatalogSettings(Viewer):
 
     def _build_confirm(self):
         self._confirm_text = cell("")
-        cancel = pn.ui.Button(label="Cancel", variant="outlined", color="default", margin=0)
+        cancel = cancel_button()
         cancel.on_click(lambda _event: setattr(self._confirm_dialog, "open", False))
-        confirm = pn.ui.Button(
-            label="Delete upload", variant="contained", color="error", margin=0,
-            css_classes=["flowdash-catalog-confirm-delete"],
-        )
+        confirm = primary_button("Delete upload", destructive=True, css_classes=["flowdash-catalog-confirm-delete"])
         confirm.on_click(lambda _event: self.delete_upload())
-        self._confirm_dialog = pn.ui.Dialog(
-            pn.ui.Column(
-                self._confirm_text,
-                pn.ui.Row(pn.ui.HSpacer(), cancel, confirm, margin=0, sizing_mode="stretch_width",
-                       sx={"gap": "8px"}),
-                margin=0, sizing_mode="stretch_width", sx={"gap": "16px"},
-            ),
-            title="Delete upload?", open=False, show_close_button=True, width_option="sm",
+        self._confirm_dialog = make_dialog(
+            self._confirm_text, title="Delete upload?", size="small", primary=confirm, cancel=cancel,
         )
 
     def _on_uploaded(self, upload: t.Any):
@@ -1529,9 +1523,15 @@ class CatalogSettings(Viewer):
             # a stale result; done() decides on the loop.
             if not current():
                 return
-            # The awaited result is shown as is: a bound query's statistics
-            # are not cached, so looking them up again would profile again.
-            result.append(table_detail(source, table, visible=visible, ref=ref, stats=stats, include_sample=False))
+            # Cacheable queries go through the store's normal validated lookup
+            # so modification checks still run; bound queries (and empty
+            # failed profiles that were not cached) are passed directly.
+            supplied = (
+                stats
+                if (getattr(pending, "bound", False) or (stats is not None and not stats.columns))
+                else None
+            )
+            result.append(table_detail(source, table, visible=visible, ref=ref, stats=supplied, include_sample=False))
 
         def done():
             if result and current() and not self._enrich_panel.visible:
@@ -1539,6 +1539,8 @@ class CatalogSettings(Viewer):
                     result[0], sample=self._detail.sample, sample_error=self._detail.sample_error,
                 )
                 self._render_detail()
+                if self._detail.stats_pending is not None and self._detail.stats_pending is not pending:
+                    self._await_stats(ref, table, source, self._detail.stats_pending, visible)
 
         self._schedule(work, done)
 

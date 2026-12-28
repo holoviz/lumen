@@ -5,6 +5,7 @@ agent needs a table outside the chat's data, whose action adds it. The
 agent is scripted; no model is called.
 """
 import json
+import re
 
 import pytest
 
@@ -146,15 +147,16 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     composer.fill(QUESTIONS["capacity"])
     composer.press("Enter")
 
-    summary = page.locator(".pa-step-list-summary button").first
-    expect(summary).to_contain_text("Looked at the tables", timeout=30000)
+    summary = page.get_by_role("button", name=re.compile("looked at the tables", re.IGNORECASE)).first
+    expect(summary).to_be_visible(timeout=30000)
     expect(summary).to_contain_text("ran 1 query")
     summary.click()
-    steps = page.locator(".pa-step-list [role='list']").first
+    steps = page.get_by_role("list", name=re.compile("looked at the tables", re.IGNORECASE)).first
     for text in ("Looked at the tables", "Read 2 columns of turbines", "Ran a query", "Drew a bar chart"):
         expect(steps.get_by_text(text, exact=True)).to_be_visible()
     expect(steps.get_by_text("capacity_by_state: 2 rows × 2 columns")).to_be_visible()
-    expect(page.get_by_role("button", name="SQL on the card").first).to_be_visible()
+    steps.get_by_role("button", name=re.compile("^Ran a query")).click()
+    expect(steps.get_by_role("button", name="SQL on the card")).to_be_visible()
 
     card = page.locator(".pa-answer-card").first
     expect(card.locator(".pa-answer-card-tabs").get_by_role("button", name="SQL")).to_be_visible()
