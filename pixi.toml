@@ -49,7 +49,7 @@ pandas = "*"
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
 # The `serializable` trait (holoviz/param#1282) is unreleased; Param 2.6.0 does not have it. Remove
 # both git overrides and go back to conda-forge `>=2.7` once the release containing #1282 ships.
-param = { git = "https://github.com/holoviz/param.git", rev = "7c2a7ee80381ad312ed4b6454e5b74f9d626883e" }
+param = { git = "https://github.com/holoviz/param.git", rev = "6b251fb1e233a21c0cc3be3f535650949b175f28" }
 pillow = ">=13.0.0"
 pip = "*"
 platformdirs = "*"
@@ -61,14 +61,14 @@ tornado = "*"
 tqdm = "*"
 
 [pypi-options.dependency-overrides]
-# The git build above is versioned from the last tag (2.5.x), below the `param >=2.6.0` that
-# panel-flowdash declares, so the PyPI solve would be unsatisfiable. It has what they need.
-param = ">=2.5.0"
+# panel-flowdash requires `param >=2.6.0`; without an override the PyPI solve would pick 2.6.0 from
+# PyPI over the git build. Overriding with the same git commit keeps the one Param with `serializable`.
+param = { git = "https://github.com/holoviz/param.git", rev = "6b251fb1e233a21c0cc3be3f535650949b175f28" }
 
 [pypi-dependencies]
 # pixi does not tell the PyPI solve that the git build above provides `param`, so PyPI packages
 # that need it would install Param 2.5.0 from PyPI over it. The same commit from git instead.
-param = { git = "https://github.com/holoviz/param.git", rev = "7c2a7ee80381ad312ed4b6454e5b74f9d626883e" }
+param = { git = "https://github.com/holoviz/param.git", rev = "6b251fb1e233a21c0cc3be3f535650949b175f28" }
 
 # fastmcp is the MCP client of both pydantic-ai's MCPToolset (FlowDash's MCP servers) and Lumen's
 # MCPTool, bounded to the range pydantic-ai-slim[mcp] supports; pydantic-ai-slim comes from conda-forge,
