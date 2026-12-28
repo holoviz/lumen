@@ -789,10 +789,6 @@ PLATFORM_DIVERGENCES: dict[str, tuple[tuple[str, ...], list[dict], str]] = {
         "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB on Linux "
         "and Windows may return the tied rows at row 5 in another order than on macOS, where the scenario "
         "was recorded, so add_sql's sample differs in row order alone")),
-    "california_quakes": (("linux", "win32"), [{"kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded query orders earthquakes tied on magnitude without a tie-breaker, and DuckDB on Linux "
-        "and Windows may return the tied rows in another order than on macOS, where the scenario was "
-        "recorded, so add_sql's sample differs in row order alone")),
     "largest_projects": (("linux", "win32"), [{"kind": "tool_return", "tool": "add_sql"}], (
         "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB on Linux "
         "and Windows may return the tied rows in another order than on macOS, where the scenario was "
