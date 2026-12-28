@@ -2116,6 +2116,10 @@ class _DocumentChat:
 
             self.attachments = ChatAttachments(self)
             feed.configure_chat(inspector=True, on_close=self._inspector_closed, composer_action=self.attachments.layout)
+            if feed.inspector is not None:
+                from .answers import track_citation_inspector
+
+                track_citation_inspector(feed.inspector)
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
         self._cleanup.callback(self._monitor.close)
