@@ -21,6 +21,7 @@ from narwhals.dependencies import is_polars_dataframe, is_pyarrow_table
 
 from ..pipeline import Pipeline
 from ..util import as_pandas, normalize_table_name, try_import_xarray
+from . import _duckdb_threads as duckdb_threads
 from .base import Source
 from .duckdb import DuckDBSource
 from .ingest import read_geo_file
@@ -436,7 +437,7 @@ def _add_grids(source: DuckDBSource, grids: dict) -> None:
     from xarray_sql import arrow_dataset
     for name, ds in grids.items():
         # Read lazily: DuckDB pulls record batches from the Dataset per query
-        source._connection.from_arrow(arrow_dataset(ds)).to_view(name)
+        duckdb_threads.expose(source._connection, name, arrow_dataset(ds))
         source.tables[name] = f'SELECT * FROM "{name}"'
         # So the SQL prompt knows the table is a grid, as with XArraySQLSource
         source.metadata = {**source.metadata, name: {**source.metadata.get(name, {}), "gridded": True}}
