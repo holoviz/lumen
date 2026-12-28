@@ -522,29 +522,7 @@ A query placed before its source is connected is checked against the source when
 
 ## In your own app
 
-The nodes are a FlowDash component library, so any FlowDash app can offer them:
-
-``` python
-from lumen.flowdash.app import build_routes
-import panel as pn
-
-pn.serve(build_routes(["penguins.csv"], db_path="dashboards.db"))
-```
-
-In a `flowdash serve` project, set `component_libraries = ["lumen.flowdash"]` in its `__init__.py` (or pass `--component-library lumen.flowdash`) and give the editor its sources under the `lumen.sources` key of its context:
-
-``` python
-from lumen.sources.duckdb import DuckDBSource
-
-component_libraries = ["lumen.flowdash"]
-editor_options = {"context": {"lumen.sources": {"data": DuckDBSource(uri="warehouse.duckdb")}}}
-```
-
-Each session's editor copies the `lumen.sources` dict, so adding or removing a source in one session does not reach another; the source objects themselves are shared. Without sources, a source node says how to provide them.
-
-Lumen's agent reads every source the app provides by its ref, also on a dashboard with no source node yet, and its `add_sql` places a source node for a source when no node shows it. Placing or re-pointing a source or table node with the dashboard tools (`add_node`, `set_config`) needs no approval, since a `ref` can only name a source the app already lets the agent read. A project that wants approval for them can still list them in `agent_sensitive_components`.
-
-The agent's `list_tables` lists the app's metrics with their descriptions, formats and parameters, and `add_metric` places a metric node, which needs no approval since it only names a metric the app defines. The agent prefers a metric that answers the question to writing SQL. A project sets the metrics under the `lumen.metrics` key of the context, e.g. `read_metrics(load_project("flowdash.yaml", context={"lumen.sources": sources}))` from `lumen.flowdash.metrics` and `lumen.flowdash.project`, which checks them against `sources`; `build_routes(project=...)` does that for you.
+The nodes are a FlowDash component library. To offer them in a `flowdash serve` project, or to serve Lumen's routes from your own Panel app, see [Add your own components](../how-to/extend/components.md) and [Embed Lumen in your app](../how-to/extend/embed.md).
 
 ## What's removed in 2.0
 
