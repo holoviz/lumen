@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import ssl
-import tempfile
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -853,7 +852,7 @@ async def test_s3_egress_virtual_hosted_style_scopes_origin_and_excludes():
     assert port_store.client_options['proxy_excludes'] == 'company-reports.objects.example.org'
 
 
-async def test_s3_egress_blocks_cross_host_redirect_and_https_downgrade():
+async def test_s3_egress_blocks_cross_host_redirect_and_https_downgrade(tmp_path):
     obstore = pytest.importorskip('obstore')
     x509 = pytest.importorskip('cryptography.x509')
     from cryptography.hazmat.primitives import hashes, serialization
@@ -911,47 +910,46 @@ async def test_s3_egress_blocks_cross_host_redirect_and_https_downgrade():
         .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address('127.0.0.1'))]), critical=False)
         .sign(key, hashes.SHA256())
     )
-    with tempfile.NamedTemporaryFile(suffix='.pem') as cert_file, tempfile.NamedTemporaryFile(suffix='.pem') as key_file:
-        cert_file.write(cert.public_bytes(serialization.Encoding.PEM))
-        cert_file.flush()
-        key_file.write(key.private_bytes(
-            serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption(),
-        ))
-        key_file.flush()
-        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ssl_ctx.load_cert_chain(cert_file.name, key_file.name)
+    cert_path = tmp_path / 'cert.pem'
+    key_path = tmp_path / 'key.pem'
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption(),
+    ))
+    ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ssl_ctx.load_cert_chain(cert_path, key_path)
 
-        async def downgrade_redirector(reader, writer):
-            await reader.readuntil(b'\r\n\r\n')
-            loc = f'http://127.0.0.1:{target_port}/secret'
-            writer.write(f'HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'.encode())
-            await writer.drain()
-            writer.close()
+    async def downgrade_redirector(reader, writer):
+        await reader.readuntil(b'\r\n\r\n')
+        loc = f'http://127.0.0.1:{target_port}/secret'
+        writer.write(f'HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'.encode())
+        await writer.drain()
+        writer.close()
 
-        https_srv = await asyncio.start_server(downgrade_redirector, '127.0.0.1', 0, ssl=ssl_ctx)
-        https_port = https_srv.sockets[0].getsockname()[1]
-        try:
-            tls_store = obstore.store.S3Store(
-                BUCKET, region='us-east-1',
-                endpoint=f'https://127.0.0.1:{https_port}', aws_endpoint_url_s3=f'https://127.0.0.1:{https_port}',
-                skip_signature=True,
-                client_options={
-                    'allow_http': False,
-                    'allow_invalid_certificates': True,
-                    'proxy_url': 'http://127.0.0.1:1',
-                    'proxy_excludes': '127.0.0.1',
-                },
-                retry_config={'max_retries': 0},
-            )
-            with pytest.raises(DocumentError) as err:
-                await ObstoreBackend(tls_store).get('reports/a.pdf')
-            assert err.value.code == 'redirect'
-            assert not target_hit
-        finally:
-            https_srv.close()
-            await https_srv.wait_closed()
-            target_srv.close()
-            await target_srv.wait_closed()
+    https_srv = await asyncio.start_server(downgrade_redirector, '127.0.0.1', 0, ssl=ssl_ctx)
+    https_port = https_srv.sockets[0].getsockname()[1]
+    try:
+        tls_store = obstore.store.S3Store(
+            BUCKET, region='us-east-1',
+            endpoint=f'https://127.0.0.1:{https_port}', aws_endpoint_url_s3=f'https://127.0.0.1:{https_port}',
+            skip_signature=True,
+            client_options={
+                'allow_http': False,
+                'allow_invalid_certificates': True,
+                'proxy_url': 'http://127.0.0.1:1',
+                'proxy_excludes': '127.0.0.1',
+            },
+            retry_config={'max_retries': 0},
+        )
+        with pytest.raises(DocumentError) as err:
+            await ObstoreBackend(tls_store).get('reports/a.pdf')
+        assert err.value.code == 'redirect'
+        assert not target_hit
+    finally:
+        https_srv.close()
+        await https_srv.wait_closed()
+        target_srv.close()
+        await target_srv.wait_closed()
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Local storage requires POSIX')
