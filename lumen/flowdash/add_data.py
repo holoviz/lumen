@@ -720,12 +720,17 @@ class AddDataDialog(Viewer):
         self._picked += 1
         picked = self._picked
         # The file shown is being replaced: nothing may add it, by click or by an Enter
-        # pressed before, while the new one's sheets are listed.
+        # pressed before or after, while the new one's sheets are listed.
         self._run += 1
         self._pending_enter = None
-        self._previewing.visible = False
-        self._preview, self._source = None, None
-        self._sync_submit()
+        with pn.io.hold():
+            self._content, self._filename, self._preview, self._source = None, "", None, None
+            self._preview_pane.object = ""
+            self._previewing.visible = False
+            self._chosen.object = escape_markdown(f"Reading {filename}")
+            self._file.label = "Choose a file"
+            self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
+            self._sync_submit()
         sheets = None
         if extension_of(filename) == "xlsx" and self.uploads.refusal(filename, len(content), self._app) is None:
             sheets = await asyncio.to_thread(excel_sheets, content)

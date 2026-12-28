@@ -76,6 +76,7 @@ def test_an_admin_saves_a_corrected_metric_and_points_the_kpi_at_it(page, tmp_pa
     dialog = page.locator(".lumen-save-metric")
     expect(dialog.get_by_text("They agree.")).to_be_visible(timeout=15000)
     expect(dialog.locator(".lumen-save-metric-now")).to_contain_text("14")
+    expect(dialog.get_by_label("Name", exact=True)).to_be_focused()
     dialog.locator(".lumen-save-metric-name input").fill("capacity")
     dialog.locator(".ace_editor").first.click()
     page.keyboard.press("ControlOrMeta+A")

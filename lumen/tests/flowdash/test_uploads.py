@@ -1010,6 +1010,12 @@ async def test_picking_a_new_file_stops_the_old_one_being_added(uploads, deferre
     _enter(dialog._name)
     await dialog._on_submit()
     assert dialog._submit.clicks == clicks and uploads.uploads() == [] and dialog._dialog.open
+    # Renaming starts no preview of the old file, so an Enter in the new name has nothing to add.
+    assert dialog._content is None and dialog._file.label == "Choose a file"
+    assert "sales.csv" not in dialog._chosen.object
+    _enter(dialog._name, "replacement_table")
+    deferred.finish()
+    assert dialog._submit.clicks == clicks and uploads.uploads() == [] and dialog._dialog.open
     release.set()
     await picking
     assert dialog._filename == "new.xlsx"
