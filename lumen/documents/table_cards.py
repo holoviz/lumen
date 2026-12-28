@@ -134,7 +134,7 @@ _SUFFIX_UNITS: Mapping[str, str] = {
     'km': 'km', 'mi': 'mi', 'miles': 'mi', 'meters': 'm', 'metres': 'm', 'cm': 'cm', 'mm': 'mm', 'ft': 'ft',
     'celsius': 'C', 'fahrenheit': 'F', 'kelvin': 'K', 'degc': 'C', 'degf': 'F',
     'mb': 'MB', 'gb': 'GB', 'tb': 'TB', 'kb': 'KB', 'bytes': 'bytes', 'hz': 'Hz', 'khz': 'kHz', 'mhz': 'MHz',
-    'mph': 'mph', 'kph': 'km/h', 'knots': 'kt', 'bar': 'bar', 'psi': 'psi', 'pa': 'Pa', 'kpa': 'kPa',
+    'mph': 'mph', 'kph': 'km/h', 'knots': 'kn', 'bar': 'bar', 'psi': 'psi', 'pa': 'Pa', 'kpa': 'kPa',
     'liters': 'L', 'litres': 'L', 'ml': 'mL', 'gal': 'gal', 'sqft': 'sq ft', 'sqm': 'sq m',
 }
 
