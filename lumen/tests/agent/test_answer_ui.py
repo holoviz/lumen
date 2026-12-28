@@ -212,20 +212,29 @@ async def test_a_source_outside_the_chats_data_offers_the_whole_source(ctx, sess
     assert notice.actions[0].arguments["chip"]["id"] == chip_id("energy")
 
 
-async def test_a_table_turned_off_raises_a_warning_with_open_in_data(ctx, session):
+#: The Explore feed can navigate to the Data section; the dashboard drawer's chat gets no feed.
+EXPLORE_FEED = SimpleNamespace(page_actions={"navigate": lambda url: None})
+
+
+@pytest.mark.parametrize(("feed", "opens"), [(EXPLORE_FEED, True), (None, False)], ids=["explore", "drawer"])
+async def test_a_table_turned_off_raises_a_warning_with_open_in_data(ctx, session, feed, opens):
     session.editor.context[CATALOG_KEY] = Catalog({"data": frozenset({"salaries"})})
     for tool in (
         lambda: ran(describe_table(ctx, "salaries")),
         lambda: ran(run_sql(ctx, "SELECT AVG(salary) FROM salaries")),
         lambda: retried(add_sql(ctx, "data", "pay", "SELECT * FROM salaries")),
     ):
-        notice = notice_for(call("describe_table", {"table": "salaries"}, await tool()))
+        notice = notice_for(call("describe_table", {"table": "salaries"}, await tool()), feed=feed)
         assert notice.severity == "warning"
         assert notice.title == "salaries is switched off for the assistant"
         assert not notice.highlight_scope
-        open_it, why = notice.actions
-        assert (open_it.label, open_it.action) == ("Open salaries in Data", "lumen.open_table")
-        assert open_it.arguments == {"ref": "data", "table": "salaries"}
+        *open_it, why = notice.actions
+        if opens:
+            (open_it,) = open_it
+            assert (open_it.label, open_it.action) == ("Open salaries in Data", "lumen.open_table")
+            assert open_it.arguments == {"ref": "data", "table": "salaries"}
+        else:
+            assert open_it == []
         assert (why.label, why.action, why.quiet) == ("Why is it off?", "details", True)
         assert "An admin switched salaries off for the assistant in the Data section's catalog" in notice.details
 

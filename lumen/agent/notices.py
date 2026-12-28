@@ -115,8 +115,11 @@ def _named(ref: str | None, tables: tuple[str, ...]) -> str:
     return f"{ref} {IN} {names}" if ref else names
 
 
-def notice(refusal: Refusal) -> ChatNotice:
-    """The notice saying what ``refusal`` refused, with what to do about it."""
+def notice(refusal: Refusal, navigable: bool = True) -> ChatNotice:
+    """
+    The notice saying what ``refusal`` refused, with what to do about it,
+    offering to open a table in Data only when the chat is ``navigable``.
+    """
     ref, tables = refusal.ref, refusal.tables
     where = _named(ref, tables)
     if refusal.kind == "scope":
@@ -144,7 +147,8 @@ def notice(refusal: Refusal) -> ChatNotice:
         if ref and tables:
             arguments = {"ref": ref, "table": table}
             actions = (
-                NoticeAction(f"Open {table} in Data", "lumen.open_table", arguments, icon="table_view"),
+                *((NoticeAction(f"Open {table} in Data", "lumen.open_table", arguments, icon="table_view"),)
+                  if navigable else ()),
                 NoticeAction("Why is it off?", "details", quiet=True),
             )
         return ChatNotice(
@@ -165,14 +169,23 @@ def notice(refusal: Refusal) -> ChatNotice:
 
 def refusal_notice(
     _args: Mapping[str, Any], result: Any, tool_call_id: str | None = None, run_id: str | None = None,
+    feed: Any = None,
 ) -> ChatNotice | None:
-    """The notice for the tool call ``tool_call_id`` of the run ``run_id`` when its ``result`` is the refusal it recorded."""
+    """
+    The notice for the tool call ``tool_call_id`` of the run ``run_id`` when
+    its ``result`` is the refusal it recorded. Only a ``feed`` that can
+    navigate, unlike the dashboard drawer's chat, offers to open a table.
+    """
     refusal = refusal_of(result, tool_call_id, run_id)
-    return notice(refusal) if refusal is not None else None
+    return notice(refusal, _navigator(feed) is not None) if refusal is not None else None
+
+
+def _navigator(feed: Any):
+    return getattr(feed, "page_actions", {}).get("navigate")
 
 
 def _navigate(feed: Any, url: str) -> bool:
-    navigate = getattr(feed, "page_actions", {}).get("navigate")
+    navigate = _navigator(feed)
     if navigate is None:
         return False
     navigate(url)
@@ -194,7 +207,7 @@ REFUSING_TOOLS = (
 
 
 def register() -> None:
-    """Raise Lumen's refusals as notices of a chat's answers, and carry out their actions."""
+    """Raise Lumen's refusals as notices above a chat's input, and carry out their actions."""
     for tool in REFUSING_TOOLS:
         register_chat_notice(tool, refusal_notice)
     register_notice_action("lumen.open_table", open_table)

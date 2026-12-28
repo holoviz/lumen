@@ -1431,3 +1431,39 @@ def test_ollama_document_session_resolves_the_model(library):
 
     with closing(DocumentAgentSession('ollama:gpt-oss:20b', library)) as session:
         assert session.model.model_name == 'gpt-oss:20b'
+
+
+def _document_notices(host, surface):
+    from lumen.flowdash.documents import DOCUMENT_NOTICE_ID
+
+    stack = host.agent_session.surface_notices(surface).stack
+    return [item for item in stack.items if item['id'] == DOCUMENT_NOTICE_ID]
+
+
+@pytest.mark.parametrize(('kind', 'surface'), [('chat', 'explore'), ('dashboard', 'assistant')])
+@pytest.mark.parametrize('reason', ['missing', 'unindexed'])
+async def test_hosted_refused_question_says_why_above_its_composer(hosted, kind, surface, reason):
+    """A question refused for its documents says why above the composer it was asked in, until the documents change."""
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
+    from lumen.tests.flowdash._documents import publish
+
+    host = hosted.open(kind=kind)
+    other = 'assistant' if surface == 'explore' else 'explore'
+    if reason == 'missing':
+        _scope(host, DOCUMENT_PREFIX + 'missing')
+        title, text = 'Pick a document or collection', 'Pick an available document or collection to ask about.'
+    else:
+        collection = hosted.owner.create_collection()
+        hosted.owner.set_policy(collection, Policy(assistant=True))
+        for i in range(11):
+            publish(hosted.service, collection, f'{i}.pdf')
+        _scope(host, COLLECTION_PREFIX + collection)
+        title, text = 'Wait for indexing', 'Wait for indexing or select fewer, smaller documents.'
+    slot = await _ask(host, surface=surface)
+    assert not hosted.calls and not slot.visible
+    (row,) = _document_notices(host, surface)
+    assert (row['severity'], row['title'], row['text']) == ('info', title, text)
+    assert not _document_notices(host, other)
+    _scope(host, COLLECTION_PREFIX + hosted.key)
+    assert not _document_notices(host, surface)

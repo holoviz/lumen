@@ -179,7 +179,7 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     follow_up.press("Enter")
     expect(page.get_by_text("The readings are outside this chat's data.")).to_have_count(2, timeout=30000)
     # The answer that needed readings keeps a marker; the stack holds only the latest answer's notices.
-    expect(page.locator(".pa-notices").get_by_text("Needs local › readings, outside this chat")).to_have_count(1)
+    expect(page.locator(".pa-notices").get_by_text("Needs local \u203a readings, outside this chat")).to_have_count(1)
     expect(stack.locator(".pa-ns-row")).to_have_count(0)
 
 
@@ -187,9 +187,9 @@ OFF = "uploads:\n  enabled: true\ncatalog:\n  local:\n    tables:\n      reading
 
 
 @pytest.mark.parametrize(("kind", "severity", "title", "buttons"), [
-    ("scope", "info", "Needs local › readings, outside this chat", ["Add readings to this chat", "Ask in a new chat"]),
+    ("scope", "info", "Needs local \u203a readings, outside this chat", ["Add readings to this chat", "Ask in a new chat"]),
     ("turned_off", "warning", "readings is switched off for the assistant", ["Open readings in Data", "Why is it off?"]),
-    ("access", "warning", "You don't have access to local › readings", []),
+    ("access", "warning", "You don't have access to local \u203a readings", []),
 ])
 def test_each_refusal_shows_its_notice_in_the_stack_above_the_composer(
     page, tmp_path, monkeypatch, scripted, kind, severity, title, buttons
@@ -224,3 +224,5 @@ def test_each_refusal_shows_its_notice_in_the_stack_above_the_composer(
         expect(row.locator(".pa-ns-details")).to_contain_text(
             "An admin switched readings off for the assistant in the Data section's catalog"
         )
+        row.get_by_role("button", name="Open readings in Data").click()
+        expect(page).to_have_url(re.compile(r"/data\?table=local\.readings"), timeout=15000)

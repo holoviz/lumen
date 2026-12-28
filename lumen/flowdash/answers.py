@@ -1,7 +1,7 @@
 """
 What Lumen gives the answers of FlowDash's chats: headers in words for the
 columns of an answer's table, from the catalog's column descriptions, and
-the navigation the notices under an answer use to open a table in Data.
+the navigation a notice above the chat's composer uses to open a table in Data.
 The citation inspector rechecks access before showing a verified passage.
 
 Lumen has no SQL editor of its own in FlowDash, so a card's SQL tab offers

@@ -97,6 +97,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 12
+#: The id of the notice above a document chat's composer saying why a question was not sent.
+DOCUMENT_NOTICE_ID = "lumen.documents"
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
 
@@ -198,10 +200,6 @@ def _answer(output: str, turn: DocumentTurn) -> str:
         terms = ", ".join(f'“{query}”' for query in turn.searches)
         parts.append(_chat_text(f"Searched the local PDFs for {terms}."))
     return "\n\n".join(parts)
-
-
-#: The id of the notice above a document chat's composer saying why a question was not sent.
-NOTICE = "lumen.documents"
 
 
 def _document_page(root: str, model: str):
@@ -2031,16 +2029,22 @@ class _DocumentChat:
                 selection.answer.close()
 
     def notice(self, surface, title, text):
-        """Show ``title`` and ``text`` above the composer of ``surface`` until the next question or a change of the chat's documents."""
+        """
+        Show ``title`` and ``text`` above the composer of ``surface`` until the
+        next question or a change of the chat's documents.
+
+        Unlike ``AgentSession.show_notice``, a surface without a composer gets
+        ``text`` alone in a snackbar: each title summarises its text, so the
+        two joined would say the same thing twice.
+        """
         notices = self.app.agent_session.surface_notices(surface)
         if notices is None:
             self.app._notify("info", text)
         else:
-            notices.show(NOTICE, ChatNotice("info", title, text))
+            notices.show(DOCUMENT_NOTICE_ID, ChatNotice("info", title, text))
 
     def clear_notice(self, surface):
-        if (notices := self.app.agent_session.surface_notices(surface)) is not None:
-            notices.clear(NOTICE)
+        self.app.agent_session.show_notice(surface, DOCUMENT_NOTICE_ID, None)
 
     def forget(self, *_):
         self.previous = self.followup = None
@@ -2151,6 +2155,7 @@ class _DocumentChat:
                     selection.refresh(selected, files)
                 continue
             del turns.scopes[key]
+            surfaces = {selection.run.surface for selection in views}
             for selection in views:
                 surface = selection.run.surface
                 selection.dispose()
@@ -2161,7 +2166,11 @@ class _DocumentChat:
                     self.previous = None
             if current is not None and key == current.asset_id:
                 self.app.editor.explore_feed._sync_scope()
-                self.notice("explore", "Select your documents again", "Document access or contents changed. Select your documents again.")
+                # A chat picks its documents in Explore's composer, a dashboard in the drawer's picker.
+                surfaces = surfaces or {"explore" if current.kind == CHAT_KIND else "assistant"}
+            # After _sync_scope, whose change of scope clears the stacks.
+            for surface in sorted(surfaces):
+                self.notice(surface, "Select your documents again", "Document access or contents changed. Select your documents again.")
 
     def files(self, requested=None):
         from ..data.sharing import sharing

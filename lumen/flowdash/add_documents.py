@@ -32,6 +32,9 @@ from .doc_viewer_pane import _chip_text, plain_text
 from .document_connections import PROVIDERS, SCHEDULE, RemoteSetup
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
+#: The id of the notice holding a chat's questions back while a PDF attached to it uploads.
+UPLOAD_WAIT_ID = 'lumen.upload_wait'
+
 _ERRORS = {
     'format': 'Choose a PDF, Markdown, HTML, text or Office (.docx, .pptx, .xlsx) file.',
     'encoding': 'Save the file as UTF-8 and retry.',
@@ -441,10 +444,6 @@ class AddDocuments:
                 self._progress(snapshot.upload_progress)
 
 
-#: The id of the notice holding a chat's questions back while a PDF attached to it uploads.
-UPLOAD_WAIT = 'lumen.upload_wait'
-
-
 class ChatAttachments(AddDocuments):
     """One composer per session. A pending drop belongs to one open chat only."""
 
@@ -594,7 +593,7 @@ class ChatAttachments(AddDocuments):
     def wait_for_upload(self, run=None):
         if not self._pending:
             return False
-        self.feed.notices.show(UPLOAD_WAIT, ChatNotice('info', 'Wait for the upload', 'Wait for the upload or remove it from this chat.'),
+        self.feed.notices.show(UPLOAD_WAIT_ID, ChatNotice('info', 'Wait for the upload', 'Wait for the upload or remove it from this chat.'),
                                dismissible=False)
         if (run is not None and self._active() and self._asset.asset_id == run.chat_id and
                 self._composer is not None and not self._composer.value_input):
@@ -717,7 +716,7 @@ class ChatAttachments(AddDocuments):
 
     def _render(self):
         if not self._pending:
-            self.feed.notices.clear(UPLOAD_WAIT)
+            self.feed.notices.clear(UPLOAD_WAIT_ID)
         chips = []
         current = self._current_chat()
         scope = self.chat.turns.scopes.get(self._asset.asset_id, ()) if current else ()

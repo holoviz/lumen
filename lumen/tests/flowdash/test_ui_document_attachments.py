@@ -224,6 +224,12 @@ def test_drop_waits_for_publication_and_removal_keeps_the_file(page, chat):
     expect(consent).not_to_contain_text('Baseline.pdf')
 
 
+def _upload_wait(page):
+    """The row above the chat's composer holding its questions back while a PDF uploads."""
+    stack = page.locator('.flowdash-explore').get_by_role('region', name='Notices')
+    return stack.locator('.pa-ns-row.sev-info').filter(has_text='Wait for the upload')
+
+
 def test_enter_during_upload_keeps_the_follow_up_until_ready(page, chat):
     serve, _, _, gate, calls = chat
     draft = serve(page)
@@ -231,11 +237,14 @@ def test_enter_during_upload_keeps_the_follow_up_until_ready(page, chat):
     expect(page.get_by_text('Baseline.pdf · Queued')).to_be_visible()
     draft.fill('How does that compare?')
     draft.press('Enter')
-    expect(page.get_by_text('Wait for the upload or remove it from this chat.')).to_be_visible()
+    wait = _upload_wait(page)
+    expect(wait).to_contain_text('Wait for the upload or remove it from this chat.')
+    expect(wait.get_by_role('button', name=re.compile('Dismiss', re.IGNORECASE))).to_have_count(0)
     expect(page.get_by_text('This private answer could not be shown.')).to_have_count(0)
     expect(draft).to_have_value('How does that compare?')
     gate.set()
     expect(page.get_by_text('Baseline.pdf · Ready')).to_be_visible(timeout=15000)
+    expect(wait).to_have_count(0)
     expect(page.get_by_text('This private answer could not be shown.')).to_have_count(0)
     expect(draft).to_have_value('How does that compare?')
     assert len(calls) == 1
@@ -255,11 +264,13 @@ def test_remove_pending_file_after_enter_and_send_the_same_draft(page, chat):
     expect(queued).to_be_visible()
     draft.fill('Explain that measurement.')
     draft.press('Enter')
-    expect(page.get_by_text('Wait for the upload or remove it from this chat.')).to_be_visible()
+    wait = _upload_wait(page)
+    expect(wait).to_contain_text('Wait for the upload or remove it from this chat.')
     expect(draft).to_have_value('Explain that measurement.')
     expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible()
     queued.click()
     expect(queued).to_have_count(0)
+    expect(wait).to_have_count(0)
     expect(draft).to_have_value('Explain that measurement.')
     draft.press('Enter')
     consent = page.locator('.fd-private-answer:visible')
