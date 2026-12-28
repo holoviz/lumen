@@ -11,7 +11,9 @@ from typing import (
 import panel as pn
 import param  # type: ignore
 
-from panel.ui import Select
+from panel.ui import (
+    AutocompleteInput, Column, Select, StaticText,
+)
 from panel.util import classproperty
 from panel.widgets.base import WidgetBase
 
@@ -255,6 +257,10 @@ class WidgetFilter(BaseWidgetFilter):
     empty_select = param.Boolean(default=True, doc="""
         Add an option to Select widgets to indicate no filtering.""")
 
+    fuzzy_match = param.Boolean(default=True, doc="""
+        When True, match non-exact text inputs against categorical options
+        using aliases, abbreviations and typo tolerance.""")
+
     max_options = param.Integer(default=500, doc="""
         Maximum number of options to render.""")
 
@@ -346,12 +352,126 @@ class WidgetFilter(BaseWidgetFilter):
             elif isinstance(value, list) and schema['type'] == 'enum' and not (set(schema['enum']) - set(value)):
                 return
         if not hasattr(self.widget.param.value, 'serialize') or value is None:
-            return value
+            resolved = value
         else:
-            value = self.widget.param.value.serialize(value)
-            if isinstance(value, list) and isinstance(self.widget.value, tuple):
-                return self.widget.value
-            return value
+            resolved = self.widget.param.value.serialize(value)
+            if isinstance(resolved, list) and isinstance(self.widget.value, tuple):
+                resolved = self.widget.value
+        if self.fuzzy_match and self.field in self.schema:
+            enum = self.schema[self.field].get('enum')
+            if isinstance(enum, list) and enum and all(isinstance(v, str) for v in enum):
+                resolved = self._resolve_fuzzy(resolved, enum)
+        return resolved
+
+    @staticmethod
+    def _resolve_fuzzy(value: Any, enum: list[str]) -> Any:
+        from ..documents.value_index import match_value_candidates
+
+        exact = set(enum)
+        if isinstance(value, str) and value and value not in exact:
+            res = match_value_candidates(value, enum, limit=4)
+            return res.best.value if res.best is not None else value
+        if isinstance(value, list):
+            out = []
+            for item in value:
+                if isinstance(item, str) and item and item not in exact:
+                    res = match_value_candidates(item, enum, limit=4)
+                    out.append(res.best.value if res.best is not None else item)
+                else:
+                    out.append(item)
+            return out
+        return value
+
+
+class SemanticFilter(BaseWidgetFilter):
+    """
+    `SemanticFilter` matches free-text input (abbreviations, aliases, typos)
+    against a categorical column's indexed or schema distinct values and shows
+    the resolved value to the user.
+    """
+
+    matched_note = param.String(default='', doc="""
+        Human-readable note describing any fuzzy value resolution.""")
+
+    filter_type: ClassVar[str] = 'semantic'
+
+    _internal_params: ClassVar[list[str]] = ['name', 'schema', 'matched_note']
+
+    def __init__(self, **params):
+        self._value_index = params.pop('value_index', None)
+        self._source_ref = params.pop('source_ref', None)
+        super().__init__(**params)
+        options = self._known_values()
+        self.widget = AutocompleteInput(
+            label=self.label or self.field,
+            options=options,
+            restrict=False,
+            search_strategy='includes',
+            case_sensitive=False,
+            sizing_mode='stretch_width',
+            disabled=self.disabled,
+            visible=self.visible,
+        )
+        self._status = StaticText(value='', visible=False)
+        val = self.value
+        if val is not None:
+            self.widget.value = val
+        elif self.default is not None:
+            self.widget.value = self.value = self.default
+        self.widget.link(
+            self, bidirectional=True, disabled='disabled', label='label', value='value', visible='visible'
+        )
+        self.param.watch(self._update_match_note, 'value')
+        self._update_match_note()
+        self._setup_sync()
+
+    def _known_values(self) -> list[str]:
+        if self._value_index is not None and self._source_ref and self.table:
+            entry = self._value_index.get_values(self._source_ref, self.table, self.field)
+            if entry is not None:
+                return [v for v, _ in entry[0]]
+        schema = (self.schema or {}).get(self.field, {})
+        enum = schema.get('enum') if isinstance(schema, dict) else None
+        return [str(v) for v in enum if v is not None] if isinstance(enum, list) else []
+
+    def _resolve(self, raw: Any) -> tuple[Any, str]:
+        if not isinstance(raw, str) or not raw.strip():
+            return None, ''
+        from ..documents.value_index import match_value_candidates
+
+        if self._value_index is not None and self._source_ref and self.table:
+            res = self._value_index.match(self._source_ref, self.table, self.field, raw, limit=4)
+        else:
+            options = self._known_values()
+            res = match_value_candidates(raw, options, limit=4) if options else None
+        if res is None:
+            return raw, ''
+        if res.best is not None:
+            if res.best.value != raw:
+                return res.best.value, f'Matched {raw!r} to {res.best.value!r} ({res.best.reason})'
+            return res.best.value, ''
+        if res.matches:
+            choices = ', '.join(repr(m.value) for m in res.matches[:3])
+            return raw, f'Closest values: {choices}'
+        return raw, ''
+
+    def _update_match_note(self, *events) -> None:
+        _, note = self._resolve(self.value)
+        self.matched_note = note
+        self._status.value = note
+        self._status.visible = bool(note)
+
+    @property
+    def panel(self) -> Viewable:
+        widget = super().panel
+        status = self._status.clone()
+        self._status.link(status, value='value', visible='visible')
+        return Column(widget, status, sizing_mode='stretch_width')
+
+    @property
+    def query(self) -> Any:
+        resolved, _ = self._resolve(self.widget.value)
+        return resolved
 
 
 class ParamFilter(Filter):
