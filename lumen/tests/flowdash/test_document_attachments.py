@@ -22,13 +22,13 @@ from lumen.documents import DocumentError, PageGeometry
 from lumen.documents.connectors.upload import Destination
 from lumen.documents.extractors import ocr
 from lumen.documents.models import OCRWord, Page, Version
-from lumen.flowdash.add_documents import ChatAttachments
+from lumen.flowdash.add_documents import UPLOAD_WAIT, ChatAttachments
 from lumen.flowdash.answers import CitationAnswer
 from lumen.flowdash.doc_viewer_pane import (
     SourcePreview, _chip_text, ocr_layer_words, selected_anchor,
     supports_ocr_layers,
 )
-from lumen.flowdash.documents import _DocumentChat
+from lumen.flowdash.documents import NOTICE, _DocumentChat
 from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 from lumen.tests.documents.test_index import page
 
@@ -135,10 +135,18 @@ def test_answer_finishing_during_upload_keeps_the_follow_up(uploading):
     uploading._composer.param.update(disabled_enter=False, loading=False)
     run = SimpleNamespace(surface='explore', chat_id='chat', question='Compare them.')
     assert _DocumentChat.begin(chat, run) is None
-    chat.app._notify.assert_called_once_with('info', 'Wait for the upload or remove it from this chat.')
+    (nid, notice), kwargs = uploading.feed.notices.show.call_args
+    assert (nid, notice.severity, notice.text, kwargs) == (
+        UPLOAD_WAIT, 'info', 'Wait for the upload or remove it from this chat.', {'dismissible': False},
+    )
+    chat.app._notify.assert_not_called()
     assert uploading._composer.value_input == run.question
     assert chat.previous is previous
     assert uploading.mention is mention
+    uploading.feed.notices.clear.reset_mock()
+    uploading.mention = None
+    uploading._remove_pending(SimpleNamespace(obj=uploading._progress_chip))
+    uploading.feed.notices.clear.assert_called_with(UPLOAD_WAIT)
 
 
 @pytest.mark.parametrize('next_input', ['', 'New text'])
@@ -555,3 +563,20 @@ async def test_documents_view_ocr_request_real_store_refresh_and_fail_closed(tmp
     )
     assert await DocumentsView._ocr_requested(view, None, reader, 2, 0) is None
     assert view._unavailable.call_count == 2
+
+
+@pytest.mark.parametrize('surface', ['explore', 'assistant'])
+def test_a_refused_question_says_why_above_the_composer_of_its_surface(surface):
+    chat = Mock()
+    notices = chat.app.agent_session.surface_notices.return_value
+    _DocumentChat.notice(chat, surface, 'Pick a document or collection', 'Pick an available document or collection to ask about.')
+    chat.app.agent_session.surface_notices.assert_called_with(surface)
+    (nid, notice), _ = notices.show.call_args
+    assert (nid, notice.severity, notice.title) == (NOTICE, 'info', 'Pick a document or collection')
+    chat.app._notify.assert_not_called()
+    _DocumentChat.clear_notice(chat, surface)
+    notices.clear.assert_called_with(NOTICE)
+
+    chat.app.agent_session.surface_notices.return_value = None
+    _DocumentChat.notice(chat, surface, 'Pick a document or collection', 'Pick an available document or collection to ask about.')
+    chat.app._notify.assert_called_once_with('info', 'Pick an available document or collection to ask about.')

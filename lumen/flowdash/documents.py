@@ -37,6 +37,7 @@ from panel_flowdash.admin import project_admins
 from panel_flowdash.admin.access import (
     admin_names, is_admin, shared_password_sign_in,
 )
+from panel_flowdash.agent import ChatNotice
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.asset_store import CHAT_KIND, AssetStoreError
 from panel_flowdash.auth import Identity
@@ -197,6 +198,10 @@ def _answer(output: str, turn: DocumentTurn) -> str:
         terms = ", ".join(f'“{query}”' for query in turn.searches)
         parts.append(_chat_text(f"Searched the local PDFs for {terms}."))
     return "\n\n".join(parts)
+
+
+#: The id of the notice above a document chat's composer saying why a question was not sent.
+NOTICE = "lumen.documents"
 
 
 def _document_page(root: str, model: str):
@@ -2025,8 +2030,22 @@ class _DocumentChat:
             if selection and selection.answer:
                 selection.answer.close()
 
+    def notice(self, surface, title, text):
+        """Show ``title`` and ``text`` above the composer of ``surface`` until the next question or a change of the chat's documents."""
+        notices = self.app.agent_session.surface_notices(surface)
+        if notices is None:
+            self.app._notify("info", text)
+        else:
+            notices.show(NOTICE, ChatNotice("info", title, text))
+
+    def clear_notice(self, surface):
+        if (notices := self.app.agent_session.surface_notices(surface)) is not None:
+            notices.clear(NOTICE)
+
     def forget(self, *_):
         self.previous = self.followup = None
+        for surface in ("explore", "assistant"):
+            self.clear_notice(surface)
         if self._restored:
             self.hide_history()
         updating = self.attachments and self.attachments.updating
@@ -2142,7 +2161,7 @@ class _DocumentChat:
                     self.previous = None
             if current is not None and key == current.asset_id:
                 self.app.editor.explore_feed._sync_scope()
-                self.app._notify("info", "Document access or contents changed. Select your documents again.")
+                self.notice("explore", "Select your documents again", "Document access or contents changed. Select your documents again.")
 
     def files(self, requested=None):
         from ..data.sharing import sharing
@@ -2228,6 +2247,7 @@ class _DocumentChat:
     def begin(self, run):
         if self.session is None:
             return None
+        self.clear_notice(run.surface)
         attachments = self.attachments if run.surface == 'explore' else None
         if attachments and attachments.wait_for_upload(run):
             return None
@@ -2238,13 +2258,13 @@ class _DocumentChat:
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)
         if not files:
-            self.app._notify("info", "Pick an available document or collection to ask about.")
+            self.notice(run.surface, "Pick a document or collection", "Pick an available document or collection to ask about.")
             return None
         selection = _Selection(self, run, files, self.generation, mention)
         if not selection.current():
             return None
         if not selection.direct and not any(d.indexed for d in files):
-            self.app._notify("info", "Wait for indexing or select fewer, smaller documents.")
+            self.notice(run.surface, "Wait for indexing", "Wait for indexing or select fewer, smaller documents.")
             return None
         selection.caption = pn.ui.Typography(escape_markdown(selection.coverage), variant="caption")
         self._views[run.surface] = selection
@@ -2385,7 +2405,7 @@ class _PrivateRequest:
         if selection.mention:
             selected = await turn.reissue([selection.mention.citation], '')
             if not selected:
-                chat.app._notify('info', 'Select the passage again in the current documents.')
+                chat.notice(run.surface, 'Select the passage again', 'Select the passage again in the current documents.')
                 raise unavailable()
         question = ''
         if prior := await self._prior(library):

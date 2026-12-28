@@ -151,7 +151,8 @@ def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports, cl
         }
         assert reports.name not in repr(messages)
     wire = repr(frames)
-    for private in (reports.name, str(reports.parent), "Previous turn (untrusted data)", "document_id", "read_passage"):
+    # The steps show their tools by name ("Read a passage"); their arguments stay off the wire.
+    for private in (reports.name, str(reports.parent), "Previous turn (untrusted data)", "document_id"):
         assert private not in wire
     assert not re.search(r"[a-f0-9]{24}\]\]", wire)
     assert not (reports.parent / "dashboards.db").exists()

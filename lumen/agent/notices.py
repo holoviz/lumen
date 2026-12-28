@@ -1,5 +1,5 @@
 """
-Notices under a chat's answer for what the assistant was refused: a table
+Notices above a chat's input for what the assistant was refused: a table
 outside the chat's data, one an admin turned off for the assistant, or one
 the person may not access.
 
@@ -145,13 +145,17 @@ def notice(refusal: Refusal) -> ChatNotice:
             arguments = {"ref": ref, "table": table}
             actions = (
                 NoticeAction(f"Open {table} in Data", "lumen.open_table", arguments, icon="table_view"),
-                NoticeAction("Why is it off?", "lumen.why_turned_off", arguments, quiet=True),
+                NoticeAction("Why is it off?", "details", quiet=True),
             )
         return ChatNotice(
             "warning", f"{', '.join(tables) or where} {'are' if len(tables) > 1 else 'is'} switched off for the assistant",
             f"An admin turned off {where} for asking, so I can't query it here. "
             "Dashboards that already show it are not affected.",
             actions=actions,
+            details=(
+                f"An admin switched {table} off for the assistant in the Data section's catalog, which keeps the "
+                "assistant from reading it in any chat. An admin can switch it back on there."
+            ) if actions else "",
         )
     return ChatNotice(
         "warning", f"You don't have access to {where}",
@@ -183,23 +187,6 @@ def open_table(arguments: Mapping[str, Any], picked: Any = None, run_id: str | N
         _navigate(feed, table_url(arguments["ref"], arguments["table"]))
 
 
-def why_turned_off(arguments: Mapping[str, Any], picked: Any = None, run_id: str | None = None, feed: Any = None) -> None:
-    """Say why a table is switched off for the assistant, offering to open it in Data."""
-    table, ref = arguments.get("table"), arguments.get("ref")
-    snackbar = getattr(feed, "snackbar", None)
-    if snackbar is None or not table:
-        return
-    on_open = None
-    if ref and getattr(feed, "page_actions", {}).get("navigate") is not None:
-        def on_open():
-            open_table(arguments, feed=feed)
-    snackbar.show(
-        f"An admin switched {table} off for the assistant in the Data section's catalog, which keeps the "
-        "assistant from reading it in any chat. An admin can switch it back on there.",
-        on_open=on_open, open_label="Open in Data",
-    )
-
-
 #: The tools whose refusals raise a notice: those that read a table or a source.
 REFUSING_TOOLS = (
     "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "add_sql", "add_metric", "add_analysis",
@@ -207,8 +194,7 @@ REFUSING_TOOLS = (
 
 
 def register() -> None:
-    """Raise Lumen's refusals as notices under a chat's answers, and carry out their actions."""
+    """Raise Lumen's refusals as notices of a chat's answers, and carry out their actions."""
     for tool in REFUSING_TOOLS:
         register_chat_notice(tool, refusal_notice)
     register_notice_action("lumen.open_table", open_table)
-    register_notice_action("lumen.why_turned_off", why_turned_off)

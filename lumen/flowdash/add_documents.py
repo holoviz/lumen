@@ -14,6 +14,7 @@ import param
 # FileDropper keys by filename and FileInput rejects entire mixed-size batches.
 from panel.custom import JSComponent
 from panel.util import edit_readonly
+from panel_flowdash.agent import ChatNotice
 from panel_flowdash.home import DataChip
 from panel_flowdash.ui.dialogs import (
     cancel_button, make_dialog, primary_button, submit_on_enter,
@@ -440,6 +441,10 @@ class AddDocuments:
                 self._progress(snapshot.upload_progress)
 
 
+#: The id of the notice holding a chat's questions back while a PDF attached to it uploads.
+UPLOAD_WAIT = 'lumen.upload_wait'
+
+
 class ChatAttachments(AddDocuments):
     """One composer per session. A pending drop belongs to one open chat only."""
 
@@ -490,7 +495,7 @@ class ChatAttachments(AddDocuments):
         try:
             snapshot = self.chat.session.library()
         except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Notify without exposing file names.
-            self.chat.app._notify('info', 'Upload unavailable. Check your access.')
+            self.chat.notice('explore', 'Upload unavailable', 'Upload unavailable. Check your access.')
             return
         if not snapshot.upload_limit:
             return
@@ -589,7 +594,8 @@ class ChatAttachments(AddDocuments):
     def wait_for_upload(self, run=None):
         if not self._pending:
             return False
-        self.chat.app._notify('info', 'Wait for the upload or remove it from this chat.')
+        self.feed.notices.show(UPLOAD_WAIT, ChatNotice('info', 'Wait for the upload', 'Wait for the upload or remove it from this chat.'),
+                               dismissible=False)
         if (run is not None and self._active() and self._asset.asset_id == run.chat_id and
                 self._composer is not None and not self._composer.value_input):
             with edit_readonly(self._composer):
@@ -705,11 +711,13 @@ class ChatAttachments(AddDocuments):
             if (not self._active() or mention.chat_id != run.chat_id or mention.model_id != run.model_id or
                     not any(d.document_id == citation.document_id and d.version == citation.version and
                             d.revision == mention.revision for d in files or ())):
-                self.chat.app._notify('info', 'Select the passage again in the current documents.')
+                self.chat.notice(run.surface, 'Select the passage again', 'Select the passage again in the current documents.')
                 raise unavailable()
             return mention
 
     def _render(self):
+        if not self._pending:
+            self.feed.notices.clear(UPLOAD_WAIT)
         chips = []
         current = self._current_chat()
         scope = self.chat.turns.scopes.get(self._asset.asset_id, ()) if current else ()

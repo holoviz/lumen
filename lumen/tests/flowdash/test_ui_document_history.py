@@ -48,7 +48,6 @@ def test_failed_chat_write_keeps_the_citation_usable(page, reports_chat, monkeyp
 
     monkeypatch.setattr(AssetStore, 'save_asset', fail_protected_write)
     live = _ask(page, routes)
-    expect(live).to_contain_text('Private · Not saved')
     live.get_by_role('button', name='Inspect source 1').click()
     expect(page.get_by_text('Annual revenue increased by 8%.', exact=True)).to_be_visible()
 

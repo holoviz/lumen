@@ -105,7 +105,7 @@ _BODY_CLASS = "lumen-citation-body"
 _INSPECTOR_CSS = f"""
 :host(.{_INSPECTOR_CLASS}) header {{
   position: absolute;
-  top: 8px;
+  top: 6px;
   right: 16px;
   z-index: 1;
   padding: 0;

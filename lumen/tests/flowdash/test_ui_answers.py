@@ -96,12 +96,12 @@ def apps(monkeypatch):
     return served
 
 
-def _serve(page, tmp_path):
+def _serve(page, tmp_path, project="uploads:\n  enabled: true\n"):
     (tmp_path / "turbines.csv").write_text(
         "p_name,t_state,p_year,p_cap\nAlta,CA,2010,6.0\nRoscoe,TX,2012,4.5\nBison,TX,2014,3.0\n"
     )
     (tmp_path / "readings.csv").write_text("p_name,power_kw\nAlta,120.5\nRoscoe,80.25\n")
-    (tmp_path / PROJECT_FILE).write_text("uploads:\n  enabled: true\n")
+    (tmp_path / PROJECT_FILE).write_text(project)
     uploads = tmp_path / "uploads"
     uploads.mkdir()
     (uploads / DESCRIPTIONS_FILE).write_text(json.dumps({
@@ -167,7 +167,8 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     follow_up = page.locator(".flowdash-explore textarea").first
     follow_up.fill(QUESTIONS["readings"])
     follow_up.press("Enter")
-    notice = page.locator(".pa-notice.info")
+    stack = page.locator(".flowdash-explore").get_by_role("region", name="Notices")
+    notice = stack.locator(".pa-ns-row.sev-info")
     expect(notice.get_by_text("Needs local › readings, outside this chat")).to_be_visible(timeout=30000)
     expect(notice.get_by_role("button", name="Add readings to this chat")).to_be_visible()
     expect(notice.get_by_role("button", name="Ask in a new chat")).to_be_visible()
@@ -177,4 +178,49 @@ def test_an_answer_says_what_it_did_and_notices_data_outside_the_chat(
     follow_up.fill(QUESTIONS["readings"])
     follow_up.press("Enter")
     expect(page.get_by_text("The readings are outside this chat's data.")).to_have_count(2, timeout=30000)
-    expect(page.locator(".pa-notice")).to_have_count(1)
+    # The answer that needed readings keeps a marker; the stack holds only the latest answer's notices.
+    expect(page.locator(".pa-notices").get_by_text("Needs local › readings, outside this chat")).to_have_count(1)
+    expect(stack.locator(".pa-ns-row")).to_have_count(0)
+
+
+OFF = "uploads:\n  enabled: true\ncatalog:\n  local:\n    tables:\n      readings: {assistant: false}\n"
+
+
+@pytest.mark.parametrize(("kind", "severity", "title", "buttons"), [
+    ("scope", "info", "Needs local › readings, outside this chat", ["Add readings to this chat", "Ask in a new chat"]),
+    ("turned_off", "warning", "readings is switched off for the assistant", ["Open readings in Data", "Why is it off?"]),
+    ("access", "warning", "You don't have access to local › readings", []),
+])
+def test_each_refusal_shows_its_notice_in_the_stack_above_the_composer(
+    page, tmp_path, monkeypatch, scripted, kind, severity, title, buttons
+):
+    import lumen.agent.data as agent_data
+
+    monkeypatch.chdir(tmp_path)
+    if kind == "access":
+        monkeypatch.setattr(agent_data, "can_access_table", lambda src, table, context: table != "readings")
+    _serve(page, tmp_path, OFF if kind == "turned_off" else "uploads:\n  enabled: true\n")
+
+    expect(page.locator(".flowdash-home-ask")).to_be_visible(timeout=20000)
+    if kind == "scope":
+        local = page.locator(".flowdash-home-chips .flowdash-home-source").filter(has_text="local")
+        local.click()
+        page.locator(".flowdash-home-source-tables").get_by_text("readings", exact=True).click()
+        page.keyboard.press("Escape")
+        expect(local).to_contain_text("1 of 2 tables")
+    composer = page.locator(".flowdash-home-ask textarea").first
+    composer.fill(QUESTIONS["readings"])
+    composer.press("Enter")
+
+    stack = page.locator(".flowdash-explore").get_by_role("region", name="Notices")
+    row = stack.locator(f".pa-ns-row.sev-{severity}").filter(has_text=title)
+    expect(row).to_be_visible(timeout=30000)
+    expect(stack.locator(".pa-ns-row")).to_have_count(1)
+    expect(row.locator(".pa-ns-action")).to_have_count(len(buttons))
+    for name in buttons:
+        expect(row.get_by_role("button", name=name)).to_be_visible()
+    if kind == "turned_off":
+        row.get_by_role("button", name="Why is it off?").click()
+        expect(row.locator(".pa-ns-details")).to_contain_text(
+            "An admin switched readings off for the assistant in the Data section's catalog"
+        )

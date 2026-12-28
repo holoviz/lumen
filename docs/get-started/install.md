@@ -28,7 +28,7 @@ Lumen requires Python 3.12 or newer on Linux, macOS or Windows.
     Until Lumen 2.0 is released, both `pip install lumen` and `conda install -c conda-forge lumen` install 1.x. Lumen 2.0 also requires an unreleased `panel-flowdash` whose frontend bundles build with `esbuild`, so install both from git with Node.js and `esbuild` on your `PATH`:
 
     ```bash
-    pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@b64ec738b07e88d8e6e92a2b714bb6f8412f15c5" \
+    pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@977a961de02ea3db9c0b8cd5e38f38061610cb48" \
       "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
     ```
 
