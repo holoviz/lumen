@@ -30,8 +30,14 @@ from uuid import uuid4
 
 from panel_flowdash import secret_store
 
+from ..documents.connectors.azure import (
+    AzureConnector, AzureProfile, azure_egress, load_azure_profiles,
+)
 from ..documents.connectors.base import (
     ConnectionDenied, Listing, RemoteConnection, RemoteItem, StorageConnector,
+)
+from ..documents.connectors.gcs import (
+    GCSConnector, GCSProfile, gcs_egress, load_gcs_profiles,
 )
 from ..documents.connectors.http import HTTPConnector
 from ..documents.connectors.oauth import (
@@ -42,11 +48,11 @@ from ..documents.connectors.oauth import (
     pkce_pair, refresh_tokens, revoke_token, validate_callback_origin,
 )
 from ..documents.connectors.object_store import (
-    CLOUD_HINT, ObjectStoreConnector, S3Profile, normalize_prefix,
-    parse_filters, s3_egress, validate_bucket, validate_s3_credentials,
+    CLOUD_HINT, ObjectStoreConnector, S3Profile, _check_unique_profiles,
+    _load_profile_specs, s3_egress,
 )
 from ..documents.connectors.transport import (
-    OutboundPolicy, _origin, _origins, _UnauthorizedResponse, _url,
+    OutboundPolicy, _origin, _UnauthorizedResponse, _url,
 )
 from ..documents.extractors.base import mime_type
 from ..documents.index import cleanup_index
@@ -56,7 +62,8 @@ from ..documents.policy import Policy
 from ..documents.store import SQLiteStore
 from .audit import record_document
 from .connectors import (
-    Connector, Field, masked, resolved_values, reuse_secrets, stored_values,
+    Connector, ConnectorError, Field, expanded_values, masked, resolved_values,
+    reuse_secrets, stored_values,
 )
 
 HTTP = Connector(
@@ -92,54 +99,90 @@ def s3_connector(profiles: Sequence[S3Profile] = ()) -> Connector[RemoteConnecti
     )
 
 
+def azure_connector(profiles: Sequence[AzureProfile] = ()) -> Connector[RemoteConnection, AzureConnector]:
+    options = {profile.label: profile.endpoint for profile in profiles}
+    return Connector(
+        'azure', 'Azure Blob / ADLS Gen2', (
+            Field('endpoint', 'Endpoint profile', required=True, options=options or None),
+            Field('account', 'Storage account', required=True, placeholder='contosostorage'),
+            Field('container', 'Container or filesystem', required=True, placeholder='documents'),
+            Field('prefix', 'Directory or prefix (optional)', placeholder='reports/2025/'),
+            Field('filters', 'Filename globs (optional)', placeholder='*.pdf, *.md'),
+            Field('bearer_token', 'Bearer token (optional)', secret=True, placeholder='Entra ID OAuth2 token'),
+            Field('sas_token', 'SAS token (optional)', secret=True, placeholder='sv=...&sp=rl&sig=...'),
+            Field('account_key', 'Account key (optional)', secret=True, placeholder='Base64 storage account key'),
+            Field('max_bytes', 'File size limit', options={
+                'Server limit': str(64 << 20), '16 MiB': str(16 << 20), '4 MiB': str(4 << 20),
+            }),
+        ),
+        AzureConnector,
+        lambda _: 'Azure Blob / ADLS Gen2',
+        requires=('obstore',),
+        extra='docs-cloud',
+    )
+
+
+def gcs_connector(profiles: Sequence[GCSProfile] = ()) -> Connector[RemoteConnection, GCSConnector]:
+    options = {profile.label: profile.endpoint for profile in profiles}
+    return Connector(
+        'gcs', 'Google Cloud Storage', (
+            Field('endpoint', 'Endpoint profile', required=True, options=options or None),
+            Field('project', 'Project ID', required=True, placeholder='my-gcp-project'),
+            Field('bucket', 'Bucket', required=True, placeholder='company-reports'),
+            Field('prefix', 'Prefix (optional)', placeholder='reports/2025/'),
+            Field('filters', 'Filename globs (optional)', placeholder='*.pdf, *.md'),
+            Field('access_token', 'Access token (optional)', secret=True, placeholder='OAuth2 bearer token'),
+            Field('service_account_key', 'Service account key JSON (optional)', secret=True,
+                  placeholder='{"type":"service_account",...}'),
+            Field('max_bytes', 'File size limit', options={
+                'Server limit': str(64 << 20), '16 MiB': str(16 << 20), '4 MiB': str(4 << 20),
+            }),
+        ),
+        GCSConnector,
+        lambda _: 'Google Cloud Storage',
+        requires=('obstore',),
+        extra='docs-cloud',
+    )
+
+
 S3 = s3_connector()
-PROVIDERS = {HTTP.name: HTTP, S3.name: S3}
+AZURE = azure_connector()
+GCS = gcs_connector()
+PROVIDERS = {HTTP.name: HTTP, S3.name: S3, AZURE.name: AZURE, GCS.name: GCS}
 SCHEDULE = {'Manual': 0, 'Hourly': 3600, 'Daily': 86400, 'Weekly': 604800}
+
+
+def _validate_credentials(connector: Connector, values: Mapping[str, str]) -> None:
+    # Check the value the connector will use, so ${FLOWDASH_CONNECTOR_...} references
+    # are judged by what they expand to, the same way for every secret field.
+    secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
+    try:
+        expanded = expanded_values(connector, secret_vals)
+    except ConnectorError:
+        raise ConnectionDenied() from None
+    connector.build.validate_credentials(expanded)
+
+
+def _is_object_store(connector: Connector) -> bool:
+    return isinstance(connector.build, type) and issubclass(connector.build, ObjectStoreConnector)
 
 
 def load_s3_profiles(raw: str | None = None) -> tuple[S3Profile, ...]:
     """Parse operator-approved S3 / S3-compatible endpoint profiles from JSON."""
-    text = os.getenv('LUMEN_DOCUMENT_S3_PROFILES', '') if raw is None else raw
-    if not text.strip():
-        return ()
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        raise ConnectionDenied() from None
-    entries: list[dict] = []
-    if isinstance(parsed, dict):
-        for name, spec in parsed.items():
-            if not isinstance(spec, dict) or 'name' in spec:
-                raise ConnectionDenied()
-            entries.append({'name': name, **spec})
-    elif isinstance(parsed, list):
-        for spec in parsed:
-            if not isinstance(spec, dict):
-                raise ConnectionDenied()
-            entries.append(spec)
-    else:
-        raise ConnectionDenied()
+    entries = _load_profile_specs(raw, 'LUMEN_DOCUMENT_S3_PROFILES')
     allowed = {'name', 'label', 'endpoint', 'region', 'virtual_hosted_style'}
     profiles: list[S3Profile] = []
-    names, labels, origins = set(), set(), set()
     for spec in entries:
         if not set(spec) <= allowed or not {'name', 'label', 'endpoint', 'region'} <= set(spec):
             raise ConnectionDenied()
-        profile = S3Profile(
+        profiles.append(S3Profile(
             name=spec['name'],
             label=spec['label'],
             endpoint=spec['endpoint'],
             region=spec['region'],
             virtual_hosted_style=spec.get('virtual_hosted_style', False),
-        )
-        origin, = _origins([profile.endpoint], 'https')
-        if profile.name in names or profile.label in labels or origin in origins:
-            raise ConnectionDenied()
-        names.add(profile.name)
-        labels.add(profile.label)
-        origins.add(origin)
-        profiles.append(profile)
-    return tuple(profiles)
+        ))
+    return _check_unique_profiles(profiles)
 
 
 def _private(operation):
@@ -307,16 +350,14 @@ class DocumentConnections:
             values = {key: value.strip() for key, value in values.items() if value.strip()}
             location = connector.location(values)
             self._policy.transport(location['endpoint'])
-            if connector.build is ObjectStoreConnector:
-                validate_bucket(location.get('bucket', ''))
-                normalize_prefix(location.get('prefix', ''))
-                parse_filters(location.get('filters', ''))
+            if _is_object_store(connector):
+                connector.build.validate_location(location)
             ref = uuid4().hex
             if replaces is not None:
                 old = self._read(db, collection, replaces)
                 options = old['options']
                 has_new_secrets = any(f.secret and values.get(f.name) for f in connector.fields)
-                if not use_identity and (connector.build is not ObjectStoreConnector or not has_new_secrets):
+                if not use_identity and (not _is_object_store(connector) or not has_new_secrets):
                     # Preserve references, not a snapshot of the server environment.
                     stored = masked(connector, options) | resolved_values(connector, {}, old['secret'])
                     reuse_secrets(connector, values, stored, options)
@@ -332,9 +373,8 @@ class DocumentConnections:
             supplied = any(f.secret and values.get(f.name) for f in connector.fields)
             if connector.problems(values) or (supplied and use_identity):
                 raise ConnectionDenied()
-            if connector.build is ObjectStoreConnector and not use_identity:
-                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
-                validate_s3_credentials(secret_vals)
+            if _is_object_store(connector) and not use_identity:
+                _validate_credentials(connector, values)
             if (supplied or use_identity) and not location['endpoint'].lower().startswith('https://'):
                 raise ConnectionDenied()
             options, secret = stored_values(connector, values, signed_in=True)
@@ -359,7 +399,7 @@ class DocumentConnections:
         self.describe(collection, ref)
         if self._connector.build is HTTPConnector:
             cls = _BoundHTTP
-        elif self._connector.build is ObjectStoreConnector:
+        elif _is_object_store(self._connector):
             cls = _BoundRange
         else:
             cls = _BoundConnector
@@ -393,19 +433,24 @@ class RemoteDocuments:
             self._services[HTTP.name] = DocumentConnections(store, project, HTTP, http_policy)
             if https or public:
                 self.providers[HTTP.name] = HTTP
-        profiles = load_s3_profiles()
-        if S3.available():
-            s3_spec = s3_connector(profiles)
-            egress = {profile.endpoint: s3_egress(profile) for profile in profiles}
-            s3_policy = OutboundPolicy(
+        for kind, load_profiles, make_spec, egress in (
+            (S3, load_s3_profiles, s3_connector, s3_egress),
+            (AZURE, load_azure_profiles, azure_connector, azure_egress),
+            (GCS, load_gcs_profiles, gcs_connector, gcs_egress),
+        ):
+            profiles = load_profiles()
+            if not kind.available():
+                continue
+            spec = make_spec(profiles)
+            policy = OutboundPolicy(
                 https=[profile.endpoint for profile in profiles],
-                sdk_egress=egress,
+                sdk_egress={profile.endpoint: egress(profile) for profile in profiles},
                 max_bytes=max_bytes,
             )
-            self._installed[S3.name] = s3_spec
-            self._services[S3.name] = DocumentConnections(store, project, s3_spec, s3_policy)
+            self._installed[kind.name] = spec
+            self._services[kind.name] = DocumentConnections(store, project, spec, policy)
             if profiles:
-                self.providers[S3.name] = s3_spec
+                self.providers[kind.name] = spec
         self._store = store
         self._project = project
         self._on_oauth_revoke = on_oauth_revoke
@@ -504,20 +549,17 @@ class RemoteSetup:
             has_new_secrets = any(f.secret and values.get(f.name) for f in connector.fields)
             if old['identity'] and not has_new_secrets:
                 use_identity = True
-            elif connector.build is not ObjectStoreConnector or not has_new_secrets:
+            elif not _is_object_store(connector) or not has_new_secrets:
                 stored = masked(connector, old['options']) | resolved_values(connector, {}, old['secret'])
                 reuse_secrets(connector, values, stored, old['options'])
         if connector.problems(values) or any(
             f.options and values.get(f.name, f.default) not in f.options.values() for f in connector.active(values)
         ):
             raise ConnectionDenied()
-        if connector.build is ObjectStoreConnector:
-            validate_bucket(values.get('bucket', ''))
-            normalize_prefix(values.get('prefix', ''))
-            parse_filters(values.get('filters', ''))
+        if _is_object_store(connector):
+            connector.build.validate_location(values)
             if not use_identity:
-                secret_vals = {f.name: values[f.name] for f in connector.fields if f.secret and f.name in values}
-                validate_s3_credentials(secret_vals)
+                _validate_credentials(connector, values)
         return service, values, use_identity
 
     @_private
@@ -559,7 +601,11 @@ class RemoteSetup:
             return count, size
         except Exception as exc:  # cleanup: ignore[blind-except] Never expose a provider response to the form.
             if isinstance(exc, DocumentError) and exc.code == 'missing':
-                message = 'Bucket or prefix not found.' if self._kind == 's3' else 'Document not found.'
+                message = {
+                    's3': 'Bucket or prefix not found.',
+                    'azure': 'Container or directory not found.',
+                    'gcs': 'Bucket or prefix not found.',
+                }.get(self._kind, 'Document not found.')
                 error = DocumentError('missing', message)
             else:
                 error = _provider_error(exc)
