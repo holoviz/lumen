@@ -102,12 +102,14 @@ DIALOGS = {
 }
 
 
-def _open(page, tmp_path, name):
+def _open(page, tmp_path, name, cpu_slowdown=None):
     build, title, *_ = DIALOGS[name]
     component, dialog, open_ = build(tmp_path)
     opener = pn.ui.Button(label="Open dialog")
     opener.on_click(lambda _event: open_())
     serve_component(page, pn.ui.Column(opener, component))
+    if cpu_slowdown:
+        page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": cpu_slowdown})
     page.get_by_role("button", name="Open dialog").click()
     shown = page.get_by_role("dialog").filter(has_text=title)
     expect(shown).to_be_visible(timeout=15000)
@@ -137,6 +139,14 @@ def test_escape_closes_a_lumen_dialog_and_its_first_field_has_the_focus(page, tm
 
     expect(shown).to_be_hidden()
     wait_until(lambda: dialog.open is False, page)
+
+
+def test_the_first_field_has_the_focus_when_the_dialog_renders_slowly(page, tmp_path):
+    # Rendered slowly, a field in a nested column showed up after the Sync schedule
+    # Select below it, and the focus went to that Select's hidden input.
+    _, shown = _open(page, tmp_path, "connect-remote", cpu_slowdown=6)
+
+    expect(shown.get_by_label("Document URL", exact=True)).to_be_focused(timeout=10000)
 
 
 @pytest.mark.parametrize("typed", [None, "renamed"], ids=["suggested-name", "new-name"])
