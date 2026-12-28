@@ -1,5 +1,6 @@
 """A signed-in private turn and the PDF requests made by its browser."""
 
+import itertools
 import json
 import os
 import re
@@ -348,29 +349,40 @@ def _extract_orders_table(stream, version):
 _ACTION_METRICS = """buttons => buttons.map(button => {
   const rect = button.getBoundingClientRect()
   const span = button.querySelector('.material-icons')
-  const icon = span ? getComputedStyle(span) : getComputedStyle(button, '::after')
+  const icon = getComputedStyle(span || button)
   return {
     x: rect.x, y: rect.y, width: rect.width, height: rect.height, disabled: button.disabled,
-    size: icon.fontSize, family: icon.fontFamily, color: icon.color,
+    material: !!span, size: icon.fontSize, family: icon.fontFamily, color: icon.color,
+    after: getComputedStyle(button, '::after').content, text: button.textContent.trim(),
   }
 })"""
 
 
-def _assert_header_actions(header, actions, meta):
-    """The header's icon buttons share one size, icon, colour and gap, centred on the meta line."""
+def _assert_header_actions(header, actions, meta, *, size=28, gap=4, native_close=False):
+    """The header's icon buttons share one target size and gap, centred on the meta line.
+
+    Lumen's own buttons also share one icon size and colour. With
+    *native_close* the last button is FlowDash's own inspector close
+    button, which keeps its ordinary glyph and target.
+    """
     handles = [action.element_handle() for action in actions]
     metrics = header.page.evaluate(_ACTION_METRICS, handles)
     meta_box = meta.bounding_box()
     centre = meta_box['y'] + meta_box['height'] / 2
-    first = metrics[-1]
+    own = metrics[:-1] if native_close else metrics
     for item in metrics:
-        assert (item['width'], item['height']) == (first['width'], first['height']) == (28, 28), metrics
-        assert item['size'] == first['size'] == '18px', metrics
-        assert 'Material Icons' in item['family'], metrics
-        assert item['disabled'] or item['color'] == first['color'], metrics
+        assert (item['width'], item['height']) == (size, size), metrics
         assert abs(item['y'] + item['height'] / 2 - centre) <= 1, (metrics, meta_box)
-    gaps = [b['x'] - (a['x'] + a['width']) for a, b in zip(metrics, metrics[1:], strict=False)]
-    assert all(abs(gap - 4) <= 1 for gap in gaps), gaps
+    for item in own:
+        assert item['material'] and 'Material Icons' in item['family'], metrics
+        assert item['size'] == '18px', metrics
+        assert item['disabled'] or item['color'] == own[-1]['color'], metrics
+    if native_close:
+        close = metrics[-1]
+        assert not close['material'] and close['text'] == '\u00d7', metrics
+        assert close['after'] in ('none', 'normal'), metrics
+    gaps = [b['x'] - (a['x'] + a['width']) for a, b in itertools.pairwise(metrics)]
+    assert all(abs(g - gap) <= 1 for g in gaps), gaps
 
 
 def _orders_server(tmp_path, monkeypatch, *, multi_source=False):
@@ -502,7 +514,7 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         assert meta_box and data_box and close_box
         assert data_box['x'] + data_box['width'] <= close_box['x'] + 1
         header = inspector.locator('.lumen-citation-header')
-        _assert_header_actions(header, [open_data, close], meta)
+        _assert_header_actions(header, [open_data, close], meta, size=44, gap=0, native_close=True)
         header_box = header.bounding_box()
         assert header_box and header_box['y'] + header_box['height'] <= reader.bounding_box()['y'] + 1
         assert header_box['y'] - inspector.bounding_box()['y'] <= 16
@@ -538,7 +550,7 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         expect(page.locator('.mui-dark').first).to_be_visible(timeout=10000)
         expect(meta).to_be_visible()
         expect(reader.get_by_role('button', name='Citation 1')).to_be_visible()
-        _assert_header_actions(header, [open_data, close], meta)
+        _assert_header_actions(header, [open_data, close], meta, size=44, gap=0, native_close=True)
         _shot(page, 'lci-explore-dark')
         page.get_by_role('button', name='Toggle theme').click()
         page.mouse.move(0, 0)
