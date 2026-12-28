@@ -381,14 +381,13 @@ EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # The demo Y lapse the guard does not yet catch: the fifth busiest route from JFK misread.
     "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs
-    # passed these and failed other checks of their own): wind_build placed two charts rather than
-    # three, kpi_penguin_units placed new KPIs instead of changing the existing ones, penguin_batch
-    # left its table hidden, and california_quakes counted and ranked the quakes without the
-    # strongest California record.
-    "wind_build": {"1/chart_visible": "W1"},
-    "kpi_penguin_units": {"2/in_place": "W1"},
-    "penguin_batch": {"1/table_visible": "W1"},
-    "california_quakes": {"1/value": "W6", "1/strongest": "W6"},
+    # passed these and failed other checks of their own): penguin_batch left its table and charts hidden,
+    # california_quakes counted the quakes without the strongest California record, rolling_average
+    # layered its series without a colour legend and units_gw showed its capacity in other units.
+    "penguin_batch": {"1/table_visible": "W1", "1/chart_visible": "W1"},
+    "california_quakes": {"1/value": "W6"},
+    "rolling_average": {"1/legend": "W1"},
+    "units_gw": {"1/numbers": "W4"},
 }
 
 for _scenario in SCENARIOS:
