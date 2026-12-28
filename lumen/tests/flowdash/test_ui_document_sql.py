@@ -242,7 +242,7 @@ def test_quoted_cell_and_review_needed_notice_permission_gating(page, browser, d
     expect(answer).to_contain_text("The first order amount is 28.40", timeout=15000)
     expect(answer.locator(".lumen-sql-provenance-card")).to_have_count(0)
     answer.get_by_role("button", name="Inspect source 1").click()
-    expect(page.get_by_text("Table cell (", exact=False)).to_be_visible(timeout=10000)
+    expect(page.locator(".lumen-citation-meta-line").first).to_contain_text("table cell", timeout=10000)
     expect(page.get_by_text("28.40", exact=True).first).to_be_visible()
     if page.locator(".pdf-reader").count():
         expect(page.locator(".pdf-reader").get_by_text("28.40").first).to_be_visible(timeout=15000)
