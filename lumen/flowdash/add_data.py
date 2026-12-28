@@ -24,11 +24,10 @@ from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 
 import panel as pn
-import param
 
 from panel.viewable import Viewer
 from panel_flowdash.ui.dialogs import (
-    cancel_button, make_dialog, primary_button,
+    cancel_button, make_dialog, primary_button, submit_on_enter,
 )
 from panel_flowdash.ui.text import escape_markdown, text_typography
 
@@ -244,8 +243,9 @@ class AddDataDialog(Viewer):
         self._run = 0
         # Counts the files picked, so a sheet listing finished after a newer pick is dropped.
         self._picked = 0
-        # The preview run an Enter pressed while it was read submits once it succeeds.
-        self._pending_enter: int | None = None
+        # The preview run, file and table name an Enter in the table name was pressed for while
+        # that preview was read: the add runs once exactly that preview succeeds.
+        self._pending_enter: tuple[int, int, str] | None = None
         # Set while an add runs, so a second Enter or click cannot add the same thing twice.
         self._submitting = False
         self._limits = pn.ui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
@@ -266,6 +266,7 @@ class AddDataDialog(Viewer):
             css_classes=["flowdash-upload-name"],
         )
         self._name.param.watch(lambda _event: self._refresh_preview(), "value")
+        self._name.param.watch(self._on_name_typed, "value_input")
         self._sheet = pn.ui.Select(
             label="Sheet", options={ALL_SHEETS: ""}, value="", visible=False,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-upload-sheet"],
@@ -359,13 +360,13 @@ class AddDataDialog(Viewer):
                 self._preview_pane, self._alert, assistant, self._note,
                 margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, css_classes=["flowdash-upload-dialog"],
             ),
-            # Enter is wired below, so it can wait for the preview a changed name starts.
+            # Enter is wired below: in the table name it waits for the preview a changed name starts.
             title="Add data", size="medium", primary=self._submit, cancel=self._cancel, submit=False,
             # Its content stretches, which would otherwise stretch the dashboard bar item holding it.
             sizing_mode=None, margin=0,
         )
-        for field in (self._name, self._ref, self._location):
-            self._submit_on_enter(field)
+        self._name.param.watch(self._on_name_enter, "enter_pressed")
+        submit_on_enter(self._submit, self._ref, self._location)
         # Closed from the browser too, with its close button or Escape.
         self._dialog.param.watch(lambda event: None if event.new else self._forget(), "open")
         self._show_connector()
@@ -491,7 +492,7 @@ class AddDataDialog(Viewer):
         for field in connector.fields:
             if field.name not in widgets:
                 widgets[field.name] = self._widget(field)
-                self._submit_on_enter(widgets[field.name])
+                submit_on_enter(self._submit, widgets[field.name])
             elif field.sources:
                 sources = self.uploads.sql_sources()
                 widget = widgets[field.name]
@@ -718,6 +719,13 @@ class AddDataDialog(Viewer):
         self._file.clear()
         self._picked += 1
         picked = self._picked
+        # The file shown is being replaced: nothing may add it, by click or by an Enter
+        # pressed before, while the new one's sheets are listed.
+        self._run += 1
+        self._pending_enter = None
+        self._previewing.visible = False
+        self._preview, self._source = None, None
+        self._sync_submit()
         sheets = None
         if extension_of(filename) == "xlsx" and self.uploads.refusal(filename, len(content), self._app) is None:
             sheets = await asyncio.to_thread(excel_sheets, content)
@@ -778,7 +786,8 @@ class AddDataDialog(Viewer):
         def done():
             if run != self._run or not result:
                 return
-            pending, self._pending_enter = self._pending_enter == run, None
+            pending = self._pending_enter == (run, self._picked, self._name.value) and not self.connecting
+            self._pending_enter = None
             with pn.io.hold():
                 self._previewing.visible = False
                 if isinstance(result[0], UploadError):
@@ -860,23 +869,22 @@ class AddDataDialog(Viewer):
         if self._submit.visible and not self._submit.disabled:
             self._submit.clicks += 1
 
-    def _submit_on_enter(self, field: t.Any):
-        """Add on Enter in ``field``, or once the preview the typed text starts succeeds."""
-        if "enter_pressed" not in field.param or isinstance(field, pn.ui.TextAreaInput):
-            return
+    def _on_name_enter(self, _event):
+        """Add on Enter in the table name, or once the preview the typed name starts succeeds."""
+        # The browser sends Enter before it commits the typed text, and committing a
+        # new table name starts a new preview that the add has to wait for.
+        typed = self._name.value_input
+        if typed is not None and self._name.value != typed:
+            self._name.value = typed
+        if not self._submit.disabled:
+            self._press_submit()
+        elif self._previewing.visible and not self._submitting and self._content is not None:
+            self._pending_enter = (self._run, self._picked, self._name.value)
 
-        def enter(_event):
-            # The browser sends Enter before it commits the typed text, and committing a
-            # new table name starts a new preview that the add has to wait for.
-            typed = getattr(field, "value_input", None)
-            if isinstance(field.param["value"], param.String) and typed is not None and field.value != typed:
-                field.value = typed
-            if not self._submit.disabled:
-                self._press_submit()
-            elif self._previewing.visible and not self._submitting:
-                self._pending_enter = self._run
-
-        field.param.watch(enter, "enter_pressed")
+    def _on_name_typed(self, event):
+        # Typing after Enter, even before the text is committed, withdraws it.
+        if self._pending_enter is not None and event.new != self._pending_enter[2]:
+            self._pending_enter = None
 
     def _added(self, added: Upload | Connection | Configured):
         label = self.connector.label
