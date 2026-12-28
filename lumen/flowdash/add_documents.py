@@ -99,7 +99,7 @@ class AddRemote:
                 for widget in self._fields.values():
                     if isinstance(widget, (pn.ui.PasswordInput, pn.ui.TextInput)):
                         AddDataDialog._set(widget, '')
-                self.fields.objects = self.body.objects = []
+                self.body.objects = []
             self._draft = self._scan = None
             self._fields = {}
 
@@ -112,7 +112,6 @@ class AddRemote:
             value=scan.remote.kind if scan else next(iter(self.providers)), disabled=bool(scan) or len(self.providers) == 1,
             sizing_mode='stretch_width', size='small', margin=0,
         )
-        self.fields = pn.ui.Column(sizing_mode='stretch_width', sx={'gap': 1})
         self.schedule = pn.ui.Select(label='Sync schedule', options=SCHEDULE, value=scan.remote.seconds if scan else 0,
                                      sizing_mode='stretch_width', size='small', margin=0)
         self.assistant = pn.ui.Switch(label='Allow assistant access', visible=not scan, margin=0)
@@ -120,14 +119,11 @@ class AddRemote:
                   'Manage access on the collection.' if scan else
                   'Private to you. You can invite readers in collection access after sync.')
         self.notice = pn.ui.Typography('', variant='body2', margin=0)
+        self._footer = [self.schedule, text_typography(policy, variant='body2', margin=0), self.assistant, self.notice]
         self.provider.param.watch(self._build, 'value')
-        self._build()
         with pn.io.hold():
             self.dialog.title = f'Edit connection · {scan.collection[:8]}' if scan else 'Connect remote documents'
-            self.body.objects = [
-                self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
-                self.assistant, self.notice,
-            ]
+            self._build()
             self.dialog.open = True
 
     def _build(self, event=None):
@@ -148,8 +144,12 @@ class AddRemote:
                 ))
                 widget.param.watch(self._reset, 'value_input')
             self._fields[field.name] = widget
-        self.fields.objects = list(self._fields.values())
-        submit_on_enter(self.submit, self.fields)
+        # The fields are direct children of the body, rendered in the same pass as the
+        # Selects around them: in a nested column they could render after the Sync
+        # schedule Select, so the dialog focused that instead of the first field.
+        fields = list(self._fields.values())
+        self.body.objects = [self.provider, *fields, *self._footer]
+        submit_on_enter(self.submit, *fields)
         self._reset()
 
     def _reset(self, event=None):
