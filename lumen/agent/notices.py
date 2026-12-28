@@ -266,7 +266,8 @@ def review_document_table(
 
 #: The tools whose refusals raise a notice: those that read a table or a source.
 REFUSING_TOOLS = (
-    "list_tables", "find_tables", "describe_table", "distinct_values", "run_sql", "add_sql", "add_metric", "add_analysis",
+    "list_tables", "find_tables", "suggest_joins", "describe_table", "distinct_values",
+    "match_values", "run_sql", "add_sql", "add_metric", "add_analysis",
 )
 
 

@@ -236,7 +236,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
         f"{preview(frame, shown)}"
-    ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
+    ) + _notes(await result_notes(src, sql, frame, shown, context=ops.editor.context)) + _sql_notes(ops, name, shown)
 
 
 def _view_columns(ops, data: str | None, pipeline) -> list[str] | None:
@@ -360,7 +360,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
     samples = await prepare_shown(ops, src, sql)
     shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
-            + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
+            + _notes(await result_notes(src, sql, frame, shown, context=ops.editor.context)) + _sql_notes(ops, name, shown))
 
 
 def _sql_notes(ops, name: str, shown: Disclosure) -> str:
@@ -444,7 +444,8 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
     shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
-            f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
+            f"{problems}{_copy_note(ops, name, target)}"
+            + _notes(await result_notes(src, sql, frame, shown, context=ops.editor.context))
             + _sql_notes(ops, target, shown))
 
 
