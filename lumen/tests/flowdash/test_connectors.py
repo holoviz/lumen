@@ -1035,3 +1035,48 @@ def test_a_restored_source_lists_its_tables_in_a_thread(project, tmp_path, wareh
     while restored.listing("sales") is None and time.monotonic() < deadline:
         time.sleep(0.05)
     assert restored.listing("sales").tables == ("orders",)
+
+
+def _enter(widget, typed=None):
+    """Press Enter in ``widget`` the way its browser model does: Enter first, then the text typed is committed."""
+    from panel.util import edit_readonly
+
+    if typed is not None:
+        with edit_readonly(widget):
+            widget.value_input = typed
+    widget.param.trigger("enter_pressed")
+
+
+@pytest.mark.parametrize("revisit", [False, True], ids=["first", "after-switching-back"])
+def test_enter_in_a_connector_field_connects_once_read(project, secret_key, warehouse, revisit):
+    dialog = _dialog(project, "warehouse")
+    if revisit:
+        dialog.pick(None)
+        dialog.pick("warehouse")
+    fields = dialog._fields["warehouse"]
+    for name, value in VALUES.items():
+        fields[name].value = value
+    clicks = dialog._submit.clicks
+    _enter(fields["account"])
+    assert dialog._submit.clicks == clicks, "Enter before a read adds nothing"
+    dialog._refresh_preview()
+    assert not dialog._submit.disabled
+    for name in ("account", "user", "password"):
+        _enter(fields[name])
+    assert dialog._submit.clicks == clicks + 3
+
+
+@pytest.mark.parametrize("revisit", [False, True], ids=["first", "after-switching-back"])
+def test_enter_in_the_location_connects_once_read(project, tmp_path, revisit):
+    data = tmp_path / "plant.csv"
+    data.write_text("x\n1\n")
+    dialog = _dialog(project, "location")
+    if revisit:
+        dialog.pick(None)
+        dialog.pick("location")
+    dialog._location.value = str(data)
+    dialog._refresh_preview()
+    assert not dialog._submit.disabled, dialog._alert.object
+    clicks = dialog._submit.clicks
+    _enter(dialog._location)
+    assert dialog._submit.clicks == clicks + 1
