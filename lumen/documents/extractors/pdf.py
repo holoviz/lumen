@@ -78,6 +78,20 @@ def _lower(resource, kind, value):
     resource.setrlimit(kind, (limit, limit))
 
 
+def _reserved_data():
+    """Data segment a free-threaded interpreter reserves at startup, which is not the helper's own allocation."""
+    if sys.platform != 'linux' or getattr(sys, '_is_gil_enabled', lambda: True)():
+        return 0
+    try:
+        with open('/proc/self/status', 'rb') as status:
+            for line in status:
+                if line.startswith(b'VmData:'):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
 def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS, *, file_size=1024**2):
     """Bound CPU time and file writes everywhere, and memory and new processes on Linux."""
     _lower(resource, resource.RLIMIT_CPU, math.ceil(seconds))
@@ -86,7 +100,7 @@ def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS, *, file_si
     _lower(resource, resource.RLIMIT_FSIZE, file_size)
     if sys.platform == 'linux':
         # Limit allocations without charging all of PDFium's mapped address space.
-        _lower(resource, resource.RLIMIT_DATA, memory)
+        _lower(resource, resource.RLIMIT_DATA, memory + _reserved_data())
         _lower(resource, resource.RLIMIT_NPROC, 0)
 
 
