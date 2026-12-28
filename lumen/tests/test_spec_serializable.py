@@ -14,7 +14,6 @@ from lumen.downloads import Download
 from lumen.filters.base import Filter, WidgetFilter
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource, Source
-from lumen.sources.duckdb import DuckDBSource
 from lumen.transforms.base import Transform
 from lumen.validation import ValidationError
 from lumen.views.base import (
@@ -255,11 +254,11 @@ def test_view_from_spec_loads_nested_objects_without_runtime_keys(source, spec):
     View.from_spec(spec, source)
 
 
-@pytest.mark.parametrize('load', [
-    Source.from_spec,
-    DuckDBSource.from_spec,
-], ids=['Source', 'DuckDBSource'])
-def test_duckdb_refuses_root_before_loading_mirrors(monkeypatch, load):
+@pytest.mark.parametrize('use_subclass', [False, True], ids=['Source', 'DuckDBSource'])
+def test_duckdb_refuses_root_before_loading_mirrors(monkeypatch, use_subclass):
+    pytest.importorskip('duckdb')
+    from lumen.sources.duckdb import DuckDBSource
+    load = DuckDBSource.from_spec if use_subclass else Source.from_spec
     def fail(*args, **kwargs):
         raise AssertionError('mirror loaded')
     monkeypatch.setattr(Pipeline, 'from_spec', fail)
