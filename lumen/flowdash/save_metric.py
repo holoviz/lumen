@@ -901,6 +901,8 @@ class SaveMetricDialog(Viewer):
         self.saved: str | None = None
         # Counts the previews and saves started, so only the latest one shows its outcome.
         self._runs = 0
+        # Set while a save runs, so a second Enter or click cannot write the metric twice.
+        self._saving = False
         self._name = pn.ui.TextInput.from_param(
             self.param.metric_name, label="Name", sizing_mode="stretch_width", css_classes=["lumen-save-metric-name"])
         self._description = pn.ui.TextInput.from_param(
@@ -1018,7 +1020,7 @@ class SaveMetricDialog(Viewer):
             "They differ: check the definition counts what the node should show." if same is False else
             "Compare the rows below with the node."
         )
-        self._save.disabled = False
+        self._save.disabled = self._saving
 
     def _fail(self, message: str):
         self._message.param.update(object=_literal(message), severity="error", visible=True)
@@ -1033,6 +1035,8 @@ class SaveMetricDialog(Viewer):
         """
         from .nodes import in_background
 
+        if self._saving:
+            return None
         try:
             definition = self._definition()
         except ValueError as exc:
@@ -1040,7 +1044,8 @@ class SaveMetricDialog(Viewer):
             return False
         name = self.metric_name
         outcome: list[str | None] = []
-        self._save.loading = True
+        self._saving = True
+        self._save.param.update(loading=True, disabled=True)
 
         def work():
             try:
@@ -1055,6 +1060,7 @@ class SaveMetricDialog(Viewer):
                 outcome.append(None)
 
         def done():
+            self._saving = False
             self._save.loading = False
             if not outcome:
                 self._fail("The metric was not saved.")

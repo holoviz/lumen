@@ -24,6 +24,7 @@ from lumen.documents.policy import Policy
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
 from lumen.tests.documents._helpers import pages
+from lumen.tests.flowdash._dialogs import assert_close_at_top_right
 from lumen.tests.flowdash._documents import app, publish
 
 pytestmark = [
@@ -173,6 +174,7 @@ def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path)
     dialog = page.get_by_role('dialog').filter(has_text='Source 1 of 1')
     expect(dialog).to_contain_text('Annual report.pdf')
     expect(dialog).to_contain_text('Annual revenue increased by 8%.')
+    assert_close_at_top_right(dialog)
     page.keyboard.press('Escape')
     expect(dialog).to_be_hidden()
     expect(answer).to_contain_text('1 of 1 PDF indexed')

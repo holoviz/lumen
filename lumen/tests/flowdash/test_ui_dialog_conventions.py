@@ -4,7 +4,6 @@ button at the top right, the primary action contained at the bottom right
 with Cancel as text to its left, red when it destroys something, content
 lined up with the title, Escape to cancel and focus on the first field.
 """
-import re
 
 from types import SimpleNamespace
 
@@ -27,25 +26,16 @@ from lumen.flowdash.document_connections import PROVIDERS
 from lumen.flowdash.metrics_admin import MetricsSettings
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import Uploads
+from lumen.tests.flowdash._dialogs import assert_footer
 from lumen.tests.flowdash.test_metrics_admin import YAML as METRICS_YAML, Admin
 from lumen.tests.flowdash.test_uploads import CSV, ON, App
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
-# Material UI's default error.main.
-ERROR_COLOR = "rgb(211, 47, 47)"
-
 _TEXT_LEFT = """(el) => {
   const range = document.createRange()
   range.selectNodeContents(el)
   return range.getBoundingClientRect().left
-}"""
-
-# The element that has the focus, looking through shadow roots.
-_FOCUSED_TAG = """() => {
-  let active = document.activeElement
-  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement
-  return active ? active.tagName.toLowerCase() : null
 }"""
 
 
@@ -98,22 +88,18 @@ def _upload_documents(tmp_path):
     return documents.dialog, documents.dialog, documents.open
 
 
-# name: (build, title, primary, cancel, destructive, text under the title, has a text field)
+# name: (build, title, primary, cancel, destructive, text under the title, first field, extra action)
 DIALOGS = {
-    "add-data": (_add_data, "Add data", "Add table", "Cancel", False, "Everyone who can open the app", True),
+    "add-data": (_add_data, "Add data", "Add table", "Cancel", False, "Everyone who can open the app", "Table name",
+                 None),
     "delete-upload": (_delete_upload, "Delete upload?", "Delete upload", "Cancel", True, "are deleted for everyone",
-                      False),
-    "delete-metric": (_delete_metric, "Delete metric fleet?", "Delete metric", "Cancel", True, "be undone", False),
+                      None, None),
+    "delete-metric": (_delete_metric, "Delete metric fleet?", "Delete metric", "Cancel", True, "be undone", None,
+                      None),
     "connect-remote": (_connect_remote, "Connect remote documents", "Save and sync", "Cancel", False,
-                       "Private to you", True),
-    "upload-documents": (_upload_documents, "Upload documents", None, "Done", False, "PDF, Markdown", False),
+                       "Private to you", "Document URL", "Test connection"),
+    "upload-documents": (_upload_documents, "Upload documents", None, "Done", False, "PDF, Markdown", None, None),
 }
-
-
-def _box(locator):
-    box = locator.bounding_box()
-    assert box is not None
-    return box
 
 
 def _open(page, tmp_path, name):
@@ -121,7 +107,7 @@ def _open(page, tmp_path, name):
     component, dialog, open_ = build(tmp_path)
     opener = pn.ui.Button(label="Open dialog")
     opener.on_click(lambda _event: open_())
-    serve_component(page, pn.Column(opener, component))
+    serve_component(page, pn.ui.Column(opener, component))
     page.get_by_role("button", name="Open dialog").click()
     shown = page.get_by_role("dialog").filter(has_text=title)
     expect(shown).to_be_visible(timeout=15000)
@@ -130,25 +116,10 @@ def _open(page, tmp_path, name):
 
 @pytest.mark.parametrize("name", list(DIALOGS))
 def test_a_lumen_dialog_follows_the_footer_and_title_conventions(page, tmp_path, name):
-    _, title, primary_name, cancel_name, destructive, text, _ = DIALOGS[name]
+    _, title, primary_name, cancel_name, destructive, text, _, extra = DIALOGS[name]
     _, shown = _open(page, tmp_path, name)
 
-    paper = _box(shown)
-    close = _box(shown.get_by_role("button", name="close"))
-    cancel_button = shown.get_by_role("button", name=cancel_name, exact=True)
-    expect(cancel_button).to_have_class(re.compile(r"\bMuiButton-text\b"))
-    cancel = _box(cancel_button)
-    right = cancel
-    if primary_name is not None:
-        primary_button = shown.get_by_role("button", name=primary_name, exact=True)
-        expect(primary_button).to_have_class(re.compile(r"\bMuiButton-contained\b"))
-        if destructive:
-            assert primary_button.evaluate("(el) => getComputedStyle(el).backgroundColor") == ERROR_COLOR
-        right = primary = _box(primary_button)
-        assert cancel["x"] + cancel["width"] <= primary["x"] + 1
-        assert abs((cancel["y"] + cancel["height"] / 2) - (primary["y"] + primary["height"] / 2)) <= 1
-    assert 0 <= paper["x"] + paper["width"] - (right["x"] + right["width"]) <= 24
-    assert right["y"] > close["y"] and close["x"] + close["width"] > right["x"]
+    assert_footer(shown, primary_name, cancel_name, destructive, extra)
 
     title_left = shown.get_by_text(title, exact=True).evaluate(_TEXT_LEFT)
     text_left = shown.get_by_text(text).first.evaluate(_TEXT_LEFT)
@@ -157,24 +128,25 @@ def test_a_lumen_dialog_follows_the_footer_and_title_conventions(page, tmp_path,
 
 @pytest.mark.parametrize("name", list(DIALOGS))
 def test_escape_closes_a_lumen_dialog_and_its_first_field_has_the_focus(page, tmp_path, name):
-    *_, has_field = DIALOGS[name]
+    first_field = DIALOGS[name][6]
     dialog, shown = _open(page, tmp_path, name)
 
-    if has_field:
-        wait_until(lambda: page.evaluate(_FOCUSED_TAG) in ("input", "textarea"), page)
+    if first_field is not None:
+        expect(shown.get_by_label(first_field, exact=True)).to_be_focused(timeout=10000)
     page.keyboard.press("Escape")
 
     expect(shown).to_be_hidden()
     wait_until(lambda: dialog.open is False, page)
 
 
-def test_enter_in_the_table_name_adds_the_upload(page, tmp_path):
+@pytest.mark.parametrize("typed", [None, "renamed"], ids=["suggested-name", "new-name"])
+def test_enter_in_the_table_name_adds_the_upload_once(page, tmp_path, typed):
     _, uploads = _uploads(tmp_path)
     (tmp_path / "sales.csv").write_bytes(CSV)
     dialog = AddDataDialog(uploads, App())
     opener = pn.ui.Button(label="Open dialog")
     opener.on_click(lambda _event: dialog.open())
-    serve_component(page, pn.Column(opener, dialog))
+    serve_component(page, pn.ui.Column(opener, dialog))
     page.get_by_role("button", name="Open dialog").click()
     shown = page.get_by_role("dialog").filter(has_text="Add data")
     page.locator(".flowdash-upload-file input[type=file]").set_input_files(str(tmp_path / "sales.csv"))
@@ -183,10 +155,16 @@ def test_enter_in_the_table_name_adds_the_upload(page, tmp_path):
     expect(shown.get_by_role("button", name="Add table", exact=True)).to_be_enabled(timeout=15000)
 
     name.click()
+    if typed is not None:
+        # Typed and entered without leaving the field, so the new name's preview is read after Enter.
+        name.press("ControlOrMeta+a")
+        page.keyboard.type(typed)
     page.keyboard.press("Enter")
 
     expect(shown).to_be_hidden(timeout=15000)
-    wait_until(lambda: [u.ref for u in uploads.uploads()] == ["sales"], page)
+    wait_until(lambda: [u.ref for u in uploads.uploads()] == [typed or "sales"], page)
+    wait_until(lambda: not dialog._submitting, page)
+    assert [u.ref for u in uploads.uploads()] == [typed or "sales"]
 
 
 def test_connect_a_source_is_a_tab(page, tmp_path):
@@ -194,7 +172,7 @@ def test_connect_a_source_is_a_tab(page, tmp_path):
     dialog = AddDataDialog(uploads, App(admin=True))
     opener = pn.ui.Button(label="Open dialog")
     opener.on_click(lambda _event: dialog.open())
-    serve_component(page, pn.Column(opener, dialog))
+    serve_component(page, pn.ui.Column(opener, dialog))
     page.get_by_role("button", name="Open dialog").click()
     shown = page.get_by_role("dialog").filter(has_text="Add data")
 

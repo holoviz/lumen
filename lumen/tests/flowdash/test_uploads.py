@@ -839,3 +839,108 @@ def test_a_session_no_longer_admin_cannot_delete_or_upload_though_its_page_still
     with pytest.raises(UploadError):
         uploads.add(CSV, "more.csv", app=app)
     assert not uploads.may_delete(upload, app) and not uploads.offered(app)
+
+
+def _enter(widget, typed=None):
+    """Press Enter in ``widget`` the way its browser model does: Enter first, then the text typed is committed."""
+    from panel.util import edit_readonly
+
+    if typed is not None:
+        with edit_readonly(widget):
+            widget.value_input = typed
+    widget.param.trigger("enter_pressed")
+
+
+async def test_enter_twice_during_one_add_adds_the_upload_once(uploads, monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    add = uploads.add
+    calls = []
+
+    def slow_add(*args, **kwargs):
+        calls.append(args)
+        started.set()
+        release.wait(5)
+        return add(*args, **kwargs)
+
+    monkeypatch.setattr(uploads, "add", slow_add)
+    dialog = AddDataDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    adding = asyncio.create_task(dialog._on_submit())
+    await asyncio.to_thread(started.wait, 5)
+    assert dialog._submit.disabled and dialog._submit.loading
+    clicks = dialog._submit.clicks
+    _enter(dialog._name)
+    await dialog._on_submit()
+    assert dialog._submit.clicks == clicks and dialog.submit() is None
+    release.set()
+    await adding
+    assert len(calls) == 1 and [u.ref for u in uploads.uploads()] == ["sales"]
+    assert not dialog._submit.loading
+
+
+@pytest.fixture
+def deferred(monkeypatch):
+    """Previews read later, as on a server, run with ``deferred.finish()``."""
+    from lumen.flowdash import nodes
+
+    queued = []
+
+    def in_background(work, done, pool=None):
+        queued.append((work, done))
+
+    monkeypatch.setattr(nodes, "in_background", in_background)
+
+    def finish():
+        while queued:
+            work, done = queued.pop(0)
+            work()
+            done()
+
+    return SimpleNamespace(queued=queued, finish=finish)
+
+
+def test_enter_after_typing_a_new_table_name_adds_it_once_its_preview_is_read(uploads, deferred):
+    dialog = AddDataDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    deferred.finish()
+    assert not dialog._submit.disabled
+    clicks = dialog._submit.clicks
+    _enter(dialog._name, "renamed")
+    assert dialog._name.value == "renamed" and dialog._submit.disabled
+    assert dialog._submit.clicks == clicks
+    deferred.finish()
+    assert dialog._submit.clicks == clicks + 1 and dialog._preview.ref == "renamed"
+
+
+@pytest.mark.parametrize("change", ["edit", "failure", "close", "mode"])
+def test_a_pending_enter_is_dropped_when_its_preview_no_longer_applies(uploads, deferred, monkeypatch, change):
+    dialog = AddDataDialog(uploads, App(admin=True))
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    deferred.finish()
+    clicks = dialog._submit.clicks
+    preview = uploads.preview
+    if change == "failure":
+        monkeypatch.setattr(uploads, "preview", lambda *a, **k: (_ for _ in ()).throw(UploadError("nope")))
+    _enter(dialog._name, "renamed")
+    if change == "edit":
+        dialog._name.value = "again"
+    elif change == "failure":
+        deferred.finish()
+        assert dialog._alert.visible
+        monkeypatch.setattr(uploads, "preview", preview)
+    elif change == "close":
+        dialog.close()
+    else:
+        dialog._mode.active = 1
+        dialog._mode.active = 0
+    deferred.finish()
+    if change == "failure":
+        # A failed read leaves the name: a later successful read must not add on the old Enter.
+        dialog._refresh_preview()
+        deferred.finish()
+    assert dialog._submit.clicks == clicks
