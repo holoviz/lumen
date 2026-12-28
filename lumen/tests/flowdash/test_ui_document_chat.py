@@ -101,6 +101,10 @@ def _ask(page, question):
     composer.press("Enter")
 
 
+def _steps_toggle(page, summary):
+    return page.get_by_role("button", name=re.compile(re.escape(summary), re.IGNORECASE)).first
+
+
 @pytest.fixture
 def closed(monkeypatch):
     closed = []
@@ -131,8 +135,8 @@ def test_ask_with_consent_and_follow_up(page, monkeypatch, requests, reports, cl
     key = page.get_by_text("[1] Results [final].pdf, page 8", exact=True)
     expect(key).to_be_visible()
     expect(page.get_by_text("“Net growth was 28 percent.”", exact=True)).to_be_visible()
-    summary = page.locator(".pa-step-list-summary button").first
-    expect(summary).to_contain_text("Listed the documents")
+    summary = _steps_toggle(page, "listed the documents")
+    expect(summary).to_be_visible()
     summary.click()
     expect(page.get_by_text("Read a passage", exact=True)).to_be_visible()
     expect(page.get_by_text("Open the trace")).to_have_count(0)
@@ -164,7 +168,7 @@ def test_missing_fact_or_unreadable_pdf(page, monkeypatch, requests, reports, co
     _ask(page, "Does the report mention a dividend?")
     expected = "corrupt PDF" if corrupt else "No matches found"
     expect(page.get_by_text(expected)).to_be_visible(timeout=30000)
-    expect(page.locator(".pa-step-list-summary button").first).to_contain_text("Searched the documents")
+    expect(_steps_toggle(page, "searched the documents")).to_be_visible()
     expect(page.get_by_text("Searched the local PDFs for “dividend”.")).to_be_visible()
     expect(page.get_by_text("Sources", exact=True)).to_have_count(0)
 
@@ -267,8 +271,10 @@ def test_failed_quote_check_renders_readable_reason_never_none(page, monkeypatch
     _serve(page, monkeypatch).click()
     _ask(page, "Quote the net growth sentence from page 8.")
     expect(page.get_by_text("Net growth was 28 percent [1]", exact=True)).to_be_visible(timeout=30000)
-    steps = page.locator(".pa-step-list").first
-    expect(steps.get_by_text("Couldn't check a quote", exact=True)).to_be_visible()
+    failed = page.get_by_role("button", name=re.compile("^Couldn't check a quote")).first
+    expect(failed).to_be_visible()
+    failed.click()
+    steps = page.get_by_role("listitem").filter(has=failed)
     expect(steps.get_by_text("The quote did not match a single visible span.", exact=False)).to_be_visible()
     expect(steps.get_by_text("Retried in a later step, which succeeded.", exact=False)).to_be_visible()
     expect(steps.get_by_text("None", exact=True)).to_have_count(0)

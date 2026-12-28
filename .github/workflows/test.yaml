@@ -5,6 +5,7 @@ on:
       - main
       - branch_2.0
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches:
       - "**"
   workflow_dispatch:
@@ -67,6 +68,7 @@ jobs:
     outputs:
       img_change: ${{ steps.filter.outputs.img }}
       matrix: ${{ env.MATRIX }}
+      ui_os: ${{ env.UI_OS }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         if: github.event_name != 'pull_request'
@@ -82,6 +84,7 @@ jobs:
       - name: Set matrix option
         env:
           GITHUB_EVENT_INPUTS_TARGET: ${{ github.event.inputs.target }}
+          GITHUB_PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           if [[ "${GITHUB_EVENT_NAME}" == 'workflow_dispatch' ]]; then
             OPTION=${GITHUB_EVENT_INPUTS_TARGET}
@@ -89,10 +92,27 @@ jobs:
             OPTION="full"
           elif [[ "${GITHUB_EVENT_NAME}" == 'push' && "${GITHUB_REF_TYPE}" == 'tag' ]]; then
             OPTION="full"
+          elif [[ "${GITHUB_PR_DRAFT}" == 'true' ]]; then
+            OPTION="draft"
           else
             OPTION="default"
           fi
           echo "MATRIX_OPTION=$OPTION" >> $GITHUB_ENV
+          # macOS runners are shared and scarce across the org: drafts test on Linux only, and
+          # marking a PR ready for review runs the full matrix.
+          if [[ "$OPTION" == 'draft' ]]; then
+            echo 'UI_OS=["ubuntu-latest"]' >> $GITHUB_ENV
+          else
+            echo 'UI_OS=["ubuntu-latest", "macos-latest"]' >> $GITHUB_ENV
+          fi
+      - name: Set test matrix with 'draft' option
+        if: env.MATRIX_OPTION == 'draft'
+        run: |
+          MATRIX=$(jq -nsc '{
+              "os": ["ubuntu-latest"],
+              "environment": ["test-312", "test-314"]
+          }')
+          echo "MATRIX=$MATRIX" >> $GITHUB_ENV
       - name: Set test matrix with 'default' option
         if: env.MATRIX_OPTION == 'default'
         run: |
@@ -213,7 +233,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["ubuntu-latest", "macos-latest"]
+        os: ${{ fromJson(needs.setup.outputs.ui_os) }}
         environment: ["test-ui"]
     timeout-minutes: 40
     env:

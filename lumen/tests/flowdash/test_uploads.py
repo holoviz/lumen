@@ -13,6 +13,7 @@ import pytest
 
 pytest.importorskip("duckdb")
 
+from panel.util import edit_readonly
 from panel_flowdash import FlowDash
 from panel_flowdash.admin import using_app
 from panel_flowdash.agent import DashboardOps, FlowDashDeps
@@ -839,3 +840,182 @@ def test_a_session_no_longer_admin_cannot_delete_or_upload_though_its_page_still
     with pytest.raises(UploadError):
         uploads.add(CSV, "more.csv", app=app)
     assert not uploads.may_delete(upload, app) and not uploads.offered(app)
+
+
+def _enter(widget, typed=None):
+    """Press Enter in ``widget`` the way its browser model does: Enter first, then the text typed is committed."""
+    from panel.util import edit_readonly
+
+    if typed is not None:
+        with edit_readonly(widget):
+            widget.value_input = typed
+    widget.param.trigger("enter_pressed")
+
+
+async def test_enter_twice_during_one_add_adds_the_upload_once(uploads, monkeypatch):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+    add = uploads.add
+    calls = []
+
+    def slow_add(*args, **kwargs):
+        calls.append(args)
+        started.set()
+        release.wait(5)
+        return add(*args, **kwargs)
+
+    monkeypatch.setattr(uploads, "add", slow_add)
+    dialog = AddDataDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    adding = asyncio.create_task(dialog._on_submit())
+    await asyncio.to_thread(started.wait, 5)
+    assert dialog._submit.disabled and dialog._submit.loading
+    clicks = dialog._submit.clicks
+    _enter(dialog._name)
+    await dialog._on_submit()
+    assert dialog._submit.clicks == clicks and dialog.submit() is None
+    release.set()
+    await adding
+    assert len(calls) == 1 and [u.ref for u in uploads.uploads()] == ["sales"]
+    assert not dialog._submit.loading
+
+
+@pytest.fixture
+def deferred(monkeypatch):
+    """Previews read later, as on a server, run with ``deferred.finish()``."""
+    from lumen.flowdash import nodes
+
+    queued = []
+
+    def in_background(work, done, pool=None):
+        queued.append((work, done))
+
+    monkeypatch.setattr(nodes, "in_background", in_background)
+
+    def finish():
+        while queued:
+            work, done = queued.pop(0)
+            work()
+            done()
+
+    return SimpleNamespace(queued=queued, finish=finish)
+
+
+def test_enter_after_typing_a_new_table_name_adds_it_once_its_preview_is_read(uploads, deferred):
+    dialog = AddDataDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    deferred.finish()
+    assert not dialog._submit.disabled
+    clicks = dialog._submit.clicks
+    _enter(dialog._name, "renamed")
+    assert dialog._name.value == "renamed" and dialog._submit.disabled
+    assert dialog._submit.clicks == clicks
+    deferred.finish()
+    assert dialog._submit.clicks == clicks + 1 and dialog._preview.ref == "renamed"
+
+
+@pytest.mark.parametrize("change", ["edit", "failure", "close", "mode"])
+def test_a_pending_enter_is_dropped_when_its_preview_no_longer_applies(uploads, deferred, monkeypatch, change):
+    dialog = AddDataDialog(uploads, App(admin=True))
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    deferred.finish()
+    clicks = dialog._submit.clicks
+    preview = uploads.preview
+    if change == "failure":
+        monkeypatch.setattr(uploads, "preview", lambda *a, **k: (_ for _ in ()).throw(UploadError("nope")))
+    _enter(dialog._name, "renamed")
+    if change == "edit":
+        dialog._name.value = "again"
+    elif change == "failure":
+        deferred.finish()
+        assert dialog._alert.visible
+        monkeypatch.setattr(uploads, "preview", preview)
+    elif change == "close":
+        dialog.close()
+    else:
+        dialog._mode.active = 1
+        dialog._mode.active = 0
+    deferred.finish()
+    if change == "failure":
+        # A failed read leaves the name: a later successful read must not add on the old Enter.
+        dialog._refresh_preview()
+        deferred.finish()
+    assert dialog._submit.clicks == clicks
+
+
+def test_enter_in_location_while_it_is_read_does_not_connect_what_is_typed_after(uploads, deferred, tmp_path, monkeypatch):
+    (tmp_path / "sales.csv").write_bytes(CSV)
+    (tmp_path / "other.csv").write_bytes(CSV)
+    connected = []
+    monkeypatch.setattr(uploads, "connect", lambda *a, **k: connected.append(a) or SimpleNamespace(ref="other"))
+    dialog = AddDataDialog(uploads, App(admin=True))
+    dialog.open("connect", location=str(tmp_path / "sales.csv"))
+    dialog._refresh_preview()
+    assert dialog._previewing.visible and dialog._submit.disabled
+    clicks = dialog._submit.clicks
+    _enter(dialog._location)
+    with edit_readonly(dialog._location):
+        dialog._location.value_input = str(tmp_path / "other.csv")
+    deferred.finish()
+    assert dialog._submit.clicks == clicks and not connected and dialog._dialog.open
+    # A fresh Enter once the submit is enabled runs it.
+    assert not dialog._submit.disabled
+    _enter(dialog._location)
+    assert dialog._submit.clicks == clicks + 1 and len(connected) == 1
+
+
+def test_typing_after_enter_in_the_table_name_withdraws_it(uploads, deferred):
+    dialog = AddDataDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    deferred.finish()
+    clicks = dialog._submit.clicks
+    _enter(dialog._name, "renamed")
+    assert dialog._pending_enter is not None
+    # Live typing changes value_input only; value stays at the name the preview reads.
+    with edit_readonly(dialog._name):
+        dialog._name.value_input = "corrected"
+    deferred.finish()
+    assert dialog._name.value == "renamed" and dialog._submit.clicks == clicks
+    assert dialog._dialog.open and uploads.uploads() == []
+
+
+async def test_picking_a_new_file_stops_the_old_one_being_added(uploads, deferred, monkeypatch):
+    from lumen.flowdash import add_data
+
+    started, release = threading.Event(), threading.Event()
+
+    def sheets(content):
+        started.set()
+        release.wait(5)
+        return ["Q1", "Q2"]
+
+    monkeypatch.setattr(add_data, "excel_sheets", sheets)
+    dialog = AddDataDialog(uploads, App())
+    dialog.open()
+    dialog.choose(CSV, "sales.csv")
+    _enter(dialog._name, "renamed")
+    assert dialog._pending_enter is not None
+    clicks = dialog._submit.clicks
+    dialog._file.filename = "new.xlsx"
+    picking = asyncio.create_task(dialog._on_file(SimpleNamespace(new=b"PK\x03\x04")))
+    await asyncio.to_thread(started.wait, 5)
+    # While the new file's sheets are listed, the old file can be added neither by Enter nor by a click.
+    deferred.finish()
+    assert dialog._submit.disabled and dialog._pending_enter is None and dialog._preview is None
+    _enter(dialog._name)
+    await dialog._on_submit()
+    assert dialog._submit.clicks == clicks and uploads.uploads() == [] and dialog._dialog.open
+    # Renaming starts no preview of the old file, so an Enter in the new name has nothing to add.
+    assert dialog._content is None and dialog._file.label == "Choose a file"
+    assert "sales.csv" not in dialog._chosen.object
+    _enter(dialog._name, "replacement_table")
+    deferred.finish()
+    assert dialog._submit.clicks == clicks and uploads.uploads() == [] and dialog._dialog.open
+    release.set()
+    await picking
+    assert dialog._filename == "new.xlsx"

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from io import BytesIO
 from pathlib import Path
@@ -158,10 +159,10 @@ def test_explore_renders_row_map_answer(page, tmp_path, monkeypatch):
     expect(page.get_by_text("bill_length_mm", exact=False).first).to_be_visible(timeout=30000)
     expect(page.get_by_text("exploratory", exact=False).first).to_be_visible(timeout=30000)
 
-    summary = page.locator(".pa-step-list-summary button").first
-    expect(summary).to_contain_text("mapped rows", timeout=30000)
+    summary = page.get_by_role("button", name=re.compile("mapped rows", re.IGNORECASE)).first
+    expect(summary).to_be_visible(timeout=30000)
     summary.click()
-    steps = page.locator(".pa-step-list [role='list']").first
+    steps = page.get_by_role("list", name=re.compile("mapped rows", re.IGNORECASE)).first
     expect(steps.get_by_text("Mapped rows", exact=True)).to_be_visible()
 
     if _has_points_runtime():
