@@ -56,6 +56,9 @@ _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 _ACTION_SIZE = "28px"
 _ACTION_ICON_SIZE = "18px"
 _ACTION_GAP = "4px"
+# The target of the close button in FlowDash's ChatInspector header, which
+# Lumen's actions share a row with in Explore.
+_HOST_ACTION_SIZE = "44px"
 
 # The size, icon size and colour of FlowDash's own panel header buttons.
 _ACTION_ICON_SX = {
@@ -97,9 +100,8 @@ _INSPECTOR_CLASS = "lumen-citation-inspector"
 _BODY_CLASS = "lumen-citation-body"
 
 # FlowDash's ChatInspector header only takes a plain-text title. While a citation
-# is shown, its close button floats into the citation's own header row and the
-# title is kept only for screen readers. The host draws its close glyph as text, so the
-# button takes the Material close icon and the size of the row's IconButtons.
+# is shown, the host header floats over the citation's own header row as a unit,
+# keeping its native close button, and the title is kept only for screen readers.
 _INSPECTOR_CSS = f"""
 :host(.{_INSPECTOR_CLASS}) header {{
   position: absolute;
@@ -115,33 +117,6 @@ _INSPECTOR_CSS = f"""
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
-}}
-:host(.{_INSPECTOR_CLASS}) header button {{
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 {_ACTION_SIZE};
-  width: {_ACTION_SIZE};
-  height: {_ACTION_SIZE};
-  padding: 0;
-  font-size: 0;
-  color: var(--mui-palette-text-secondary);
-}}
-:host(.{_INSPECTOR_CLASS}) header button:focus-visible {{
-  outline: none;
-  background: var(--mui-palette-action-focus);
-}}
-:host(.{_INSPECTOR_CLASS}) header button::after {{
-  content: "close";
-  font-family: "Material Icons";
-  font-size: {_ACTION_ICON_SIZE};
-  font-weight: normal;
-  line-height: 1;
-  letter-spacing: normal;
-  text-transform: none;
-  white-space: nowrap;
-  font-feature-settings: "liga";
-  -webkit-font-smoothing: antialiased;
 }}
 :host(.{_INSPECTOR_CLASS}) .body {{ padding-top: 8px; }}
 """
@@ -177,6 +152,18 @@ def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
         sx=_ACTION_ICON_SX,
         **kwargs,
     )
+
+
+def _size_actions(header, actions, size: str, *, gap: str, reserve: bool) -> None:
+    for action in actions:
+        if isinstance(action, pn.ui.IconButton):
+            action.sx = {**action.sx, "width": size, "height": size}
+    styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
+    styles["min-height"] = size
+    if reserve:
+        styles["padding-right"] = f"calc({size} + {gap})"
+    header.styles = styles
+    header.sx = {**header.sx, "gap": gap}
 
 
 def _inspector_meta(citation, document) -> str:
@@ -923,15 +910,16 @@ class CitationAnswer:
         )
         inspector = self.feed.inspector
         if self.selection.run.surface == "explore" and inspector is not None and self.feed.shown:
-            # The host's plain-text title would add a row of its own, so its close
-            # button joins this header row instead and the title stays as the
-            # inspector's accessible name.
-            header.styles = {**header.styles, "padding-right": f"calc({_ACTION_SIZE} + {_ACTION_GAP})"}
+            # The host's plain-text title would add a row of its own, so its native
+            # close button floats into this header row instead and the title stays
+            # as the inspector's accessible name. The actions take the close
+            # button's target size so all of the row's icons share one pitch.
+            _size_actions(header, actions, _HOST_ACTION_SIZE, gap="0px", reserve=True)
             self.body[:] = [header, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=label)
             if self.body in inspector.body.objects:
                 return
-            header.styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
+            _size_actions(header, actions, _ACTION_SIZE, gap=_ACTION_GAP, reserve=False)
         # The host split belongs to Explore, not the dashboard's drawer.
         close = _icon_button("close", "Close")
         close.on_click(lambda _: self.close())

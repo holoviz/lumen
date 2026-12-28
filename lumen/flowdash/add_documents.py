@@ -15,6 +15,9 @@ import param
 from panel.custom import JSComponent
 from panel.util import edit_readonly
 from panel_flowdash.home import DataChip
+from panel_flowdash.ui.dialogs import (
+    cancel_button, make_dialog, primary_button, submit_on_enter,
+)
 from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from ..documents import DocumentError
@@ -54,7 +57,17 @@ class AddRemote:
         self.providers = {}
         self.button = pn.ui.Button(label='Connect remote', icon='cloud_download', size='small', margin=0, visible=False)
         self.button.on_click(lambda _: self.open())
-        self.dialog = pn.ui.Dialog(title='Connect remote documents', width_option='sm', show_close_button=True)
+        self.body = pn.ui.Column(sizing_mode='stretch_width', margin=0, sx={'gap': 1})
+        self.test = pn.ui.Button(label='Test connection', variant='outlined', margin=0)
+        self.submit = primary_button('Save and sync', disabled=True)
+        cancel = cancel_button()
+        self.test.on_click(self._estimate)
+        self.submit.on_click(self._save)
+        cancel.on_click(lambda _: setattr(self.dialog, 'open', False))
+        self.dialog = make_dialog(
+            self.body, title='Connect remote documents', size='medium', primary=self.submit, cancel=cancel,
+            extra=[self.test], submit=False,
+        )
         self.dialog.param.watch(self._toggle, 'open')
         self._scan = self._draft = None
 
@@ -70,7 +83,7 @@ class AddRemote:
             self.providers = {
                 key: PROVIDERS[key] for key in snapshot.providers
                 if key in PROVIDERS and (
-                    key != 's3' or any(f.name == 'endpoint' and f.options for f in PROVIDERS[key].fields)
+                    key == 'http' or any(f.name == 'endpoint' and f.options for f in PROVIDERS[key].fields)
                 )
             }
         self.button.visible = bool(self.providers)
@@ -81,12 +94,12 @@ class AddRemote:
             self.dialog.open = False
 
     def _toggle(self, event):
-        if not event.new and self.dialog.objects:
+        if not event.new and self.body.objects:
             with pn.io.hold():
                 for widget in self._fields.values():
                     if isinstance(widget, (pn.ui.PasswordInput, pn.ui.TextInput)):
                         AddDataDialog._set(widget, '')
-                self.fields.objects = self.dialog.objects = []
+                self.fields.objects = self.body.objects = []
             self._draft = self._scan = None
             self._fields = {}
 
@@ -107,20 +120,14 @@ class AddRemote:
                   'Manage access on the collection.' if scan else
                   'Private to you. You can invite readers in collection access after sync.')
         self.notice = pn.ui.Typography('', variant='body2', margin=0)
-        self.test = pn.ui.Button(label='Test connection', variant='outlined', margin=0)
-        self.submit = pn.ui.Button(label='Save and sync', variant='contained', color='primary', margin=0, disabled=True)
-        self.test.on_click(self._estimate)
-        self.submit.on_click(self._save)
         self.provider.param.watch(self._build, 'value')
         self._build()
         with pn.io.hold():
             self.dialog.title = f'Edit connection · {scan.collection[:8]}' if scan else 'Connect remote documents'
-            self.dialog.objects = [pn.ui.Column(
+            self.body.objects = [
                 self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
                 self.assistant, self.notice,
-                pn.ui.FlexBox(self.test, self.submit, sx={'gap': 1}, sizing_mode='stretch_width'),
-                sizing_mode='stretch_width', sx={'gap': 1, 'pt': 1, 'px': 1},
-            )]
+            ]
             self.dialog.open = True
 
     def _build(self, event=None):
@@ -137,11 +144,12 @@ class AddRemote:
                 control = pn.ui.PasswordInput if field.secret or field.name == 'endpoint' else pn.ui.TextInput
                 widget = _keep_out_of_log(control(
                     **options, disabled=fixed, placeholder='Saved destination' if fixed else field.placeholder,
-                    max_length=8192,
+                    max_length=16384 if field.secret else 8192,
                 ))
                 widget.param.watch(self._reset, 'value_input')
             self._fields[field.name] = widget
         self.fields.objects = list(self._fields.values())
+        submit_on_enter(self.submit, self.fields)
         self._reset()
 
     def _reset(self, event=None):
@@ -169,7 +177,13 @@ class AddRemote:
         except TransientError:
             message = 'Server busy or unreachable. Try again later.'
         except DocumentError as exc:
-            if self.provider.value == 's3':
+            if self.provider.value == 'azure':
+                message = {
+                    'limit': 'Object too large. Check the size limit.',
+                    'missing': 'Container or directory not found. Check the account, container and directory.',
+                    'missing_extra': 'Install lumen[docs-cloud] to connect S3 and cloud object stores.',
+                }.get(exc.code, 'Check the account, container, directory, filters and credentials.')
+            elif self.provider.value in ('s3', 'gcs'):
                 message = {
                     'limit': 'Object too large. Check the size limit.',
                     'missing': 'Bucket or prefix not found. Check the bucket and prefix.',
@@ -319,10 +333,12 @@ class AddDocuments:
         self.hint = pn.ui.Typography('', variant='body2', margin=0)
         self.target = plain_text()
         self.body = pn.ui.Column(sizing_mode='stretch_width', margin=0, sx={'gap': 1})
-        self.dialog = pn.ui.Dialog(
-            pn.ui.Column(self.destination, self.notice, self.target, self.hint, self.body,
-                         sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1}),
-            width_option='sm', title='Upload documents', show_close_button=True,
+        # Dropping files uploads them, so the footer only closes the dialog.
+        close = cancel_button('Done')
+        close.on_click(lambda _: setattr(self.dialog, 'open', False))
+        self.dialog = make_dialog(
+            self.destination, self.notice, self.target, self.hint, self.body,
+            title='Upload documents', size='medium', cancel=close, gap=16,
         )
         self.destination.param.watch(self._choose, 'value')
         self.dialog.param.watch(self._toggle, 'open')
