@@ -781,10 +781,6 @@ def test_most_recorded_replays_run():
 
 # Replays that send the model something other than the recording, by scenario, each with why.
 ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
-    "california_quakes": ([{"request": 5, "kind": "tool_return", "tool": "add_sql"},
-                           {"request": 6, "kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded run filters place IN ('offshore Northern California', 'Northern California'), and add_sql "
-        "now notes the 221 rows with 'CA' as a word it misses; the next recording sees the note")),
 }
 
 # Divergences that only some platforms see, by scenario, each with why. An entry leaves out the
