@@ -670,7 +670,7 @@ class CitationAnswer:
             ("Sources", sources), active=[], title_variant="subtitle2", elevation=0, sizing_mode="stretch_width",
         ))
 
-    def _authorize(self, number):
+    def _authorize(self, number, deferred=False):
         selection = self.selection
         if self.closed or not selection.active():
             return None
@@ -685,15 +685,27 @@ class CitationAnswer:
             except (DocumentError, sqlite3.Error):
                 break
             return citation, doc
-        self.unavailable()
+        self._fail_closed(deferred)
         return None
+
+    def _fail_closed(self, deferred):
+        if deferred:
+            # The OCR request coroutine runs without the document lock, so tear the
+            # inspector down in a locked, scheduled update rather than from there.
+            def apply():
+                if not self.closed:
+                    self.unavailable()
+
+            pn.state.execute(apply, schedule=True)
+        else:
+            self.unavailable()
 
     def _page_changed(self, page):
         if self.choice.visible:
             self.choice[:] = [plain_text('Select a passage on this page.')]
 
     async def _ocr_requested(self, number, reader, page_num, generation):
-        source = self._authorize(number)
+        source = self._authorize(number, deferred=True)
         if not source:
             return None
         citation, doc = source
@@ -711,13 +723,13 @@ class CitationAnswer:
                 return None
             if isinstance(exc, DocumentError) and exc.code == 'invalid_page':
                 return []
-            self._authorize(number)
+            self._authorize(number, deferred=True)
             return None
         if (self.preview._reader is not reader or
                 reader.document_generation != generation or
                 reader.page != page_num):
             return None
-        current = self._authorize(number)
+        current = self._authorize(number, deferred=True)
         if not current:
             return None
         cur_citation, cur_doc = current
@@ -726,7 +738,7 @@ class CitationAnswer:
                 page.version != cur_doc.version or
                 page.extraction_id != cur_citation.extraction_id or
                 page.page != page_num):
-            self.unavailable()
+            self._fail_closed(True)
             return None
         return ocr_layer_words(page)
 
