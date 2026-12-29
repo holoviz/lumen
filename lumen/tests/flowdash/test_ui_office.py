@@ -23,6 +23,7 @@ from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.tests.documents.test_office import _minimal_ooxml, make_xlsx
 from lumen.tests.flowdash import test_ui_document_scope
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
@@ -67,7 +68,7 @@ def test_pptx_slide_citation_opens_in_chat_and_data_inspector(page, reports_chat
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Revenue increased by 8%', timeout=15000)
     assert calls

@@ -158,7 +158,10 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
-    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents'} for _, tools in hosted.calls)
+    assert all(tools == {
+        'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+        'list_document_tables', 'preview_document_table', 'quote_document_cell',
+    } for _, tools in hosted.calls)
     assert 'OTHER' not in repr(hosted.calls) and 'FORGED' not in repr(hosted.calls)
     session = host.agent_session
     for runner in session.runners:
@@ -251,7 +254,10 @@ async def test_hosted_tools_and_notices_use_the_same_selection(hosted, user):
 
     host = hosted.open(user)
     _scope(host, DOCUMENT_PREFIX + hosted.first, 'table::orders')
-    assert [d.document_id for d in scope_of(host.agent_session.ops).documents] == [hosted.first]
+    mixed = scope_of(host.agent_session.ops)
+    assert [d.document_id for d in mixed.documents] == [hosted.first]
+    assert mixed.denied == ('table::orders',)
+    _scope(host, DOCUMENT_PREFIX + hosted.first)
     hosted.steps.extend([
         ('read_passage', {'document_id': hosted.second, 'page': 1}),
         ('read_passage', {'document_id': hosted.first, 'page': 1}),
@@ -615,6 +621,7 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
     for messages, info in requests:
         assert {t.name for t in info.function_tools} == {
             'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+            'list_document_tables', 'preview_document_table', 'quote_document_cell',
         }
         assert str(tmp_path) not in repr(messages)
         for forbidden in ('quads', 'geometry', '%PDF', page.version):
@@ -1276,7 +1283,7 @@ def test_passages_keeps_detected_tables_at_row_granularity(mode):
     if mode in ('both', 'cells_only'):
         assert total_anchor.cell == rows[-1][0]
         assert total_anchor.candidate_id == 'tbl-1'
-        assert Citation.from_anchor(total_anchor, 'report.pdf').source_method == 'Table cell'
+        assert Citation.from_anchor(total_anchor, 'report.pdf').source_method == 'Table cell (tbl-1:r5:c1)'
 
     us_source = Citation.from_anchor(anchors[2], 'report.pdf')
     marker = '[[0123456789abcdef01234567]]'
@@ -1346,6 +1353,81 @@ async def test_quote_passage_wrapped_line_matching(text, quote, start, expected_
         assert turn.evidence[narrowed['marker']].quote == expected_value
     else:
         assert result['reason'] == expected_value
+
+
+async def test_document_chat_sizes_evidence_to_the_loaded_ollama_context(monkeypatch):
+    pytest.importorskip('pydantic_ai.providers.ollama')
+    import httpx
+
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.ollama import OllamaProvider
+
+    from lumen.agent import local
+    from lumen.documents.text import TextLibrary
+
+    monkeypatch.setattr(local, 'CONTEXTS', {})
+
+    async def loaded_context(base_url, name):
+        return 65_536
+
+    monkeypatch.setattr(local, 'loaded_context', loaded_context)
+    library = TextLibrary([(f'Cobalt {i}', f'Cobalt use {i}: ' + 'superalloys and batteries ' * 12) for i in range(40)])
+    results = []
+
+    def event(data):
+        return f'data: {json.dumps(data)}\n\n'
+
+    def chunk(delta, finish=None):
+        return {'id': 'x', 'object': 'chat.completion.chunk', 'created': 0, 'model': 'qwen4:35b-a3b',
+                'choices': [{'index': 0, 'finish_reason': finish, 'delta': {'role': 'assistant', **delta}}],
+                'usage': {'prompt_tokens': 5_000, 'completion_tokens': 10, 'total_tokens': 5_010}}
+
+    def respond(request):
+        tools = [m for m in json.loads(request.content)['messages'] if m['role'] == 'tool']
+        if not tools:
+            call = {'index': 0, 'id': 'c1', 'type': 'function',
+                    'function': {'name': 'search_documents', 'arguments': json.dumps({'query': 'cobalt'})}}
+            body = event(chunk({'content': None, 'tool_calls': [call]}, 'tool_calls'))
+        else:
+            results.append(json.loads(tools[-1]['content']))
+            body = event(chunk({'content': 'NO_ANSWER'}, 'stop'))
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body + 'data: [DONE]\n\n')
+
+    client = AsyncOpenAI(api_key='x', base_url='http://ollama.test/v1', max_retries=0,
+                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    model = OpenAIChatModel('qwen4:35b-a3b', provider=OllamaProvider(openai_client=client))
+    assert model.context_window is None
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
+        await session.ask('What are the main uses of cobalt?')
+
+    assert local.CONTEXTS == {('http://ollama.test/v1/', 'qwen4:35b-a3b'): 65_536}
+    result, = results
+    # A 16k window left about 3 KB of evidence for the whole turn.
+    assert len(json.dumps(result['passages'])) > 8_000
+
+
+def test_document_turn_says_when_the_evidence_budget_is_used_up():
+    from lumen.agent.documents import BUDGET_SPENT, DocumentTurn
+
+    text = 'Cobalt is used in batteries and superalloys.'
+    page = text_page(text)
+    turn = DocumentTurn(SimpleNamespace(library=None), SimpleNamespace(context_window=16_384), 'cobalt')
+    turn.titles = {'doc': 'cobalt.pdf'}
+    first = turn.deliver([page.resolve(text, start=0)], status='ok', more=True)
+    assert first['passages'] and 'reason' not in first
+
+    turn.spent = turn.limit - 50
+    spent = turn.deliver([page.resolve(text, start=0)], status='ok', more=True)
+    assert spent['passages'] == []
+    assert spent['status'] == 'incomplete'
+    assert spent['more'] is False
+    assert spent['reason'] == BUDGET_SPENT
+
+    # A scan with nothing yet found and no room left stops instead of asking for more pages.
+    empty = turn.deliver([], status='incomplete', more=True)
+    assert empty['more'] is False
+    assert empty['reason'] == BUDGET_SPENT
 
 
 def test_cited_answer_wrapped_quote_matching():

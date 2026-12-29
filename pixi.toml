@@ -80,6 +80,9 @@ esbuild = "==0.28.1"
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent", "mcp"] }
 # PyPI ruamel.yaml >=0.19 is pure Python (clib is an optional extra); conda-forge still pulls ruamel.yaml.clib.
 ruamel-yaml = ">=0.19"
+# Test against panel-agents 0.3.1, which shows pending approvals, questions and queued
+# follow-ups in a dock above the chat's composer instead of in the tool-call cards.
+panel-agents = ">=0.3.1"
 
 # fastmcp's dependencies (caio) have no free-threaded build, so the 3.14t env installs
 # panel-flowdash without the mcp extra. test_import.py checks the rev matches the flowdash feature.
@@ -89,6 +92,7 @@ esbuild = "==0.28.1"
 [feature.flowdash-314t.pypi-dependencies]
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "b64ec738b07e88d8e6e92a2b714bb6f8412f15c5", extras = ["agent"] }
 ruamel-yaml = ">=0.19"
+panel-agents = ">=0.3.1"
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
