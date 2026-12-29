@@ -35,6 +35,7 @@ from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.agent._access import _session as access_session
+from lumen.tests.offloop import Gate, returns_while_held, runs_off_the_loop
 
 TABLES = {
     "people": (
@@ -507,37 +508,26 @@ async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, mon
 
     source = _graph.output(places.deps.ops, "data", "source")
     [table] = source.get_tables()
-    listings = []
+    listings, gate = [], Gate()
     get_tables, get_sql_expr = source.get_tables, source.get_sql_expr
 
     def slow_tables():
         listings.append(1)
-        time.sleep(0.2)
+        gate.hold()
         return get_tables()
 
     def slow_sql_expr(table):
-        time.sleep(0.2)
+        gate.hold()
         return get_sql_expr(table)
 
     monkeypatch.setattr(source, "get_tables", slow_tables)
     monkeypatch.setattr(source, "get_sql_expr", slow_sql_expr)
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.02)
-            ticks += 1
-
-    ticker = asyncio.create_task(tick())
-    try:
-        assert await review_once(places.deps.ops, source, f"SELECT n FROM {table}") is None
-        assert listings == []
-        review = await review_once(places.deps.ops, source, f"SELECT a.n FROM {table} a, {table} b")
-    finally:
-        ticker.cancel()
+    assert await review_once(places.deps.ops, source, f"SELECT n FROM {table}") is None
+    assert listings == []
+    review = await runs_off_the_loop(
+        review_once(places.deps.ops, source, f"SELECT a.n FROM {table} a, {table} b"), gate)
     assert "without a spatial predicate" in review
-    assert listings == [1] and ticks >= 10
+    assert listings == [1]
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
@@ -1175,36 +1165,31 @@ async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_t
 
 
 class SlowSample(GridSource):
-    """A source whose first look at a table, 50 rows of it, takes a while."""
+    """A source whose first look at a table, 50 rows of it, takes a while, or waits on its ``gate``."""
+
+    gate = None
+    sampled = property(lambda self: self.__dict__.setdefault("_sampled", []))
 
     def _fetch_df(self, cursor, sql, *args, **kwargs):
         if "LIMIT 50" in sql.upper():
-            time.sleep(0.25)
+            self.sampled.append(sql)
+            if self.gate:
+                self.gate.hold()
+            else:
+                time.sleep(0.25)
         return super()._fetch_df(cursor, sql, *args, **kwargs)
 
 
 async def test_sampling_a_table_for_masking_leaves_the_event_loop_free(monkeypatch):
     monkeypatch.setattr(sharing, "mask_pii", True)
-    session = AgentSession(
-        SlowSample(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
-    )
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
+    source = SlowSample(uri=":memory:", tables=TABLES)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     try:
         sctx = SimpleNamespace(deps=session.deps)
         await list_tables(sctx)
-        ticker = asyncio.ensure_future(tick())
-        try:
-            text = await run_sql(sctx, "SELECT contact || ' work' AS info FROM mails")
-        finally:
-            ticker.cancel()
-        assert leaked(text, PERSONAL) == [] and ticks >= 10
+        source.gate = gate = Gate()
+        text = await runs_off_the_loop(run_sql(sctx, "SELECT contact || ' work' AS info FROM mails"), gate)
+        assert leaked(text, PERSONAL) == []
     finally:
         session.close()
 
@@ -1218,9 +1203,8 @@ def test_a_listing_runs_no_query_and_masks_what_was_not_sampled():
     sharing.mask_pii = True
     try:
         source = SlowSample(uri=":memory:", tables=TABLES)
-        start = time.perf_counter()
         shown = shown_of(source, "SELECT contact || ' work' AS info FROM mails", pd.DataFrame({"info": ["office work"]}))
-        assert time.perf_counter() - start < 0.2 and "info" in shown.masked
+        assert "info" in shown.masked and source.sampled == []
     finally:
         sharing.mask_pii = sharing_before
 
@@ -1525,10 +1509,13 @@ async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
 
 
 class SlowListing(GridSource):
-    """A source whose table listing blocks for a while."""
+    """A source whose table listing blocks on its ``gate``, once it has one."""
+
+    gate = None
 
     def get_tables(self):
-        time.sleep(0.25)
+        if self.gate:
+            self.gate.hold()
         return super().get_tables()
 
 
@@ -1541,27 +1528,17 @@ async def test_preparing_to_share_lists_the_tables_only_when_it_samples_and_off_
     monkeypatch.setattr(sharing, *setting)
     source = SlowListing(uri=":memory:", tables=TABLES)
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    source.gate = gate = Gate()
     listings = []
     get_tables = source.get_tables
     monkeypatch.setattr(source, "get_tables", lambda: listings.append(1) or get_tables())
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticker = asyncio.ensure_future(tick())
     try:
-        start = time.perf_counter()
-        await prepare_shown(session.deps.ops, source, "SELECT contact FROM mails")
-        elapsed = time.perf_counter() - start
+        preparing = prepare_shown(session.deps.ops, source, "SELECT contact FROM mails")
+        await (runs_off_the_loop(preparing, gate) if listed else preparing)
     finally:
-        ticker.cancel()
+        gate.release()
         session.close()
     assert bool(listings) == listed
-    assert (ticks >= 10) if listed else (elapsed < 0.1)
 
 
 async def test_a_sample_classified_past_its_deadline_leaves_the_loop_free_and_is_not_kept(monkeypatch):
@@ -1570,31 +1547,16 @@ async def test_a_sample_classified_past_its_deadline_leaves_the_loop_free_and_is
     monkeypatch.setattr(sharing, "mask_pii", True)
     classify = sql_module._classify
 
+    gate = Gate()
+
     def slow(frame):
-        time.sleep(0.4)
+        gate.hold()
         return classify(frame)
 
     monkeypatch.setattr(sql_module, "_classify", slow)
     source = GridSource(uri=":memory:", tables=TABLES)
-    ticks, gaps = 0, []
-
-    async def tick():
-        nonlocal ticks
-        last = time.perf_counter()
-        while True:
-            await asyncio.sleep(0.005)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last, ticks = now, ticks + 1
-
-    ticker = asyncio.ensure_future(tick())
-    try:
-        found = await sql_module.prepare_disclosure("SELECT contact FROM mails", source, timeout=0.1)
-        await asyncio.sleep(0.5)
-    finally:
-        ticker.cancel()
-    assert found is None
-    assert max(gaps) < 0.15, max(gaps)
+    preparing = sql_module.prepare_disclosure("SELECT contact FROM mails", source, timeout=0.5)
+    assert await returns_while_held(preparing, gate) is None
 
 
 async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatch):

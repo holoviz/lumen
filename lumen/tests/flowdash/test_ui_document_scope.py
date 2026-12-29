@@ -25,7 +25,9 @@ from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
 from lumen.tests.documents._helpers import pages
 from lumen.tests.flowdash._dialogs import assert_close_at_top_right
-from lumen.tests.flowdash._documents import app, publish
+from lumen.tests.flowdash._documents import (
+    FIRST_QUESTION_TIMEOUT, app, publish,
+)
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local folders require descriptor-relative opens'),
@@ -99,7 +101,7 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     expect(page.get_by_text(notice, exact=False)).to_be_visible()
     _shot(page, 'ask')
     composer.press('Enter')
-    expect(page.get_by_text('Send your question', exact=False)).to_contain_text('local:reports', timeout=15000)
+    expect(page.get_by_text('Send your question', exact=False)).to_contain_text('local:reports', timeout=FIRST_QUESTION_TIMEOUT)
     assert not calls
     page.get_by_role('button', name='Allow this question').click()
     answer = page.locator('.fd-private-answer:visible')
@@ -126,7 +128,7 @@ def test_index_completion_updates_coverage_without_removing_the_answer(page, rep
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Sources', timeout=15000)
     expect(answer).to_contain_text('1 of 2 PDFs indexed')
@@ -165,7 +167,7 @@ def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path)
     composer.fill('How did revenue change?')
     composer.press('Enter')
     approve = page.get_by_role('button', name='Allow this question')
-    expect(approve).to_be_visible(timeout=10000)
+    expect(approve).to_be_visible(timeout=FIRST_QUESTION_TIMEOUT)
     expect(page.locator('.fd-private-answer:visible')).to_contain_text('Annual report.pdf')
     assert not calls
     approve.click()

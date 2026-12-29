@@ -13,6 +13,7 @@ from panel_flowdash import AssetStore
 from playwright.sync_api import expect
 
 from lumen.tests.flowdash import test_ui_document_scope as scope
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 
 reports_chat = scope.reports_chat
 
@@ -31,7 +32,7 @@ def _ask(page, routes):
     composer.fill('How did revenue change?')
     composer.press('Enter')
     approve = page.get_by_role('button', name='Allow this question')
-    approve.click(timeout=15000)
+    approve.click(timeout=FIRST_QUESTION_TIMEOUT)
     live = page.locator('.fd-private-answer:visible')
     expect(live).to_contain_text('Revenue increased', timeout=15000)
     return live
