@@ -216,6 +216,24 @@ def test_sql_limit_higher_than_original():
     assert result == expected
 
 
+def test_sql_limit_replaces_limit_all():
+    result = SQLLimit.apply_to("SELECT * FROM TABLE LIMIT ALL", limit=10)
+    expected = "SELECT * FROM TABLE LIMIT 10"
+    assert result == expected
+
+
+def test_sql_limit_wraps_parameterized_limit():
+    result = SQLLimit.apply_to("SELECT * FROM TABLE LIMIT ?", limit=10)
+    expected = "SELECT * FROM (SELECT * FROM TABLE LIMIT ?) AS subquery LIMIT 10"
+    assert result == expected
+
+
+def test_sql_limit_wraps_expression_limit():
+    result = SQLLimit.apply_to("SELECT * FROM TABLE LIMIT 5 + 5", limit=10)
+    expected = "SELECT * FROM (SELECT * FROM TABLE LIMIT 5 + 5) AS subquery LIMIT 10"
+    assert result == expected
+
+
 def test_sql_limit_wraps_duckdb_pivot_statement():
     result = SQLLimit.apply_to("PIVOT t ON k USING SUM(v)", limit=10, read="duckdb", write="duckdb")
     expected = "SELECT * FROM (PIVOT t ON k USING SUM(v)) AS subquery LIMIT 10"

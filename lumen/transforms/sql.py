@@ -464,20 +464,42 @@ class SQLLimit(SQLTransform):
 
     transform_type: ClassVar[str] = 'sql_limit'
 
+    @staticmethod
+    def _is_limit_all(expression: Expression) -> bool:
+        return isinstance(expression, (Column, Identifier)) and expression.name.upper() == "ALL"
+
     def apply(self, sql_in: str) -> str:
         if self.limit is None:
             return sql_in
 
         parsed_expression = self.parse_sql(sql_in)
-        if existing_limit := parsed_expression.args.get("limit"):
-            if existing_limit.expression and int(existing_limit.expression.this) < self.limit:
-                # if existing limit is less than the new limit
-                # do not modify the original query
-                return sql_in
+        existing_limit = parsed_expression.args.get("limit")
+        limit_in_place = True
+        if existing_limit is not None and existing_limit.expression is not None:
+            expression = existing_limit.expression
+            literal_limit = None
+            if isinstance(expression, SQLLiteral) and not expression.is_string:
+                try:
+                    literal_limit = int(expression.this)
+                except (TypeError, ValueError):
+                    literal_limit = None
+            if literal_limit is not None:
+                if literal_limit < self.limit:
+                    # if existing limit is less than the new limit
+                    # do not modify the original query
+                    return sql_in
+            elif not self._is_limit_all(expression):
+                # A dynamic or computed LIMIT cannot be compared here, so
+                # wrap the query to preserve any smaller runtime limit.
+                limit_in_place = False
 
         # Limiting in place keeps the query engines quote in error messages
         # identical to the one that was written.
-        if isinstance(parsed_expression, Select) and (existing_limit is None or isinstance(existing_limit, Limit)):
+        if (
+            isinstance(parsed_expression, Select)
+            and limit_in_place
+            and (existing_limit is None or isinstance(existing_limit, Limit))
+        ):
             return self.to_sql(parsed_expression.limit(self.limit))
 
         subquery = self._to_subquery(parsed_expression)
