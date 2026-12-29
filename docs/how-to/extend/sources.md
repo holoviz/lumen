@@ -8,7 +8,7 @@
 <p class="lead">Subclass <code>Source</code> or <code>BaseSQLSource</code> for a custom data backend, and optionally register an admin connector or file upload handler so teams can connect it from the app.</p>
 
 !!! note "Before you start"
-    You know how to serve existing files and databases with Lumen. Check [Data sources](../../configuration/sources.md) first: DuckDB, SQLAlchemy, Snowflake, BigQuery, S3, MotherDuck, Databricks, ClickHouse and Trino are already built in.
+    You know how to serve existing files and databases with Lumen. Check [Connect a SQL database](../data/sql-databases.md) first: DuckDB, SQLAlchemy, Snowflake, BigQuery, S3, MotherDuck, Databricks, ClickHouse and Trino are already built in.
 
 ## Subclass `Source`
 
