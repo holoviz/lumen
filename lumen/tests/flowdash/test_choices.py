@@ -23,6 +23,7 @@ from lumen.flowdash.choices import (
 from lumen.flowdash.nodes import table_pipeline
 from lumen.sources.base import InMemorySource
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.offloop import Gate, returns_while_held, runs_off_the_loop
 from lumen.transforms.sql import SQLGroupBy, SQLLimit
 
 from .util import wait_for
@@ -236,10 +237,13 @@ ORDERS = (
 
 
 class SlowSource(DuckDBSource):
-    """A DuckDB source whose queries take half a second, blocking the thread they run on."""
+    """A DuckDB source whose queries, once it has a ``gate``, block the thread they run on until it opens."""
+
+    gate = None
 
     async def execute_with_timeout(self, sql_query, timeout, fetch=False):
-        time.sleep(0.5)
+        if self.gate:
+            self.gate.hold()
         return await super().execute_with_timeout(sql_query, timeout, fetch)
 
 
@@ -348,37 +352,26 @@ async def test_filter_value_choices_of_a_field_only_the_aggregated_rows_have(ord
 
 
 async def test_filter_value_choices_keep_the_event_loop_free():
-    ops = filter_dashboard(SlowSource(uri=":memory:", tables={"orders": ORDERS}))
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            ticks += 1
-            await asyncio.sleep(0.01)
-
-    ticker = asyncio.ensure_future(tick())
-    try:
-        start = time.monotonic()
-        assert await value_choices(ops) == ["A", "B"]
-        elapsed = time.monotonic() - start
-    finally:
-        ticker.cancel()
-    assert elapsed >= 0.5
-    assert ticks >= 20
+    source = SlowSource(uri=":memory:", tables={"orders": ORDERS})
+    ops = filter_dashboard(source)
+    source.gate = gate = Gate()
+    assert await runs_off_the_loop(value_choices(ops), gate) == ["A", "B"]
 
 
 async def test_filter_value_choices_finish_after_the_inspector_stops_waiting():
-    ops = filter_dashboard(SlowSource(uri=":memory:", tables={"orders": ORDERS}))
-    assert await value_choices(ops, timeout=0.05) is None
+    source = SlowSource(uri=":memory:", tables={"orders": ORDERS})
+    ops = filter_dashboard(source)
+    source.gate = gate = Gate()
+    assert await returns_while_held(value_choices(ops, timeout=0.05), gate) is None
     deadline = time.monotonic() + 15
     while (values := await value_choices(ops, timeout=0.05)) is None:
         assert time.monotonic() < deadline, "the background read never finished"
         await asyncio.sleep(0.05)
     assert values == ["A", "B"]
-    start = time.monotonic()
-    assert await value_choices(ops, timeout=0.05) == ["A", "B"]
-    assert time.monotonic() - start < 0.5
+    # A gate that never opens: the finished read is answered without querying again
+    source.gate = held = Gate()
+    assert await returns_while_held(value_choices(ops, timeout=0.05), held) == ["A", "B"]
+    assert held.threads == []
 
 
 async def test_inspector_offers_the_filter_values_as_a_dropdown(orders):
