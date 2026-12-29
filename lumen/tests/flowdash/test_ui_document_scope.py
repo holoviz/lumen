@@ -124,7 +124,7 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     composer.press('Enter')
     # Asking without documents replaces the row rather than adding one.
     expect(stack.locator('.pa-ns-row')).to_have_count(1)
-    expect(stack.locator('.pa-ns-row')).to_contain_text('Pick a document or collection')
+    expect(stack.locator('.pa-ns-row')).to_contain_text('Pick a document, collection or table')
 
 
 def test_index_completion_updates_coverage_without_removing_the_answer(page, reports_chat):
