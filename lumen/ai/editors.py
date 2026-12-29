@@ -445,9 +445,10 @@ class VegaLiteEditor(LumenEditor):
         for key, value in node.items():
             if key != "data":
                 cls._check_geoshape_data(value, data)
+
     # Built-in Vega color schemes from vega-scale (case-insensitive in Vega).
     _vega_color_schemes: frozenset[str] = frozenset({
-         # Categorical
+        # Categorical
         "accent", "category10", "category20", "category20b", "category20c",
         "dark2", "paired", "pastel1", "pastel2", "set1", "set2", "set3",
         "tableau10", "tableau20", "observable10",
@@ -515,7 +516,7 @@ class VegaLiteEditor(LumenEditor):
         if isinstance(marks, list):
             for mark in marks:
                 cls._check_color_schemes(mark)
-                
+
     @classmethod
     def validate_spec(cls, spec):
         if "spec" in spec:
