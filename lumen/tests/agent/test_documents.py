@@ -1459,7 +1459,7 @@ async def test_hosted_refused_question_says_why_above_its_composer(hosted, kind,
     other = 'assistant' if surface == 'explore' else 'explore'
     if reason == 'missing':
         _scope(host, DOCUMENT_PREFIX + 'missing')
-        title, text = 'Pick a document or collection', 'Pick an available document or collection to ask about.'
+        title, text = 'Selected data is unavailable', 'Selected data is unavailable in this scope.'
     else:
         collection = hosted.owner.create_collection()
         hosted.owner.set_policy(collection, Policy(assistant=True))
