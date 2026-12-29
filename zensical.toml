@@ -25,7 +25,11 @@ nav = [
     ]},
     {"Chat with data and documents" = [
       {"Ask and check an answer" = "how-to/chat/check-an-answer.md"},
-      {"Decide over the rows of a table" = "configuration/decisions.md"}
+      {"Add PDFs to a project" = "how-to/chat/add-pdfs.md"},
+      {"Check a citation" = "how-to/chat/check-a-citation.md"},
+      {"Read tables from PDFs" = "how-to/chat/read-pdf-tables.md"},
+      {"Ask about documents from Python" = "how-to/chat/documents-in-python.md"},
+      {"Decide over the rows of a table" = "how-to/chat/decisions.md"}
     ]},
     {"Dashboards and reports" = [
       {"Plot hundreds of millions of points" = "how-to/dashboards/large-point-maps.md"},
