@@ -1074,3 +1074,33 @@ async def test_failed_update_keeps_text_but_lost_access_hides_it(service, schedu
             owner.library(selected=original.key)
     finally:
         await service.close()
+
+
+def test_closing_the_monitor_waits_for_a_query_in_flight():
+    from lumen.flowdash.documents import _DocumentChat
+
+    inside, release, events = threading.Event(), threading.Event(), []
+
+    class Monitor:
+        def execute(self, sql):
+            inside.set()
+            release.wait(5)
+            events.append("query done")
+            return SimpleNamespace(fetchone=lambda: (1,))
+
+        def close(self):
+            events.append("closed")
+
+    chat = object.__new__(_DocumentChat)
+    chat._monitor, chat._monitor_lock = Monitor(), threading.Lock()
+    reader = threading.Thread(target=chat._data_version)
+    reader.start()
+    assert inside.wait(5)
+    closer = threading.Thread(target=chat._close_monitor)
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive() and events == []
+    release.set()
+    reader.join(5)
+    closer.join(5)
+    assert events == ["query done", "closed"]

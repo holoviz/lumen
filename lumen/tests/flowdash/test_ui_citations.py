@@ -35,7 +35,7 @@ from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE
 from lumen.tests.documents._helpers import at
 from lumen.tests.documents.pdfs import line, make_pdf
-from lumen.tests.flowdash._documents import _login, app
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT, _login, app
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX'),
@@ -138,7 +138,7 @@ def reports_server(tmp_path, monkeypatch):
         composer = page.locator('.flowdash-home-ask textarea').first
         composer.fill(question)
         composer.press('Enter')
-        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
         badge = page.get_by_role('button', name='Inspect source 1')
         expect(badge).to_be_visible(timeout=15000)
         return badge
@@ -478,7 +478,7 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         composer = page.locator('.flowdash-home-ask textarea').first
         composer.fill('What does row A101 say?')
         composer.press('Enter')
-        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
         badge = page.get_by_role('button', name='Inspect source 1')
         expect(badge).to_be_visible(timeout=15000)
 
@@ -603,7 +603,7 @@ def test_other_inspector_content_keeps_its_title(page, tmp_path, monkeypatch, cl
         composer = page.locator('.flowdash-home-ask textarea').first
         composer.fill('What does row A101 say?')
         composer.press('Enter')
-        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
         page.get_by_role('button', name='Inspect source 1').click(timeout=15000)
         expect(page.locator('.lumen-citation-meta-line')).to_be_visible(timeout=15000)
         if close_first:
@@ -656,7 +656,7 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         composer = page.get_by_placeholder(re.compile('^Ask the agent')).filter(visible=True)
         composer.fill('Compare field reading and order A101.')
         composer.press('Enter')
-        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
         answer = page.locator('.fd-private-answer:visible')
         answer.get_by_role('button', name='Inspect source 1').click(timeout=15000)
 

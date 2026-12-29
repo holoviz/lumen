@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import weakref
 
@@ -28,8 +29,10 @@ from uuid import uuid4
 
 import panel as pn
 
+from bokeh.document import Document as BokehDocument
 from bokeh.embed.bundle import extension_dirs
 from bokeh.settings import settings
+from panel.io.state import set_curdoc
 from panel_agents import RunState, events as ev
 from panel_agents.adapters.pydantic_ai import AgentRunner
 from panel_flowdash import FlowDash, MemoryAssetStore
@@ -321,7 +324,7 @@ def document_app(project, models):
             if self.document_chat.session is None:
                 return False
             if not chips:
-                self._notify("info", "Pick a document or collection to ask about.")
+                self._notify("info", "Pick a document, collection or table to ask about.")
                 return False
             return super()._ask_from_home(question, chips, model_id)
 
@@ -667,8 +670,8 @@ class ProjectDocuments:
                 )]) from None
             with self._store.transaction(write=True) as db:
                 UploadQueue.initialize(db)
-                saved_turns.initialize(db)
                 Publications.initialize(db)
+                saved_turns.initialize(db)
                 db.execute("""CREATE TABLE IF NOT EXISTS folder_syncs (
                     collection_id TEXT PRIMARY KEY REFERENCES collections, alias TEXT, subfolder TEXT,
                     patterns TEXT, seconds INTEGER)""")
@@ -1746,6 +1749,11 @@ class _Selection:
     reference: Any = None
     restored: bool = False
     parent: Any = None
+    sql_refs: frozenset[str] = frozenset()
+    ordinary_refs: frozenset[str] = frozenset()
+    sql_deps: frozenset[tuple] = frozenset()
+    sql_editor: Any = None
+    sql_ops: Any = None
 
     def library(self):
         session = self.chat.session
@@ -1757,7 +1765,10 @@ class _Selection:
         from ..agent.citations import Citation
 
         anchors = await saved.anchors(library, self.documents)
-        return [Citation.from_anchor(anchor, title) for anchor, title in anchors]
+        return [
+            anchor if isinstance(anchor, TextEvidence) else Citation.from_anchor(anchor, title)
+            for anchor, title in anchors
+        ]
 
     def active(self):
         if self.restored:
@@ -1768,12 +1779,21 @@ class _Selection:
         if self.answer is not None:
             self.answer.dispose(clear_draft=clear_draft)
             self.answer = None
+        if self.sql_editor is not None:
+            try:
+                self.sql_editor.dispose()
+            except Exception:
+                pass
+            self.sql_editor = None
+            self.sql_ops = None
 
     def current_files(self):
         chat, run = self.chat, self.run
         if (chat.generation != self.generation or chat.session is None or chat.session.chat is not chat or
                 chat.app.identity != run.identity or
                 (not self.restored and run.scope is not chat.turns.scopes.get(run.chat_id))):
+            return ()
+        if self.sql_deps and not chat.check_sql_dependencies(self.sql_deps):
             return ()
         if self.reference or self.parent:
             try:
@@ -1788,7 +1808,20 @@ class _Selection:
         return files if saved_turns.inputs(self.documents) == saved_turns.inputs(files) else ()
 
     def current(self):
-        return bool(self.current_files())
+        if self.documents:
+            return bool(self.current_files())
+        chat, run = self.chat, self.run
+        if (chat.generation != self.generation or chat.session is None or chat.session.chat is not chat or
+                chat.app.identity != run.identity or
+                (not self.restored and run.scope is not chat.turns.scopes.get(run.chat_id))):
+            return False
+        if self.reference or self.parent:
+            try:
+                if not chat.saved(self.reference or self.parent):
+                    return False
+            except (DocumentError, sqlite3.Error):
+                return False
+        return bool(self.sql_deps) and chat.check_sql_dependencies(self.sql_deps)
 
     def refresh(self, selected, files):
         # The request keeps its original search strategy and limitations.
@@ -1807,16 +1840,22 @@ class _Selection:
 
     @property
     def coverage(self):
-        indexed = sum(d.indexed for d in self.documents)
-        count = len(self.documents)
-        unit = 'document' if any(d.structural for d in self.documents) else 'PDF'
-        if self.direct:
-            strategy = f"Direct reading · {count_text(count, unit)}"
-        else:
-            strategy = f"Index search · {indexed} of {count_text(count, unit)} indexed"
-        if self.partial:
-            strategy += " · Partial coverage"
-        return strategy
+        parts = []
+        if self.documents:
+            indexed = sum(d.indexed for d in self.documents)
+            count = len(self.documents)
+            unit = 'document' if any(d.structural for d in self.documents) else 'PDF'
+            if self.direct:
+                strategy = f"Direct reading · {count_text(count, unit)}"
+            else:
+                strategy = f"Index search · {indexed} of {count_text(count, unit)} indexed"
+            if self.partial:
+                strategy += " · Partial coverage"
+            parts.append(strategy)
+        sql_count = len(self.sql_refs) + len(self.ordinary_refs)
+        if sql_count:
+            parts.append(f"SQL scope · {count_text(sql_count, 'source')}")
+        return " · ".join(parts) or "Document chat"
 
     @property
     def partial(self):
@@ -1850,19 +1889,81 @@ class _DocumentChat:
             return chat_policy.ChatPolicy(self.begin, self.final, self.cleanup, protected=self.history)
         return chat_policy.ChatPolicy(self.begin, self.final, self.cleanup)
 
+    def _all_scope_ids(self, chips):
+        return frozenset(c.id for c in chips if getattr(c, 'id', None))
+
+    def sql_dependencies(self, scope: Scope) -> frozenset[tuple]:
+        """Snapshot every published document table and ordinary table in ``scope`` for dependency tracking."""
+        from .catalog import assistant_tables
+        from .documents_tables import document_read
+        from .nodes import lookup_source
+
+        context = self.app.editor.context
+        deps: set[tuple] = set()
+        for ref in scope.document_refs:
+            source = lookup_source(ref, context)
+            if (read := document_read(source)) is not None:
+                deps.add((read.ref, read.table, read.document_id or None, read.parent_version or None, read.revision or None))
+        for ref in scope.ordinary_refs:
+            source = lookup_source(ref, context)
+            if source is None:
+                continue
+            tables = scope.tables(source)
+            names = sorted(tables) if tables is not None else sorted(assistant_tables(source, context))
+            for table in names:
+                deps.add((ref, table, None, None, None))
+        return frozenset(deps)
+
+    def check_sql_dependencies(self, deps: frozenset[tuple]) -> bool:
+        """Verify live access, assistant flag, revision and catalog rules for every SQL dependency."""
+        from ..data.sharing import sharing
+        from .access import can_access_source, can_access_table
+        from .catalog import is_catalog_hidden
+        from .documents_tables import confined, document_read
+        from .nodes import lookup_source
+
+        if not self.session or not self.session._rights.assistant or sharing.share != 'sample' or sharing.mask_pii:
+            return False
+        context = self.app.editor.context
+        identity = self.app.identity
+        for ref, table, doc_id, version, revision in deps:
+            source = lookup_source(ref, context)
+            if source is None or is_catalog_hidden(source, ref, table, context):
+                return False
+            if read := document_read(source):
+                if (
+                    read.table != table
+                    or (doc_id and read.document_id != doc_id)
+                    or (version and read.parent_version != version)
+                    or (revision and read.revision != revision)
+                    or not read.assistant_allows(context, identity)
+                ):
+                    return False
+            elif (
+                not confined(source)
+                or not can_access_source(source, context, identity=identity)
+                or not can_access_table(source, table, context, identity=identity)
+            ):
+                return False
+        return True
+
     def save(self, ref, run, answer):
         from panel_flowdash.value_text import redact_secrets
 
         request = self.pending[run.run_id]
         selection, turn = request.selection, request.turn
         if (selection.run is not run or run.surface != 'explore' or (ref.chat_id, ref.run_id) != (run.chat_id, run.run_id)
-                or not turn.citations or not turn.verified or not turn.access.permits(request.model)):
+                or not (turn.citations or turn.sql_results) or not turn.verified or not turn.access.permits(request.model)):
             return False
         for text in (run.question, turn.verified, run.model_id):
             if '://' in text or redact_secrets(text) != text:
                 return False
+        provenance = json.dumps(saved_turns._serialize_provenance(turn.sql_results), ensure_ascii=False)
+        if '://' in provenance or redact_secrets(provenance) != provenance:
+            return False
         saved_turns.save(self.session._store, ref, run.identity.user, run.model_id, request.model,
-                         _scope_ids(run.scope), selection.documents, run.question, turn)
+                         self._all_scope_ids(run.scope), selection.documents, run.question, turn,
+                         sql_deps=selection.sql_deps)
         selection.reference = ref
         return True
 
@@ -1881,7 +1982,9 @@ class _DocumentChat:
                 not app._assistant_still_allowed() or ref not in self.turns.references(app, ref.chat_id)):
             return None
         saved = saved_turns.load(session._store, ref, app.identity.user)
-        if not saved or not saved.spans or not saved.dependencies:
+        if not saved or (not saved.spans and not saved.sql_provenance):
+            return None
+        if not saved.dependencies and not saved.sql_dependencies:
             return None
         agent = app.agent_session
         model = self.models.get(saved.model)
@@ -1889,9 +1992,12 @@ class _DocumentChat:
                 agent._running_id(agent.explore_runner) != saved.model or saved_turns.target(model) != saved.target):
             return None
         scope = self.turns.scope(app.editor.dashboard)
-        if scope and _scope_ids(scope) != saved.scope:
+        if scope and self._all_scope_ids(scope) != saved.scope:
             return None
-        files = self.select(saved.scope)
+        if saved.sql_dependencies and not self.check_sql_dependencies(saved.sql_dependencies):
+            return None
+        doc_scope = frozenset(k for k in saved.scope if k.startswith(CHIP_SEPARATOR))
+        files = self.select(doc_scope) if doc_scope else ()
         if saved_turns.inputs(files) != saved.dependencies:
             return None
         return saved, files
@@ -1903,15 +2009,23 @@ class _DocumentChat:
             return None
         version = None
         try:
-            version = self._monitor.execute('PRAGMA data_version').fetchone()
+            version = self._data_version()
             if not (result := self.saved(ref)):
                 return None
             saved, files = result
-            chips = tuple(DataChip.coerce(c) for c in self._chips(files) if c['id'] in saved.scope)
+            from .home import data_chips
+
+            offered = {c['id']: c for c in data_chips(self.app.editor.context, self.app.identity)}
+            chips = tuple(DataChip.coerce(offered[cid]) for cid in sorted(saved.scope) if cid in offered)
             run = chat_policy.ChatRun(ref.chat_id, ref.run_id, 'explore', saved.model, self.app.identity, chips, saved.question)
-            selection = _Selection(self, run, files, self.generation, reference=ref, restored=True)
-            with selection.library() as library:
-                citations = await selection.citations(saved, library)
+            selection = _Selection(
+                self, run, files, self.generation, reference=ref, restored=True,
+                sql_deps=saved.sql_dependencies,
+            )
+            citations = []
+            if saved.spans:
+                with selection.library() as library:
+                    citations = await selection.citations(saved, library)
             if not selection.current():
                 return None
         except (DocumentError, ValueError, sqlite3.Error):  # cleanup: ignore[silent-except] Same placeholder for all denials.
@@ -1927,12 +2041,34 @@ class _DocumentChat:
         follow = pn.ui.Button(label='Follow up', size='small', variant='outlined')
         follow.on_click(partial(self.resume, selection))
         view = pn.ui.Column(follow, sizing_mode='stretch_width')
-        answer = self._render(selection, saved.answer, citations, view)
+        restored_sql = self._restored_sql_provenance(saved.sql_provenance)
+        answer = self._render(selection, saved.answer, citations, view, sql_results=restored_sql)
         return chat_policy.ResolvedTurn(ref, saved.question, answer)
+
+    @staticmethod
+    def _restored_sql_provenance(items):
+        from ..agent.citations import SqlProvenance, SqlSourceRef
+
+        return [
+            SqlProvenance(
+                node=item['node'],
+                sql=item.get('sql', ''),
+                sources=tuple(
+                    SqlSourceRef(
+                        ref=s['ref'], table=s['table'], document_id=s.get('document_id'),
+                        title=s.get('title'), version=s.get('version'), candidate_id=s.get('candidate_id'),
+                    )
+                    for s in item.get('sources', ())
+                ),
+                row_count=item.get('row_count', 0),
+                columns=tuple(item.get('columns', ())),
+            )
+            for item in items
+        ]
 
     def _check_batch(self, version):
         try:
-            if version == self._monitor.execute('PRAGMA data_version').fetchone():
+            if version == self._data_version():
                 return
             if all(prior.current() for prior in self._restored.values()):
                 return
@@ -1990,8 +2126,11 @@ class _DocumentChat:
                 track_citation_inspector(feed.inspector)
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
-        self._cleanup.callback(self._monitor.close)
-        self._version = self._monitor.execute("PRAGMA data_version").fetchone()
+        # Periodic callbacks, restored-history reads and teardown run on different threads, and
+        # closing a connection while another thread executes on it can crash the interpreter.
+        self._monitor_lock = threading.Lock()
+        self._cleanup.callback(self._close_monitor)
+        self._version = self._data_version()
         self._catalog = self.files()
         watch(sharing, self._sharing_changed, ["share", "mask_pii"])
         for runner in agent.runners:
@@ -2008,6 +2147,14 @@ class _DocumentChat:
         if doc is not None:
             callback = doc.add_periodic_callback(self.refresh, 2000)
             self._cleanup.callback(doc.remove_periodic_callback, callback)
+
+    def _data_version(self):
+        with self._monitor_lock:
+            return self._monitor.execute("PRAGMA data_version").fetchone()
+
+    def _close_monitor(self):
+        with self._monitor_lock:
+            self._monitor.close()
 
     async def overview(self, identity):
         # Replace the SQL promise until panel-extensions/panel-flowdash#629 exposes the subtitle.
@@ -2083,7 +2230,7 @@ class _DocumentChat:
             return
         try:
             self.session._check()
-            version = self._monitor.execute("PRAGMA data_version").fetchone()
+            version = self._data_version()
             if self._catalog is not None and self._version == version:
                 self._refresh_history(self._catalog)
                 if self.attachments:
@@ -2102,11 +2249,14 @@ class _DocumentChat:
             else:
                 self._refresh_scopes(previous, files)
                 self._refresh_history(files)
-            chips = self._chips(files)
-            if previous != files and self._chips(previous or ()) != chips:
-                feed = self.app.editor.explore_feed
-                feed._offered_chips = [DataChip.coerce(c) for c in chips]
-                feed.scope_chip.offered = feed._offered_chips
+            from .home import data_chips
+
+            chips = data_chips(self.app.editor.context, self.app.identity)
+            feed = self.app.editor.explore_feed
+            offered = [DataChip.coerce(c) for c in chips]
+            if feed._offered_chips != offered:
+                feed._offered_chips = offered
+                feed.scope_chip.offered = offered
                 page = self.app._home_page
                 if page and page.ask:
                     page.ask.load_chips()
@@ -2126,7 +2276,10 @@ class _DocumentChat:
         def current(selection):
             if selection.reference not in refs or selection.run.model_id != model_id:
                 return False
-            selected = _selected(files, _scope_ids(selection.run.scope))
+            if selection.sql_deps and not self.check_sql_dependencies(selection.sql_deps):
+                return False
+            req = _scope_ids(selection.run.scope)
+            selected = _selected(files, req) if req else ()
             return saved_turns.inputs(selected) == saved_turns.inputs(selection.documents)
 
         if live and live.reference and not current(live):
@@ -2144,16 +2297,22 @@ class _DocumentChat:
         current = self.app.editor.dashboard
         for key, chips in list(turns.scopes.items()):
             requested = _scope_ids(chips)
-            if not requested:
-                continue
-            selected = _selected(files, requested)
             views = [s for s in self._views.values() if s.run.scope is chips]
-            before = [s.documents for s in views] or [_selected(previous, requested)]
-            fingerprint = saved_turns.inputs(selected)
-            if selected and all(saved_turns.inputs(old) == fingerprint for old in before):
-                for selection in views:
-                    selection.refresh(selected, files)
+            if requested:
+                selected = _selected(files, requested)
+                before = [s.documents for s in views] or [_selected(previous, requested)]
+                fingerprint = saved_turns.inputs(selected)
+                sql_ok = all(not s.sql_deps or self.check_sql_dependencies(s.sql_deps) for s in views)
+                if selected and sql_ok and all(saved_turns.inputs(old) == fingerprint for old in before):
+                    for selection in views:
+                        selection.refresh(selected, files)
+                    continue
+            elif views and all(not s.sql_deps or self.check_sql_dependencies(s.sql_deps) for s in views):
                 continue
+            elif not views:
+                scope = Scope.of(chips, self.app.editor.context)
+                if scope is not None and not scope.denied:
+                    continue
             del turns.scopes[key]
             surfaces = {selection.run.surface for selection in views}
             for selection in views:
@@ -2211,7 +2370,9 @@ class _DocumentChat:
         if run.model_id not in self.models or run.model_id not in self.session._rights.settings.models:
             return ()
         scope = Scope.of(run.scope, self.app.editor.context)
-        return scope.documents if scope else ()
+        if scope is None or not scope.documents:
+            return ()
+        return scope.documents
 
     def _sync_picker(self, *_, chips=None):
         if chips is None:
@@ -2240,7 +2401,7 @@ class _DocumentChat:
         self.app.editor.explore_feed._sync_scope()
         self._sync_picker()
         if previous:
-            access, _ = previous
+            access, _, _ = previous
             prior = access.selection
             # Only an explicit attachment can carry context into a larger scope.
             # Keep the original question, model and generation for the consent checks.
@@ -2266,13 +2427,24 @@ class _DocumentChat:
         followup, self.followup = self.followup, None
         if prior := self._views.pop(run.surface, None):
             prior.dispose(clear_draft=False)
-        if not files:
-            self.notice(run.surface, "Pick a document or collection", "Pick an available document or collection to ask about.")
+        scope = Scope.of(run.scope, self.app.editor.context)
+        if scope is None:
+            self.notice(run.surface, "Pick a document, collection or table", "Pick an available document, collection or table to ask about.")
             return None
-        selection = _Selection(self, run, files, self.generation, mention)
+        if scope.denied:
+            self.notice(run.surface, "Selected data is unavailable", "Selected data is unavailable in this scope.")
+            return None
+        sql_deps = self.sql_dependencies(scope)
+        if not files and not scope.document_refs and not scope.ordinary_refs:
+            self.notice(run.surface, "Pick a document, collection or table", "Pick an available document, collection or table to ask about.")
+            return None
+        selection = _Selection(
+            self, run, files, self.generation, mention,
+            sql_refs=scope.document_refs, ordinary_refs=scope.ordinary_refs, sql_deps=sql_deps,
+        )
         if not selection.current():
             return None
-        if not selection.direct and not any(d.indexed for d in files):
+        if files and not selection.direct and not any(d.indexed for d in files):
             self.notice(run.surface, "Wait for indexing", "Wait for indexing or select fewer, smaller documents.")
             return None
         selection.caption = pn.ui.Typography(escape_markdown(selection.coverage), variant="caption")
@@ -2280,15 +2452,31 @@ class _DocumentChat:
         request = self.pending[run.run_id] = _PrivateRequest(selection, previous, followup)
         return chat_policy.PrivateRun(request, progress="Review document access")
 
+    def _open_review(self, selection, target):
+        if not selection.current() or self.session is None:
+            return
+        if not self.session.tables.can_review(target.document_id):
+            return
+        self.app.navigate(f"/data/documents/{target.document_id}/{target.version}")
+
+    def _open_data_table(self, selection, ref, table):
+        from .data_section import table_url
+
+        if not selection.current() or self.session is None:
+            return
+        self.app.navigate(table_url(ref, table))
+
     async def final(self, run, output):
         request = self.pending[run.run_id]
         turn = request.turn
         if output != turn.verified or not await turn.current() or not turn.access.permits(request.model):
             return None
         comparison = turn.comparison if turn.comparison and turn.comparison.rows else None
-        if turn.citations or comparison:
-            self.previous = turn.access, turn.history()
-        view = pn.ui.Column(request.selection.caption)
+        if turn.citations or comparison or turn.sql_results:
+            self.previous = (
+                turn.access, turn.history(), tuple(saved_turns._serialize_provenance(turn.sql_results)),
+            )
+        view = pn.ui.Column(request.selection.caption, sizing_mode="stretch_width", min_width=0)
         for chip in self.chips(run.identity) if turn.outside else ():
             if chip["kind"] != "document" or chip["id"].removeprefix(DOCUMENT_PREFIX) not in turn.outside:
                 continue
@@ -2296,20 +2484,51 @@ class _DocumentChat:
             button.on_click(partial(self.add, request.selection, chip["id"]))
             request.selection.buttons[chip["id"]] = button
             view.append(button)
-        answer = self._render(request.selection, output, turn.citations, view, comparison)
-        if self.history and turn.citations and run.surface == 'explore':
+        review_targets = []
+        if turn.review_needed and turn.review_requested and not turn.sql_results and self.session is not None:
+            for target in turn.review_needed.values():
+                can_rev = self.session.tables.can_review(target.document_id)
+                review_targets.append(replace(target, can_review=can_rev))
+        sql_results = list(turn.sql_results.values())
+        answer = self._render(
+            request.selection, output, turn.citations, view, comparison,
+            sql_results=sql_results, placed_views=turn.placed_views, review_targets=review_targets,
+        )
+        if self.history and (turn.citations or turn.sql_results) and run.surface == 'explore':
             return replace(answer, save=True)
         return answer
 
-    def _render(self, selection, output, citations, view, comparison=None):
-        if (citations or comparison) and self.interactive:
-            from .answers import CitationAnswer
+    def _render(
+        self, selection, output, citations, view, comparison=None, *,
+        sql_results=(), placed_views=(), review_targets=(),
+    ):
+        from .answers import (
+            CitationAnswer, review_needed_view, sql_result_view,
+        )
 
+        text = ""
+        if (citations or comparison) and self.interactive:
             answer = selection.answer = CitationAnswer(selection, citations)
             answer.render(output, _chat_text, comparison)
             view.insert(0, answer.view)
-            return chat_policy.PrivateAnswer("", view=view)
-        return chat_policy.PrivateAnswer(_cited_text(output, citations), view=view)
+        else:
+            text = _cited_text(output, citations)
+        if sql_results:
+            sql_card = sql_result_view(
+                sql_results,
+                ops=selection.sql_ops,
+                placed_views=placed_views,
+                on_open_table=partial(self._open_data_table, selection),
+            )
+            if sql_card is not None:
+                view.insert(0 if not citations else 1, sql_card)
+        if review_targets:
+            notice = review_needed_view(
+                review_targets, on_review=partial(self._open_review, selection),
+            )
+            if notice is not None:
+                view.insert(0, notice)
+        return chat_policy.PrivateAnswer(text, view=view)
 
     def add(self, selection, key, event):
         if not selection.current():
@@ -2338,6 +2557,34 @@ class _PrivateRequest:
         self.model = selection.chat.models[selection.run.model_id]
         self.turn = None
 
+    @staticmethod
+    def _sql_prior_summary(items):
+        from panel_flowdash.value_text import redact_secrets
+
+        summary = []
+        for item in items or ():
+            node = str(item.get('node', ''))
+            sql = str(item.get('sql', ''))
+            if not node or not sql or '://' in sql or redact_secrets(sql) != sql or redact_secrets(node) != node:
+                continue
+            sources = [
+                {
+                    'ref': s.get('ref', ''),
+                    'table': s.get('table', ''),
+                    **({'title': s['title']} if s.get('title') else {}),
+                    **({'version': s['version']} if s.get('version') else {}),
+                }
+                for s in item.get('sources', ())
+            ]
+            summary.append({
+                'node': node,
+                'sql': sql,
+                'row_count': item.get('row_count', 0),
+                'columns': list(item.get('columns', ())),
+                'sources': sources,
+            })
+        return summary
+
     async def _prior(self, library):
         selection = self.selection
         run = selection.run
@@ -2348,19 +2595,23 @@ class _PrivateRequest:
             if not result:
                 return None
             saved, _ = result
-            if saved.model != run.model_id or saved.dependencies != saved_turns.inputs(selection.documents):
+            if (saved.model != run.model_id or saved.dependencies != saved_turns.inputs(selection.documents) or
+                    saved.sql_dependencies != selection.sql_deps):
                 return None
-            return saved.question, await selection.citations(saved, library), self.followup
+            citations = await selection.citations(saved, library) if saved.spans else []
+            return saved.question, citations, self.followup, saved.sql_provenance
         if not self.previous:
             return None
-        previous_access, citations = self.previous
+        previous_access, citations, prior_sql = self.previous
         prior = previous_access.selection
         if (prior.run.surface != run.surface or prior.run.model_id != run.model_id or
                 prior.run.chat_id != run.chat_id or prior.run.scope is not run.scope or
                 saved_turns.inputs(prior.documents) != saved_turns.inputs(selection.documents) or
+                prior.sql_deps != selection.sql_deps or
+                (prior.sql_deps and not selection.chat.check_sql_dependencies(prior.sql_deps)) or
                 not previous_access.permits(self.model)):
             return None
-        return prior.run.question, citations, prior.reference
+        return prior.run.question, citations, prior.reference, prior_sql
 
     async def consent(self, reuse):
         run = self.selection.run
@@ -2380,9 +2631,15 @@ class _PrivateRequest:
             message += f"This includes {which} question and its verified passages. "
         if self.selection.chat.history and run.surface == 'explore':
             message += "Cited answers and questions are saved privately. "
+        has_sql = bool(self.selection.sql_refs or self.selection.ordinary_refs)
+        if has_sql:
+            table_names = sorted({dep[1] for dep in self.selection.sql_deps})
+            sql_note = f"Approved tables in scope: {', '.join(table_names)}." if table_names else "Approved SQL tables may be queried."
+        else:
+            sql_note = "Tables are not queried."
         confirmation = pn.ui.Paper(
-            self.selection.caption, text_typography(titles, variant="body2"),
-            text_typography(message + "Tables are not queried.", variant="body2"),
+            self.selection.caption, text_typography(titles or "Published tables", variant="body2"),
+            text_typography(message + sql_note, variant="body2"),
             approve, sx={"p": 1}, sizing_mode="stretch_width",
         )
         slot.append(confirmation)
@@ -2391,11 +2648,16 @@ class _PrivateRequest:
 
     @asynccontextmanager
     async def run_stream_events(self, prompt, *, deps, model, **kwargs):
-        from ..agent.assistant import create_document_agent
+        from panel_flowdash.agent import DashboardOps
+
+        from ..agent.assistant import (
+            DocumentSqlDeps, create_document_agent, create_document_sql_agent,
+        )
         from ..agent.documents import (
             DocumentAccess, DocumentDeps, DocumentTurn,
         )
         from ..agent.history import document_prompt
+        from .documents_tables import DocumentSqlGrant
 
         selection = self.selection
         chat, run = selection.chat, selection.run
@@ -2418,8 +2680,19 @@ class _PrivateRequest:
                 raise unavailable()
         question = ''
         if prior := await self._prior(library):
-            question, citations, reference = prior
-            evidence = await turn.reissue(citations, question)
+            question, citations, reference, prior_sql = prior
+            if citations:
+                evidence = await turn.reissue(citations, question)
+            if prior_sql and selection.sql_deps and chat.check_sql_dependencies(selection.sql_deps):
+                summary = self._sql_prior_summary(prior_sql)
+                if summary:
+                    extra = {'sql_results': summary}
+                    cost = len(json.dumps(extra, ensure_ascii=False)) + (
+                        0 if evidence else len(json.dumps(question, ensure_ascii=False))
+                    )
+                    if turn.spent + cost <= turn.limit:
+                        turn.spent += cost
+                        evidence = {**(evidence or {'passages': []}), **extra}
             if evidence:
                 selection.parent = reference
             else:
@@ -2431,6 +2704,43 @@ class _PrivateRequest:
         if not access.permits(model):
             raise unavailable()
         record_document(session._service._project, "assistant_list")
-        agent = create_document_agent(model)
-        async with agent.run_stream_events(prompt, deps=DocumentDeps(turn), model=model, **kwargs) as events:
-            yield events
+        if selection.sql_refs or selection.ordinary_refs:
+            grant = DocumentSqlGrant(
+                allowed_refs=selection.sql_refs,
+                check=lambda: access.permits(model) and selection.current(),
+            )
+            turn.sql_grant = grant
+            ephemeral_store = MemoryAssetStore()
+            ephemeral_chat = ephemeral_store.create_asset(run.identity.user, "Private SQL", kind=CHAT_KIND)
+            set_chat_scope(ephemeral_chat, list(run.scope))
+            # Build the private editor under its own Document: FlowDash registers itself as the
+            # current session's editor and schedules work on the session's document, which must
+            # stay with the live editor. The context is shared so bound sources, ACL and session stay live.
+            detached = BokehDocument()
+            with set_curdoc(detached):
+                sql_editor = FlowDash(
+                    components=chat.app.editor.components,
+                    include_builtin_components=False,
+                    user=run.identity.user, store=ephemeral_store, dashboard=ephemeral_chat,
+                    notifications=False, history=False,
+                )
+            sql_editor.context = chat.app.editor.context
+            # Keep scope resolution consistent with chat.turns.scopes for this ephemeral chat asset.
+            chat.turns.scopes[ephemeral_chat.asset_id] = tuple(run.scope)
+            ops = DashboardOps(sql_editor)
+            ops._ephemeral_document_sql = True
+            ops._document_sql_doc = detached
+            selection.sql_editor = sql_editor
+            selection.sql_ops = ops
+            agent = create_document_sql_agent(model)
+            try:
+                async with agent.run_stream_events(
+                    prompt, deps=DocumentSqlDeps(ops=ops, document_turn=turn), model=model, **kwargs
+                ) as events:
+                    yield events
+            finally:
+                chat.turns.scopes.pop(ephemeral_chat.asset_id, None)
+        else:
+            agent = create_document_agent(model)
+            async with agent.run_stream_events(prompt, deps=DocumentDeps(turn), model=model, **kwargs) as events:
+                yield events
