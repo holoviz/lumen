@@ -101,7 +101,7 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     expect(page.get_by_text(notice, exact=False)).to_be_visible()
     _shot(page, 'ask')
     composer.press('Enter')
-    expect(page.get_by_text('Send your question', exact=False)).to_contain_text('local:reports', timeout=15000)
+    expect(page.get_by_text('Send your question', exact=False)).to_contain_text('local:reports', timeout=FIRST_QUESTION_TIMEOUT)
     assert not calls
     page.get_by_role('button', name='Allow this question').click()
     answer = page.locator('.fd-private-answer:visible')
@@ -167,7 +167,7 @@ def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path)
     composer.fill('How did revenue change?')
     composer.press('Enter')
     approve = page.get_by_role('button', name='Allow this question')
-    expect(approve).to_be_visible(timeout=10000)
+    expect(approve).to_be_visible(timeout=FIRST_QUESTION_TIMEOUT)
     expect(page.locator('.fd-private-answer:visible')).to_contain_text('Annual report.pdf')
     assert not calls
     approve.click()

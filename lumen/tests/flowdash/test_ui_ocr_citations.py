@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import weakref
 
 from io import BytesIO
 from pathlib import Path
@@ -322,14 +323,14 @@ def ocr_chat(tmp_path, monkeypatch):
 
 def _record_ocr_writes(monkeypatch):
     """Record for each OCR word delivery whether it held the document lock."""
-    writes, readers = [], set()
+    writes, readers = [], weakref.WeakSet()
     show = SourcePreview.show
 
     def spy(self, *args, **kwargs):
         show(self, *args, **kwargs)
         reader = self._reader
-        if reader is not None and 'ocr_text_layers' in reader.param and id(reader) not in readers:
-            readers.add(id(reader))
+        if reader is not None and 'ocr_text_layers' in reader.param and reader not in readers:
+            readers.add(reader)
             reader.param.watch(lambda event: event.new and writes.append(pn.state._document_lock_held), 'ocr_text_layers')
 
     monkeypatch.setattr(SourcePreview, 'show', spy)
