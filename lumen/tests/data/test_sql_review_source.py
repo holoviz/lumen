@@ -46,9 +46,11 @@ class ColdPlaces(Places):
     def __init__(self, gate=None):
         super().__init__()
         self.gate = gate
+        self.probing = None
 
     def held(self):
-        self.gate.hold()
+        if self.gate:
+            self.gate.hold()
 
     def _get_schema_cache(self):
         return {}
@@ -62,6 +64,8 @@ class ColdPlaces(Places):
 
     async def execute_with_timeout(self, sql, timeout, fetch=False):
         self.calls.append("execute")
+        if self.probing is not None:
+            self.probing.set()
         await asyncio.sleep(10)
 
 
@@ -100,10 +104,20 @@ async def test_a_query_without_joins_or_spatial_functions_describes_no_table():
     assert source.calls == []
 
 
-async def test_a_cold_review_gives_up_in_time_without_blocking_the_event_loop():
-    # The probe query sleeps 10 s on the loop; waiting for it would outlast wait_for
-    review = areview_source_sql("SELECT a.n FROM places a, places b", ColdPlaces(), timeout=0.3)
-    assert await asyncio.wait_for(review, 5) == []
+async def test_a_cold_review_gives_up_in_time_without_blocking_the_event_loop(monkeypatch):
+    source = ColdPlaces()
+    source.probing = asyncio.Event()
+    shorten_probing(monkeypatch, 0.3)
+    review = asyncio.ensure_future(areview_source_sql("SELECT a.n FROM places a, places b", source, timeout=30))
+    try:
+        # The loop hears that the probe started while the review is still waiting on it
+        await asyncio.wait_for(source.probing.wait(), 5)
+        assert not review.done()
+        # The probe query takes 10 s; waiting for it would outlast wait_for
+        assert await asyncio.wait_for(review, 5) == []
+    finally:
+        review.cancel()
+    assert source.calls == ["execute"]
 
 
 class MixedPlaces(ColdPlaces):
@@ -267,7 +281,7 @@ class ThreadBound(ColdPlaces):
 
 async def test_slow_table_listing_shares_the_review_deadline_off_the_event_loop():
     gate = Gate()
-    review = areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(gate), timeout=0.1)
+    review = areview_source_sql("SELECT a.n FROM places a, places b", SlowListing(gate), timeout=0.5)
     assert await returns_while_held(review, gate) == []
 
 
@@ -313,7 +327,7 @@ class SlowThreadBound(ThreadBound):
 
 async def test_slow_table_sql_shares_the_review_deadline_off_the_event_loop():
     gate = Gate()
-    review = areview_source_sql("SELECT a.n FROM places a, places b", SlowExpression(gate), timeout=0.05)
+    review = areview_source_sql("SELECT a.n FROM places a, places b", SlowExpression(gate), timeout=0.5)
     assert await returns_while_held(review, gate) == []
 
 
@@ -352,7 +366,7 @@ class SlowSchemaCache(ThreadBound):
 
 async def test_slow_column_units_are_read_off_the_event_loop():
     gate = Gate()
-    review = areview_source_sql("SELECT a.n FROM places a, places b", SlowUnits(gate), timeout=0.05)
+    review = areview_source_sql("SELECT a.n FROM places a, places b", SlowUnits(gate), timeout=0.5)
     assert await returns_while_held(review, gate) == []
 
 

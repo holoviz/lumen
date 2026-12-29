@@ -362,7 +362,7 @@ async def test_filter_value_choices_finish_after_the_inspector_stops_waiting():
     source = SlowSource(uri=":memory:", tables={"orders": ORDERS})
     ops = filter_dashboard(source)
     source.gate = gate = Gate()
-    assert await returns_while_held(value_choices(ops, timeout=0.05), gate) is None
+    assert await returns_while_held(value_choices(ops, timeout=0.5), gate) is None
     deadline = time.monotonic() + 15
     while (values := await value_choices(ops, timeout=0.05)) is None:
         assert time.monotonic() < deadline, "the background read never finished"
@@ -370,7 +370,7 @@ async def test_filter_value_choices_finish_after_the_inspector_stops_waiting():
     assert values == ["A", "B"]
     # A gate that never opens: the finished read is answered without querying again
     source.gate = held = Gate()
-    assert await returns_while_held(value_choices(ops, timeout=0.05), held) == ["A", "B"]
+    assert await returns_while_held(value_choices(ops, timeout=0.05), held, entered=False) == ["A", "B"]
     assert held.threads == []
 
 

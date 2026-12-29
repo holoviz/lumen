@@ -9,6 +9,7 @@ another thread; one made on the loop's own thread holds the loop itself,
 until :data:`HOLD` runs out, which the gate records as a failure.
 """
 import asyncio
+import contextlib
 import threading
 
 # Far longer than any deadline under test, so work that waits for a held call cannot return in time
@@ -28,7 +29,11 @@ class Gate:
     def hold(self):
         """Called by the slow synchronous code in place of its delay."""
         self.threads.append(threading.get_ident())
-        self.loop.call_soon_threadsafe(self._enter)
+        try:
+            self.loop.call_soon_threadsafe(self._enter)
+        except RuntimeError:
+            # The test already finished and closed its loop
+            pass
         if not self.released.wait(HOLD):
             self.overheld = True
 
@@ -52,23 +57,35 @@ async def runs_off_the_loop(work, gate):
     """
     task = asyncio.ensure_future(work)
     try:
-        await asyncio.wait_for(asyncio.shield(gate.entered), WAIT)
+        done, _ = await asyncio.wait(
+            {task, gate.entered}, timeout=WAIT, return_when=asyncio.FIRST_COMPLETED
+        )
+        if task in done and not gate.entered.done():
+            task.result()
+            raise AssertionError("work finished without reaching the gate")
+        assert done, "work never reached the gate"
         gate.release()
         return await asyncio.wait_for(task, WAIT)
     finally:
         gate.release()
         if not task.done():
             task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, 1)
         gate.check()
 
 
-async def returns_while_held(work, gate):
+async def returns_while_held(work, gate, *, entered=True):
     """
     The result of ``work``, a coroutine with a short deadline, which must
-    return while ``gate`` still holds its slow call, if it made it at all.
+    return while ``gate`` still holds its slow call. With ``entered``
+    false, ``work`` is expected to never make the slow call.
     """
     try:
-        return await asyncio.wait_for(work, WAIT)
+        result = await asyncio.wait_for(work, WAIT)
     finally:
         gate.release()
         gate.check()
+    if entered:
+        assert gate.threads, "the held call was never reached"
+    return result
