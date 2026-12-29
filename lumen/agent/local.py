@@ -50,6 +50,18 @@ TOO_SMALL = (
 CONTEXTS: dict[tuple[str, str], int] = {}
 
 
+def context_window(model: Any) -> int | None:
+    """
+    The context window of ``model`` in tokens: its profile's, else for an
+    Ollama model the context the server loaded it with, once
+    ``OllamaContext`` has read it after the model's first response.
+    """
+    window = getattr(model, "context_window", None)
+    if window or getattr(model, "system", None) != "ollama":
+        return window
+    return CONTEXTS.get((str(getattr(model, "base_url", None)), getattr(model, "model_name", None)))
+
+
 def _ollama_name(name: str) -> str:
     return name if ":" in name else f"{name}:latest"
 

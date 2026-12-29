@@ -1348,6 +1348,42 @@ async def test_quote_passage_wrapped_line_matching(text, quote, start, expected_
         assert result['reason'] == expected_value
 
 
+def test_document_turn_sizes_evidence_to_the_loaded_ollama_context(monkeypatch):
+    pytest.importorskip('pydantic_ai.providers.ollama')
+    from lumen.agent import local
+    from lumen.agent.documents import DocumentTurn
+
+    monkeypatch.setattr(local, 'CONTEXTS', {})
+    model = local.resolve_model('ollama:qwen4:35b-a3b')
+    assert model.context_window is None
+    turn = DocumentTurn(SimpleNamespace(library=None), model, 'What are the main uses of cobalt?')
+    assert turn.window == 16_384
+    # DocumentRequests records the first response's usage before OllamaContext reads the server's context.
+    turn.requests.append((0, 5_000))
+    assert turn.limit == (16_384 - 5_000) // 4
+
+    local.CONTEXTS[(str(model.base_url), model.model_name)] = 65_536
+    assert turn.window == 65_536
+    assert turn.limit == (65_536 - 5_000) // 4
+
+
+def test_document_turn_says_when_the_evidence_budget_is_used_up():
+    from lumen.agent.documents import BUDGET_SPENT, DocumentTurn
+
+    text = 'Cobalt is used in batteries and superalloys.'
+    page = text_page(text)
+    turn = DocumentTurn(SimpleNamespace(library=None), SimpleNamespace(context_window=16_384), 'cobalt')
+    turn.titles = {'doc': 'cobalt.pdf'}
+    first = turn.deliver([page.resolve(text, start=0)], status='ok', more=True)
+    assert first['passages'] and 'reason' not in first
+
+    turn.spent = turn.limit - 50
+    spent = turn.deliver([page.resolve(text, start=0)], status='ok', more=True)
+    assert spent['passages'] == []
+    assert spent['status'] == 'incomplete'
+    assert spent['more'] is False
+    assert spent['reason'] == BUDGET_SPENT
+
 def test_cited_answer_wrapped_quote_matching():
     marker = '[[0123456789abcdef01234567]]'
 
