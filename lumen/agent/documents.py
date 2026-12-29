@@ -843,6 +843,7 @@ class DocumentTurn:
         used = _size(result) + 10  # Allow for changing 'ok' to 'incomplete'.
         issued = {}
         dropped_start: int | None = None
+        overflow = False
         for item in self.titles if documents else anchors:
             if documents:
                 row = {'document_id': item, 'title': self.titles[item]}
@@ -855,12 +856,16 @@ class DocumentTurn:
                 else:
                     dropped_start = item.start
                 result.update(status='incomplete', truncated=True)
-                if not rows and budget < 12_000:
-                    result.update(more=False, reason=BUDGET_SPENT)
+                overflow = True
                 break
             rows.append(row)
             if not documents:
                 issued[row['marker']] = citation
+        # Nothing fits, or a scan that found nothing yet has no room left for what it finds next.
+        if not rows and budget < 12_000 and (overflow or (result.get('more') and used >= budget)):
+            if not overflow and read_key is None:
+                self.errors.add('truncated')
+            result.update(status='incomplete', truncated=True, more=False, reason=BUDGET_SPENT)
         if read_key is not None:
             if dropped_start is not None:
                 previous = self._truncated_reads.get(read_key)
