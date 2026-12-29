@@ -15,6 +15,10 @@ from lumen.documents.policy import Access
 
 CANARY = "privatecanary"
 
+# The first private question opens the chat view and loads its bundles before the
+# approval card shows, which takes several seconds on a busy shared CI runner.
+FIRST_QUESTION_TIMEOUT = 30_000
+
 
 def app(user="alice", admin=True, groups=()):
     return SimpleNamespace(

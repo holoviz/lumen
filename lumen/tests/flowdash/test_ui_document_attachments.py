@@ -33,6 +33,7 @@ from lumen.flowdash.documents import ProjectDocuments
 from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE
 from lumen.tests.documents.test_pdf import line, make_pdf
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 from lumen.tests.flowdash.test_document_routes import _login
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_citations import _pages, _shot
@@ -139,7 +140,7 @@ def chat(tmp_path, monkeypatch):
         composer = page.locator('.flowdash-home-ask textarea').first
         composer.fill('What was the final measurement?')
         composer.press('Enter')
-        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
         expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible(timeout=15000)
         return page.get_by_placeholder('Ask a follow-up…')
 
@@ -338,7 +339,7 @@ def test_keyboard_cancel_failure_retry_and_leave_during_indexing(page, chat):
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('New chat')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible(timeout=15000)
     gate.set()
     wait_until(lambda: len(owner.list()) == 2, page, timeout=15000)

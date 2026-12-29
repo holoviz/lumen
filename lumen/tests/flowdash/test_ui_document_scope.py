@@ -25,7 +25,9 @@ from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
 from lumen.tests.documents._helpers import pages
 from lumen.tests.flowdash._dialogs import assert_close_at_top_right
-from lumen.tests.flowdash._documents import app, publish
+from lumen.tests.flowdash._documents import (
+    FIRST_QUESTION_TIMEOUT, app, publish,
+)
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local folders require descriptor-relative opens'),
@@ -126,7 +128,7 @@ def test_index_completion_updates_coverage_without_removing_the_answer(page, rep
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Sources', timeout=15000)
     expect(answer).to_contain_text('1 of 2 PDFs indexed')

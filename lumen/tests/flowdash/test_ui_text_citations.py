@@ -19,6 +19,7 @@ from lumen.documents.extractors.text import extract
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.tests.flowdash import test_ui_document_scope
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
 reports_chat = test_ui_document_scope.reports_chat
@@ -45,7 +46,7 @@ def test_ask_opens_the_second_identically_named_section(page, reports_chat):
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Revenue increased by 8%', timeout=15000)
     assert calls
