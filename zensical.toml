@@ -25,7 +25,11 @@ nav = [
     ]},
     {"Chat with data and documents" = [
       {"Ask and check an answer" = "how-to/chat/check-an-answer.md"},
-      {"Decide over the rows of a table" = "configuration/decisions.md"}
+      {"Add PDFs to a project" = "how-to/chat/add-pdfs.md"},
+      {"Check a citation" = "how-to/chat/check-a-citation.md"},
+      {"Read tables from PDFs" = "how-to/chat/read-pdf-tables.md"},
+      {"Ask about documents from Python" = "how-to/chat/documents-in-python.md"},
+      {"Decide over the rows of a table" = "how-to/chat/decisions.md"}
     ]},
     {"Dashboards and reports" = [
       {"Plot hundreds of millions of points" = "how-to/dashboards/large-point-maps.md"},
@@ -44,8 +48,12 @@ nav = [
       {"Evaluate the assistant" = "how-to/models/evaluate.md"}
     ]},
     {"Extend" = [
-      {"Write an analysis" = "configuration/analyses.md"},
-      {"Package your components" = "extending.md"}
+      {"Write an analysis" = "how-to/extend/analyses.md"},
+      {"Add a source type" = "how-to/extend/sources.md"},
+      {"Give the assistant tools" = "how-to/extend/tools.md"},
+      {"Customize the assistant" = "how-to/extend/assistant.md"},
+      {"Add your own components" = "how-to/extend/components.md"},
+      {"Embed Lumen in your app" = "how-to/extend/embed.md"}
     ]}
   ]},
   {"Concepts" = [
