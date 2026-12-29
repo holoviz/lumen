@@ -448,3 +448,150 @@ def test_a_shared_text_channel_stays_with_the_label_layer():
     rect, text = merged["layer"]
     assert rect["encoding"] == {"color": {"field": "v"}}
     assert "encoding" not in text or "color" not in text["encoding"]
+
+
+class TestColorSchemeValidation:
+    """Validate Vega color schemes during spec validation.
+
+    Vega-Lite accepts arbitrary scale.scheme names during compilation, but Vega
+    fails at render time with an empty plot if the scheme is unrecognized.
+    """
+
+    @staticmethod
+    def _scatter(color_scale):
+        return {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {"values": [{"x": 1, "y": 2, "c": "a"}]},
+            "mark": "point",
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative"},
+                "y": {"field": "y", "type": "quantitative"},
+                "color": {"field": "c", "type": "ordinal", "scale": color_scale},
+            },
+        }
+
+    @pytest.mark.parametrize("bad_scheme", ["diverging", "", "   ", " viridis ", "spectral-11"])
+    def test_rejects_unrecognized_scheme_name(self, bad_scheme):
+        spec = self._scatter({"scheme": bad_scheme})
+        with pytest.raises(RuntimeError, match=f"Unrecognized Vega color scheme {bad_scheme!r}"):
+            VegaLiteEditor.validate_spec(spec)
+
+    def test_rejects_unrecognized_scheme_in_scheme_object(self):
+        spec = self._scatter({"scheme": {"name": "diverging", "count": 5}})
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'diverging'"):
+            VegaLiteEditor.validate_spec(spec)
+
+    def test_rejects_unrecognized_scheme_in_independent_compound_scale(self):
+        spec = {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {"values": [{"x": 1, "y": 2, "c": "a"}]},
+            "resolve": {"scale": {"color": "independent"}},
+            "hconcat": [
+                {
+                    "mark": "point",
+                    "encoding": {
+                        "x": {"field": "x", "type": "quantitative"},
+                        "y": {"field": "y", "type": "quantitative"},
+                        "color": {"field": "c", "type": "ordinal", "scale": {"scheme": "notascheme"}},
+                    },
+                }
+            ],
+        }
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'notascheme'"):
+            VegaLiteEditor.validate_spec(spec)
+
+    def test_rejects_unrecognized_scheme_in_independent_layer(self):
+        spec = {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {"values": [{"x": 1, "y": 2, "c": "a"}]},
+            "resolve": {"scale": {"color": "independent"}},
+            "layer": [
+                {
+                    "mark": "point",
+                    "encoding": {
+                        "x": {"field": "x", "type": "quantitative"},
+                        "y": {"field": "y", "type": "quantitative"},
+                        "color": {"field": "c", "type": "ordinal", "scale": {"scheme": "notascheme"}},
+                    },
+                }
+            ],
+        }
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'notascheme'"):
+            VegaLiteEditor.validate_spec(spec)
+
+    def test_rejects_unrecognized_scheme_in_facet(self):
+        spec = {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {"values": [{"x": 1, "y": 2, "c": "a", "g": "g1"}]},
+            "facet": {"column": {"field": "g", "type": "nominal"}},
+            "resolve": {"scale": {"color": "independent"}},
+            "spec": {
+                "mark": "point",
+                "encoding": {
+                    "x": {"field": "x", "type": "quantitative"},
+                    "y": {"field": "y", "type": "quantitative"},
+                    "color": {"field": "c", "type": "ordinal", "scale": {"scheme": "notascheme"}},
+                },
+            },
+        }
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'notascheme'"):
+            VegaLiteEditor.validate_spec(spec)
+
+    @pytest.mark.parametrize("scheme", ["diverging", {"name": "diverging", "count": 5}])
+    def test_rejects_unrecognized_scheme_in_config_range(self, scheme):
+        spec = {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {"values": [{"x": 1, "y": 2, "c": 3}]},
+            "config": {"range": {"ramp": {"scheme": scheme}}},
+            "mark": "point",
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative"},
+                "y": {"field": "y", "type": "quantitative"},
+                "color": {"field": "c", "type": "quantitative"},
+            },
+        }
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'diverging'"):
+            VegaLiteEditor.validate_spec(spec)
+
+    def test_rejects_unrecognized_scheme_via_normalize_and_wrapped_spec(self):
+        spec = self._scatter({"scheme": "diverging"})
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'diverging'"):
+            normalize_vegalite_spec(dict(spec))
+        with pytest.raises(RuntimeError, match="Unrecognized Vega color scheme 'diverging'"):
+            VegaLiteEditor.validate_spec({"spec": spec})
+
+    @pytest.mark.parametrize(
+        "color_scale",
+        [
+            {"scheme": "viridis"},
+            {"scheme": "VIRIDIS"},
+            {"scheme": "RedBlue"},
+            {"scheme": "observable10"},
+            {"scheme": {"name": "blues", "count": 5}},
+            {"scheme": ["#ff0000", "#00ff00"]},
+            {"scheme": {"expr": "'viridis'"}},
+        ],
+    )
+    def test_accepts_valid_schemes_and_expressions(self, color_scale):
+        VegaLiteEditor.validate_spec(self._scatter(color_scale))
+
+    def test_ignores_inline_data_containing_scheme_keys(self):
+        spec = {
+            "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+            "data": {
+                "values": [
+                    {
+                        "x": 1,
+                        "y": 2,
+                        "range": {"scheme": "not_a_scheme"},
+                        "scale": {"scheme": "not_a_scheme"},
+                    }
+                ]
+            },
+            "mark": "point",
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative"},
+                "y": {"field": "y", "type": "quantitative"},
+            },
+        }
+        VegaLiteEditor.validate_spec(spec)
