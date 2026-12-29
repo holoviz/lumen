@@ -271,7 +271,7 @@ async def test_attaching_after_a_saved_answer_keeps_the_follow_up_context():
     access.selection = selection
     access.permits = lambda m: access.selection.current()
     assert access.permits(model)
-    chat.previous = (access, ['passage'])
+    chat.previous = (access, ['passage'], ())
 
     wider = object()
     chat.turns.scope.return_value = wider
@@ -286,7 +286,7 @@ async def test_attaching_after_a_saved_answer_keeps_the_follow_up_context():
     follow_up = _Selection(chat, replace(run, question='Compare them.', scope=wider), (old, new), 1)
     request = _PrivateRequest(follow_up, previous, None)
     assert saved_turns.inputs(follow_up.documents) == saved_turns.inputs(previous[0].selection.documents)
-    assert await request._prior(Mock()) == ('your last question', ['passage'], None)
+    assert await request._prior(Mock()) == ('your last question', ['passage'], None, ())
 
 
 def _rotated_ocr_page(rotation=90):

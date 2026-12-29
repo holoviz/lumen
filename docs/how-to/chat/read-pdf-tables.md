@@ -85,7 +85,19 @@ A document manager can review extracted tables (from PDFs or Office files) besid
 <figcaption>Review headers, normalized cell values, warnings and highlighted coordinates beside the source PDF before publishing.</figcaption>
 </figure>
 
-Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions. The table drawer's **View source document** action jumps straight back to the original PDF region or structural locator. In a document session, the assistant still cannot read these SQL sources or inspect the dashboard even when you can.
+Published tables appear immediately in **Data > Tables**, dashboards, SQL nodes, Lumen analyses and FlowDash charts for authorized sessions. The table drawer's **View source document** action jumps straight back to the original PDF region or structural locator.
+
+## Combine quoted cells and computed SQL in chat
+
+In chat, Lumen separates direct cell evidence from SQL calculations. Read-only `list_document_tables`, `preview_document_table` and `quote_document_cell` tools inspect extracted tables within the turn budget and bind each quoted value to its exact `cell_id`, page and glyph coordinates, so direct cell quotes require no SQL. When a table has not been reviewed and published to Data, the assistant cannot compute sums or aggregates from it and shows a review-needed notice; only users with document management permission see the **Review in Data** action, and agents never have a table publish tool.
+
+When a published document table whose parent document and collection allow assistant access is selected in scope, either alone or in a mixed scope alongside permitted confined SQL sources, the assistant runs queries with `add_sql` (preserving `answered_from_run_sql` so raw `run_sql` cannot answer without placement) and can chart the result with `add_chart`. SQL answers show the SQL node name, query and contributing table and version provenance rather than a fabricated cell ID. Assistant flags, sharing policy, catalog ACLs, SQL scope and engine confinement are checked at execution time. Persistent edits derived from document evidence require explicit user confirmation and refuse free-text or secret-bearing copies, while protected chat turns record both document and SQL table dependencies so revoking access or unpublishing a table invalidates replay immediately.
+
+![Quoted cell answer with cell ID and highlighted PDF region](../../assets/configuration/document-sql-quoted-cell.png)
+
+![SQL-backed result card with chart and table/version provenance](../../assets/configuration/document-sql-provenance-card.png)
+
+![Review-needed notice with permission-gated Review in Data action](../../assets/configuration/document-sql-review-needed.png)
 
 <figure class="lumen-figure" markdown>
 ![Published document table drawer in Data with View source document provenance action](../../assets/configuration/document-table-drawer.png){ .lumen-shot }
