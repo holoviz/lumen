@@ -721,8 +721,7 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
 
     async def after_model_request(self, ctx, *, request_context, response):
         turn = documents._turn(ctx, request_context.model)
-        available = turn.window - response.usage.input_tokens - response.usage.output_tokens
-        turn.limit = min(turn.limit, turn.spent + max(0, available) // 4)
+        turn.requests.append((turn.spent, response.usage.input_tokens + response.usage.output_tokens))
         return response
 
     async def prepare_tools(self, ctx, tool_defs):

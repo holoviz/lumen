@@ -50,6 +50,26 @@ TOO_SMALL = (
 CONTEXTS: dict[tuple[str, str], int] = {}
 
 
+def context_window(model: Any) -> int | None:
+    """
+    The context window of ``model`` in tokens: for an Ollama model the
+    context the server loaded it with, once ``OllamaContext`` has read it
+    after the model's first response, else its profile's.
+    """
+    key = context_key(model)
+    if key is not None and key in CONTEXTS:
+        return CONTEXTS[key]
+    return getattr(model, "context_window", None)
+
+
+def context_key(model: Any) -> tuple[str, str] | None:
+    """The ``CONTEXTS`` key of an Ollama model, or None for other models."""
+    base_url = getattr(model, "base_url", None)
+    if getattr(model, "system", None) != "ollama" or not base_url:
+        return None
+    return (str(base_url), model.model_name)
+
+
 def _ollama_name(name: str) -> str:
     return name if ":" in name else f"{name}:latest"
 
@@ -268,19 +288,13 @@ class OllamaContext(AbstractCapability[Any]):
         self.needed = needed
 
     async def after_model_request(self, ctx, *, request_context, response):
-        model = request_context.model
-        if getattr(model, "system", None) != "ollama":
-            return response
-        base_url = getattr(model, "base_url", None)
-        if not base_url:
-            return response
-        key = (str(base_url), model.model_name)
-        if key in CONTEXTS:
+        key = context_key(request_context.model)
+        if key is None or key in CONTEXTS:
             return response
         context = await loaded_context(*key)
         if context is None:
             return response
         if context < self.needed:
-            raise UserError(TOO_SMALL.format(model=model.model_name, context=context, needed=self.needed))
+            raise UserError(TOO_SMALL.format(model=key[1], context=context, needed=self.needed))
         CONTEXTS[key] = context
         return response
