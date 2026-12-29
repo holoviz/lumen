@@ -445,13 +445,83 @@ class VegaLiteEditor(LumenEditor):
         for key, value in node.items():
             if key != "data":
                 cls._check_geoshape_data(value, data)
+    # Built-in Vega color schemes from vega-scale (case-insensitive in Vega).
+    _vega_color_schemes: frozenset[str] = frozenset({
+         # Categorical
+        "accent", "category10", "category20", "category20b", "category20c",
+        "dark2", "paired", "pastel1", "pastel2", "set1", "set2", "set3",
+        "tableau10", "tableau20", "observable10",
+        # Sequential Single-Hue
+        "blues", "tealblues", "teals", "greens", "browns", "oranges",
+        "reds", "purples", "warmgreys", "greys",
+        # Sequential Multi-Hue
+        "viridis", "magma", "inferno", "plasma", "cividis", "turbo",
+        "bluegreen", "bluepurple", "goldgreen", "goldorange", "goldred",
+        "greenblue", "orangered", "purplebluegreen", "purpleblue", "purplered",
+        "redpurple", "yellowgreenblue", "yellowgreen", "yelloworangebrown",
+        "yelloworangered",
+        # For Dark Backgrounds
+        "darkblue", "darkgold", "darkgreen", "darkmulti", "darkred",
+        # For Light Backgrounds
+        "lightgreyred", "lightgreyteal", "lightmulti", "lightorange", "lighttealblue",
+        # Diverging
+        "blueorange", "brownbluegreen", "purplegreen", "pinkyellowgreen",
+        "purpleorange", "redblue", "redgrey", "redyellowblue", "redyellowgreen",
+        "spectral",
+        # Cyclical
+        "rainbow", "sinebow",
+    })
 
+    @classmethod
+    def _validate_scheme_name(cls, scheme: Any) -> None:
+        if isinstance(scheme, dict):
+            scheme = scheme.get("name")
+        if isinstance(scheme, str) and scheme.lower() not in cls._vega_color_schemes:
+            raise RuntimeError(
+                f"Unrecognized Vega color scheme {scheme!r}. "
+                "Use a built-in Vega color scheme such as 'viridis', 'blues', 'tableau10', "
+                "'redblue', 'blueorange', or 'spectral', or pass an explicit list of color values."
+            )
+
+    @classmethod
+    def _check_color_schemes(cls, vega_spec: Any) -> None:
+        """Raise if a compiled Vega spec references an unrecognized color scheme.
+
+        Vega-Lite compiles unknown ``scale.scheme`` names without error, and Vega
+        then fails at render time leaving an empty plot. Inspecting the compiled
+        Vega ``scales``, ``config.range``, and nested ``marks`` turns that silent
+        failure into an actionable error before rendering.
+        """
+        if not isinstance(vega_spec, dict):
+            return
+
+        scales = vega_spec.get("scales")
+        if isinstance(scales, list):
+            for scale in scales:
+                if isinstance(scale, dict):
+                    scale_range = scale.get("range")
+                    if isinstance(scale_range, dict):
+                        cls._validate_scheme_name(scale_range.get("scheme"))
+
+        config = vega_spec.get("config")
+        if isinstance(config, dict):
+            config_range = config.get("range")
+            if isinstance(config_range, dict):
+                for entry in config_range.values():
+                    if isinstance(entry, dict):
+                        cls._validate_scheme_name(entry.get("scheme"))
+
+        marks = vega_spec.get("marks")
+        if isinstance(marks, list):
+            for mark in marks:
+                cls._check_color_schemes(mark)
+                
     @classmethod
     def validate_spec(cls, spec):
         if "spec" in spec:
             spec = spec["spec"]
         try:
-            vlc.vegalite_to_vega(spec)
+            vega_spec = vlc.vegalite_to_vega(spec)
         except ValueError as e:
             msg = str(e)
             if '\n    at Nc.' in msg:
@@ -459,6 +529,7 @@ class VegaLiteEditor(LumenEditor):
             raise RuntimeError(msg) from e
 
         cls._check_geoshape_data(spec)
+        cls._check_color_schemes(vega_spec)
         return super().validate_spec(spec)
 
     def __str__(self):
