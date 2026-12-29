@@ -520,7 +520,7 @@ class DocumentsView(pn.viewable.Viewer):
                 return None
             if isinstance(exc, DocumentError) and exc.code == "invalid_page":
                 return []
-            self._unavailable()
+            self._unavailable_later()
             return None
         current_item = self.detail.item
         if (not self._active or
@@ -537,7 +537,7 @@ class DocumentsView(pn.viewable.Viewer):
                 if row["policy_revision"] != item.revision:
                     raise unavailable()
         except _ERRORS:
-            self._unavailable()
+            self._unavailable_later()
             return None
         return ocr_layer_words(page)
 
@@ -565,6 +565,14 @@ class DocumentsView(pn.viewable.Viewer):
         self._provenance_pending = False
         self._document_access.clear()
         self._target = None
+
+    def _unavailable_later(self):
+        # Called from the OCR request coroutine, which runs without the document lock.
+        def apply():
+            if self._active:
+                self._unavailable()
+
+        pn.state.execute(apply, schedule=True)
 
     def _unavailable(self):
         self._generation += 1
