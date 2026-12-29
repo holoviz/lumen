@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 import weakref
 
@@ -2005,7 +2006,7 @@ class _DocumentChat:
             return None
         version = None
         try:
-            version = self._monitor.execute('PRAGMA data_version').fetchone()
+            version = self._data_version()
             if not (result := self.saved(ref)):
                 return None
             saved, files = result
@@ -2064,7 +2065,7 @@ class _DocumentChat:
 
     def _check_batch(self, version):
         try:
-            if version == self._monitor.execute('PRAGMA data_version').fetchone():
+            if version == self._data_version():
                 return
             if all(prior.current() for prior in self._restored.values()):
                 return
@@ -2122,8 +2123,11 @@ class _DocumentChat:
                 track_citation_inspector(feed.inspector)
         # data_version is comparable only on the same connection. Never use it to authorize a request.
         self._monitor = sqlite3.connect(session._store._database, check_same_thread=False)
-        self._cleanup.callback(self._monitor.close)
-        self._version = self._monitor.execute("PRAGMA data_version").fetchone()
+        # Periodic callbacks, restored-history reads and teardown run on different threads, and
+        # closing a connection while another thread executes on it can crash the interpreter.
+        self._monitor_lock = threading.Lock()
+        self._cleanup.callback(self._close_monitor)
+        self._version = self._data_version()
         self._catalog = self.files()
         watch(sharing, self._sharing_changed, ["share", "mask_pii"])
         for runner in agent.runners:
@@ -2140,6 +2144,14 @@ class _DocumentChat:
         if doc is not None:
             callback = doc.add_periodic_callback(self.refresh, 2000)
             self._cleanup.callback(doc.remove_periodic_callback, callback)
+
+    def _data_version(self):
+        with self._monitor_lock:
+            return self._monitor.execute("PRAGMA data_version").fetchone()
+
+    def _close_monitor(self):
+        with self._monitor_lock:
+            self._monitor.close()
 
     async def overview(self, identity):
         # Replace the SQL promise until panel-extensions/panel-flowdash#629 exposes the subtitle.
@@ -2195,7 +2207,7 @@ class _DocumentChat:
             return
         try:
             self.session._check()
-            version = self._monitor.execute("PRAGMA data_version").fetchone()
+            version = self._data_version()
             if self._catalog is not None and self._version == version:
                 self._refresh_history(self._catalog)
                 if self.attachments:

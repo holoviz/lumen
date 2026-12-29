@@ -4,6 +4,7 @@ import asyncio
 import os
 
 from dataclasses import dataclass, replace
+from functools import partial
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -435,6 +436,65 @@ async def test_source_preview_cancels_stale_ocr_and_handles_older_viewer():
     assert reader.ocr_text_layers == {}
 
 
+@pytest.mark.parametrize('invalidate', ['page', 'clear', 'generation', 'newer_request'])
+async def test_source_preview_defers_ocr_delivery_and_drops_stale_queued_words(monkeypatch, invalidate):
+    import param
+
+    class FakeViewer(param.Parameterized):
+        object = param.Parameter(default=None)
+        page = param.Integer(default=1)
+        highlights = param.List(default=[])
+        active_highlight = param.String(default=None, allow_None=True)
+        document_generation = param.Integer(default=0)
+        ocr_text_layers = param.Dict(default={})
+        height = param.Integer(default=480)
+        stylesheets = param.List(default=[])
+
+        def __init__(self, **params):
+            super().__init__(**params)
+            self.events = {}
+
+        def on_event(self, name, cb):
+            self.events[name] = cb
+
+        def on_load_error(self, cb):
+            pass
+
+    queued = []
+    monkeypatch.setattr(pn.state, 'execute', lambda fn, schedule=False: queued.append((fn, schedule)))
+
+    async def fetch(number, reader, page_num, generation):
+        return [dict(text='Glacier', quad=(10.0, 50.0, 40.0, 50.0, 40.0, 30.0, 10.0, 30.0), confidence=0.9)]
+
+    preview = SourcePreview(lambda *_: None, ocr_requested=fetch)
+    preview.show('Authorized OCR excerpt', ('/doc.pdf', FakeViewer, Mock()), 2, number=1, extraction_id='e1')
+    reader = preview._reader
+    request = SimpleNamespace(data={'detail': {'page': 2, 'generation': 0}})
+
+    await reader.events['ocr_request'](request)
+    assert [schedule for _, schedule in queued] == [True]
+    assert reader.ocr_text_layers == {}
+    queued.pop()[0]()
+    assert list(reader.ocr_text_layers) == [2]
+
+    reader.ocr_text_layers = {}
+    await reader.events['ocr_request'](request)
+    stale, _ = queued.pop()
+    if invalidate == 'page':
+        reader.page = 3
+    elif invalidate == 'clear':
+        preview.clear()
+    elif invalidate == 'generation':
+        reader.document_generation += 1
+    else:
+        await reader.events['ocr_request'](request)
+    stale()
+    assert reader.ocr_text_layers == {}
+    if invalidate == 'newer_request':
+        queued.pop()[0]()
+        assert list(reader.ocr_text_layers) == [2]
+
+
 def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
     scanned = _rotated_ocr_page(90)
     words = ocr_layer_words(scanned)
@@ -516,6 +576,7 @@ async def test_documents_view_ocr_request_real_store_refresh_and_fail_closed(tmp
     reader = SimpleNamespace(page=2, document_generation=0)
     view = Mock(_active=True)
     view.session._store = store
+    view._unavailable_later = partial(DocumentsView._unavailable_later, view)
     view.detail = SimpleNamespace(
         item=make_item(),
         _extraction_id=published.extraction_id,

@@ -453,14 +453,22 @@ class SourcePreview:
             finally:
                 if self._ocr_task is task:
                     self._ocr_task = None
-            if (self._ocr_token != token or
-                    self._reader is not reader or
-                    reader.document_generation != generation or
-                    reader.page != page_num or
-                    words is None):
+            if words is None:
                 return
-            # Deliver only the bounded current visible page.
-            reader.ocr_text_layers = {page_num: dict(generation=generation, words=words)}
+
+            def deliver():
+                if (self._ocr_token != token or
+                        self._reader is not reader or
+                        reader.document_generation != generation or
+                        reader.page != page_num):
+                    return
+                # Deliver only the bounded current visible page.
+                reader.ocr_text_layers = {page_num: dict(generation=generation, words=words)}
+
+            # This coroutine runs without the document lock. A model change made here can
+            # race a locked callback and never reach the browser, which requests each page's
+            # words only once, so apply the words in a locked, scheduled update instead.
+            pn.state.execute(deliver, schedule=True)
 
         if self._page_changed or ocr_supported:
             reader.param.watch(changed, "page")
