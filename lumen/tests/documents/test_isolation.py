@@ -93,11 +93,36 @@ def test_probe_checks_helpers_and_dependencies(monkeypatch, missing, expected):
     assert output.getvalue() == expected
 
 
+@pytest.mark.parametrize(('missing', 'expected'), [
+    ('pdfplumber', b'missing_tables'), ('openpyxl', b'missing_office'),
+    ('office.py', b'missing_office'), (None, b'lumen-podman-v1:text'),
+])
+def test_probe_checks_both_tables_and_office(monkeypatch, missing, expected):
+    def load(path):
+        if path == f'/opt/parser/{missing}':
+            raise FileNotFoundError
+
+    monkeypatch.setattr(isolation, '_check_profile', Mock())
+    monkeypatch.setattr(isolation, 'os', Mock())
+    monkeypatch.setattr(isolation, 'open', mock_open(), raising=False)
+    for module in ('pypdf', 'pypdfium2', 'pdfplumber', 'docx', 'pptx', 'openpyxl'):
+        monkeypatch.setitem(sys.modules, module, None if module == missing else Mock())
+    monkeypatch.setattr(isolation, 'runpy', Mock(run_path=load))
+    output = BytesIO()
+    monkeypatch.setattr(isolation, 'sys', SimpleNamespace(
+        argv=['parser', '1024', '60', '42', 'check', 'tables', 'office'],
+        stdin=SimpleNamespace(buffer=BytesIO(isolation._PROBE)), stdout=SimpleNamespace(buffer=output),
+    ))
+    isolation._inside()
+    assert output.getvalue() == expected
+
+
 @pytest.mark.parametrize(('helper', 'args'), [
     ('pdf.py', ['validate', '500', '40000000', '536870912']), ('pdf.py', ['page', '1']),
     ('ocr.py', ['ocr', '1', 'eng', '/usr/bin/tesseract', '1', '12000000', '536870912', '60']),
     ('pdf_tables.py', ['tables', '1', '536870912', '60']),
     ('text.py', ['text', 'markdown', '536870912', '60']),
+    ('office.py', ['office', 'docx', '536870912', '60']),
 ])
 def test_inside_dispatches_to_parser_helper(monkeypatch, helper, args):
     monkeypatch.setattr(isolation, '_check_profile', Mock())
@@ -331,6 +356,27 @@ async def test_table_probe_reports_missing_extra_before_parsing(sandbox, monkeyp
         await sandbox.check(tables=True)
     assert error.value.code == 'missing_extra'
     check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables')
+
+
+async def test_office_probe_reports_missing_extra_before_parsing(sandbox, monkeypatch):
+    check = AsyncMock(return_value=b'missing_extra')
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match='docs-office') as error:
+        await sandbox.check(office=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'office')
+
+
+@pytest.mark.parametrize(('reply', 'match'), [
+    (b'missing_tables', 'docs-tables'), (b'missing_office', 'docs-office'),
+])
+async def test_combined_tables_and_office_probe_checks_both(sandbox, monkeypatch, reply, match):
+    check = AsyncMock(return_value=reply)
+    monkeypatch.setattr(PodmanLauncher, '_run', check)
+    with pytest.raises(DocumentError, match=match) as error:
+        await sandbox.check(tables=True, office=True)
+    assert error.value.code == 'missing_extra'
+    check.assert_awaited_once_with(isolation._PROBE, 'check', 'tables', 'office')
 
 
 async def test_table_detector_runs_in_the_pinned_image(sandbox, tmp_path):

@@ -589,6 +589,7 @@ def build_project_routes(
         from .contracts import TABLE_ID
         from .documents import ProjectDocuments, document_app
         from .nodes import SourceNode, SQLNode, TableNode
+        from .views import VIEW_KINDS
 
         if (
             data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
@@ -616,6 +617,7 @@ def build_project_routes(
         _with_data_section(routing)
         registry = component_registry({
             SOURCE_ID: SourceNode, TABLE_ID: TableNode, SQL_ID: SQLNode, ANALYSIS_ID: AnalysisNode,
+            VIEW_ID: VIEW_KINDS[VIEW_ID].cls, TABLE_VIEW_ID: VIEW_KINDS[TABLE_VIEW_ID].cls,
         }, builtins=False)
         routes = app_class.build_routes(
             project_dir=str(directory), project=candidate, registry=registry,
@@ -853,9 +855,9 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
 
 # What add_text places for each kind; a call naming none is held back for any of them.
 TEXT_IDS = {"heading": "Text/Heading", "markdown": "Text/Markdown", "divider": "Text/Divider"}
-# What add_kpi and add_filter_control place besides Lumen's own nodes; lumen.agent,
-# which needs pydantic-ai, names them too.
-KPI_ID, DATA_ID = "Widgets/KPI", "Lumen/data"
+# What add_kpi, add_filter_control and add_row_map place besides Lumen's own nodes;
+# lumen.agent, which needs pydantic-ai, names them too.
+KPI_ID, DATA_ID, EMBED_ID = "Widgets/KPI", "Lumen/data", "Data/EmbedAndProject"
 CONTROL_IDS = ("Widgets/Select", "Widgets/MultiChoice", "Widgets/RangeSlider", "Widgets/DateRange")
 
 # Lumen's agent tools that place components without FlowDash's add_node, with every
@@ -868,6 +870,7 @@ COMPONENT_TOOLS: dict[str, tuple[str, ...]] = {
     "add_chart": (VIEW_ID,),
     "add_table": (TABLE_VIEW_ID,),
     "add_map": (DECKGL_ID,),
+    "add_row_map": (EMBED_ID, DECKGL_ID),
     "add_text": tuple(TEXT_IDS.values()),
     "add_kpi": (KPI_ID, DATA_ID, AGGREGATE_ID),
     "add_filter_control": (FILTER_ID, *CONTROL_IDS),

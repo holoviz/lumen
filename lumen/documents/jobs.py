@@ -5,6 +5,7 @@ import math
 import random
 import time
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version as package_version
 from itertools import batched
@@ -12,7 +13,13 @@ from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
 from . import blobs
-from .models import DocumentError, Version
+from .extractors.base import (
+    HOSTED_PROFILE, ML_PROFILE_TAG_RE, ExtractorRegistry,
+)
+from .extractors.ml_tables import (
+    MAX_ML_PAGES, ML_TABLES_SUFFIX, MLPageOutcome, run_second_pass,
+)
+from .models import DocumentError, Page, Version
 from .policy import unavailable
 from .progress import Failure, Progress
 from .store import SQLiteStore, Target
@@ -21,7 +28,6 @@ from .tables import annotate
 if TYPE_CHECKING:
     from .isolation import PodmanLauncher
 
-HOSTED_PROFILE = 'podman-v1:'
 TABLES_SUFFIX = ':tables-v1'
 TABLES_HINT = 'Install lumen[docs-tables] to detect PDF tables.'
 _MAX_ATTEMPTS = 4
@@ -47,6 +53,45 @@ class PDFTables:
     """Extract tables from trusted PDFs. A launcher requires prior validation by the hosted queue."""
 
     launcher: 'PodmanLauncher | None' = None
+    ml_registry: ExtractorRegistry | None = None
+    ml_extractor: str | None = None
+    ml_pages: Iterable[int] | None = None
+    ml_confidence_threshold: float = 0.5
+
+    def __post_init__(self):
+        if (
+            isinstance(self.ml_confidence_threshold, bool) or
+            not isinstance(self.ml_confidence_threshold, (int, float)) or
+            not math.isfinite(self.ml_confidence_threshold) or
+            not 0.0 < self.ml_confidence_threshold <= 1.0
+        ):
+            raise ValueError('Specify ml_confidence_threshold in (0, 1].')
+        if self.ml_extractor is None:
+            if self.ml_pages is not None:
+                raise ValueError('Specify ml_extractor when setting ml_pages.')
+            return
+        if self.launcher is not None:
+            raise DocumentError(
+                'containment_required',
+                'Hosted ML table extraction requires a matching contained parser image.',
+            )
+        if not isinstance(self.ml_registry, ExtractorRegistry):
+            raise DocumentError(
+                'extractor_disabled',
+                'Provide an administrator-approved ExtractorRegistry to enable ML table extraction.',
+            )
+        if self.ml_pages is None:
+            raise ValueError('Specify explicit 1-based ml_pages for the optional ML second pass.')
+        if isinstance(self.ml_pages, (str, bytes)):
+            raise ValueError('Specify ml_pages as a collection of positive page integers.')
+        pages = frozenset(self.ml_pages)
+        if not pages:
+            raise ValueError('Specify at least one 1-based page in ml_pages.')
+        if any(type(n) is not int or n < 1 for n in pages):
+            raise ValueError('ml_pages must contain positive 1-based page integers.')
+        if len(pages) > MAX_ML_PAGES:
+            raise DocumentError('limit', f'Request at most {MAX_ML_PAGES} pages for ML table extraction.')
+        object.__setattr__(self, 'ml_pages', pages)
 
     @property
     def profile(self) -> str:
@@ -54,12 +99,18 @@ class PDFTables:
         from .library import DocumentLibrary
 
         if self.launcher is not None:
-            return self.launcher.profile + TABLES_SUFFIX
-        try:
-            detector = package_version('pdfplumber')
-        except PackageNotFoundError as exc:
-            raise DocumentError('missing_extra', TABLES_HINT) from exc
-        return f'{DocumentLibrary.parser_profile()}{TABLES_SUFFIX}:pdfplumber-{detector}'
+            base = self.launcher.profile + TABLES_SUFFIX
+        else:
+            try:
+                detector = package_version('pdfplumber')
+            except PackageNotFoundError as exc:
+                raise DocumentError('missing_extra', TABLES_HINT) from exc
+            base = f'{DocumentLibrary.parser_profile()}{TABLES_SUFFIX}:pdfplumber-{detector}'
+        if self.ml_extractor is not None:
+            assert self.ml_registry is not None
+            plugin = self.ml_registry.resolve(self.ml_extractor)
+            return f'{base}{ML_TABLES_SUFFIX}{plugin.resolved_tag()}'
+        return base
 
     @staticmethod
     def matches(current: str, base: str) -> bool:
@@ -67,6 +118,11 @@ class PDFTables:
         profile = base + TABLES_SUFFIX
         if base.startswith(HOSTED_PROFILE):
             return current == profile
+        head, sep, ml_tag = current.partition(ML_TABLES_SUFFIX)
+        if sep:
+            if not ML_PROFILE_TAG_RE.fullmatch(ml_tag):
+                return False
+            current = head
         prefix, _, detector = current.partition(':pdfplumber-')
         return prefix == profile and bool(detector) and ':' not in detector
 
@@ -109,7 +165,7 @@ class PDFTables:
                 raise
             return [replace(page, table_error=exc.code) if page.page in numbers else page for page in pages]
 
-    def __call__(self, stream: BinaryIO, version: Version):
+    def _extract_batches(self, stream: BinaryIO, version: Version, outcomes: list[MLPageOutcome] | None = None):
         from . import worker
         from .library import pdf_pages
 
@@ -122,11 +178,41 @@ class PDFTables:
         reader = self.launcher.read_page if self.launcher is not None else worker.read_page
         batch_reader = None if self.launcher is not None else worker.read_pages
         pages = pdf_pages(version, lambda: data, reader, {}, lambda: None, batch_reader)
+        prior_fatal: str | None = None
         with asyncio.Runner() as runner:
             if self.launcher is not None:
                 runner.run(self.launcher.check(tables=True))
             for batch in batched(pages, worker.MAX_BATCH):
-                yield from runner.run(self._detect(batch, data, limits))
+                detected = runner.run(self._detect(batch, data, limits))
+                if self.ml_extractor is not None:
+                    assert self.ml_registry is not None and isinstance(self.ml_pages, frozenset)
+                    detected, batch_outcomes = runner.run(run_second_pass(
+                        detected,
+                        data,
+                        registry=self.ml_registry,
+                        extractor_name=self.ml_extractor,
+                        requested_pages=self.ml_pages,
+                        limits=limits,
+                        confidence_threshold=self.ml_confidence_threshold,
+                        prior_fatal=prior_fatal,
+                    ))
+                    for item in batch_outcomes:
+                        if item.reason_code in ('ml_missing_weights', 'ml_missing_extra', 'ml_copyleft_blocked'):
+                            prior_fatal = item.reason_code
+                    if outcomes is not None:
+                        outcomes.extend(batch_outcomes)
+                yield from detected
+
+    def extract_with_outcomes(
+        self, stream: BinaryIO, version: Version,
+    ) -> tuple[tuple[Page, ...], tuple[MLPageOutcome, ...]]:
+        """Extract tables and return structured ML second-pass diagnostics alongside pages."""
+        outcomes: list[MLPageOutcome] = []
+        pages = tuple(self._extract_batches(stream, version, outcomes))
+        return pages, tuple(outcomes)
+
+    def __call__(self, stream: BinaryIO, version: Version):
+        yield from self._extract_batches(stream, version)
 
 
 @dataclass(frozen=True, slots=True)

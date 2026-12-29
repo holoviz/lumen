@@ -38,6 +38,7 @@ def reader(query):
         assert 'Private.pdf' not in repr(messages) and '99 meters' not in repr(messages)
         assert {tool.name for tool in info.function_tools} == {
             'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+            'list_document_tables', 'preview_document_table', 'quote_document_cell',
         }
         part = messages[-1].parts[-1]
         if isinstance(part, ToolReturnPart):
