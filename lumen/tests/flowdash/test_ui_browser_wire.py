@@ -165,7 +165,11 @@ def test_browse_defers_vega_tabulator_ace_and_renders_after_spa_navigation(page,
     card.click()
     expect(page.locator(".vega-embed svg.marks")).to_be_visible(timeout=30000)
     expect(page.locator(".tabulator-row").first).to_be_visible(timeout=30000)
-    expect(page.locator("canvas").first).to_be_attached(timeout=30000)
+    # Runners without WebGL render the map's own "WebGL is unavailable" notice instead of a canvas.
+    map_tile = page.locator(".flowdash-tile", has_text="DeckGL Map")
+    expect(map_tile.locator("canvas").or_(map_tile.get_by_text("WebGL is unavailable").first).first).to_be_attached(
+        timeout=30000
+    )
     expect(page.locator(".flowdash-tile").filter(visible=True)).to_have_count(3)
     expect(page.locator(".flowdash-tile", has_text="Lumen Source")).to_be_hidden()
     expect(page.locator(".flowdash-tile", has_text="Lumen SQL")).to_be_hidden()
