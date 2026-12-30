@@ -57,6 +57,7 @@ dependencies = [
     "pydantic >=2.8.0",
     "pyyaml",
     "requests",
+    "ruamel.yaml >=0.19",
     "sqlglot[c] >=26.26.0",
     "tabulate",
     "tiktoken",

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import os
 import sys
 
@@ -203,6 +204,7 @@ def test_memory_cap_respects_host_limits(monkeypatch, soft, hard, expected):
     import signal
 
     monkeypatch.setattr(pdf.sys, 'platform', 'linux')
+    monkeypatch.setattr(pdf, '_reserved_data', lambda: 0)
     monkeypatch.setattr(signal, 'signal', Mock())
     resource = Mock(RLIM_INFINITY=-1)
     resource.getrlimit.return_value = tuple(n * 1024**2 if n >= 0 else n for n in (soft, hard))
@@ -210,11 +212,28 @@ def test_memory_cap_respects_host_limits(monkeypatch, soft, hard, expected):
     resource.setrlimit.assert_any_call(resource.RLIMIT_DATA, (expected * 1024**2,) * 2)
 
 
+def test_free_threaded_startup_reservation_is_not_charged_to_the_helper(monkeypatch):
+    import signal
+
+    monkeypatch.setattr(pdf.sys, 'platform', 'linux')
+    monkeypatch.setattr(pdf.sys, '_is_gil_enabled', lambda: False, raising=False)
+    monkeypatch.setattr(signal, 'signal', Mock())
+    monkeypatch.setattr('builtins.open', lambda *a, **k: io.BytesIO(b'Name: x\nVmData:\t  1048576 kB\n'))
+    assert pdf._reserved_data() == 1024**3
+    resource = Mock(RLIM_INFINITY=-1)
+    resource.getrlimit.return_value = (-1, -1)
+    pdf.limit_resources(resource, 512 * 1024**2, 30)
+    resource.setrlimit.assert_any_call(resource.RLIMIT_DATA, (1536 * 1024**2,) * 2)
+    monkeypatch.setattr(pdf.sys, '_is_gil_enabled', lambda: True, raising=False)
+    assert pdf._reserved_data() == 0
+
+
 def test_helper_cannot_spawn_processes_write_files_or_run_unbounded(monkeypatch):
     import signal
 
     monkeypatch.setattr(signal, 'signal', ignore := Mock())
     monkeypatch.setattr(pdf.sys, 'platform', 'linux')
+    monkeypatch.setattr(pdf, '_reserved_data', lambda: 0)
     resource = Mock(RLIM_INFINITY=-1)
     resource.getrlimit.return_value = (-1, -1)
     pdf.limit_resources(resource, 256 * 1024**2, 30)

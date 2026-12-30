@@ -569,4 +569,5 @@ def test_office_helper_skips_optional_numpy_and_pandas_imports():
     )
     assert proc.returncode == 0, proc.stderr.decode('utf-8', 'replace')
     payload = json.loads(proc.stdout.decode('utf-8'))
+    assert 'sections' in payload, payload
     assert any(section[0] == 'xlsx:Summary!A1:C3' for section in payload['sections'])
