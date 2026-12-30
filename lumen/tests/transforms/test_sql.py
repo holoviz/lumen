@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import sqlite3
 import subprocess
 import sys
 
@@ -392,7 +393,7 @@ NS_STAMP = np.datetime64("2017-04-15T00:00:00.000000000")
     ((NS_STAMP, None), '"A" >= \'2017-04-15 00:00:00\''),
     ((np.datetime64("2017-04-14T00:00:00.000000000"), NS_STAMP), '"A" BETWEEN \'2017-04-14 00:00:00\' AND \'2017-04-15 00:00:00\''),
     ([NS_STAMP], '"A" IN (\'2017-04-15 00:00:00\')'),
-    ((np.int64(1), np.int64(3)), '"A" BETWEEN \'1\' AND \'3\''),
+    ((np.int64(1), np.int64(3)), '"A" BETWEEN 1 AND 3'),
 ])
 def test_sql_filter_nanosecond_datetimes_and_numpy_values_in_ranges_and_lists(value, where):
     result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", value)])
@@ -536,13 +537,13 @@ def test_sql_filter_datetime_range():
 
 def test_sql_filter_range_open_start():
     result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", (None, 3))])
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= \'3\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= 3'
     assert result == expected
 
 
 def test_sql_filter_range_open_end():
     result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", (1, None))])
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'1\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= 1'
     assert result == expected
 
 
@@ -563,7 +564,7 @@ def test_sql_filter_range_list_open_ends():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", [(None, 0), (None, None), (4, None)])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= \'0\' OR "A" >= \'4\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= 0 OR "A" >= 4'
     assert result == expected
 
 
@@ -589,7 +590,7 @@ def test_sql_filter_slice_numeric():
     result = SQLFilter.apply_to(
         "SELECT * FROM TABLE", conditions=[("A", slice(20.0, 40.0))]
     )
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN \'20.0\' AND \'40.0\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" BETWEEN 20.0 AND 40.0'
     assert result == expected
 
 
@@ -604,13 +605,13 @@ def test_sql_filter_slice_date():
 
 def test_sql_filter_slice_open_start():
     result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", slice(None, 5))])
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= \'5\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" <= 5'
     assert result == expected
 
 
 def test_sql_filter_slice_open_end():
     result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", slice(2, None))])
-    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= \'2\''
+    expected = 'SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "A" >= 2'
     assert result == expected
 
 
@@ -697,7 +698,7 @@ def test_sql_prefilter_numeric_conditions():
         "SELECT * FROM data",
         conditions=[("data", [("score", 85), ("count", [100, 200, 300])])]
     )
-    expected = 'SELECT * FROM (SELECT * FROM data WHERE "score" = 85 AND "count" IN (\'100\', \'200\', \'300\')) AS data'
+    expected = 'SELECT * FROM (SELECT * FROM data WHERE "score" = 85 AND "count" IN (100, 200, 300)) AS data'
     assert result == expected
 
 
@@ -814,7 +815,7 @@ def test_sql_prefilter_float_conditions():
         conditions=[("measurements", [("temperature", 98.6), ("pressure", [1013.25, 1020.0])])]
     )
     assert '"temperature" = 98.6' in result
-    assert '"pressure" IN (\'1013.25\', \'1020.0\')' in result
+    assert '"pressure" IN (1013.25, 1020.0)' in result
 
 
 def test_sql_prefilter_string_conditions():
@@ -1546,7 +1547,7 @@ class TestSQLFilterBase:
         assert any('"col4" = \'string_value\'' in sql for sql in filter_sqls)
         assert any("BETWEEN '2023-01-15 00:00:00' AND '2023-01-15 23:59:59'" in sql for sql in filter_sqls)
         assert any('"col6" = \'2023-01-15 10:30:00\'' in sql for sql in filter_sqls)
-        assert any("BETWEEN '1' AND '10'" in sql for sql in filter_sqls)
+        assert any("BETWEEN 1 AND 10" in sql for sql in filter_sqls)
         assert any("IN ('a', 'b', 'c')" in sql for sql in filter_sqls)
         assert any("IS NULL OR" in sql and "IN ('value')" in sql for sql in filter_sqls)
 
@@ -1630,11 +1631,11 @@ def test_sql_filter_empty_list_conditions():
 
 
 @pytest.mark.parametrize("value, where", [
-    (Range(1, 3), '"A" BETWEEN \'1\' AND \'3\''),
-    (Range(1, 3, closed="left"), '"A" >= \'1\' AND "A" < \'3\''),
-    (Range(None, 3, closed="left"), '"A" < \'3\''),
-    (Range(1, None, closed="left"), '"A" >= \'1\''),
-    (Range(np.int64(1), np.float64(2.5), closed="left"), '"A" >= \'1\' AND "A" < \'2.5\''),
+    (Range(1, 3), '"A" BETWEEN 1 AND 3'),
+    (Range(1, 3, closed="left"), '"A" >= 1 AND "A" < 3'),
+    (Range(None, 3, closed="left"), '"A" < 3'),
+    (Range(1, None, closed="left"), '"A" >= 1'),
+    (Range(np.int64(1), np.float64(2.5), closed="left"), '"A" >= 1 AND "A" < 2.5'),
     (
         Range(dt.date(2017, 2, 1), dt.date(2017, 3, 1), closed="left"),
         '"A" >= \'2017-02-01 00:00:00\' AND "A" < \'2017-03-01 00:00:00\'',
@@ -1684,14 +1685,14 @@ def test_sql_prefilter_range_value():
     result = SQLPreFilter.apply_to(
         "SELECT n FROM obs", conditions=[("obs", [("A", Range(1, 3, closed="left"))])]
     )
-    assert "\"A\" >= '1' AND \"A\" < '3'" in result
+    assert "\"A\" >= 1 AND \"A\" < 3" in result
 
 
 @pytest.mark.parametrize("closed, where", [
-    ("both", '"A" BETWEEN \'1\' AND \'3\''),
-    ("left", '"A" >= \'1\' AND "A" < \'3\''),
-    ("right", '"A" > \'1\' AND "A" <= \'3\''),
-    ("neither", '"A" > \'1\' AND "A" < \'3\''),
+    ("both", '"A" BETWEEN 1 AND 3'),
+    ("left", '"A" >= 1 AND "A" < 3'),
+    ("right", '"A" > 1 AND "A" <= 3'),
+    ("neither", '"A" > 1 AND "A" < 3'),
 ])
 def test_sql_filter_range_value_closed(closed, where):
     result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", Range(1, 3, closed=closed))])
@@ -1704,7 +1705,7 @@ def test_sql_filter_list_of_range_values_keeps_rows_in_any():
     )
     assert result == (
         "SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE "
-        "(\"A\" >= '1' AND \"A\" < '3') OR \"A\" BETWEEN '5' AND '6'"
+        "(\"A\" >= 1 AND \"A\" < 3) OR \"A\" BETWEEN 5 AND 6"
     )
 
 
@@ -1780,3 +1781,45 @@ def test_sql_prefilter_keeps_the_schema_and_alias_of_the_table():
         'SELECT "S".id FROM west.sales AS "S"', conditions=[("sales", [("kind", "a")])]
     )
     assert result == 'SELECT "S".id FROM (SELECT * FROM west.sales WHERE "kind" = \'a\') AS "S"'
+
+
+@pytest.mark.parametrize("value, where", [
+    ([1, 2.5], '"A" IN (1, 2.5)'),
+    ([1, None], '"A" IS NULL OR "A" IN (1)'),
+    ((-1, 2.5), '"A" BETWEEN -1 AND 2.5'),
+    # No number literal exists for inf
+    ((0, float("inf")), '"A" BETWEEN 0 AND \'inf\''),
+    # Listed with a string, so for a text column
+    ([1, "a"], '"A" IN (\'1\', \'a\')'),
+    (["1", "2"], '"A" IN (\'1\', \'2\')'),
+], ids=["list", "list-none", "range", "inf", "mixed", "strings"])
+def test_sql_filter_quotes_only_values_that_are_not_numbers(value, where):
+    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", value)])
+    assert result == f"SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE {where}"
+
+
+@pytest.mark.skipif(DuckDBSource is None, reason="DuckDBSource not available")
+@pytest.mark.parametrize("value, expected", [
+    ([2.5], []),
+    ([2, 2.5], [2]),
+    ((1.5, 2.5), [2]),
+    (Range(1.5, 2.5), [2]),
+    (slice(1.5, 2.5), [2]),
+], ids=["list", "mixed-list", "tuple", "range", "slice"])
+def test_source_fraction_is_not_rounded_to_an_integer_column(value, expected):
+    source = DuckDBSource.from_df({"df": pd.DataFrame({"A": [1, 2, 3]})})
+    assert source.get("df", A=value)["A"].tolist() == expected
+
+
+@pytest.mark.parametrize("value", [[2, 4], (2, 4), Range(2, 4)], ids=["list", "tuple", "range"])
+def test_sql_filter_numbers_match_a_sqlite_aggregate(value):
+    """SQLite gives an aggregate no type affinity, so it never equals a string."""
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE t (g TEXT, n INTEGER)")
+    con.executemany("INSERT INTO t VALUES (?, ?)", [("a", 1), ("a", 3), ("b", 2), ("c", 9)])
+    sql = SQLFilter.apply_to(
+        "SELECT g, SUM(n) AS total FROM t GROUP BY g", conditions=[("total", value)],
+        read="sqlite", write="sqlite",
+    )
+    assert sorted(con.execute(sql).fetchall()) == [("a", 4), ("b", 2)]
+    con.close()
