@@ -23,7 +23,6 @@ from panel_flowdash.config_check import (
 )
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
-from sqlglot.optimizer.qualify import qualify
 from sqlglot.tokens import TokenType
 
 from .._vegalite import (
@@ -776,6 +775,8 @@ def check_columns(sql: str, source: BaseSQLSource) -> None:
         if not isinstance(columns, dict):
             return
         schema[name] = {str(column).lower(): "UNKNOWN" for column in columns if column != "__len__"}
+    from sqlglot.optimizer.qualify import qualify
+
     try:
         qualify(parsed.transform(_folded), schema=schema, validate_qualify_columns=True)
     except OptimizeError as exc:

@@ -408,6 +408,7 @@ def quote_identifier(name: str, dialect: str | None) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+@functools.cache
 def _reserved_words() -> frozenset[str]:
     # sqlglot only lists reserved words for some dialects; their union is a
     # superset, and quoting a non-reserved name is harmless once case-folded.
@@ -420,9 +421,6 @@ def _reserved_words() -> frozenset[str]:
     return frozenset(words | {"order", "group", "user", "table", "select", "from", "where", "limit"})
 
 
-_RESERVED = _reserved_words()
-
-
 def _quote_part(part: str, dialect: str | None) -> str:
     """
     Quote one name part only when it needs it. Quoting makes a name
@@ -432,7 +430,7 @@ def _quote_part(part: str, dialect: str | None) -> str:
     """
     if part[0] in '"`[':
         return part
-    if _PLAIN_IDENT_RE.match(part) and part.lower() not in _RESERVED:
+    if _PLAIN_IDENT_RE.match(part) and part.lower() not in _reserved_words():
         return part
     if _PLAIN_IDENT_RE.match(part):
         if dialect in ("postgresql", "postgres", "redshift"):

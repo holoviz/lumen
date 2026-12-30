@@ -3,6 +3,8 @@ Model-free helpers for running model-written SQL against Lumen sources:
 read-only validation, bounded exploration queries, distinct-value listings
 and the compact text previews a language model reads back.
 """
+from __future__ import annotations
+
 import asyncio
 import math
 import re
@@ -16,10 +18,10 @@ import sqlglot
 
 from sqlglot import exp
 from sqlglot.dialects.tsql import TSQL
-from sqlglot.lineage import Node, lineage
-from sqlglot.optimizer import qualify
-from sqlglot.optimizer.scope import build_scope
 from sqlglot.schema import ensure_schema
+
+if t.TYPE_CHECKING:
+    from sqlglot.lineage import Node
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources.base import BaseSQLSource
@@ -546,6 +548,10 @@ def _personal_outputs(
             schema[table.name] = dict.fromkeys(samples[key], "TEXT")
         elif (found := _held_columns(source, table.name)) is not None:
             schema[table.name] = found
+    from sqlglot.lineage import lineage
+    from sqlglot.optimizer import qualify
+    from sqlglot.optimizer.scope import build_scope
+
     leaf = _source_leaf(samples, strict, dialect)
     read = _read(dialect)
     try:
@@ -693,7 +699,7 @@ def withheld_note(shown: Disclosure | None = None) -> str | None:
 
 
 def format_exploration_result(
-    df: "IntoFrame | Frame", *, capped: bool = False, shown: Disclosure | None = None,
+    df: IntoFrame | Frame, *, capped: bool = False, shown: Disclosure | None = None,
 ) -> str:
     """
     Render an exploration query result as a compact preview for the LLM.
@@ -801,7 +807,7 @@ async def fetch_exploration_result(
     *,
     sources: dict[tuple[str, str], BaseSQLSource],
     timeout: float | None = None,
-) -> "tuple[Frame, bool]":
+) -> tuple[Frame, bool]:
     """
     Run a read-only SQL statement as :func:`execute_exploration_sql` does
     and return its first ``EXPLORATION_MAX_ROWS`` rows and whether it has

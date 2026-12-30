@@ -458,3 +458,63 @@ def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_ro
     view.open_table("shop", "orders")
     assert samples == [True, False]
     assert "paid" in view._sample.object and view._detail.sample is not None
+
+
+def test_drawer_and_confirm_dialog_build_lazily_on_first_use(project):
+    """CatalogSettings leaves the table drawer and delete confirmation unbuilt until opened."""
+    view = _settings(project)
+    assert view._drawer_obj is None
+    assert view._confirm_dialog_obj is None
+    assert list(view._drawer_slot.objects) == []
+    assert list(view._confirm_slot.objects) == []
+
+    # Closing before opening must not materialize hidden components.
+    view.close_table()
+    view.cancel_enrich()
+    view.close_access_editor()
+    assert view._drawer_obj is None
+
+    view.open_table("shop", "orders")
+    assert view._drawer_obj is not None and view._drawer.open
+    assert list(view._drawer_slot.objects) == [view._drawer_obj]
+    assert view._confirm_dialog_obj is None
+
+    # Direct access to _confirm_dialog materializes and mounts it on demand.
+    dialog = view._confirm_dialog
+    assert view._confirm_dialog_obj is dialog
+    assert list(view._confirm_slot.objects) == [dialog]
+
+
+def test_cached_raw_section_caches_unchanged_yaml_and_observes_in_place_writes(tmp_path, monkeypatch):
+    """cached_raw_section skips re-parsing unchanged files, returns deep copies, and observes same-size writes."""
+    from lumen.flowdash import project as project_mod
+    from lumen.flowdash.project import cached_raw_section, load_project
+
+    path = tmp_path / "flowdash.yaml"
+    path.write_text("catalog:\n  shop:\n    tables:\n      orders:\n        assistant: true\n")
+    proj = load_project(path)
+
+    parses = []
+    orig_parse = project_mod.parse_project_data
+
+    def counting_parse(*args, **kwargs):
+        parses.append(1)
+        return orig_parse(*args, **kwargs)
+
+    monkeypatch.setattr(project_mod, "parse_project_data", counting_parse)
+
+    first = cached_raw_section(proj, "catalog")
+    second = cached_raw_section(proj, "catalog")
+    assert first == second
+    assert len(parses) == 1
+
+    # Mutating a returned copy must not pollute the cache.
+    first["shop"]["tables"]["orders"]["assistant"] = False
+    assert cached_raw_section(proj, "catalog")["shop"]["tables"]["orders"]["assistant"] is True
+    assert len(parses) == 1
+
+    # A same-length in-place rewrite must invalidate immediately via content digest.
+    path.write_text("catalog:\n  shop:\n    tables:\n      orders:\n        assistant: 0000\n")
+    third = cached_raw_section(proj, "catalog")
+    assert third["shop"]["tables"]["orders"]["assistant"] == 0
+    assert len(parses) == 2

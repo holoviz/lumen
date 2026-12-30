@@ -879,3 +879,14 @@ def test_a_change_to_the_page_shown_draws_it_again_under_a_mount(project, monkey
     assert (reloads, view.opened) == ([1], [])
     view._changed("/data?source=shop")
     assert view.opened == ["/data?source=shop"]
+
+
+def test_source_access_dialog_builds_lazily_on_first_open(project):
+    """DataPage does not construct the hidden source access dialog until edit_source_access is called."""
+    view = page(project, admin=True)
+    assert view._access_dialog is None
+    assert view._access_dialog_slot is not None and list(view._access_dialog_slot.objects) == []
+
+    assert view.edit_source_access("shop")
+    assert view._access_dialog is not None and view._access_dialog.is_open
+    assert len(view._access_dialog_slot.objects) == 1

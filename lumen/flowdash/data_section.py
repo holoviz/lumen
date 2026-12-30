@@ -540,7 +540,6 @@ class DataPage(Viewer):
     def _tables_page(
         self, query: dict[str, str], section: dict[str, t.Any] | None = None, *, keep_catalog: bool = False,
     ) -> pn.ui.Column:
-        from .access_editor import build_access_dialog
         from .catalog_admin import CatalogSettings
 
         kept = keep_catalog and self.catalog is not None and self.catalog.project is self.project
@@ -550,7 +549,8 @@ class DataPage(Viewer):
                 on_select=self._on_table, on_open=self.navigate, on_change=lambda: self._changed(f"/{ROUTE}"),
                 on_listed=self._listed,
             )
-        self._access_dialog = build_access_dialog(app=self.app, project=self.project) if self.admin else None
+        self._access_dialog = None
+        self._access_dialog_slot = pn.ui.Column(margin=0) if self.admin else None
         add = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0, visible=self.catalog.may_add(),
             css_classes=["lumen-data-add"],
@@ -585,7 +585,7 @@ class DataPage(Viewer):
         self._cards_box = self._cards(section)
         return self._content(
             heading, self._cards_box, self.catalog,
-            *([self._access_dialog] if self._access_dialog is not None else []),
+            *([self._access_dialog_slot] if self._access_dialog_slot is not None else []),
         )
 
     def _content(self, *objects: t.Any) -> pn.ui.Column:
@@ -738,11 +738,14 @@ class DataPage(Viewer):
         from panel_flowdash.project import ProjectError
 
         from .access import effective_source_access
-        from .access_editor import open_access_dialog
+        from .access_editor import build_access_dialog, open_access_dialog
         from .catalog import raw_section, set_source_access
 
-        if not self.admin or self._access_dialog is None:
+        if not self.admin or self.page != "tables" or self._access_dialog_slot is None:
             return False
+        if self._access_dialog is None:
+            self._access_dialog = build_access_dialog(app=self.app, project=self.project)
+            self._access_dialog_slot[:] = [self._access_dialog]
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)
         except ProjectError:
