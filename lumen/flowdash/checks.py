@@ -30,7 +30,7 @@ from .._vegalite import (
     extract_transform_as_keys, prepare_vegalite_spec, validate_vegalite_spec,
     vegalite_field_references,
 )
-from ..data.sql import validate_read_only_sql
+from ..data.sql import _parse_read_only_sql, validate_read_only_sql
 from ..data.sql_names import nearest
 from ..data.utils import ANSI_ESCAPE, format_tool_error
 from ..sources.base import BaseSQLSource, QueryTimeoutError
@@ -49,6 +49,7 @@ PROBE_TIMEOUT = 3
 # Queries the engine accepted, remembered per source, so a change of a SQL
 # node's limit or table does not ask the engine again about the same query.
 PROBE_CACHE_SIZE = 32
+CHECK_CACHE_SIZE = 512
 
 _GUARD = threading.Lock()
 # The last probe of each source to run, done once it has: the next one waits for it.
@@ -56,6 +57,9 @@ _PROBE_TURNS: weakref.WeakKeyDictionary[BaseSQLSource, Future] = weakref.WeakKey
 # The relations a query on each source may use, with the table definitions they were read from.
 _RELATIONS: weakref.WeakKeyDictionary[BaseSQLSource, tuple[Any, tuple[frozenset, frozenset]]] = weakref.WeakKeyDictionary()
 _PROBED: weakref.WeakKeyDictionary[BaseSQLSource, OrderedDict[tuple[str, str], None]] = weakref.WeakKeyDictionary()
+_CHECKED_QUERIES: weakref.WeakKeyDictionary[BaseSQLSource, OrderedDict[tuple[str, str | None, Any], None]] = (
+    weakref.WeakKeyDictionary()
+)
 
 # Keys whose value makes a Vega-Lite chart fetch or link to something.
 URL_KEYS = ("url", "href", "baseURL")
@@ -414,20 +418,16 @@ def _tables_token(source: Any) -> Any:
     return tables
 
 
-def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
-    """
-    The table names a query on ``source`` may use, and the table functions
-    and file references it may use because a declared table is defined by
-    one, e.g. ``read_csv('orders.csv')``. They are read again once the
-    source's table definitions change, its cache is cleared, e.g. by a
-    refresh or ``add_table``, or ``forget_probes`` is called; a table made
-    in the engine's catalog in between is refused until then.
-    """
-    key = (_tables_token(source), getattr(source, "_cache_generation", 0))
+def _relations_key(source: BaseSQLSource) -> tuple[Any, int]:
+    return (_tables_token(source), getattr(source, "_cache_generation", 0))
+
+
+def _relations_cached(source: BaseSQLSource) -> tuple[Any, frozenset[str], frozenset[str]]:
+    key = _relations_key(source)
     with _GUARD:
         cached = _RELATIONS.get(source)
     if cached is not None and cached[0] == key:
-        return set(cached[1][0]), set(cached[1][1])
+        return key, cached[1][0], cached[1][1]
     names = {table.lower() for table in source.get_tables()}
     functions = set()
     tables = source.tables if isinstance(source.tables, dict) else {}
@@ -446,26 +446,39 @@ def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
                 names.add(item.name.lower())
             else:
                 functions.add(item.sql(dialect=_read(source.dialect)))
+    frozen_names, frozen_functions = frozenset(names), frozenset(functions)
     with _GUARD:
-        _RELATIONS[source] = (key, (frozenset(names), frozenset(functions)))
-    return names, functions
+        _RELATIONS[source] = (key, (frozen_names, frozen_functions))
+    return key, frozen_names, frozen_functions
+
+
+def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
+    """
+    The table names a query on ``source`` may use, and the table functions
+    and file references it may use because a declared table is defined by
+    one, e.g. ``read_csv('orders.csv')``. They are read again once the
+    source's table definitions change, its cache is cleared, e.g. by a
+    refresh or ``add_table``, or ``forget_probes`` is called; a table made
+    in the engine's catalog in between is refused until then.
+    """
+    _, names, functions = _relations_cached(source)
+    return set(names), set(functions)
 
 
 def _function_name(func: exp.Func) -> str:
     return (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
 
 
-def _without_ctes(node: exp.Expression) -> exp.Expression:
-    node = node.copy()
-    for with_ in list(node.find_all(exp.With)):
-        with_.pop()
-    return node
+def _tables_outside_ctes(node: exp.Expression):
+    for child in node.walk(prune=lambda n: isinstance(n, exp.With)):
+        if isinstance(child, exp.Table):
+            yield child
 
 
 def _reads_a_table(parsed: exp.Expression, ctes: dict[str, exp.Expression]) -> bool:
     """Whether the result of ``parsed`` depends on a table, following CTE references into their bodies."""
     def reads(node, visiting):
-        for table in _without_ctes(node).find_all(exp.Table):
+        for table in _tables_outside_ctes(node):
             name = table.name.lower()
             if isinstance(table.this, exp.Identifier) and not table.db and name in ctes:
                 if name not in visiting and reads(ctes[name], visiting | {name}):
@@ -477,7 +490,7 @@ def _reads_a_table(parsed: exp.Expression, ctes: dict[str, exp.Expression]) -> b
     return reads(parsed, frozenset())
 
 
-def _declared(table: exp.Table, names: set[str]) -> bool:
+def _declared(table: exp.Table, names: set[str] | frozenset[str]) -> bool:
     """Whether ``table`` names a declared table, bare or qualified with the default schema and catalog."""
     if table.name.lower() not in names:
         return ".".join(part.name for part in table.parts).lower() in names
@@ -506,15 +519,27 @@ def check_query(
     Whether the query may read the tables it names is left to
     ``sql_access_denial`` and ``hidden_reads``.
     """
-    validate_read_only_sql(sql, source.dialect)
     dialect = _read(source.dialect)
+    cache_key: tuple[str, str | None, Any] | None = None
+    try:
+        rel_key = _relations_key(source)
+        cache_key = (sql, dialect, rel_key)
+        hash(cache_key)
+    except TypeError:
+        cache_key = None
+    if cache_key is not None:
+        with _GUARD:
+            checked = _CHECKED_QUERIES.get(source)
+            if checked is not None and cache_key in checked:
+                checked.move_to_end(cache_key)
+                return
+    parsed = _parse_read_only_sql(sql, source.dialect)
     if dialect == "mysql" and _MYSQL_EXECUTABLE_COMMENT_RE.search(sql):
         # MySQL and MariaDB run the body of /*! ... */, /*M! ... */ and optimizer-hint comments, which sqlglot
         # parses as plain comments, so nothing inside them has been checked.
         raise _DiagnosticError(CheckDiagnostic(
             "The query has a comment MySQL executes (/*! ... */, /*M! ... */ or /*+ ... */).", field="sql",
         ))
-    parsed = sqlglot.parse_one(sql, read=dialect)
     ctes = {cte.alias_or_name.lower(): cte.this for cte in parsed.find_all(exp.CTE)}
     if not _reads_a_table(parsed, ctes):
         raise ValueError("The query reads no table. Select from the source's tables instead of returning literal values.")
@@ -551,7 +576,7 @@ def check_query(
         raise _DiagnosticError(CheckDiagnostic("The query sets the output format.", field="sql"))
     if any(select.args.get("locks") for select in parsed.find_all(exp.Select)):
         raise _DiagnosticError(CheckDiagnostic("The query locks rows (FOR UPDATE or FOR SHARE).", field="sql"))
-    names, functions = _relations(source)
+    rel_key, names, functions = _relations_cached(source)
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Identifier):
             if (not table.db and table.name.lower() in ctes) or _declared(table, names):
@@ -623,6 +648,16 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
+    if cache_key is not None and rel_key == cache_key[2]:
+        try:
+            with _GUARD:
+                checked = _CHECKED_QUERIES.setdefault(source, OrderedDict())
+                checked[cache_key] = None
+                checked.move_to_end(cache_key)
+                while len(checked) > CHECK_CACHE_SIZE:
+                    checked.popitem(last=False)
+        except TypeError:
+            pass
 
 
 def _transform_fields(spec: Any) -> set[str]:
@@ -874,6 +909,7 @@ def forget_probes(source: BaseSQLSource) -> None:
     with _GUARD:
         _PROBED.pop(source, None)
         _RELATIONS.pop(source, None)
+        _CHECKED_QUERIES.pop(source, None)
 
 
 def check_unbound_sql(sql: str) -> None:

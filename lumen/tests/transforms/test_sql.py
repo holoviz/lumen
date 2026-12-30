@@ -1780,3 +1780,35 @@ def test_sql_prefilter_keeps_the_schema_and_alias_of_the_table():
         'SELECT "S".id FROM west.sales AS "S"', conditions=[("sales", [("kind", "a")])]
     )
     assert result == 'SELECT "S".id FROM (SELECT * FROM west.sales WHERE "kind" = \'a\') AS "S"'
+
+
+def test_add_encoding_to_read_csv_skips_copy_for_non_read_csv():
+    transform = SQLLimit(limit=5, read="duckdb")
+    parsed = transform.parse_sql("SELECT a, b FROM t")
+    assert transform._add_encoding_to_read_csv(parsed) is parsed
+
+
+def test_metric_aggregate_memoizes_and_distinguishes_inputs():
+    from lumen.transforms.sql import MetricAggregate
+
+    agg1 = MetricAggregate(
+        dimensions=[["origin", "origin"]],
+        measures=[["flights", "COUNT(*)"]],
+        where=["month = 1"],
+        order_by=[["flights", True]],
+        limit=10,
+        read="duckdb",
+    )
+    agg2 = MetricAggregate(
+        dimensions=[["origin", "origin"]],
+        measures=[["flights", "COUNT(*)"]],
+        where=["month = 2"],
+        order_by=[["flights", True]],
+        limit=10,
+        read="duckdb",
+    )
+    sql1 = agg1.apply('SELECT * FROM "flights"')
+    assert agg1.apply('SELECT * FROM "flights"') == sql1
+    sql2 = agg2.apply('SELECT * FROM "flights"')
+    assert sql1 != sql2
+    assert "month = 1" in sql1 and "month = 2" in sql2

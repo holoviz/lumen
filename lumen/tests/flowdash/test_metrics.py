@@ -1628,3 +1628,57 @@ def test_edge_steps_read_the_rows_a_node_limits_itself_to(duck, node, steps, que
     if not isinstance(out, type(expected)):
         out = out.to_frame().to_pandas()
     assert out.reset_index(drop=True).to_dict("list") == expected.to_dict("list")
+
+
+def test_metric_schema_cache_reuses_limit0_and_invalidates(duck, monkeypatch):
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    metric = metrics_for(duck)["capacity"]
+    calls = []
+    real_execute = flowdash_nodes.execute
+
+    def counting_execute(source, sql, timeout=flowdash_nodes.QUERY_TIMEOUT):
+        calls.append(sql)
+        return real_execute(source, sql, timeout)
+
+    monkeypatch.setattr(flowdash_nodes, "execute", counting_execute)
+
+    p1 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    p2 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 1
+    assert p1.schema == p2.schema
+
+    # Mutating one pipeline's schema must not corrupt the cached entry.
+    p1.schema["turbines"]["extra"] = True
+    p3 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 1
+    assert "extra" not in p3.schema["turbines"]
+
+    # clear_cache invalidates the cached metric schema.
+    duck.clear_cache()
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 2
+
+    # _forget_source_caches also invalidates it.
+    flowdash_nodes._forget_source_caches(duck)
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 3
+
+    # Sources with cache_data=False never reuse cached metric schemas.
+    duck.cache_data = False
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize("dialect, offset", [
+    ("tsql", True), ("mssql", True), ("fabric", True), ("duckdb", False), ("postgres", False), ("any", False),
+])
+def test_derived_table_adds_offset_on_every_sql_server_dialect(dialect, offset):
+    from lumen.flowdash.nodes import _derived_table
+
+    sql = "SELECT a FROM t ORDER BY a"
+    out = _derived_table(sql, dialect)
+    assert ("OFFSET" in out.upper()) is offset
+    if not offset:
+        assert out == sql
