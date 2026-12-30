@@ -661,13 +661,21 @@ def test_office_docx_styles_resolve_like_python_docx():
     assert resolved == [p.style.name for p in reread.paragraphs]
 
 
-@pytest.mark.parametrize('code', [
-    None, 'General', '0.00', '"[h]:mm"0', '"[h]:mm"d', '[h]:mm', '[mm]:ss', 'h:mm', 'yyyy-mm-dd',
-    '[Red][h]:mm', '"days"0', '[$-409]mmm d', '0;[h]:mm', '\\d0',
-])
-def test_date_format_kinds_match_openpyxl(code):
+_DATE_KINDS = [
+    (None, None), ('General', None), ('0.00', None), ('"[h]:mm"0', None), ('"[h]:mm"d', 'timedelta'),
+    ('[h]:mm', 'timedelta'), ('[mm]:ss', 'timedelta'), ('h:mm', 'date'), ('yyyy-mm-dd', 'date'),
+    ('[Red][h]:mm', 'timedelta'), ('"days"0', None), ('[$-409]mmm d', 'date'), ('0;[h]:mm', None), ('\\d0', None),
+]
+
+
+@pytest.mark.parametrize('code,expected', _DATE_KINDS)
+def test_date_format_kinds(code, expected):
+    assert office_extractor._date_kind(code) == expected
+
+
+@pytest.mark.parametrize('code,expected', _DATE_KINDS)
+def test_date_format_kinds_match_openpyxl(code, expected):
+    pytest.importorskip('openpyxl')
     from openpyxl.styles.numbers import is_date_format, is_timedelta_format
 
-    from lumen.documents.extractors.office import _date_kind
-    expected = ('timedelta' if is_timedelta_format(code) else 'date') if is_date_format(code) else None
-    assert _date_kind(code) == expected
+    assert expected == (('timedelta' if is_timedelta_format(code) else 'date') if is_date_format(code) else None)
