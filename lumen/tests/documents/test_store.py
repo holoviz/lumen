@@ -313,3 +313,44 @@ async def test_library_never_relabels_a_different_parser(repository, monkeypatch
     monkeypatch.setattr(library, '_profile', lambda: 'different')
     with DocumentLibrary(repository) as documents, pytest.raises(DocumentError, match='Reprocess'):
         await documents.read(first.document_id)
+
+
+def test_transaction_handle_is_unusable_after_exit(repository):
+    with repository.transaction() as db:
+        db.execute('SELECT 1')
+    with pytest.raises(sqlite3.ProgrammingError):
+        db.execute('SELECT 1')
+
+
+@pytest.mark.parametrize('statements', [
+    ['CREATE TEMP TABLE scratch (x)'],
+    ['create temporary table scratch (x)'],
+    ['create temp view scratch as select 1'],
+    ['create temp table base (x)', 'create temp trigger scratch after insert on base begin select 1; end'],
+    ['cursor:CREATE TEMP TABLE scratch (x)'],
+])
+def test_pooled_connection_is_reset_between_transactions(repository, statements):
+    with repository.transaction() as db:
+        first = db._conn
+        for sql in statements:
+            if sql.startswith('cursor:'):
+                db.cursor().execute(sql.removeprefix('cursor:'))
+            else:
+                db.execute(sql)
+        db.create_function('leaked', 0, lambda: 1)
+    with repository.transaction() as db:
+        assert db._conn is first
+        assert db.execute('SELECT name FROM sqlite_temp_master').fetchall() == []
+        with pytest.raises(sqlite3.OperationalError):
+            db.execute('SELECT leaked()')
+
+
+def test_broken_connection_is_not_reused(repository):
+    with pytest.raises(sqlite3.OperationalError):
+        with repository.transaction() as db:
+            broken = db._conn
+            db.execute('SELECT * FROM missing_table')
+    with repository.transaction() as db:
+        assert db._conn is not broken
+    with pytest.raises(sqlite3.ProgrammingError):
+        broken.execute('SELECT 1')

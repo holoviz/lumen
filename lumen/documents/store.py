@@ -144,11 +144,10 @@ class Target:
 class _TransactionConnection:
     """Transaction-scoped proxy that rejects operations after the transaction exits."""
 
-    __slots__ = ('_conn', '_functions', '_has_temp')
+    __slots__ = ('_conn', '_functions')
 
     def __init__(self, conn: sqlite3.Connection):
         self._conn = conn
-        self._has_temp = False
         self._functions: list[tuple[str, int]] = []
 
     def _live(self) -> sqlite3.Connection:
@@ -161,15 +160,12 @@ class _TransactionConnection:
         self._conn = None
 
     def execute(self, sql: str, parameters=()):
-        if 'TEMP TABLE' in sql or 'temp.' in sql:
-            self._has_temp = True
         return self._live().execute(sql, parameters)
 
     def executemany(self, sql: str, seq_of_parameters):
         return self._live().executemany(sql, seq_of_parameters)
 
     def executescript(self, sql_script: str):
-        self._has_temp = True
         return self._live().executescript(sql_script)
 
     def create_function(self, name: str, num_params: int, func, *args, **kwargs):
@@ -207,7 +203,7 @@ class _ConnectionPool:
         return db
 
     def release(
-        self, db: sqlite3.Connection, *, broken: bool = False, has_temp: bool = False,
+        self, db: sqlite3.Connection, *, broken: bool = False,
         functions: list[tuple[str, int]] = (),
     ) -> None:
         if broken:
@@ -217,10 +213,15 @@ class _ConnectionPool:
         try:
             if db.in_transaction:
                 db.rollback()
-            if has_temp:
-                rows = db.execute("SELECT name FROM sqlite_temp_master WHERE type='table'").fetchall()
-                for (name,) in rows:
-                    db.execute(f'DROP TABLE IF EXISTS temp."{name.replace(chr(34), chr(34) * 2)}"')
+            # Check the temp schema itself rather than guessing from SQL text: any
+            # statement or cursor may have created temp objects.
+            rows = db.execute(
+                "SELECT type, name FROM sqlite_temp_master WHERE type IN ('view', 'trigger', 'table') "
+                "ORDER BY type = 'table'"
+            ).fetchall()
+            for kind, name in rows:
+                quoted = name.replace('"', '""')
+                db.execute(f'DROP {kind.upper()} IF EXISTS temp."{quoted}"')
             for name, num_params in functions:
                 db.create_function(name, num_params, None)
         except sqlite3.Error:
@@ -337,10 +338,9 @@ class SQLiteStore:
             broken = True
             raise
         finally:
-            has_temp = proxy._has_temp
             functions = proxy._functions
             proxy._invalidate()
-            self._pool.release(db, broken=broken, has_temp=has_temp, functions=functions)
+            self._pool.release(db, broken=broken, functions=functions)
 
     @contextmanager
     def transaction(self, *, write: bool = False, initialize: bool = False) -> Iterator[sqlite3.Connection]:
@@ -365,10 +365,9 @@ class SQLiteStore:
             broken = True
             raise
         finally:
-            has_temp = proxy._has_temp
             functions = proxy._functions
             proxy._invalidate()
-            self._pool.release(db, broken=broken, has_temp=has_temp, functions=functions)
+            self._pool.release(db, broken=broken, functions=functions)
 
     def create_collection(self, policy: Policy | None = None, *, delegated: bool = False) -> str:
         with self.transaction(write=True) as db:

@@ -129,6 +129,9 @@ def _rss(pid):
                                 for tok in children.read().split():
                                     stack.append(int(tok))
                         except FileNotFoundError:
+                            if os.path.exists(f'{entry.path}/stat'):
+                                # The thread is alive but this kernel or mount hides children.
+                                return _rss_ps(pid)
                             continue
             except FileNotFoundError:
                 continue

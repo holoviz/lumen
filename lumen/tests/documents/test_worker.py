@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 from io import BytesIO
 from pathlib import Path
@@ -263,6 +264,36 @@ def test_linux_proc_rss_reads_process_and_falls_back_on_error(monkeypatch):
     with pytest.raises(DocumentError) as exc:
         worker._rss(os.getpid())
     assert exc.value.code == 'parser_failed'
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux /proc RSS monitoring')
+def test_linux_proc_rss_counts_children_and_dead_groups():
+    child = subprocess.Popen([sys.executable, '-c', 'import time; b = bytes(range(256)) * 2**18; time.sleep(30)'],
+                             stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        deadline = time.monotonic() + 10
+        while (held := worker._rss(child.pid)) < 64 * 2**20 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert held >= 64 * 2**20
+        assert worker._rss(os.getpid()) > held
+    finally:
+        child.kill()
+        child.wait()
+    assert worker._rss(child.pid) == 0
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux /proc RSS monitoring')
+def test_linux_proc_rss_falls_back_to_ps_without_children_files(monkeypatch):
+    real_open = open
+
+    def hide_children(path, *args, **kwargs):
+        if str(path).endswith('/children'):
+            raise FileNotFoundError(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr('builtins.open', hide_children)
+    monkeypatch.setattr(worker, '_rss_ps', Mock(return_value=42))
+    assert worker._rss(os.getpid()) == 42
 
 
 async def test_normal_exit_does_not_signal_reaped_group(queue, helper, monkeypatch):

@@ -740,3 +740,20 @@ def test_peak_memory_reads_vmhwm_on_linux(monkeypatch):
 ], ids=['missing', 'unreadable', 'no-vmhwm', 'empty-vmhwm', 'malformed-vmhwm'])
 def test_peak_memory_falls_back_to_getrusage_in_bytes(monkeypatch, status):
     assert _linux_peak_memory(monkeypatch, status) == 4 * 1024**3
+
+
+async def test_failed_concurrent_batch_fails_only_its_document(tmp_path, queue, monkeypatch):
+    (tmp_path / 'long.pdf').write_bytes(make_pdf(line('long')))
+    (tmp_path / 'short.pdf').write_bytes(make_pdf(line('short')))
+
+    async def read_pages(data, doc, version, extraction, numbers=None, **kwargs):
+        count = 40 if b'(long)' in data else 1
+        numbers = numbers or list(range(1, min(count, pdf.MAX_BATCH) + 1))
+        if 33 in numbers:
+            raise DocumentError('memory_limit', 'Page needs more memory.')
+        return [page(Version(doc, version, extraction, 'profile'), f'Text {n}', n, count) for n in numbers]
+
+    monkeypatch.setattr(worker, 'read_pages', read_pages)
+    job = SyncJob(queue, queue.store.create_collection(Policy(assistant=True)), LocalConnector(tmp_path), trusted=True)
+    result = await job.run()
+    assert (result.ready, result.failed) == (1, 1)

@@ -578,6 +578,8 @@ class PassageIndex:
                 build, rows, check, partial, count, tokens,
             )
             with self.store.transaction(write=True) as db:
+                if check:
+                    check(db)
                 if tail_records or tail_chunks:
                     touched = db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
                     if not touched.rowcount:
@@ -586,8 +588,6 @@ class PassageIndex:
                         db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', tail_records)
                     if tail_chunks:
                         db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', tail_chunks)
-                if check:
-                    check(db)
                 yield db
                 changed = db.execute('''
                     UPDATE OR IGNORE passage_builds SET extraction_id = ?, partial = ?, chunks = ?, tokens = ?

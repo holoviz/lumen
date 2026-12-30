@@ -592,7 +592,7 @@ def _rich_workbook(epoch=None) -> bytes:
         ws.cell(row, 3).number_format = '[h]:mm:ss'
         ws.cell(row, 6).number_format = '0.00%'
         ws.cell(row, 8).number_format = 'yyyy-mm-dd hh:mm'
-    for column, serial in zip('ABCDE', (0, 0.25, 59, 60, 61)):
+    for column, serial in zip('ABCDE', (0, 0.25, 59, 60, 61), strict=True):
         ws[f'{column}6'] = serial
         ws[f'{column}6'].number_format = 'd-mmm-yy' if serial >= 1 else 'h:mm'
     ws['A7'] = CellRichText([TextBlock(InlineFont(b=True), 'bold'), ' plain'])
@@ -659,3 +659,15 @@ def test_office_docx_styles_resolve_like_python_docx():
         name = styles.get(style_id) if style_id else None
         resolved.append(default if name is None else name)
     assert resolved == [p.style.name for p in reread.paragraphs]
+
+
+@pytest.mark.parametrize('code', [
+    None, 'General', '0.00', '"[h]:mm"0', '"[h]:mm"d', '[h]:mm', '[mm]:ss', 'h:mm', 'yyyy-mm-dd',
+    '[Red][h]:mm', '"days"0', '[$-409]mmm d', '0;[h]:mm', '\\d0',
+])
+def test_date_format_kinds_match_openpyxl(code):
+    from openpyxl.styles.numbers import is_date_format, is_timedelta_format
+
+    from lumen.documents.extractors.office import _date_kind
+    expected = ('timedelta' if is_timedelta_format(code) else 'date') if is_date_format(code) else None
+    assert _date_kind(code) == expected

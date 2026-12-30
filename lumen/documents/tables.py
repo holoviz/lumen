@@ -28,7 +28,8 @@ def _suggest(raw):
     value = raw.strip()
     if not value or (value[0].isascii() and value[0] not in _NUMERIC_START):
         return 'text', None, ()
-    compact = ''.join(value.split()) if any(ch in value for ch in ' \t\n\r') else value
+    # Printable ASCII without spaces has nothing str.split() would remove.
+    compact = value if value.isascii() and value.isprintable() and ' ' not in value else ''.join(value.split())
     if _AMBIGUOUS_DATE.fullmatch(compact):
         return 'text', None, ('spaced_date', 'ambiguous_date') if compact != value else ('ambiguous_date',)
     if _ISO_DATE.fullmatch(compact):

@@ -472,9 +472,10 @@ def _date_kind(code: str | None) -> str | None:
     if code is None:
         return None
     code = code.split(';')[0]
-    if _TIMEDELTA_FORMAT.search(code):
-        return 'timedelta'
-    return 'date' if _DATE_FORMAT.search(_FORMAT_STRIP.sub('', code)) else None
+    # Like openpyxl, a timedelta format must first be a date format once literals are stripped.
+    if not _DATE_FORMAT.search(_FORMAT_STRIP.sub('', code)):
+        return None
+    return 'timedelta' if _TIMEDELTA_FORMAT.search(code) else 'date'
 
 
 def _xlsx_date_styles(zf: zipfile.ZipFile, path: str | None) -> dict[int, str]:

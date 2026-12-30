@@ -37,6 +37,14 @@ def _check_encoding(page):
         raise DocumentError('unmappable', 'Page needs OCR. Sync with local OCR enabled.')
 
 
+def first_error(group: BaseExceptionGroup) -> BaseException:
+    """The first leaf of a TaskGroup failure, so callers see the original error."""
+    exc: BaseException = group
+    while isinstance(exc, BaseExceptionGroup):
+        exc = exc.exceptions[0]
+    return exc
+
+
 async def _read_batches_concurrent(batch_reader, args, batches):
     slots = asyncio.Semaphore(min(4, os.cpu_count() or 1))
 
@@ -44,8 +52,11 @@ async def _read_batches_concurrent(batch_reader, args, batches):
         async with slots:
             return numbers, await batch_reader(*args, numbers)
 
-    async with asyncio.TaskGroup() as group:
-        tasks = [group.create_task(one(numbers)) for numbers in batches]
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(one(numbers)) for numbers in batches]
+    except* BaseException as errors:
+        raise first_error(errors) from None
     return [task.result() for task in tasks]
 
 

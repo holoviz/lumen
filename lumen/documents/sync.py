@@ -34,7 +34,9 @@ from .extractors.base import (
 from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, JobQueue, TransientError
-from .library import DocumentLibrary, compatible_profile, pdf_pages
+from .library import (
+    DocumentLibrary, compatible_profile, first_error, pdf_pages,
+)
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, SyncProgress
@@ -83,7 +85,7 @@ async def _recognize_batch(parser, batch, data, language, launcher):
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(one(page)) for page in batch]
     except* BaseException as errors:
-        raise errors.exceptions[0] from None
+        raise first_error(errors) from None
     return [task.result() for task in tasks]
 
 
@@ -496,53 +498,45 @@ class SyncJob:
                 return None
 
         # Avoid taking a write lock on the common path where no metadata needs updating.
-        needs_write = False
         with self.store.transaction() as db:
             self._job(db, token)
-            row = db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
-                                JOIN versions v ON v.version=d.current_version
-                                LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
-                                LEFT JOIN passage_builds b USING (extraction_id)
-                                WHERE d.collection_id=? AND d.external_id=?''',
-                             (self.collection, item.external_id)).fetchone()
-            if row and row['deleted_at'] is not None:
-                needs_write = True
-            else:
+            row = self._current(db, item)
+            if row is None or row['deleted_at'] is None:
                 target = self.store._prepare(db, self.collection, item.external_id)
-                if row and row['build'] and compatible_profile(target.expected.parser_profile, self._profile(item)) and (
-                    row['validator'], row['provider_version'], row['size'], row['content_digest']
-                ) == (item.validator, item.version, item.size, item.fingerprint):
-                    needs_write = True
-                else:
+                if not self._unchanged(row, target, item):
                     return target, row['digest'] if row else None
 
-        if needs_write:
-            with self._write(token) as db:
-                row = db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
-                                    JOIN versions v ON v.version=d.current_version
-                                    LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
-                                    LEFT JOIN passage_builds b USING (extraction_id)
-                                    WHERE d.collection_id=? AND d.external_id=?''',
-                                 (self.collection, item.external_id)).fetchone()
-                if row and row['deleted_at'] is not None:
-                    # Probe the normal write checks without making a suspended version visible.
-                    db.execute('SAVEPOINT probe')
-                    self._restore(db, item)
-                    target = self.store._prepare(db, self.collection, item.external_id)
-                    db.execute('ROLLBACK TO probe')
-                    db.execute('RELEASE probe')
-                    return target, row['digest']
+        with self._write(token) as db:
+            row = self._current(db, item)
+            if row and row['deleted_at'] is not None:
+                # Probe the normal write checks without making a suspended version visible.
+                db.execute('SAVEPOINT probe')
+                self._restore(db, item)
                 target = self.store._prepare(db, self.collection, item.external_id)
-                if row and row['build'] and compatible_profile(target.expected.parser_profile, self._profile(item)) and (
-                    row['validator'], row['provider_version'], row['size'], row['content_digest']
-                ) == (item.validator, item.version, item.size, item.fingerprint):
-                    if row['title'] != item.label:
-                        db.execute('UPDATE documents SET title=?, generation=generation+1 WHERE document_id=?',
-                                   (item.label, row['document_id']))
-                    self._mark(db, item, 'unchanged', target.expected)
-                    return None
-                return target, row['digest'] if row else None
-        return None
+                db.execute('ROLLBACK TO probe')
+                db.execute('RELEASE probe')
+                return target, row['digest']
+            target = self.store._prepare(db, self.collection, item.external_id)
+            if self._unchanged(row, target, item):
+                if row['title'] != item.label:
+                    db.execute('UPDATE documents SET title=?, generation=generation+1 WHERE document_id=?',
+                               (item.label, row['document_id']))
+                self._mark(db, item, 'unchanged', target.expected)
+                return None
+            return target, row['digest'] if row else None
+
+    def _current(self, db, item):
+        return db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
+                             JOIN versions v ON v.version=d.current_version
+                             LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
+                             LEFT JOIN passage_builds b USING (extraction_id)
+                             WHERE d.collection_id=? AND d.external_id=?''',
+                          (self.collection, item.external_id)).fetchone()
+
+    def _unchanged(self, row, target, item):
+        return bool(row and row['build'] and compatible_profile(target.expected.parser_profile, self._profile(item)) and (
+            row['validator'], row['provider_version'], row['size'], row['content_digest']
+        ) == (item.validator, item.version, item.size, item.fingerprint))
 
     def _publish(self, parser, token, item, data, target, digest):
         def check(db):
