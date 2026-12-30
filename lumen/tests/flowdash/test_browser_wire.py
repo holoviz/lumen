@@ -19,13 +19,13 @@ from panel_flowdash import (
 )
 from panel_flowdash.admin import PermissionDialog
 from panel_flowdash.agent import DashboardOps
-from panel_flowdash.auth import Permission
+from panel_flowdash.auth import Identity, Permission
 
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, DECKGL_ID, SOURCE_ID, SOURCES_KEY, SQL_ID, TABLE_ID,
     VIEW_ID,
 )
-from lumen.flowdash.app import build_routes
+from lumen.flowdash.app import _route_needed_extensions, build_routes
 from lumen.flowdash.catalog_admin import CatalogSettings
 from lumen.flowdash.data_section import DataPage
 from lumen.flowdash.metric_page import MetricPage
@@ -63,7 +63,9 @@ def _seed_asset(store: AssetStore, asset_id: str, items: list[AssetItem], *, til
     store.save_asset(model)
 
 
-def _session_exts(routes, path: str, *, inline: bool = False, served: bool = True) -> list[str]:
+def _session_exts(
+    routes, path: str, *, inline: bool = False, served: bool = True, populate_location: bool = True,
+) -> list[str]:
     doc = Document()
     url = urlsplit(path)
     if served:
@@ -74,7 +76,7 @@ def _session_exts(routes, path: str, *, inline: bool = False, served: bool = Tru
     pn.config.inline = inline
     try:
         with set_curdoc(doc):
-            if pn.state.location is not None:
+            if populate_location and pn.state.location is not None:
                 pn.state.location.param.update(
                     pathname=url.path,
                     search=("?" + url.query) if url.query else "",
@@ -112,9 +114,22 @@ def test_route_extensions_defer_unused_libraries_and_keep_needed_ones(tmp_path, 
             AssetItem(instance_id="tbl", component_id=DATA_ID),
         ],
         tile_layout=[
-            {"id": "chart", "visible": True},
-            {"id": "tbl", "visible": True},
+            {"instance_id": "chart", "visible": True},
+            {"instance_id": "tbl", "visible": True},
         ],
+    )
+    _seed_asset(
+        store,
+        "saved-report",
+        [
+            AssetItem(instance_id="q", component_id=SQL_ID),
+            AssetItem(instance_id="chart", component_id=VIEW_ID),
+        ],
+        tile_layout=[
+            {"instance_id": "q", "visible": False},
+            {"instance_id": "chart", "visible": True},
+        ],
+        kind="report",
     )
     _seed_asset(
         store,
@@ -148,8 +163,14 @@ def test_route_extensions_defer_unused_libraries_and_keep_needed_ones(tmp_path, 
     assert "tabulator" not in exts
     assert "codeeditor" not in exts
 
-    # Report view includes hidden nodes so tabulator stays eager for reports.
-    exts = _session_exts(routes, "/asset/charts-only?view=report")
+    # Empty pn.state.location falls back to request path and query on initial HTTP load.
+    exts = _session_exts(routes, "/asset/charts-only", populate_location=False)
+    assert "vega" in exts
+    assert "tabulator" not in exts
+    assert "codeeditor" not in exts
+
+    # Report assets include hidden nodes so tabulator stays eager for reports.
+    exts = _session_exts(routes, "/asset/saved-report")
     assert "vega" in exts
     assert "tabulator" in exts
     assert "codeeditor" not in exts
@@ -172,9 +193,75 @@ def test_route_extensions_defer_unused_libraries_and_keep_needed_ones(tmp_path, 
     assert "tabulator" not in exts
     assert "codeeditor" not in exts
 
-    # Inline mode leaves all extensions untouched.
+    # Inline mode and unserved sessions leave all extensions untouched.
     exts = _session_exts(routes, "/", inline=True)
     assert {"codeeditor", "tabulator", "vega", "deckgl"}.issubset(exts)
+    exts = _session_exts(routes, "/", served=False)
+    assert {"codeeditor", "tabulator", "vega", "deckgl"}.issubset(exts)
+
+
+def test_route_needed_extensions_fails_closed_and_resolves_home_dashboard(tmp_path):
+    db = tmp_path / "dash.db"
+    store = AssetStore(str(db))
+    user = getpass.getuser()
+    store.save_asset(
+        AssetModel(
+            asset_id="sales-id",
+            user_id=user,
+            title="Sales Overview",
+            items=[
+                AssetItem(instance_id="chart", component_id=VIEW_ID),
+                AssetItem(instance_id="tbl", component_id=DATA_ID),
+            ],
+            tile_layout=[
+                {"instance_id": "chart", "visible": True},
+                {"instance_id": "tbl", "visible": True},
+            ],
+            kind="dashboard",
+            permission=Permission(),
+        )
+    )
+
+    def _check(app, path: str) -> set[str]:
+        doc = Document()
+        session = _ServerSession(doc)
+        session.url = urlsplit(path)
+        doc._session_context = lambda: session
+        with set_curdoc(doc):
+            return _route_needed_extensions(app, doc)
+
+    identity = Identity(user=user)
+    base_app = SimpleNamespace(
+        store=store,
+        _identity=identity,
+        _default_allow=lambda: True,
+        _authorize_dashboard=lambda model, access: True,
+        _kind_on=lambda kind: True,
+        _permissions_error=None,
+        _wizard_due=False,
+        home_dashboard="Sales Overview",
+    )
+
+    # Normal authorized access on /asset/<id> returns both extensions.
+    assert _check(base_app, "/asset/sales-id") == {"vega", "tabulator"}
+
+    # Permissions error fails closed even when _authorize_dashboard returns True.
+    err_app = SimpleNamespace(**{**vars(base_app), "_permissions_error": "flowdash.yaml unreadable"})
+    assert _check(err_app, "/asset/sales-id") == set()
+
+    # Missing _authorize_dashboard hook fails closed.
+    no_auth = SimpleNamespace(**{k: v for k, v in vars(base_app).items() if k != "_authorize_dashboard"})
+    assert _check(no_auth, "/asset/sales-id") == set()
+
+    # Disabled asset kind fails closed.
+    kind_off = SimpleNamespace(**{**vars(base_app), "_kind_on": lambda kind: False})
+    assert _check(kind_off, "/asset/sales-id") == set()
+
+    # home_dashboard resolves by title on "/" unless ?view=browse or _wizard_due is set.
+    assert _check(base_app, "/") == {"vega", "tabulator"}
+    assert _check(base_app, "/?view=browse") == set()
+    wizard_app = SimpleNamespace(**{**vars(base_app), "_wizard_due": True})
+    assert _check(wizard_app, "/") == set()
 
 
 def test_lumen_node_panel_is_lazy_until_rendered():

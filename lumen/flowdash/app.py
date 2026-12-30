@@ -34,7 +34,7 @@ from .analysis import (
 from .answers import attach_answers
 from .catalog import CATALOG_KEY, ProjectCatalog
 from .contracts import (
-    FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID, TABLE_ID,
+    DATA_ID, FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID, TABLE_ID,
 )
 from .data_section import (
     MOVED, ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
@@ -797,39 +797,54 @@ _DEFERRED_EXTENSIONS = frozenset({"codeeditor", "tabulator", "vega"})
 
 # Components whose visible tile renders a Tabulator table on initial load.
 _TABULATOR_COMPONENTS = frozenset({
-    TABLE_VIEW_ID, "Lumen/data", SQL_ID, TABLE_ID, FILTER_ID, METRIC_ID,
+    TABLE_VIEW_ID, DATA_ID, SQL_ID, TABLE_ID, FILTER_ID, METRIC_ID,
     ANALYSIS_ID, AGGREGATE_ID, SORT_ID, SELECT_ID, DERIVE_ID,
 })
 
 
-def _route_asset_id(app: Any, pathname: str, search: str) -> str | None:
-    """The asset id the initial request opens, or None for non-asset routes."""
+def _route_asset_ref(app: Any, pathname: str, search: str) -> tuple[str | None, bool]:
+    """The asset reference the initial request opens and whether title lookup applies."""
     from panel_flowdash.app import (
         ASSET_ROUTE_PREFIX, DASH_ROUTE_PREFIX, HOME_BROWSE, home_view,
     )
 
     if pathname.startswith(ASSET_ROUTE_PREFIX):
-        return pathname[len(ASSET_ROUTE_PREFIX):].strip("/") or None
+        return pathname[len(ASSET_ROUTE_PREFIX):].strip("/") or None, False
     if pathname.startswith(DASH_ROUTE_PREFIX):
-        return pathname[len(DASH_ROUTE_PREFIX):].strip("/") or None
-    if pathname == "/" and getattr(app, "home_dashboard", None) and home_view(search) != HOME_BROWSE:
-        return str(app.home_dashboard)
-    return None
+        return pathname[len(DASH_ROUTE_PREFIX):].strip("/") or None, False
+    if (
+        pathname == "/"
+        and not getattr(app, "_wizard_due", False)
+        and getattr(app, "home_dashboard", None)
+        and home_view(search) != HOME_BROWSE
+    ):
+        return str(app.home_dashboard), True
+    return None, False
 
 
 def _route_needed_extensions(app: Any, doc: Any) -> set[str]:
     """Which deferred extensions the initial route renders immediately, so they stay eager."""
+    import sqlite3
+
     import panel as pn
 
-    from panel_flowdash.asset_store import CHAT_KIND, REPORT_KIND
+    from panel_flowdash.asset_store import (
+        CHAT_KIND, REPORT_KIND, AssetStoreError,
+    )
     from panel_flowdash.routing import (
         normalize_route, route_path, url_prefix as flowdash_prefix,
     )
 
+    if getattr(app, "_permissions_error", None) is not None:
+        return set()
+    authorize = getattr(app, "_authorize_dashboard", None)
+    if not callable(authorize):
+        return set()
+
     location = pn.state.location
     try:
         pathname = route_path() if location is not None else "/"
-    except Exception:
+    except (AttributeError, RuntimeError, ValueError):
         pathname = "/"
     search = (getattr(location, "search", None) or "") if location is not None else ""
     req = getattr(getattr(doc, "session_context", None), "request", None)
@@ -844,37 +859,51 @@ def _route_needed_extensions(app: Any, doc: Any) -> set[str]:
                 pathname = normalize_route(raw_path)
         if not search and raw_uri and "?" in raw_uri:
             search = "?" + urlsplit(raw_uri).query
-    asset_id = _route_asset_id(app, pathname, search)
-    if not asset_id:
+    asset_ref, by_title = _route_asset_ref(app, pathname, search)
+    if not asset_ref:
         return set()
     store = getattr(app, "store", None)
-    if store is None or not hasattr(store, "get_asset"):
+    if store is None:
         return set()
     try:
-        model = store.get_asset(asset_id)
-    except Exception:
+        if by_title and hasattr(store, "find_by_id_or_title"):
+            default_allow_fn = getattr(app, "_default_allow", None)
+            default_allow = bool(default_allow_fn()) if callable(default_allow_fn) else False
+            model = store.find_by_id_or_title(
+                asset_ref, getattr(app, "_identity", None), default_allow=default_allow,
+            )
+        elif hasattr(store, "get_asset"):
+            model = store.get_asset(asset_ref)
+        else:
+            return set()
+    except (AssetStoreError, sqlite3.Error, OSError, RuntimeError, AttributeError, ValueError, TypeError):
         return set()
     if model is None:
         return set()
-    authorize = getattr(app, "_authorize_dashboard", None)
-    if callable(authorize):
-        try:
-            if not authorize(model, "view"):
-                return set()
-        except Exception:
+    kind_on = getattr(app, "_kind_on", None)
+    if callable(kind_on) and not kind_on(getattr(model, "kind", None)):
+        return set()
+    try:
+        if not authorize(model, "view"):
             return set()
+    except (AssetStoreError, sqlite3.Error, RuntimeError, AttributeError, ValueError, TypeError):
+        return set()
     if getattr(model, "kind", None) == CHAT_KIND:
         return {"vega", "tabulator"}
-    is_report = getattr(model, "kind", None) == REPORT_KIND or "view=report" in search
-    if is_report:
+    if getattr(model, "kind", None) == REPORT_KIND:
         nodes = model.nodes()
     else:
-        hidden = {
-            item.get("instance_id") or item.get("id") or item.get("node")
-            for item in (getattr(model, "tile_layout", None) or ())
-            if isinstance(item, Mapping) and item.get("visible") is False
-        }
-        nodes = [node for node in model.nodes() if node.instance_id not in hidden]
+        all_nodes = model.nodes()
+        hidden: set[str] = set()
+        for i, item in enumerate(getattr(model, "tile_layout", None) or ()):
+            if not isinstance(item, Mapping) or item.get("visible") is not False:
+                continue
+            node_id = item.get("instance_id")
+            if node_id is None and i < len(all_nodes):
+                node_id = all_nodes[i].instance_id
+            if node_id:
+                hidden.add(node_id)
+        nodes = [node for node in all_nodes if node.instance_id not in hidden]
     needed: set[str] = set()
     for node in nodes:
         if node.component_id == VIEW_ID:
@@ -973,7 +1002,7 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
 TEXT_IDS = {"heading": "Text/Heading", "markdown": "Text/Markdown", "divider": "Text/Divider"}
 # What add_kpi, add_filter_control and add_row_map place besides Lumen's own nodes;
 # lumen.agent, which needs pydantic-ai, names them too.
-KPI_ID, DATA_ID, EMBED_ID = "Widgets/KPI", "Lumen/data", "Data/EmbedAndProject"
+KPI_ID, EMBED_ID = "Widgets/KPI", "Data/EmbedAndProject"
 CONTROL_IDS = ("Widgets/Select", "Widgets/MultiChoice", "Widgets/RangeSlider", "Widgets/DateRange")
 
 # Lumen's agent tools that place components without FlowDash's add_node, with every

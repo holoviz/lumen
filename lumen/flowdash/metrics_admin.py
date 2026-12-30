@@ -886,11 +886,11 @@ class MetricDrawer(Viewer):
             readonly_status = next((s for s in self.statuses() if s.name == name and s.read_only), None)
             if readonly_status is None:
                 return
-        drawer = self._ensure_drawer()
         self.selected = None if readonly_status is not None else name
         self._return_to = name
         self._base = copy.deepcopy(section[name]) if name is not None and readonly_status is None else UNSET
         with pn.io.hold():
+            drawer = self._ensure_drawer()
             self._drawer_alert.visible = False
             if readonly_status is not None:
                 self._drawer_title.object = escape_markdown(title or f"{name} (from {readonly_status.origin})")
@@ -1031,8 +1031,8 @@ class MetricDrawer(Viewer):
             original, used,
             f"Their metric tiles will show an error until a metric named {esc(original)} is defined again.",
         )
-        dialog = self._ensure_dialog()
         with pn.io.hold():
+            dialog = self._ensure_dialog()
             self._dialog_alert.visible = False
             self._dialog_text.object = f'<div class="k">{text}<p>Rename it to <b>{esc(name)}</b> anyway?</p></div>'
             self._confirm.label = "Rename metric"
@@ -1052,8 +1052,8 @@ class MetricDrawer(Viewer):
             )
         else:
             text = f"<p>No dashboard uses <b>{esc(name)}</b>. The assistant stops offering it.</p>"
-        dialog = self._ensure_dialog()
         with pn.io.hold():
+            dialog = self._ensure_dialog()
             self._dialog_alert.visible = False
             self._dialog_text.object = f'<div class="k">{text}<p>This can\'t be undone.</p></div>'
             self._confirm.label = "Delete metric"

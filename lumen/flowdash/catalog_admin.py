@@ -137,8 +137,6 @@ _COLUMNS_CSS = _TABLE_CSS + """
   color: var(--mui-palette-text-secondary); }
 """
 
-_DETAILS_CSS = _DL_CSS + _SAMPLE_CSS + _COLUMNS_CSS
-
 
 # ---------------------------------------------------------------------------
 # The view
@@ -1438,14 +1436,15 @@ class CatalogSettings(Viewer):
         upload = self.uploads.get(ref) if self.uploads is not None and ref else None
         if upload is None:
             return
-        dialog = self._ensure_confirm()
         self._deleting = ref
         tables = ", ".join(f"<code>{esc(t)}</code>" for t in upload.tables)
-        self._confirm_text.object = (
-            f'<div class="k">{esc(upload.filename)} and its tables {tables} are deleted for everyone. '
-            "Dashboards that read them stop working.</div>"
-        )
-        dialog.open = True
+        with pn.io.hold():
+            dialog = self._ensure_confirm()
+            self._confirm_text.object = (
+                f'<div class="k">{esc(upload.filename)} and its tables {tables} are deleted for everyone. '
+                "Dashboards that read them stop working.</div>"
+            )
+            dialog.open = True
 
     def delete_upload(self) -> bool:
         """Delete the upload asked about, or the one whose table the drawer shows, for everyone."""
@@ -1500,7 +1499,6 @@ class CatalogSettings(Viewer):
         row = self._row(ref, table, rows)
         if row is None:
             return
-        drawer = self._ensure_drawer()
         self.cancel_enrich()
         self.close_access_editor()
         self.selected = (ref, table)
@@ -1510,6 +1508,7 @@ class CatalogSettings(Viewer):
         self._opened += 1
         opened = self._opened
         with pn.io.hold():
+            drawer = self._ensure_drawer()
             self._render_head(section, rows)
             self._loading.visible = True
             self._detail_body.visible = False

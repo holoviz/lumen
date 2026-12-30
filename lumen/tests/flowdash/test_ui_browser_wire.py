@@ -44,11 +44,13 @@ def _build_demo_routes(tmp_path, monkeypatch):
         user_id=user,
         title="City Overview",
         items=[
-            AssetItem(instance_id="src", component_id=SOURCE_ID, config={"ref": "places"}),
+            AssetItem(instance_id="src", component_id=SOURCE_ID, config={"ref": "places"}, x=0, y=0),
             AssetItem(
                 instance_id="q",
                 component_id=SQL_ID,
                 config={"table": "places_q", "sql": "SELECT city, lat, lon, visits FROM places"},
+                x=320,
+                y=0,
             ),
             AssetItem(
                 instance_id="chart",
@@ -62,8 +64,10 @@ def _build_demo_routes(tmp_path, monkeypatch):
                         },
                     }
                 },
+                x=640,
+                y=0,
             ),
-            AssetItem(instance_id="tbl", component_id=DATA_ID),
+            AssetItem(instance_id="tbl", component_id=DATA_ID, x=640, y=240),
             AssetItem(
                 instance_id="map",
                 component_id=DECKGL_ID,
@@ -79,6 +83,8 @@ def _build_demo_routes(tmp_path, monkeypatch):
                         }],
                     }
                 },
+                x=640,
+                y=480,
             ),
         ],
         edges=[
@@ -88,14 +94,50 @@ def _build_demo_routes(tmp_path, monkeypatch):
             AssetEdge(source="q", source_port="result", target="map", target_port="data"),
         ],
         tile_layout=[
-            {"id": "chart", "width": 50, "height": 280},
-            {"id": "tbl", "width": 50, "height": 280},
-            {"id": "map", "width": 100, "height": 300},
-            {"id": "src", "visible": False},
-            {"id": "q", "visible": False},
+            {"instance_id": "chart", "width": 50, "height": 280},
+            {"instance_id": "tbl", "width": 50, "height": 280},
+            {"instance_id": "map", "width": 100, "height": 300},
+            {"instance_id": "src", "visible": False},
+            {"instance_id": "q", "visible": False},
         ],
     )
     store.save_asset(model)
+    charts_only = AssetModel(
+        asset_id="charts-only",
+        user_id=user,
+        title="Charts Only",
+        items=[
+            AssetItem(instance_id="src", component_id=SOURCE_ID, config={"ref": "places"}),
+            AssetItem(
+                instance_id="q",
+                component_id=SQL_ID,
+                config={"table": "places_q", "sql": "SELECT city, visits FROM places"},
+            ),
+            AssetItem(
+                instance_id="chart",
+                component_id=VIEW_ID,
+                config={
+                    "spec": {
+                        "mark": "bar",
+                        "encoding": {
+                            "x": {"field": "city", "type": "nominal"},
+                            "y": {"field": "visits", "type": "quantitative"},
+                        },
+                    }
+                },
+            ),
+        ],
+        edges=[
+            AssetEdge(source="src", source_port="source", target="q", target_port="source"),
+            AssetEdge(source="q", source_port="result", target="chart", target_port="data"),
+        ],
+        tile_layout=[
+            {"instance_id": "chart", "width": 100, "height": 280},
+            {"instance_id": "src", "visible": False},
+            {"instance_id": "q", "visible": False},
+        ],
+    )
+    store.save_asset(charts_only)
     return build_routes(["places.csv"], db_path=db, project=tmp_path / PROJECT_FILE, notifications=False)
 
 
@@ -118,11 +160,44 @@ def test_browse_defers_vega_tabulator_ace_and_renders_after_spa_navigation(page,
     assert not any("tabulator" in u for u in urls), f"Tabulator loaded eagerly on Browse: {urls}"
     assert not any("ace.js" in u for u in urls), f"Ace loaded eagerly on Browse: {urls}"
 
-    # Navigate in-place to the dashboard: Vega, Tabulator, and DeckGL all render without errors.
+    # Navigate in-place to the dashboard: Vega, Tabulator, and DeckGL all render without errors,
+    # while hidden source and SQL tiles remain hidden.
     card.click()
     expect(page.locator(".vega-embed svg.marks")).to_be_visible(timeout=30000)
     expect(page.locator(".tabulator-row").first).to_be_visible(timeout=30000)
     expect(page.locator("canvas").first).to_be_attached(timeout=30000)
+    expect(page.locator(".flowdash-tile").filter(visible=True)).to_have_count(3)
+    expect(page.locator(".flowdash-tile", has_text="Lumen Source")).to_be_hidden()
+    expect(page.locator(".flowdash-tile", has_text="Lumen SQL")).to_be_hidden()
+
+    # Enter Dataflow edit mode and open SQLNode's code editor to verify Ace loads on demand.
+    page.locator("header.MuiAppBar-root").get_by_role("button", name="Edit", exact=True).filter(visible=True).click()
+    page.get_by_role("button", name="Dataflow", exact=True).click()
+    sql_node = page.locator(".react-flow__node", has_text="Lumen SQL").first
+    expect(sql_node).to_be_visible(timeout=20000)
+    sql_node.click()
+    page.get_by_role("tab", name="Spec", exact=True).click()
+    expect(page.locator(".ace_editor").first).to_be_visible(timeout=20000)
+    assert any("ace.js" in u for u in _loaded_script_urls(page))
+    assert errors == []
+
+
+def test_direct_charts_only_asset_keeps_vega_eager_and_defers_tabulator_and_ace(page, tmp_path, monkeypatch):
+    routes = _build_demo_routes(tmp_path, monkeypatch)
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.set_viewport_size({"width": 1440, "height": 900})
+
+    serve_component(page, routes, suffix="/asset/charts-only", subpaths=True)
+    expect(page.locator(".vega-embed svg.marks")).to_be_visible(timeout=30000)
+    expect(page.locator(".flowdash-tile").filter(visible=True)).to_have_count(1)
+    expect(page.locator(".flowdash-tile", has_text="Lumen Source")).to_be_hidden()
+    expect(page.locator(".flowdash-tile", has_text="Lumen SQL")).to_be_hidden()
+
+    urls = _loaded_script_urls(page)
+    assert any("vega" in u for u in urls), f"Expected Vega eager on charts-only route: {urls}"
+    assert not any("tabulator" in u for u in urls), f"Tabulator loaded eagerly on charts-only route: {urls}"
+    assert not any("ace.js" in u for u in urls), f"Ace loaded eagerly on charts-only route: {urls}"
     assert errors == []
 
 
