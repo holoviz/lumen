@@ -66,6 +66,10 @@ CASELESS_TEXT = frozenset({"mysql", "tsql", "mssql"})
 _ID_NAME = re.compile(r"(?:^|_)(?:id|key|code|uuid)$", re.IGNORECASE)
 _CAMEL_ID = re.compile(r"[a-z0-9]I[dD]$")
 _YEAR_NAME = re.compile(r"year|(?:^|_)yr(?:$|_)", re.IGNORECASE)
+_WORD_RE = re.compile(r"\w+")
+_ABBREV_RE = re.compile(r"[A-Z]{2,3}")
+_ABBREV_WORD_RE = re.compile(r"(?<!\w)[A-Z]{2,3}(?!\w)")
+_ALPHA_WORD_RE = re.compile(r"[a-z]+")
 _NOW_TYPES = tuple(getattr(exp, name) for name in (
     "CurrentDate", "CurrentTimestamp", "CurrentDatetime", "CurrentTime", "Localtimestamp", "Localtime",
     "CurrentTimestampLTZ",
@@ -646,7 +650,7 @@ def _abbreviates(short: str, long: str) -> bool:
     short, long = short.lower(), long.lower()
     if not (2 <= len(short) <= 4 and short.isalpha() and len(long) > len(short) and short[0] == long[0]):
         return False
-    words = [word for word in re.findall(r"[a-z]+", long) if word not in ("of", "the", "and")]
+    words = [word for word in _ALPHA_WORD_RE.findall(long) if word not in ("of", "the", "and")]
     if len(words) > 1:
         return short == "".join(word[0] for word in words)
     rest = iter(long)
@@ -777,10 +781,12 @@ def _abbreviation_rows(rows: list[tuple[str, int]],
     """
     tokens: dict[str, list[tuple[str, int]]] = {}
     for v, n in rows:
-        parts = re.findall(r"\w+", v)
+        if not _ABBREV_WORD_RE.search(v):
+            continue
+        parts = _WORD_RE.findall(v)
         places: dict[str, list[int]] = {}
         for i, part in enumerate(parts):
-            if re.fullmatch(r"[A-Z]{2,3}", part):
+            if _ABBREV_RE.fullmatch(part):
                 places.setdefault(part, []).append(i)
         for token, at in places.items():
             if any(stands_for(token, parts, i) for i in at):
@@ -793,7 +799,23 @@ def _pattern_abbreviations(found: TextFilter, rows: list[tuple[str, int]]) -> di
     core = found.text.strip("%_")
     if found.op == "=" or not (core.isalpha() and len(core) > 4):
         return {}
-    return _abbreviation_rows(rows, lambda token, parts, i: _abbreviates(token, core))
+    tokens: dict[str, list[tuple[str, int]]] = {}
+    matches: dict[str, bool] = {}
+    for v, n in rows:
+        candidates = _ABBREV_WORD_RE.findall(v)
+        if not candidates:
+            continue
+        seen: set[str] = set()
+        for token in candidates:
+            if token in seen:
+                continue
+            ok = matches.get(token)
+            if ok is None:
+                ok = matches[token] = _abbreviates(token, core)
+            if ok:
+                seen.add(token)
+                tokens.setdefault(token, []).append((v, n))
+    return tokens
 
 
 def _in_place_of(token: str, parts: list[str], i: int, words: list[str], at: int) -> bool:
@@ -827,7 +849,7 @@ def equal_notes(filters: list[TextFilter], stored: list[tuple[str, int]], comple
         return []
     match = _any_of([_matches(found) for found in equal])
     texts = list(dict.fromkeys(found.text for found in equal if any(_matches(found)(v) for v, _ in stored)))
-    words = [re.findall(r"\w+", text) for text in texts]
+    words = [_WORD_RE.findall(text) for text in texts]
     places = [(ws, at) for ws in words for at in range(len(ws))]
     rows = [(v, n) for v, n in stored if not (match(v) or (covered and covered(v)))]
     tokens = _abbreviation_rows(rows, lambda token, parts, i: any(
@@ -1093,9 +1115,26 @@ async def find_value_mismatches(
     return mismatches
 
 
+def _has_text_filter_candidate(tree: exp.Expression) -> bool:
+    """Whether ``tree`` has any non-negated =, IN, LIKE or ILIKE comparing against a string literal."""
+    for node in tree.find_all(exp.EQ, exp.In, exp.Like, exp.ILike):
+        if isinstance(node.parent, exp.Not):
+            continue
+        if isinstance(node, exp.EQ):
+            if _string(node.this) is not None or _string(node.expression) is not None:
+                return True
+        elif isinstance(node, exp.In):
+            if node.expressions and all(_string(v) is not None for v in node.expressions):
+                return True
+        elif _string(node.expression) is not None:
+            return True
+    return False
+
+
 async def query_notes(source: Source, sql: str, frame: Any,
                       stats_of: Callable[[str], TableStats | None], shown: Disclosure | None = None,
-                      *, context: Mapping[str, Any] | None = None) -> list[str]:
+                      *, context: Mapping[str, Any] | None = None,
+                      _answer_empty: bool | None = None) -> list[str]:
     """
     The facts a query's result is reported with, beyond ``answer_notes``:
     where the dates it reads end, when it reads today's date, and which of
@@ -1115,6 +1154,11 @@ async def query_notes(source: Source, sql: str, frame: Any,
         return []
     if tree is None:
         return []
+    reads_today = _reads_today(tree)
+    has_text = _has_text_filter_candidate(tree)
+    is_empty = bool(answer_notes(frame, shown)) if _answer_empty is None else _answer_empty
+    if not (reads_today or has_text or is_empty):
+        return []
     thread_bound = getattr(source, "_thread_bound", False)
     listed = _listed(source) if thread_bound else await asyncio.to_thread(_listed, source)
     tables = _read_tables(tree, listed)
@@ -1131,9 +1175,12 @@ async def query_notes(source: Source, sql: str, frame: Any,
                 stats[table] = fallback
     lineage = Lineage(tree, source, stats, dialect, tables=tables)
     notes = []
-    notes += relative_date_notes(tree, lineage)
-    if not notes and answer_notes(frame, shown):
+    if reads_today:
+        notes += relative_date_notes(tree, lineage)
+    if not notes and is_empty:
         notes += span_notes(lineage)
+    if not has_text:
+        return list(dict.fromkeys(notes))
     by_column: dict[tuple[str, str], list[TextFilter]] = {}
     indexed_cache: dict[tuple[str, str], tuple[list[tuple[str, int]], bool, Any] | None] = {}
     for found in text_filters(tree, lineage, dialect):
@@ -1162,7 +1209,8 @@ async def query_notes(source: Source, sql: str, frame: Any,
         covered = _any_of([_matches(found) for found in filters])
         for found in filters:
             notes += filter_notes(found, *values, covered=covered)
-        # Rows a pattern on the column is already told it misses are not reported again for its = filters.
-        widened = {v for found in filters for rows in _pattern_abbreviations(found, values[0]).values() for v, _ in rows}
-        notes += equal_notes(filters, *values, covered=_any_of([covered, widened.__contains__]))
+        if any(found.op == "=" for found in filters):
+            # Rows a pattern on the column is already told it misses are not reported again for its = filters.
+            widened = {v for found in filters for rows in _pattern_abbreviations(found, values[0]).values() for v, _ in rows}
+            notes += equal_notes(filters, *values, covered=_any_of([covered, widened.__contains__]))
     return list(dict.fromkeys(notes))

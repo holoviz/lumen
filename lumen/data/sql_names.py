@@ -80,7 +80,9 @@ def _read_names(sql: str, dialect: str | None) -> set[str] | None:
     return {table.name.lower() for table in tree.find_all(exp.Table)} if tree is not None else None
 
 
-def source_schema(source: BaseSQLSource, sql: str | None = None) -> dict[str, list[str] | None]:
+def source_schema(
+    source: BaseSQLSource, sql: str | None = None, *, stats_of: t.Callable[[str], t.Any] | None = None,
+) -> dict[str, list[str] | None]:
     """
     The tables of ``source`` with the column names of their stored schema
     or cached statistics, or None for a table with neither. With ``sql``,
@@ -89,7 +91,7 @@ def source_schema(source: BaseSQLSource, sql: str | None = None) -> dict[str, li
     """
     dialect = None if source.dialect == "any" else source.dialect
     reads = None if sql is None else _read_names(sql, dialect) or set()
-    store = get_stats_store()
+    get_stats = stats_of if stats_of is not None else lambda table: get_stats_store().get(source, table)
     stored = {str(key).lower(): value for key, value in (source._get_schema_cache() or {}).items()}
     schema: dict[str, list[str] | None] = {}
     for table in source.get_tables():
@@ -99,7 +101,7 @@ def source_schema(source: BaseSQLSource, sql: str | None = None) -> dict[str, li
         columns = stored.get(str(table).lower())
         if isinstance(columns, dict):
             schema[table] = [str(col) for col in columns if col != "__len__"]
-        elif (stats := store.get(source, table)) is not None and stats.columns:
+        elif (stats := get_stats(table)) is not None and stats.columns:
             schema[table] = [col.name for col in stats.columns]
     return schema
 

@@ -19,6 +19,10 @@ _CLAIM = re.compile(r'([^\[\]]+?)\s*(\[\[[a-f0-9]{24}\]\])[.!?]?')
 _ANY_MARKER = re.compile(r'\[\[[^\]]*\]\]')
 _FORBIDDEN_MD_TOKENS = frozenset({'fence', 'code_block', 'link_open', 'image', 'html_inline', 'html_block'})
 QUOTED = re.compile(r'''"([^"]+)"|“([^”]+)”|(?<!\w)'(.+?)'(?!\w)|\u2018(.+?)\u2019|`([^`]+)`''')
+_NEWLINE_WS = re.compile(r'[ \t]*\r?\n[ \t]*')
+_UNQUOTED_QUOTE = re.compile(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''')
+_FIRST_REF = re.compile(r'\[1\](?=[.!?]?$)')
+_MARKDOWN = MarkdownIt()
 
 
 def _has_forbidden_markdown(tokens) -> bool:
@@ -202,7 +206,7 @@ def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[
     """One marked statement per line keeps each number and quotation tied to its source."""
     # Stripping indentation first would turn a code sample into a claim. Links
     # and images cannot be claims either: _CLAIM permits only the marker brackets.
-    if any(token.type in ('fence', 'code_block') for token in MarkdownIt().parse(output)):
+    if any(token.type in ('fence', 'code_block') for token in _MARKDOWN.parse(output)):
         return None
     lines, citations = [], []
     for line in output.splitlines():
@@ -216,14 +220,14 @@ def cited_answer(output: str, evidence: dict[str, Evidence]) -> tuple[str, list[
         image = claim.endswith('!') and match.end(1) == match.start(2)
         if not claim or image or claim.endswith('\\') or not numbers.issuperset(NUMBER.findall(claim)):
             return None
-        normalized = re.sub(r'[ \t]*\r?\n[ \t]*', ' ', source.quote)
+        normalized = _NEWLINE_WS.sub(' ', source.quote)
         for quote in QUOTED.finditer(claim):
             phrase = next(filter(None, quote.groups()))
             haystack = source.quote if '\n' in phrase or '\r' in phrase else normalized
             start = haystack.find(phrase)
             if start < 0 or haystack.find(phrase, start + 1) >= 0:
                 return None
-        if re.search(r'''["“”\u2018`]|(?<!\w)'|'(?!\w)''', QUOTED.sub('', claim)):
+        if _UNQUOTED_QUOTE.search(QUOTED.sub('', claim)):
             return None
         if source not in citations:
             citations.append(source)
@@ -244,7 +248,7 @@ def cited_mixed_answer(
     if not sql_results:
         result = cited_answer(output, dict(evidence))
         return None if result is None else (*result, [])
-    if _has_forbidden_markdown(MarkdownIt().parse(output)):
+    if _has_forbidden_markdown(_MARKDOWN.parse(output)):
         return None
     lines, citations = [], []
     for raw in output.splitlines():
@@ -261,7 +265,7 @@ def cited_mixed_answer(
                     citations.append(source)
             # Re-number the line's single citation index against the accumulated list.
             source = found[0]
-            lines.append(re.sub(r'\[1\](?=[.!?]?$)', f'[{citations.index(source) + 1}]', text))
+            lines.append(_FIRST_REF.sub(f'[{citations.index(source) + 1}]', text))
         else:
             lines.append(line)
     if not lines:

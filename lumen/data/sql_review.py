@@ -189,12 +189,27 @@ def _materialized_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]
     }
 
 
+def _has_unpredicated_join(tree: exp.Expression) -> bool:
+    """Whether any SELECT has a join without USING, an equality ON, or a spatial predicate."""
+    for select in tree.find_all(exp.Select):
+        joins = select.args.get("joins") or []
+        from_ = select.args.get("from_") or select.args.get("from")
+        if not joins or from_ is None or _spatial(select.args.get("where")):
+            continue
+        for join in joins:
+            on, using = join.args.get("on"), join.args.get("using")
+            if using or _spatial(on) or (on is not None and on.find(exp.EQ)):
+                continue
+            return True
+    return False
+
+
 def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | None:
     """
     ``sql`` parsed in the dialect to review it in, or None when the review
     could find nothing: the query does not parse, or calls no spatial
-    function, joins nothing and ``source`` knows no column units. It lists
-    no tables, so it costs no query.
+    function, has no unpredicated join and ``source`` knows no column units.
+    It lists no tables, so it costs no query.
     """
     dialect = getattr(source, "dialect", None)
     read = None if dialect in (None, "any") else dialect
@@ -206,9 +221,7 @@ def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | 
         (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).upper().startswith("ST_")
         for node in tree.find_all(exp.Func)
     )
-    # A join, not the number of tables: a self-join reads one table twice
-    joins = tree.find(exp.Join) is not None
-    if not (spatial or joins or callable(getattr(source, "column_units", None))):
+    if not (spatial or _has_unpredicated_join(tree) or callable(getattr(source, "column_units", None))):
         return None
     return tree, read
 
@@ -225,8 +238,8 @@ def _read_tables(tree: exp.Expression, tables: list[str], allowed: Collection[st
     return sorted(listed_reads(tree, tables))
 
 
-def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
-    """The tables of ``source`` that ``sql`` reads and the dialect to review it in, or None when the review could find nothing."""
+def _review_plan(sql: str, source: Any) -> tuple[exp.Expression, list[str], str | None] | None:
+    """The parsed query, tables of ``source`` that ``sql`` reads and dialect, or None when the review could find nothing."""
     if (shape := _review_shape(sql, source)) is None:
         return None
     tree, read = shape
@@ -234,7 +247,7 @@ def _review_plan(sql: str, source: Any) -> tuple[list[str], str | None] | None:
         read_tables = _read_tables(tree, source.get_tables())
     except Exception:
         return None
-    return (read_tables, read) if read_tables else None
+    return (tree, read_tables, read) if read_tables else None
 
 
 def review_source_sql(sql: str, source: Any) -> list[str]:
@@ -246,8 +259,8 @@ def review_source_sql(sql: str, source: Any) -> list[str]:
     """
     if (plan := _review_plan(sql, source)) is None:
         return []
-    tables, read = plan
-    return review_sql(sql, table_facts(source, tables), read)
+    tree, tables, _ = plan
+    return _review_tree(tree, table_facts(source, tables))
 
 
 async def areview_source_sql(
@@ -268,7 +281,7 @@ async def areview_source_sql(
     """
     if (shape := _review_shape(sql, source)) is None:
         return []
-    tree, read = shape
+    tree, _ = shape
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     try:
@@ -283,7 +296,7 @@ async def areview_source_sql(
         return []
     if not (tables := _read_tables(tree, listed, allowed)):
         return []
-    return review_sql(sql, await source_table_facts(source, tables, max(deadline - loop.time(), 0)), read)
+    return _review_tree(tree, await source_table_facts(source, tables, max(deadline - loop.time(), 0)))
 
 
 def geographic_crs(column_type: str) -> bool:
@@ -341,6 +354,10 @@ def review_sql(sql: str, tables: dict[str, TableFacts], dialect: str | None = "d
         tree = sqlglot.parse_one(sql, read=dialect)
     except sqlglot.errors.ParseError:
         return []
+    return _review_tree(tree, tables)
+
+
+def _review_tree(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:
     geographic = {col for facts in tables.values() for col, is_geo in facts.geometry.items() if is_geo}
     findings: list[str] = []
     for node in tree.find_all(exp.Anonymous, exp.StDistance):
