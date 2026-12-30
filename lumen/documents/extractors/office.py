@@ -13,7 +13,9 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-from datetime import date, datetime, time as dt_time
+from datetime import (
+    date, datetime, time as dt_time, timedelta,
+)
 from pathlib import Path
 
 if __package__:
@@ -42,6 +44,32 @@ _S = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 _REL = '{http://schemas.openxmlformats.org/package/2006/relationships}'
 _CELL_REF = re.compile(r'^([A-Z]{1,3})([1-9]\d*)$')
 _SIMPLE_SHEET = re.compile(r'^[A-Za-z0-9_.\-]+$')
+_HEADING_STYLE = re.compile(r'Heading\s+([1-6])', re.IGNORECASE)
+# python-docx shows these built-in style names capitalised.
+_DOCX_UI_ALIASES = frozenset({'caption', 'footer', 'header', *(f'heading {n}' for n in range(1, 10))})
+# Cell values follow openpyxl 3.1 (read-only, data_only), which extracted workbooks before:
+# test_office_xlsx_values_match_openpyxl checks these rules against it.
+_BUILTIN_DATE_FORMATS = frozenset({14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47})
+_BUILTIN_TIMEDELTA_FORMATS = frozenset({46})
+_FORMAT_STRIP = re.compile(r'".*?"|\[(?!hh?\]|mm?\]|ss?\])[^\]]*\]')
+_DATE_FORMAT = re.compile(r'(?<![_\\])[dmhysDMHYS]')
+_TIMEDELTA_FORMAT = re.compile(r'\[hh?\](:mm(:ss(\.0*)?)?)?|\[mm?\](:ss(\.0*)?)?|\[ss?\](\.0*)?', re.I)
+_ISO_DATETIME = re.compile(
+    r'(?P<date>(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2}))?T?'
+    r'(?P<time>(?P<hour>\d{2}):(?P<minute>\d{2})(:(?P<second>\d{2})(?P<microsecond>\.\d{1,3})?)?)?Z?'
+)
+_ISO_DURATION = re.compile(r'PT((?P<hours>\d+)H)?((?P<minutes>\d+)M)?((?P<seconds>\d+(\.\d{1,3})?)S)?')
+_EPOCH_1900 = datetime(1899, 12, 30)
+_EPOCH_1904 = datetime(1904, 1, 1)
+
+
+def _has_package(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ValueError, ModuleNotFoundError):
+        return False
 
 
 def _check_time(deadline: float) -> None:
@@ -128,13 +156,13 @@ def _docx_visible_text(p_elem) -> str:
     return ''.join(parts)
 
 
-def _docx_heading_level(paragraph) -> int:
-    name = (getattr(paragraph.style, 'name', '') or '').strip()
+def _docx_heading_level_xml(p_elem, style_name: str) -> int:
+    name = style_name.strip()
     if name == 'Title':
         return 1
-    if match := re.fullmatch(r'Heading\s+([1-6])', name, re.IGNORECASE):
+    if match := _HEADING_STYLE.fullmatch(name):
         return int(match.group(1))
-    ppr = paragraph._p.find(f'{_W}pPr')
+    ppr = p_elem.find(f'{_W}pPr')
     outline = ppr.find(f'{_W}outlineLvl') if ppr is not None else None
     raw = outline.get(f'{_W}val') if outline is not None else None
     return int(raw) + 1 if raw is not None and raw.isdigit() and int(raw) <= 5 else 0
@@ -184,26 +212,79 @@ def _docx_table_rows(tbl_elem, deadline: float):
     return (header_count or (1 if len(raw_rows) >= 2 else 0)), raw_rows
 
 
-def _extract_docx(data: bytes, deadline: float):
-    try:
-        from docx import Document
-        from docx.table import Table
-        from docx.text.paragraph import Paragraph
-    except ImportError as exc:
-        raise archives.ArchiveError('missing_extra', 'python-docx is not installed.') from exc
+def _docx_paths(zf: zipfile.ZipFile) -> tuple[str, str | None]:
+    names = set(zf.namelist())
+    doc_path = 'word/document.xml'
+    if '_rels/.rels' in names:
+        for rel in ET.fromstring(zf.read('_rels/.rels')).findall(f'{_REL}Relationship'):
+            if (rel.get('Type') or '').strip().rsplit('/', 1)[-1].lower() == 'officedocument' and (target := (rel.get('Target') or '').strip()):
+                doc_path = archives._resolve_rel_target('_rels/.rels', target)
+                break
+    doc_dir = posixpath.dirname(doc_path)
+    rels_path = posixpath.join(doc_dir, '_rels', f'{posixpath.basename(doc_path)}.rels') if doc_dir else f'_rels/{doc_path}.rels'
+    styles_path = None
+    if rels_path in names:
+        for rel in ET.fromstring(zf.read(rels_path)).findall(f'{_REL}Relationship'):
+            if (rel.get('Type') or '').strip().rsplit('/', 1)[-1].lower() == 'styles' and (target := (rel.get('Target') or '').strip()):
+                resolved = archives._resolve_rel_target(rels_path, target)
+                if resolved in names:
+                    styles_path = resolved
+                break
+    if styles_path is None and 'word/styles.xml' in names:
+        styles_path = 'word/styles.xml'
+    return doc_path, styles_path
 
-    doc = Document(io.BytesIO(data))
+
+def _docx_paragraph_styles(zf: zipfile.ZipFile, styles_path: str | None) -> tuple[dict[str, str | None], str]:
+    """Style names by id and the default paragraph style name, resolved as python-docx's ``paragraph.style``."""
+    styles: dict[str, str | None] = {}
+    default = ''
+    if not styles_path:
+        return styles, default
+    for elem in ET.fromstring(zf.read(styles_path)).findall(f'{_W}style'):
+        paragraph = elem.get(f'{_W}type') == 'paragraph'
+        name_elem = elem.find(f'{_W}name')
+        name = (name_elem.get(f'{_W}val') if name_elem is not None else None) or ''
+        if name in _DOCX_UI_ALIASES:
+            name = name.capitalize()
+        style_id = elem.get(f'{_W}styleId')
+        if style_id is not None and style_id not in styles:
+            styles[style_id] = name if paragraph else None
+        if paragraph and elem.get(f'{_W}default') in ('1', 'true', 'on'):
+            default = name
+    return styles, default
+
+
+def _extract_docx(data: bytes, deadline: float):
+    if not _has_package('docx'):
+        raise archives.ArchiveError('missing_extra', 'python-docx is not installed.')
+
+    with zipfile.ZipFile(io.BytesIO(data), 'r') as zf:
+        doc_path, styles_path = _docx_paths(zf)
+        style_names, default_style = _docx_paragraph_styles(zf, styles_path)
+        body = ET.fromstring(zf.read(doc_path)).find(f'{_W}body')
+    if body is None:
+        return []
     headings: list[tuple[int, str]] = []
     section_num, para_num, table_num, sections = 1, 0, 0, []
-    for item in doc.iter_inner_content():
+    p_tag, tbl_tag, ppr_tag, pstyle_tag, sectpr_tag, val_attr = (
+        f'{_W}p', f'{_W}tbl', f'{_W}pPr', f'{_W}pStyle', f'{_W}sectPr', f'{_W}val',
+    )
+    for elem in body:
         _check_time(deadline)
-        if isinstance(item, Paragraph):
+        tag = elem.tag
+        if tag == p_tag:
             para_num += 1
-            text = _docx_visible_text(item._p)
-            ppr = item._p.find(f'{_W}pPr')
+            text = _docx_visible_text(elem)
+            ppr = elem.find(ppr_tag)
             if text.strip():
-                level = _docx_heading_level(item)
-                style = (getattr(item.style, 'name', '') or '').strip().lower()
+                pstyle = ppr.find(pstyle_tag) if ppr is not None else None
+                style_id = pstyle.get(val_attr) if pstyle is not None else None
+                style_name = style_names.get(style_id) if style_id else None
+                if style_name is None:
+                    style_name = default_style
+                level = _docx_heading_level_xml(elem, style_name)
+                style = style_name.strip().lower()
                 if level:
                     while headings and headings[-1][0] >= level:
                         headings.pop()
@@ -215,11 +296,11 @@ def _extract_docx(data: bytes, deadline: float):
                     f'docx:s{section_num}/p{para_num}', kind, level, [h for _, h in headings],
                     f'section-{section_num}/paragraph-{para_num}', text, [],
                 ])
-            if ppr is not None and ppr.find(f'{_W}sectPr') is not None:
+            if ppr is not None and ppr.find(sectpr_tag) is not None:
                 section_num += 1
-        elif isinstance(item, Table):
+        elif tag == tbl_tag:
             table_num += 1
-            header_count, rows = _docx_table_rows(item._tbl, deadline)
+            header_count, rows = _docx_table_rows(elem, deadline)
             if rows and any(cell[0].strip() for row in rows for cell in row):
                 if sum(map(len, rows)) > MAX_CELLS:
                     raise archives.ArchiveError('output_limit', 'DOCX table exceeds cell limit.')
@@ -332,47 +413,180 @@ def _extract_pptx(data: bytes, deadline: float):
     return sections
 
 
-def _xlsx_sheet_paths(zf: zipfile.ZipFile) -> list[tuple[str, str, str]]:
+def _xlsx_workbook_info(zf: zipfile.ZipFile):
+    names = set(zf.namelist())
     wb_path = 'xl/workbook.xml'
-    if '_rels/.rels' in zf.namelist():
+    if '_rels/.rels' in names:
         for rel in ET.fromstring(zf.read('_rels/.rels')).findall(f'{_REL}Relationship'):
             if (rel.get('Type') or '').strip().rsplit('/', 1)[-1].lower() == 'officedocument' and (target := (rel.get('Target') or '').strip()):
                 wb_path = archives._resolve_rel_target('_rels/.rels', target)
                 break
     wb_dir = posixpath.dirname(wb_path)
     rels_path = posixpath.join(wb_dir, '_rels', f'{posixpath.basename(wb_path)}.rels') if wb_dir else f'_rels/{wb_path}.rels'
-    rels = {}
-    if rels_path in zf.namelist():
+    rels, rel_types = {}, {}
+    if rels_path in names:
         for rel in ET.fromstring(zf.read(rels_path)).findall(f'{_REL}Relationship'):
             rid, target = rel.get('Id', ''), rel.get('Target', '')
             if rid and target:
-                rels[rid] = archives._resolve_rel_target(rels_path, target)
-    sheets_elem = ET.fromstring(zf.read(wb_path)).find(f'{_S}sheets')
-    if sheets_elem is None:
+                resolved = archives._resolve_rel_target(rels_path, target)
+                rels[rid] = resolved
+                rtype = (rel.get('Type') or '').strip().rsplit('/', 1)[-1].lower()
+                if rtype in ('sharedstrings', 'styles') and resolved in names:
+                    rel_types[rtype] = resolved
+    wb_root = ET.fromstring(zf.read(wb_path))
+    wb_pr = wb_root.find(f'{_S}workbookPr')
+    date1904 = wb_pr is not None and (wb_pr.get('date1904') or 'false') not in ('false', 'f', '0')
+    sheets_elem = wb_root.find(f'{_S}sheets')
+    sheets = [] if sheets_elem is None else [
+        (s.get('name', ''), (s.get('state') or 'visible').lower(), rels.get(s.get(f'{_R}id', ''), ''))
+        for s in sheets_elem.findall(f'{_S}sheet')
+    ]
+    shared_path = rel_types.get('sharedstrings') or ('xl/sharedStrings.xml' if 'xl/sharedStrings.xml' in names else None)
+    styles_path = rel_types.get('styles') or ('xl/styles.xml' if 'xl/styles.xml' in names else None)
+    return sheets, date1904, shared_path, styles_path, names
+
+
+def _rich_text(elem) -> str:
+    """Plain and run text of a string item, without phonetic hints."""
+    parts = [elem.findtext(f'{_S}t') or '']
+    parts.extend(run.findtext(f'{_S}t') or '' for run in elem.findall(f'{_S}r'))
+    return ''.join(parts)
+
+
+def _xlsx_shared_strings(zf: zipfile.ZipFile, path: str | None, deadline: float) -> list[str]:
+    if not path:
         return []
-    return [(s.get('name', ''), (s.get('state') or 'visible').lower(), rels.get(s.get(f'{_R}id', ''), ''))
-            for s in sheets_elem.findall(f'{_S}sheet')]
+    strings: list[str] = []
+    si_tag = f'{_S}si'
+    with zf.open(path, 'r') as stream:
+        for idx, (_, elem) in enumerate(ET.iterparse(stream, events=('end',))):
+            if idx & 2047 == 0:
+                _check_time(deadline)
+            if elem.tag == si_tag:
+                strings.append(_rich_text(elem).replace('x005F_', ''))
+                elem.clear()
+    return strings
 
 
-def _xlsx_sheet_metadata(zf: zipfile.ZipFile, path: str, deadline: float):
+def _date_kind(code: str | None) -> str | None:
+    if code is None:
+        return None
+    code = code.split(';')[0]
+    if _TIMEDELTA_FORMAT.search(code):
+        return 'timedelta'
+    return 'date' if _DATE_FORMAT.search(_FORMAT_STRIP.sub('', code)) else None
+
+
+def _xlsx_date_styles(zf: zipfile.ZipFile, path: str | None) -> dict[int, str]:
+    if not path:
+        return {}
+    root = ET.fromstring(zf.read(path))
+    custom: dict[int, str] = {}
+    num_fmts = root.find(f'{_S}numFmts')
+    if num_fmts is not None:
+        for nf in num_fmts.findall(f'{_S}numFmt'):
+            fid, code = nf.get('numFmtId'), nf.get('formatCode')
+            if fid and fid.isdigit() and code is not None:
+                custom[int(fid)] = code
+    styles: dict[int, str] = {}
+    xfs = root.find(f'{_S}cellXfs')
+    for idx, xf in enumerate(xfs.findall(f'{_S}xf') if xfs is not None else ()):
+        fid = int(xf.get('numFmtId') or 0)
+        if fid in custom:
+            kind = _date_kind(custom[fid])
+        else:
+            kind = 'timedelta' if fid in _BUILTIN_TIMEDELTA_FORMATS else 'date' if fid in _BUILTIN_DATE_FORMATS else None
+        if kind:
+            styles[idx] = kind
+    return styles
+
+
+def _from_excel(value, epoch: datetime, kind: str):
+    if kind == 'timedelta':
+        delta = timedelta(days=value)
+        if delta.microseconds:
+            delta = timedelta(seconds=delta.total_seconds() // 1, microseconds=round(delta.microseconds, -3))
+        return delta
+    day, fraction = divmod(value, 1)
+    diff = timedelta(milliseconds=round(fraction * 86400 * 1000))
+    if 0 <= value < 1 and diff.days == 0:
+        minutes, seconds = divmod(diff.seconds, 60)
+        hours, minutes = divmod(minutes, 60)
+        return dt_time(hours, minutes, seconds, diff.microseconds)
+    if 0 < value < 60 and epoch == _EPOCH_1900:
+        day += 1
+    return epoch + timedelta(days=day) + diff
+
+
+def _from_iso(text: str):
+    match = _ISO_DATETIME.match(text)
+    if match and any(match.groups()):
+        parts = {k: int(v) if v and k not in ('date', 'time', 'microsecond') else v or 0
+                 for k, v in match.groupdict().items()}
+        microsecond = int(float(parts['microsecond']) * 1_000_000) if parts['microsecond'] else 0
+        if not parts['date']:
+            return dt_time(parts['hour'], parts['minute'], parts['second'], microsecond)
+        if not parts['time']:
+            return date(parts['year'], parts['month'], parts['day'])
+        return datetime(parts['year'], parts['month'], parts['day'], parts['hour'], parts['minute'],
+                        parts['second'], microsecond)
+    match = _ISO_DURATION.match(text)
+    if match and any(match.groups()):
+        return timedelta(**{k: float(v) for k, v in match.groupdict().items() if v})
+    raise ValueError('Invalid ISO 8601 cell value.')
+
+
+def _xlsx_value(kind: str | None, text: str, style: int, shared_strings, date_styles, epoch):
+    if kind in (None, 'n'):
+        number = float(text) if '.' in text or 'e' in text or 'E' in text else int(text)
+        if date_kind := date_styles.get(style):
+            try:
+                return _from_excel(number, epoch, date_kind)
+            except (OverflowError, ValueError):
+                return '#VALUE!'
+        return number
+    if kind == 's':
+        index = int(text)
+        if not 0 <= index < len(shared_strings):
+            raise ValueError('Shared string index out of range.')
+        return shared_strings[index]
+    if kind == 'b':
+        return bool(int(text))
+    if kind == 'd':
+        return _from_iso(text)
+    return text
+
+
+def _xlsx_parse_sheet(
+    zf: zipfile.ZipFile, path: str, shared_strings: list[str], date_styles: dict[int, str],
+    epoch: datetime, total_cells: int, deadline: float,
+):
     hidden_rows, hidden_cols, merges, uncached_by_row = set(), set(), {}, {}
-    current_cell, has_formula, has_value = None, False, False
+    rows_data: list[tuple[int, dict[int, str]]] = []
+    current_row_cells: dict[int, str] | None = None
+    current_row_hidden = False
+    current_cell, current_type, current_style = None, None, None
+    has_formula, has_value, cell_val = False, False, None
+    inline_value: str | None = None
     last_row = last_col = 0
+    dim_tag, col_tag, row_tag, c_tag, f_tag, v_tag, is_tag, merge_tag = (
+        f'{_S}dimension', f'{_S}col', f'{_S}row', f'{_S}c', f'{_S}f', f'{_S}v', f'{_S}is', f'{_S}mergeCell',
+    )
     with zf.open(path, 'r') as stream:
         for idx, (event, elem) in enumerate(ET.iterparse(stream, events=('start', 'end'))):
             if idx & 2047 == 0:
                 _check_time(deadline)
             tag = elem.tag
             if event == 'start':
-                if tag == f'{_S}dimension':
+                if tag == dim_tag:
                     bounds = _parse_range(elem.get('ref', ''))
                     if bounds and (bounds[2] > MAX_SHEET_ROWS or bounds[3] > MAX_SHEET_COLS):
                         raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
-                elif tag == f'{_S}col' and (elem.get('hidden') or '').strip().lower() in ('1', 'true'):
+                elif tag == col_tag and (elem.get('hidden') or '').strip().lower() in ('1', 'true'):
                     lo, hi = int(elem.get('min') or 0), min(int(elem.get('max') or 0), MAX_SHEET_COLS)
                     if 1 <= lo <= hi:
                         hidden_cols.update(range(lo, hi + 1))
-                elif tag == f'{_S}row':
+                elif tag == row_tag:
                     r_attr = elem.get('r')
                     if r_attr:
                         if not r_attr.isdigit():
@@ -387,9 +601,13 @@ def _xlsx_sheet_metadata(zf: zipfile.ZipFile, path: str, deadline: float):
                     if r_num > MAX_SHEET_ROWS:
                         raise archives.ArchiveError('limit', 'Worksheet exceeds row limit.')
                     last_row, last_col = r_num, 0
-                    if (elem.get('hidden') or '').strip().lower() in ('1', 'true'):
+                    current_row_hidden = (elem.get('hidden') or '').strip().lower() in ('1', 'true')
+                    if current_row_hidden:
                         hidden_rows.add(r_num)
-                elif tag == f'{_S}c':
+                        current_row_cells = None
+                    else:
+                        current_row_cells = {}
+                elif tag == c_tag:
                     c_attr = elem.get('r')
                     if c_attr:
                         current_cell = _parse_cell_ref(c_attr)
@@ -403,25 +621,64 @@ def _xlsx_sheet_metadata(zf: zipfile.ZipFile, path: str, deadline: float):
                         current_cell = None
                     if current_cell is not None and (current_cell[0] > MAX_SHEET_ROWS or current_cell[1] > MAX_SHEET_COLS):
                         raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
-                    has_formula, has_value = False, False
-                elif tag == f'{_S}f' and current_cell is not None:
+                    current_type = elem.get('t')
+                    s_attr = elem.get('s')
+                    current_style = int(s_attr) if s_attr else 0
+                    has_formula, has_value, cell_val = False, False, None
+                    inline_value = None
+                elif tag == f_tag and current_cell is not None:
                     has_formula = True
-                elif tag == f'{_S}mergeCell' and (bounds := _parse_range(elem.get('ref', ''))):
+                elif tag == merge_tag and (bounds := _parse_range(elem.get('ref', ''))):
                     if bounds[2] > MAX_SHEET_ROWS or bounds[3] > MAX_SHEET_COLS:
                         raise archives.ArchiveError('limit', 'Worksheet merge exceeds row or column limit.')
                     if len(merges) >= MAX_WORKBOOK_CELLS:
                         raise archives.ArchiveError('limit', 'Worksheet exceeds merged cell limit.')
                     merges[(bounds[0], bounds[1])] = (bounds[2], bounds[3])
-            elif tag == f'{_S}v' and current_cell is not None and elem.text not in (None, ''):
-                has_value = True
-            elif tag == f'{_S}c':
-                if current_cell is not None and has_formula and not has_value:
-                    uncached_by_row.setdefault(current_cell[0], set()).add(current_cell[1])
+            elif tag == v_tag and current_cell is not None:
+                if elem.text not in (None, ''):
+                    has_value = True
+                    cell_val = elem.text
+            elif tag == is_tag and current_cell is not None and current_type == 'inlineStr':
+                inline_value = _rich_text(elem)
+            elif tag == c_tag:
+                if current_cell is not None:
+                    r_num, c_num = current_cell
+                    if has_formula and not has_value:
+                        uncached_by_row.setdefault(r_num, set()).add(c_num)
+                    if not current_row_hidden and current_row_cells is not None and c_num not in hidden_cols:
+                        if current_type == 'inlineStr':
+                            raw_val = inline_value
+                        elif has_value:
+                            raw_val = _xlsx_value(current_type, cell_val, current_style, shared_strings, date_styles, epoch)
+                        else:
+                            raw_val = None
+                        formatted = _format_cell(raw_val)
+                        if formatted.strip():
+                            current_row_cells[c_num] = formatted
+                            total_cells += 1
+                        elif has_formula and not has_value:
+                            current_row_cells[c_num] = ''
+                            total_cells += 1
+                        if total_cells > MAX_WORKBOOK_CELLS:
+                            raise archives.ArchiveError('output_limit', 'Workbook exceeds cell budget.')
                 current_cell = None
+                inline_value = None
                 elem.clear()
-            elif tag in (f'{_S}row', f'{_S}col', f'{_S}mergeCell', f'{_S}dimension'):
+            elif tag == row_tag:
+                if not current_row_hidden and current_row_cells is not None:
+                    if row_uncached := uncached_by_row.get(last_row):
+                        for uc in row_uncached:
+                            if uc not in hidden_cols and uc not in current_row_cells:
+                                current_row_cells[uc] = ''
+                                total_cells += 1
+                                if total_cells > MAX_WORKBOOK_CELLS:
+                                    raise archives.ArchiveError('output_limit', 'Workbook exceeds cell budget.')
+                    rows_data.append((last_row, current_row_cells))
+                current_row_cells = None
                 elem.clear()
-    return hidden_rows, hidden_cols, merges, uncached_by_row
+            elif tag in (col_tag, merge_tag, dim_tag, is_tag):
+                elem.clear()
+    return hidden_rows, hidden_cols, merges, uncached_by_row, rows_data, total_cells
 
 
 def _format_cell(value) -> str:
@@ -505,31 +762,24 @@ def _xlsx_emit_band(sheet_name: str, band, merges, uncached_by_row, hidden_cols)
 
 
 def _extract_xlsx(data: bytes, deadline: float):
-    try:
-        import openpyxl
-    except ImportError as exc:
-        raise archives.ArchiveError('missing_extra', 'openpyxl is not installed.') from exc
+    if not _has_package('openpyxl'):
+        raise archives.ArchiveError('missing_extra', 'openpyxl is not installed.')
 
+    sections, total_cells = [], 0
     with zipfile.ZipFile(io.BytesIO(data), 'r') as zf:
-        sheet_specs = _xlsx_sheet_paths(zf)
+        sheet_specs, date1904, shared_path, styles_path, names = _xlsx_workbook_info(zf)
+        epoch = _EPOCH_1904 if date1904 else _EPOCH_1900
         if len(sheet_specs) > MAX_SHEETS:
             raise archives.ArchiveError('limit', 'Workbook exceeds sheet count limit.')
-        meta_by_name = {
-            name: _xlsx_sheet_metadata(zf, path, deadline)
-            for name, state, path in sheet_specs
-            if state == 'visible' and path and path in zf.namelist()
-        }
-
-    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    sections, total_cells = [], 0
-    try:
-        for ws in wb.worksheets:
+        shared_strings = _xlsx_shared_strings(zf, shared_path, deadline)
+        date_styles = _xlsx_date_styles(zf, styles_path)
+        for name, state, path in sheet_specs:
             _check_time(deadline)
-            if getattr(ws, 'sheet_state', 'visible') != 'visible':
+            if state != 'visible' or not path or path not in names:
                 continue
-            if (ws.max_row and ws.max_row > MAX_SHEET_ROWS) or (ws.max_column and ws.max_column > MAX_SHEET_COLS):
-                raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
-            hidden_rows, hidden_cols, merges, uncached_by_row = meta_by_name.get(ws.title, (set(), set(), {}, {}))
+            hidden_rows, hidden_cols, merges, uncached_by_row, rows_data, total_cells = _xlsx_parse_sheet(
+                zf, path, shared_strings, date_styles, epoch, total_cells, deadline,
+            )
             merge_rows = set()
             if merges:
                 intervals = sorted((mr1, mr2) for (mr1, _), (mr2, _) in merges.items())
@@ -541,47 +791,40 @@ def _extract_xlsx(data: bytes, deadline: float):
                         merge_rows.update(range(cur_lo, cur_hi + 1))
                         cur_lo, cur_hi = lo, hi
                 merge_rows.update(range(cur_lo, cur_hi + 1))
+            rows_map = {r: cells for r, cells in rows_data if cells}
+            all_row_nums = sorted(set(rows_map) | (merge_rows - hidden_rows))
             bands, current = [], []
-            for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
-                if r_idx & 255 == 0:
-                    _check_time(deadline)
-                if r_idx > MAX_SHEET_ROWS or len(row) > MAX_SHEET_COLS:
-                    raise archives.ArchiveError('limit', 'Worksheet exceeds row or column limit.')
-                if r_idx in hidden_rows:
-                    continue
-                row_uncached = uncached_by_row.get(r_idx, ())
-                cells = {}
-                for c_idx, raw_val in enumerate(row, 1):
-                    if c_idx in hidden_cols:
-                        continue
-                    formatted = _format_cell(raw_val)
-                    if formatted.strip():
-                        cells[c_idx] = formatted
-                        total_cells += 1
-                    elif c_idx in row_uncached:
-                        cells[c_idx] = ''
-                        total_cells += 1
-                for uc in row_uncached:
-                    if uc not in hidden_cols and uc not in cells:
-                        cells[uc] = ''
-                        total_cells += 1
-                if total_cells > MAX_WORKBOOK_CELLS:
-                    raise archives.ArchiveError('output_limit', 'Workbook exceeds cell budget.')
-                if cells or (current and r_idx in merge_rows):
+            prev_r = None
+            for r_idx in all_row_nums:
+                cells = rows_map.get(r_idx)
+                if cells:
+                    if current and prev_r is not None:
+                        # Any non-hidden blank row not covered by a merge separates bands.
+                        for gap in range(prev_r + 1, r_idx):
+                            if gap not in hidden_rows and gap not in merge_rows:
+                                bands.append(current)
+                                current = []
+                                break
                     current.append((r_idx, cells))
-                elif current:
-                    bands.append(current)
-                    current = []
+                    prev_r = r_idx
+                elif current and r_idx in merge_rows:
+                    if prev_r is not None:
+                        for gap in range(prev_r + 1, r_idx):
+                            if gap not in hidden_rows and gap not in merge_rows:
+                                bands.append(current)
+                                current = []
+                                break
+                    if current:
+                        current.append((r_idx, {}))
+                        prev_r = r_idx
             if current:
                 bands.append(current)
             for band in bands:
                 _check_time(deadline)
-                if block := _xlsx_emit_band(ws.title, band, merges, uncached_by_row, hidden_cols):
+                if block := _xlsx_emit_band(name, band, merges, uncached_by_row, hidden_cols):
                     sections.append(block)
                     if len(sections) > MAX_SECTIONS:
                         raise archives.ArchiveError('output_limit', 'Workbook exceeds section limit.')
-    finally:
-        wb.close()
     return sections
 
 
@@ -607,9 +850,8 @@ if __name__ == '__main__':
     # spawning threads inside the isolated helper where Linux sets RLIMIT_NPROC=0.
     sys.modules.setdefault('numpy', None)
     sys.modules.setdefault('pandas', None)
-    pdf = runpy.run_path(str(Path(__file__).with_name('pdf.py')))
     rss, seconds = int(sys.argv[3]), int(sys.argv[4])
-    pdf['limit_resources'](resource, rss, seconds)
+    runpy.run_path(str(Path(__file__).with_name('limits.py')))['limit_resources'](resource, rss, seconds)
     limits = archives.ArchiveLimits(max_compressed_bytes=MAX_BYTES, max_seconds=max(1.0, float(seconds) - 1.0))
     result = extract(sys.stdin.buffer.read(MAX_BYTES + 1), sys.argv[2], limits=limits)
     sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode())

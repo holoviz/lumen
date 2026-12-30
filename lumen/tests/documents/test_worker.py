@@ -248,9 +248,20 @@ async def test_bounded_children_and_recovery(queue, helper, script, limits, fail
 
 @pytest.mark.parametrize('error', [FileNotFoundError(), subprocess.TimeoutExpired('ps', 2), ValueError()])
 def test_monitor_errors_are_scrubbed(monkeypatch, error):
+    monkeypatch.setattr(worker.sys, 'platform', 'darwin')
     monkeypatch.setattr(subprocess, 'run', Mock(side_effect=error))
     with pytest.raises(DocumentError) as exc:
         worker._rss(123)
+    assert exc.value.code == 'parser_failed'
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Linux /proc RSS monitoring')
+def test_linux_proc_rss_reads_process_and_falls_back_on_error(monkeypatch):
+    assert worker._rss(os.getpid()) > 0
+    monkeypatch.setattr('builtins.open', Mock(side_effect=PermissionError('denied')))
+    monkeypatch.setattr(subprocess, 'run', Mock(side_effect=FileNotFoundError()))
+    with pytest.raises(DocumentError) as exc:
+        worker._rss(os.getpid())
     assert exc.value.code == 'parser_failed'
 
 

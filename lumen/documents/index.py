@@ -24,8 +24,8 @@ from collections.abc import (
     Callable, Iterable, Iterator, Sequence,
 )
 from contextlib import contextmanager
-from dataclasses import asdict, replace
-from itertools import batched
+from dataclasses import replace
+from itertools import batched, islice
 from typing import TYPE_CHECKING, BinaryIO
 from uuid import uuid4
 
@@ -175,9 +175,18 @@ class Glyphs(Sequence):
 
     @staticmethod
     def pack(quads: Sequence[Quad | None]) -> bytes:
-        values = array('d')
+        if isinstance(quads, Glyphs):
+            return quads._data
+        flat = []
+        extend = flat.extend
+        missing = (_MISSING,) * 8
         for q in quads:
-            values.extend((_MISSING,) * 8 if q is None else (c for point in q for c in point))
+            if q is None:
+                extend(missing)
+            else:
+                (x0, y0), (x1, y1), (x2, y2), (x3, y3) = q
+                extend((x0, y0, x1, y1, x2, y2, x3, y3))
+        values = array('d', flat)
         if sys.byteorder != 'little':
             values.byteswap()
         return _GLYPHS + len(quads).to_bytes(4, 'little') + zlib.compress(values.tobytes(), 1)
@@ -196,18 +205,53 @@ class Glyphs(Sequence):
         return self._values
 
     def _quad(self, i):
-        v = self._values[8 * i:8 * i + 8]
-        if math.isnan(v[0]):
+        v = self._values
+        base = 8 * i
+        x0 = v[base]
+        if math.isnan(x0):
             return None
-        return (v[0], v[1]), (v[2], v[3]), (v[4], v[5]), (v[6], v[7])
+        return (x0, v[base + 1]), (v[base + 2], v[base + 3]), (v[base + 4], v[base + 5]), (v[base + 6], v[base + 7])
+
+    def has_any(self, start: int, end: int) -> bool:
+        v = self._decoded()
+        start = max(0, start)
+        end = min(self._length, end)
+        for base in range(8 * start, 8 * end, 8):
+            x0 = v[base]
+            if not math.isnan(x0):
+                return True
+        return False
+
+    def non_none(self, start: int, end: int) -> tuple[Quad, ...]:
+        v = self._decoded()
+        start = max(0, start)
+        end = min(self._length, end)
+        out = []
+        append = out.append
+        for base in range(8 * start, 8 * end, 8):
+            x0 = v[base]
+            if not math.isnan(x0):
+                append(((x0, v[base + 1]), (v[base + 2], v[base + 3]),
+                        (v[base + 4], v[base + 5]), (v[base + 6], v[base + 7])))
+        return tuple(out)
 
     def __len__(self):
         return self._length
 
     def __getitem__(self, key):
-        self._decoded()
+        v = self._decoded()
         if isinstance(key, slice):
-            return tuple(self._quad(i) for i in range(*key.indices(self._length)))
+            out = []
+            append = out.append
+            for i in range(*key.indices(self._length)):
+                base = 8 * i
+                x0 = v[base]
+                if math.isnan(x0):
+                    append(None)
+                else:
+                    append(((x0, v[base + 1]), (v[base + 2], v[base + 3]),
+                            (v[base + 4], v[base + 5]), (v[base + 6], v[base + 7])))
+            return tuple(out)
         if key < 0:
             key += self._length
         if not 0 <= key < self._length:
@@ -236,6 +280,42 @@ def geometry_path(field):
     return f'$[{_GEOMETRY.index(field)}]'
 
 
+def _cell_dict(cell: TableCell) -> dict:
+    return {
+        'row': cell.row,
+        'column': cell.column,
+        'raw': cell.raw,
+        'ranges': cell.ranges,
+        'page': cell.page,
+        'quad': cell.quad,
+        'locator': cell.locator,
+        'rowspan': cell.rowspan,
+        'colspan': cell.colspan,
+        'suggested_type': cell.suggested_type,
+        'suggested_value': cell.suggested_value,
+        'warnings': cell.warnings,
+    }
+
+
+def _table_dict(table: TableCandidate) -> dict:
+    return {
+        'candidate_id': table.candidate_id,
+        'document_id': table.document_id,
+        'version': table.version,
+        'extraction_id': table.extraction_id,
+        'method': table.method,
+        'caption': table.caption,
+        'headers': table.headers,
+        'rows': [[_cell_dict(c) for c in row] for row in table.rows],
+        'confidence': table.confidence,
+        'warnings': table.warnings,
+        'header_rows': table.header_rows,
+        'pages': table.pages,
+        'columns': table.columns,
+        'caption_locator': table.caption_locator,
+    }
+
+
 def _encode(build, source):
     geometry = glyphs = None
     headings = ()
@@ -244,7 +324,7 @@ def _encode(build, source):
         g = source.geometry
         layout = [(s.start, s.end, s.kind, s.region) for s in source.layout]
         words = [(w.start, w.end, w.confidence) for w in source.ocr_words]
-        tables = [asdict(table) for table in source.tables]
+        tables = [_table_dict(table) for table in source.tables]
         fields = dict(media_box=g.media_box, crop_box=g.crop_box, rotation=g.rotation, user_unit=g.user_unit,
                       page_count=source.page_count, status=source.status, layout=layout, words=words,
                       ocr_reason=source.ocr_reason, tables=tables, table_error=source.table_error)
@@ -256,7 +336,7 @@ def _encode(build, source):
         # Sections use the auxiliary column for source positions rather than PDF glyphs.
         glyphs = json.dumps(dict(kind=source.kind, lines=source.lines, source_range=source.source_range,
                                  path=source.path, raw_text=source.raw_text, position=source.position,
-                                 count=source.count, tables=[asdict(t) for t in source.tables]))
+                                 count=source.count, tables=[_table_dict(t) for t in source.tables]))
     blocks = json.dumps([(b.start, b.text) for b in source.blocks], ensure_ascii=False)
     return build, locator, blocks, json.dumps(headings), geometry, glyphs
 
@@ -438,17 +518,74 @@ class PassageIndex:
     def _stage(self, version, extract, check) -> Iterator[sqlite3.Connection]:
         self._require()
         build = uuid4().hex
-        with self.store.transaction(write=True) as db:
+        with self.store.transaction() as db:
             if check:
                 check(db)
-            if db.execute('SELECT 1 FROM passage_builds WHERE extraction_id = ?', (version.extraction_id,)).fetchone():
-                yield db
-                return
-            db.execute('INSERT INTO passage_builds(build, touched) VALUES (?, ?)', (build, time.time()))
+            existing = db.execute(
+                'SELECT 1 FROM passage_builds WHERE extraction_id = ?', (version.extraction_id,),
+            ).fetchone()
+        if existing:
+            with self.store.transaction(write=True) as db:
+                if check:
+                    check(db)
+                if db.execute(
+                    'SELECT 1 FROM passage_builds WHERE extraction_id = ?', (version.extraction_id,),
+                ).fetchone():
+                    yield db
+                    return
+        staged = False
         committed = False
         try:
-            partial, count, tokens = self._write(build, version, extract(), check)
+            rows = iter(_rows(build, version, extract(), self.max_chars))
+            first = list(islice(rows, 32))
+            if len(first) < 32:
+                # Commit small documents in a single transaction without an intermediate staging row.
+                records = [row for row, _, _ in first if row]
+                chunks = [chunk for _, chunk, _ in first if chunk]
+                partial = any(missing for _, _, missing in first)
+                count = len(chunks)
+                tokens = sum(chunk[-1] for chunk in chunks)
+                with self.store.transaction(write=True) as db:
+                    if check:
+                        check(db)
+                    if db.execute(
+                        'SELECT 1 FROM passage_builds WHERE extraction_id = ?', (version.extraction_id,),
+                    ).fetchone():
+                        yield db
+                        committed = True
+                        return
+                    db.execute(
+                        'INSERT INTO passage_builds(build, touched) VALUES (?, ?)',
+                        (build, time.time()),
+                    )
+                    if records:
+                        db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', records)
+                    if chunks:
+                        db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', chunks)
+                    yield db
+                    changed = db.execute('''
+                        UPDATE OR IGNORE passage_builds SET extraction_id = ?, partial = ?, chunks = ?, tokens = ?
+                        WHERE build = ?
+                    ''', (version.extraction_id, partial, count, tokens, build))
+                    if not changed.rowcount:
+                        raise DocumentError('changed', 'Index stage expired or was superseded.')
+                committed = True
+                return
+
+            partial, count, tokens = self._write_initial(build, first, check)
+            staged = True
+            tail_records, tail_chunks, partial, count, tokens = self._write_rest(
+                build, rows, check, partial, count, tokens,
+            )
             with self.store.transaction(write=True) as db:
+                if tail_records or tail_chunks:
+                    touched = db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
+                    if not touched.rowcount:
+                        raise DocumentError('changed', 'Index stage expired or was superseded.')
+                    if tail_records:
+                        db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', tail_records)
+                    if tail_chunks:
+                        db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', tail_chunks)
                 if check:
                     check(db)
                 yield db
@@ -460,29 +597,54 @@ class PassageIndex:
                     raise DocumentError('changed', 'Index stage expired or was superseded.')
             committed = True
         finally:
-            if not committed:
+            if staged and not committed:
                 with self.store.transaction(write=True) as db:
                     db.execute('DELETE FROM passage_builds WHERE build = ? AND extraction_id IS NULL', (build,))
 
-    def _write(self, build, version, sources, check):
-        count = tokens = 0
-        partial = False
+    def _write_initial(self, build, batch, check):
+        records = [row for row, _, _ in batch if row]
+        chunks = [chunk for _, chunk, _ in batch if chunk]
+        partial = any(missing for _, _, missing in batch)
+        count = len(chunks)
+        tokens = sum(chunk[-1] for chunk in chunks)
+        with self.store.transaction(write=True) as db:
+            if check:
+                check(db)
+            db.execute('INSERT INTO passage_builds(build, touched) VALUES (?, ?)', (build, time.time()))
+            if records:
+                db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', records)
+            if chunks:
+                db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', chunks)
+        return partial, count, tokens
+
+    def _write_rest(self, build, rows, check, partial, count, tokens):
         # Pull parser output and serialize glyphs before taking the writer lock.
-        for batch in batched(_rows(build, version, sources, self.max_chars), 32):
+        pending = None
+        for batch in batched(rows, 256):
+            if pending is not None:
+                self._flush_batch(build, pending, check)
             records = [row for row, _, _ in batch if row]
             chunks = [chunk for _, chunk, _ in batch if chunk]
             partial |= any(missing for _, _, missing in batch)
             count += len(chunks)
             tokens += sum(chunk[-1] for chunk in chunks)
-            with self.store.transaction(write=True) as db:
-                if check:
-                    check(db)
-                touched = db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
-                if not touched.rowcount:
-                    raise DocumentError('changed', 'Index stage expired or was superseded.')
+            pending = (records, chunks)
+        if pending is None:
+            return [], [], partial, count, tokens
+        return pending[0], pending[1], partial, count, tokens
+
+    def _flush_batch(self, build, pending, check):
+        records, chunks = pending
+        with self.store.transaction(write=True) as db:
+            if check:
+                check(db)
+            touched = db.execute('UPDATE passage_builds SET touched = ? WHERE build = ?', (time.time(), build))
+            if not touched.rowcount:
+                raise DocumentError('changed', 'Index stage expired or was superseded.')
+            if records:
                 db.executemany('INSERT INTO passage_sources VALUES (?, ?, ?, ?, ?, ?)', records)
+            if chunks:
                 db.executemany('INSERT INTO passage_chunks VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)', chunks)
-        return partial, count, tokens
 
     def read(self, document_id: str, page: int | str = 1) -> Source:
         """Read an authorized page or structural locator without reopening the original."""

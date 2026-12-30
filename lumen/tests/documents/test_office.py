@@ -571,3 +571,91 @@ def test_office_helper_skips_optional_numpy_and_pandas_imports():
     payload = json.loads(proc.stdout.decode('utf-8'))
     assert 'sections' in payload, payload
     assert any(section[0] == 'xlsx:Summary!A1:C3' for section in payload['sections'])
+
+
+def _rich_workbook(epoch=None) -> bytes:
+    import datetime as dt
+
+    from openpyxl import Workbook
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    wb = Workbook()
+    if epoch:
+        wb.epoch = epoch
+    ws = wb.active
+    ws.append(['name', 'date', 'elapsed', 'stamp', 'flag', 'ratio', 'big', 'custom', 'formula', 'escaped'])
+    for i in range(1, 4):
+        ws.append([f'r{i}', dt.date(2024, 1, i), dt.time(i, 30, 15), dt.datetime(2024, 2, i, 13, 45, 59, 600000),
+                   i % 2 == 0, i / 7, 10**15 + i, i * 1.5, '=1/0', f'a_x005F_x000D_{i}'])
+    for row in range(2, 5):
+        ws.cell(row, 3).number_format = '[h]:mm:ss'
+        ws.cell(row, 6).number_format = '0.00%'
+        ws.cell(row, 8).number_format = 'yyyy-mm-dd hh:mm'
+    for column, serial in zip('ABCDE', (0, 0.25, 59, 60, 61)):
+        ws[f'{column}6'] = serial
+        ws[f'{column}6'].number_format = 'd-mmm-yy' if serial >= 1 else 'h:mm'
+    ws['A7'] = CellRichText([TextBlock(InlineFont(b=True), 'bold'), ' plain'])
+    ws['B7'], ws['C7'] = 3, 1.75
+    ws['B7'].number_format, ws['C7'].number_format = '"days"0', '[h]:mm'
+    ws['D7'], ws['E7'] = 1e-7, 3e20
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize('epoch', [None, 'mac'])
+def test_office_xlsx_values_match_openpyxl(epoch):
+    import datetime as dt
+
+    openpyxl = pytest.importorskip('openpyxl')
+    from openpyxl.styles.numbers import (
+        BUILTIN_FORMATS, is_date_format, is_timedelta_format,
+    )
+
+    assert office_extractor._BUILTIN_DATE_FORMATS == {i for i, f in BUILTIN_FORMATS.items() if is_date_format(f)}
+    assert office_extractor._BUILTIN_TIMEDELTA_FORMATS == {i for i, f in BUILTIN_FORMATS.items() if is_timedelta_format(f)}
+    data = _rich_workbook(dt.datetime(1904, 1, 1) if epoch else None)
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    expected = {
+        (r, c): office_extractor._format_cell(value)
+        for r, row in enumerate(wb.active.iter_rows(values_only=True), 1)
+        for c, value in enumerate(row, 1) if office_extractor._format_cell(value).strip()
+    }
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        sheets, date1904, shared, styles, _ = office_extractor._xlsx_workbook_info(zf)
+        assert date1904 == bool(epoch)
+        parsed = office_extractor._xlsx_parse_sheet(
+            zf, sheets[0][2], office_extractor._xlsx_shared_strings(zf, shared, float('inf')),
+            office_extractor._xlsx_date_styles(zf, styles),
+            office_extractor._EPOCH_1904 if date1904 else office_extractor._EPOCH_1900, 0, float('inf'),
+        )
+    actual = {(r, c): text for r, cells in parsed[4] for c, text in cells.items() if text.strip()}
+    assert actual == expected
+
+
+def test_office_docx_styles_resolve_like_python_docx():
+    docx = pytest.importorskip('docx')
+    from docx.enum.style import WD_STYLE_TYPE
+
+    document = docx.Document()
+    document.add_heading('Title text', 0)
+    document.add_heading('Heading one', 1)
+    document.add_paragraph('Body')
+    document.add_paragraph('Quoted', style='Quote')
+    document.styles.add_style('Caption custom', WD_STYLE_TYPE.PARAGRAPH)
+    document.add_paragraph('Custom', style='Caption custom')
+    document.styles.add_style('Table look', WD_STYLE_TYPE.TABLE)
+    document.add_paragraph('Unknown style')._p.get_or_add_pPr().get_or_add_pStyle().val = 'Missing'
+    document.add_paragraph('Table style id')._p.get_or_add_pPr().get_or_add_pStyle().val = 'Tablelook'
+    out = io.BytesIO()
+    document.save(out)
+    reread = docx.Document(io.BytesIO(out.getvalue()))
+    with zipfile.ZipFile(io.BytesIO(out.getvalue())) as zf:
+        styles, default = office_extractor._docx_paragraph_styles(zf, office_extractor._docx_paths(zf)[1])
+    resolved = []
+    for paragraph in reread.paragraphs:
+        style_id = paragraph._p.style
+        name = styles.get(style_id) if style_id else None
+        resolved.append(default if name is None else name)
+    assert resolved == [p.style.name for p in reread.paragraphs]

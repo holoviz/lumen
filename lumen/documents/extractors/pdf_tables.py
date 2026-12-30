@@ -90,7 +90,7 @@ if __name__ == '__main__':
         numbers = json.loads(value)
         if isinstance(numbers, int):
             numbers = [numbers]
-        if not 1 <= len(numbers) <= limits['MAX_BATCH']:
+        if not 1 <= len(numbers) <= limits['TABLE_BATCH']:
             results = [{'error': 'limit'}]
         else:
             results = list(detect(sys.stdin.buffer.read(), numbers))

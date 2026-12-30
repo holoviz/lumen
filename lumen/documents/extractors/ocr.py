@@ -30,8 +30,8 @@ _LANGUAGE = re.compile('[a-z]{3}(?:_[a-z]{3,8})?')
 
 def _main():
     _, _, number, language, executable, unit, pixels, memory, seconds = sys.argv
-    pdf = runpy.run_path(str(Path(__file__).with_name('pdf.py')))
-    pdf['limit_resources'](resource, int(memory), int(seconds), file_size=MAX_PIXELS + 128)
+    limits = runpy.run_path(str(Path(__file__).with_name('limits.py')))
+    limits['limit_resources'](resource, int(memory), int(seconds), file_size=MAX_PIXELS + 128)
     if not _LANGUAGE.fullmatch(language) or not os.access(executable, os.X_OK):
         sys.stdout.write('ocr_missing')
         return

@@ -56,6 +56,7 @@ def test_database_per_project_and_reopen(tmp_path, repository):
 
 def test_reopen_restores_wal_for_an_existing_schema(tmp_path, repository):
     database, = tmp_path.glob('*/documents.sqlite3')
+    repository.close()
     with closing(sqlite3.connect(database)) as db:
         assert db.execute('PRAGMA journal_mode = DELETE').fetchone()[0] == 'delete'
     reopened = SQLiteStore(tmp_path, 'reports', owner)

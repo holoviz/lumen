@@ -95,7 +95,7 @@ async def test_table_profile_allows_direct_reads_and_reuses_the_index(indexed, m
         tier, reader = await library.prepare_search(index, pages=2, tokens=100, remaining=10_000)
         assert tier == Tier.DIRECT and await reader.read(version.document_id) == page
 
-        monkeypatch.setattr(index, '_write', lambda *_: pytest.fail('must not replace indexed cells'))
+        monkeypatch.setattr('lumen.documents.index._rows', lambda *_: pytest.fail('must not replace indexed cells'))
         tier, reader = await library.prepare_search(index, pages=2, tokens=50_000, remaining=100_000)
         assert tier == Tier.INDEX
         with reader:
@@ -316,7 +316,7 @@ def test_batching_preserves_page_numbers_across_empty_and_over_budget_pages(monk
     assert pages[2].table_error == 'limit' and 'Readable prose' in pages[2].text
     assert [p.tables[0].data_rows[0][0].raw for p in pages[3:]] == [row[0] for row in ROWS[2:]]
     operations = [call.args[2][0] for call in parse.await_args_list]
-    assert operations.count('page') == 3
+    assert operations.count('page') == 1 + -(-(len(pages) - 1) // worker.MAX_BATCH)
     assert operations.count('tables') == 2
 
 
