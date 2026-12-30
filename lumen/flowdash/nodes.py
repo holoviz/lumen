@@ -2427,7 +2427,7 @@ class LumenNode(Viewer):
         return self._object
 
     def __panel__(self):
-        return pn.panel(self._render)
+        return pn.ui.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
 
 
 class GlobalFilterTarget:
@@ -3017,9 +3017,6 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
             return markdown_pane(escape_markdown(self._waiting))
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
         return data_table(preview)
-
-    def __panel__(self):
-        return pn.ui.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
 
 
 @register(
