@@ -16,7 +16,7 @@ pytest.importorskip('pytest_playwright')
 from panel.tests.util import serve_component
 from playwright.sync_api import expect
 
-from lumen.documents import DocumentError, PageGeometry
+from lumen.documents import DocumentError, PageGeometry, sync
 from lumen.documents.extractors import ocr
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
@@ -49,6 +49,8 @@ def test_ocr_progress_and_provenance(page, reports, monkeypatch):
     index = PassageIndex(owner._store)
     collection = owner.create_collection()
     gate = threading.Event()
+    # The gated page two must not start before page one reports its diagnostic, so recognise one page at a time.
+    monkeypatch.setattr(sync.os, 'cpu_count', lambda: 1)
 
     def extract(stream, version):
         for number in (1, 2):
