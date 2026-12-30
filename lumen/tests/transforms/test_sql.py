@@ -1812,3 +1812,17 @@ def test_metric_aggregate_memoizes_and_distinguishes_inputs():
     sql2 = agg2.apply('SELECT * FROM "flights"')
     assert sql1 != sql2
     assert "month = 1" in sql1 and "month = 2" in sql2
+
+
+def test_metric_aggregate_key_skips_subclasses_and_unhashable_inputs():
+    from lumen.transforms.sql import MetricAggregate, _metric_aggregate_key
+
+    class Custom(MetricAggregate):
+        pass
+
+    kwargs = dict(dimensions=[["origin", "origin"]], measures=[["n", "COUNT(*)"]], read="duckdb")
+    assert _metric_aggregate_key(MetricAggregate(**kwargs), "SELECT 1") is not None
+    assert _metric_aggregate_key(Custom(**kwargs), "SELECT 1") is None
+    unhashable = MetricAggregate(**kwargs)
+    unhashable.where = [["month = 1"]]
+    assert _metric_aggregate_key(unhashable, "SELECT 1") is None

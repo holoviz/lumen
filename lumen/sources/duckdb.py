@@ -230,6 +230,13 @@ def _arrow_nullable_map(pa) -> dict:
     }
 
 
+def _is_arrow_string(pa, dtype) -> bool:
+    return (
+        pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
+        or getattr(pa.types, 'is_string_view', lambda _: False)(dtype)
+    )
+
+
 def _arrow_to_pandas(tbl, date_as_object: bool, pa) -> pd.DataFrame:
     """
     Convert an Arrow table of scalar columns from DuckDB into a pandas
@@ -240,7 +247,7 @@ def _arrow_to_pandas(tbl, date_as_object: bool, pa) -> pd.DataFrame:
     if tbl.num_rows == 0:
         cols = {}
         for field, chunked in zip(tbl.schema, tbl.columns, strict=True):
-            if pa.types.is_string(field.type) or pa.types.is_large_string(field.type):
+            if _is_arrow_string(pa, field.type):
                 cols[field.name] = pd.Series([], dtype=object)
             elif not date_as_object and pa.types.is_date(field.type):
                 cols[field.name] = pd.Series([], dtype='datetime64[us]')
@@ -251,7 +258,10 @@ def _arrow_to_pandas(tbl, date_as_object: bool, pa) -> pd.DataFrame:
     nullable_map = _arrow_nullable_map(pa)
     special: list[tuple[int, str, Any, Any, str]] = []
     for idx, (field, chunked) in enumerate(zip(tbl.schema, tbl.columns, strict=True)):
-        if chunked.null_count > 0 and field.type in nullable_map:
+        if _is_arrow_string(pa, field.type) and chunked.null_count == tbl.num_rows:
+            # DuckDB's fetch_df() gives an all-NULL VARCHAR column as object None
+            special.append((idx, field.name, field, chunked, 'null_str'))
+        elif chunked.null_count > 0 and field.type in nullable_map:
             special.append((idx, field.name, field, chunked, 'nullable'))
         elif pa.types.is_date(field.type):
             if not date_as_object:
@@ -269,29 +279,31 @@ def _arrow_to_pandas(tbl, date_as_object: bool, pa) -> pd.DataFrame:
             df = tbl.drop_columns(special_names).to_pandas(date_as_object=date_as_object)
         pc = try_import('pyarrow.compute') if any(kind == 'date_us' for *_, kind in special) else None
         for idx, name, _field, chunked, kind in special:
-            if kind == 'nullable':
+            if kind == 'null_str':
+                col = pd.Series([None] * tbl.num_rows, dtype=object)
+            elif kind == 'nullable':
                 col = chunked.to_pandas(types_mapper=nullable_map.get)
             elif kind == 'date_us':
                 if pc is not None:
                     col = pc.cast(chunked, pa.timestamp('us')).to_pandas()
                 else:
                     col = chunked.to_pandas(date_as_object=False).astype('datetime64[us]')
+            elif chunked.null_count == tbl.num_rows:
+                # DuckDB's fetch_df() gives an all-NULL DATE column as datetime64[s]
+                col = pd.Series(pd.NaT, index=pd.RangeIndex(tbl.num_rows), dtype='datetime64[s]')
             else:
                 col = chunked.to_pandas(date_as_object=True)
                 arr = col.to_numpy(copy=True)
                 arr[pd.isna(arr)] = pd.NaT
                 col = pd.Series(arr, dtype=object)
-            if isinstance(col.array, pd.arrays.NumpyExtensionArray) and not col.array._ndarray.flags.writeable:
-                col = col.copy(deep=True)
             df.insert(idx, name, col)
-    # Arrow zero-copies a single non-null numeric column into a read-only buffer;
-    # ensure NumPy blocks are writable to match DuckDB's fetch_df().
+    # Arrow zero-copies numeric and datetime columns into read-only buffers;
+    # copy them so they are writable like DuckDB's fetch_df() results.
     for blk in df._mgr.blocks:
-        if isinstance(blk.values, pd.arrays.NumpyExtensionArray):
-            if not blk.values._ndarray.flags.writeable:
-                blk.values = blk.values.copy()
-        elif hasattr(blk.values, 'flags') and not blk.values.flags.writeable:
-            blk.values = blk.values.copy()
+        values = blk.values
+        arr = getattr(values, '_ndarray', values)
+        if hasattr(arr, 'flags') and not arr.flags.writeable:
+            blk.values = values.copy()
     return df
 
 
@@ -714,6 +726,13 @@ class DuckDBSource(BaseSQLSource):
         # A named in-memory database is shared by name
         return _database_writes, uri if uri.startswith(':memory:') else os.path.realpath(uri)
 
+    def _write_count(self) -> int | None:
+        if (counts := self._write_counts()) is None:
+            return None
+        writes, key = counts
+        with _writes_lock:
+            return writes.get(key, 0)
+
     def _record_write(self) -> None:
         if (counts := self._write_counts()) is not None:
             writes, key = counts
@@ -872,6 +891,8 @@ class DuckDBSource(BaseSQLSource):
                     with nullcontext() if new else self._writing():
                         cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
                 created[key] = self._published[key] = body
+                # Any later write on the database may have replaced the view
+                created[('view_writes', key)] = self._write_count()
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -1696,7 +1717,10 @@ class DuckDBSource(BaseSQLSource):
         lock, created = self._views
         with lock:
             view_body = created.get(key)
+            written = created.get(('view_writes', key))
         if view_body is None or view_body != self._published.get(key):
+            return None
+        if written is None or written != self._write_count():
             return None
         path = os.path.abspath(os.path.expanduser(candidate))
         return path if os.path.isfile(path) else None
@@ -1713,10 +1737,10 @@ class DuckDBSource(BaseSQLSource):
         try:
             with self._connection.cursor() as cursor:
                 if min_maxes:
-                    schema_rows = cursor.execute(
-                        f"SELECT name, duckdb_type FROM parquet_schema('{escaped}') WHERE name IS NOT NULL"
-                    ).fetchall()
-                    col_types = {str(name): str(dtype) for name, dtype in schema_rows}
+                    # Binding the relation reads only the footer and gives the top-level
+                    # column types; parquet_schema() also lists nested fields by bare name.
+                    rel = cursor.sql(f"SELECT * FROM read_parquet('{escaped}')")
+                    col_types = dict(zip(rel.columns, (str(t) for t in rel.types), strict=True))
                     wanted = set(min_maxes)
                     for col in min_maxes:
                         dtype = col_types.get(col)
@@ -1736,7 +1760,7 @@ class DuckDBSource(BaseSQLSource):
             return None
 
         if not rows:
-            return 0, {col: (None, None) for col in min_maxes}
+            return None
 
         rg_rows: dict[int, int] = {}
         by_col: dict[str, list[tuple]] = {col: [] for col in min_maxes}

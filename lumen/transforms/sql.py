@@ -467,8 +467,10 @@ def _parsed_expression(text: str, dialect: str | None) -> Expression:
 def _metric_aggregate_key(
     transform: MetricAggregate, sql_in: str,
 ) -> tuple | None:
+    if type(transform) is not MetricAggregate:
+        return None
     try:
-        return (
+        key = (
             sql_in,
             transform.read,
             transform.write,
@@ -484,8 +486,10 @@ def _metric_aggregate_key(
             tuple((name, bool(desc)) for name, desc in transform.order_by),
             transform.limit,
         )
+        hash(key)
     except (TypeError, ValueError):
         return None
+    return key
 
 
 @lru_cache(maxsize=1024)

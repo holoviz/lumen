@@ -2632,7 +2632,7 @@ def test_a_derived_table_is_read_through_its_snapshot_and_the_current_definition
 
 
 @pytest.mark.parametrize("date_as_object", [False, True])
-@pytest.mark.parametrize("mode", ["non_null", "with_null", "empty"])
+@pytest.mark.parametrize("mode", ["non_null", "with_null", "all_null", "empty"])
 def test_arrow_fetch_df_matches_duckdb_fetch_df_across_scalar_types(date_as_object, mode):
     pytest.importorskip("pyarrow")
     source = DuckDBSource(uri=":memory:")
@@ -2647,6 +2647,8 @@ def test_arrow_fetch_df_matches_duckdb_fetch_df_across_scalar_types(date_as_obje
     )
     if mode == "with_null":
         sql = f"{base} UNION ALL SELECT " + ", ".join(["NULL"] * 17)
+    elif mode == "all_null":
+        sql = f"SELECT * FROM ({base} UNION ALL SELECT " + ", ".join(["NULL"] * 17) + ") WHERE i8 IS NULL"
     elif mode == "empty":
         sql = f"SELECT * FROM ({base}) LIMIT 0"
     else:
@@ -2655,6 +2657,71 @@ def test_arrow_fetch_df_matches_duckdb_fetch_df_across_scalar_types(date_as_obje
     actual = source.fetch(sql) if date_as_object else source.execute(sql)
     assert list(actual.dtypes) == list(expected.dtypes)
     assert actual.equals(expected)
+    single = source.execute(f"SELECT d FROM ({sql})")
+    for df in (actual, single):
+        for name in df.columns:
+            values = df[name].array
+            arr = getattr(values, "_ndarray", values)
+            if hasattr(arr, "flags"):
+                assert arr.flags.writeable, name
+
+
+@pytest.mark.parametrize("config", [{}, {"produce_arrow_string_view": True}])
+def test_all_null_varchar_matches_fetch_df_and_keeps_schema_json_safe(config):
+    pytest.importorskip("pyarrow")
+    source = DuckDBSource(uri=":memory:", config=config, tables={"t": "SELECT NULL::VARCHAR AS cat"})
+    sql = "SELECT NULL::VARCHAR AS cat, 'x'::VARCHAR AS s"
+    expected = source._connection.execute(sql).fetch_df()
+    actual = source.execute(sql)
+    assert list(actual.dtypes) == list(expected.dtypes)
+    assert actual["cat"].tolist() == [None]
+    schema = source.get_schema("t")
+    assert schema["cat"]["enum"] == [None]
+    json.dumps(schema, allow_nan=False)
+    described = source.execute("DESCRIBE SELECT 1 AS a")
+    assert described["key"].dtype == object and described["key"].tolist() == [None]
+
+
+def test_parquet_schema_stats_ignores_nested_fields_named_like_a_column(tmp_path):
+    path = tmp_path / "nested.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(
+        f"COPY (SELECT 9007199254740993::BIGINT AS x, {{'x': 1.5::DOUBLE}} AS s "
+        f"UNION ALL SELECT 9007199254740995::BIGINT, {{'x': 2.5::DOUBLE}}) TO '{path}' (FORMAT PARQUET)"
+    )
+    con.close()
+    source = DuckDBSource(tables={"t": str(path)})
+    assert source._parquet_schema_stats(str(path), ["x"]) == (2, {"x": (9007199254740993, 9007199254740995)})
+    source.close()
+
+
+def test_parquet_schema_stats_falls_back_for_a_file_without_row_groups(tmp_path):
+    path = tmp_path / "empty.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(f"COPY (SELECT 1::BIGINT AS x LIMIT 0) TO '{path}' (FORMAT PARQUET)")
+    con.close()
+    source = DuckDBSource(tables={"t": str(path)})
+    assert source._parquet_schema_stats(str(path), ["x"]) is None
+    assert source.get_schema("t")["__len__"] == 0
+    source.close()
+
+
+def test_parquet_footer_stats_are_not_used_after_the_view_is_replaced(tmp_path):
+    path = tmp_path / "data.parquet"
+    con = duckdb.connect(":memory:")
+    con.execute(f"COPY (SELECT * FROM range(1, 4) AS r(x)) TO '{path}' (FORMAT PARQUET)")
+    con.close()
+    source = DuckDBSource(tables={"t": str(path)})
+    sql_expr = source.get_sql_expr("t")
+    assert source._parquet_file_for(sql_expr) is not None
+    assert source.get_schema("t")["__len__"] == 3
+    source.execute('CREATE OR REPLACE VIEW "t" AS SELECT 100::BIGINT AS x')
+    source.clear_cache()
+    assert source._parquet_file_for(sql_expr) is None
+    schema = source.get_schema("t")
+    assert schema["__len__"] == 1
+    assert schema["x"]["inclusiveMinimum"] == schema["x"]["inclusiveMaximum"] == 100
+    source.close()
 
 
 def test_parquet_schema_stats_matches_sql_scan_and_falls_back_on_nan(tmp_path):
