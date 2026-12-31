@@ -18,10 +18,11 @@ from urllib.parse import parse_qsl, urlsplit
 
 import param
 
-from panel_flowdash import AssetStore
+from panel_flowdash import AssetStore, users as flowdash_users
 from panel_flowdash.agent import parse_models
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.project import parse_project_data
+from panel_flowdash.routing import route_url
 
 from ..config import config
 from ..sources.base import Source, source_root
@@ -33,7 +34,7 @@ from .analysis import (
 from .answers import attach_answers
 from .catalog import CATALOG_KEY, ProjectCatalog
 from .contracts import (
-    FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID,
+    DATA_ID, FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID, TABLE_ID,
 )
 from .data_section import (
     MOVED, ROUTE as DATA_ROUTE, SECTION_ID as DATA_SECTION_ID, data_section,
@@ -51,11 +52,15 @@ from .project import (
     reject_classic_data, reject_classic_spec,
 )
 from .source_registry import attach_source_registry, lineage_reads
-from .transforms import AGGREGATE_ID
+from .transforms import (
+    AGGREGATE_ID, DERIVE_ID, SELECT_ID, SORT_ID,
+)
 from .uploads import (
     UPLOAD_DIR, UPLOADS_KEY, Uploads, upload_formats,
 )
-from .views import DECKGL_ID, TABLE_VIEW_ID, VIEW_ID
+from .views import (
+    DECKGL_ID, TABLE_VIEW_ID, VIEW_ID, migrate_former_views,
+)
 
 LIBRARY = "lumen.flowdash"
 
@@ -445,6 +450,7 @@ def build_project_routes(
     strict_project: bool = True,
     static_roots: Sequence[str | os.PathLike] = (),
     url_prefix: str = "",
+    mount: str = "",
     **params: Any,
 ) -> tuple[dict[str, Any], Project]:
     """
@@ -529,6 +535,11 @@ def build_project_routes(
         All directories served as static files by an embedding server.
     url_prefix
         The server prefix for FlowDash's sign-in routes and hosted PDF URLs.
+    mount
+        The path the app is served on below ``url_prefix``, e.g. ``"/a"``,
+        so that several apps share one server, each deciding sign-in for
+        its own path; ``""`` (the default) serves it on the root. Its hosted
+        PDF routes are served under the mount too.
     **params
         Further ``FlowDashApp`` parameters. A Lumen component matching
         ``agent_sensitive_components`` also needs approval for the agent
@@ -538,6 +549,8 @@ def build_project_routes(
         ``component_libraries`` declares in ``__flowdash_agent_tools__``,
         so a library such as lumen-anndata needs no agent factory of its own.
     """
+    if mount and not hasattr(flowdash_users, "mount_gate"):
+        raise ValueError("Serving an app on a mount needs a panel-flowdash with per-app mounts.")
     root = Path(project_dir).resolve() if project_dir is not None else None
     base = root or Path.cwd()
     if project is not None and not isinstance(project, Project):
@@ -568,7 +581,7 @@ def build_project_routes(
             if project is not None or strict_project:
                 raise
             candidate = None
-    routing = {"url_prefix": url_prefix} if url_prefix else {}
+    routing = {k: v for k, v in (("url_prefix", url_prefix), ("mount", mount)) if v}
     if candidate is not None and "documents" in candidate:
         from panel_flowdash.editor import component_registry
 
@@ -578,6 +591,7 @@ def build_project_routes(
         from .contracts import TABLE_ID
         from .documents import ProjectDocuments, document_app
         from .nodes import SourceNode, SQLNode, TableNode
+        from .views import VIEW_KINDS
 
         if (
             data or analyses or analysis_access or upload_handlers or upload_dir or decision_model
@@ -593,6 +607,9 @@ def build_project_routes(
         if service is None:
             service = ProjectDocuments(candidate, static_roots)
             candidate.context[DOCUMENT_SERVICE] = service
+        elif service._mount not in (None, mount):
+            # Its hosted PDF route and sign-in gate belong to one mount.
+            raise ProjectError([candidate.problem(("documents",), "Serve a documents project on one mount.")])
         else:
             try:
                 service.check_static(static_roots)
@@ -602,6 +619,7 @@ def build_project_routes(
         _with_data_section(routing)
         registry = component_registry({
             SOURCE_ID: SourceNode, TABLE_ID: TableNode, SQL_ID: SQLNode, ANALYSIS_ID: AnalysisNode,
+            VIEW_ID: VIEW_KINDS[VIEW_ID].cls, TABLE_VIEW_ID: VIEW_KINDS[TABLE_VIEW_ID].cls,
         }, builtins=False)
         routes = app_class.build_routes(
             project_dir=str(directory), project=candidate, registry=registry,
@@ -609,7 +627,7 @@ def build_project_routes(
             include_builtin_components=False, default_title="Lumen", **chat_options,
             **routing, **({"title": title} if title else {}),
         )
-        service.capture_gate(url_prefix)
+        service.capture_gate(url_prefix, mount)
         return {
             path: _lumen_session(factory, project_dir=directory, documents=service)
             for path, factory in routes.items()
@@ -687,10 +705,12 @@ def build_project_routes(
     data = _with_data_section(params)
     if data:
         _with_moved_admin_sections(params)
+    store = AssetStore(str(db_path))
+    migrate_former_views(store)
     routes = FlowDashApp.build_routes(
         project_dir=str(directory),
         registry={},
-        store=AssetStore(str(db_path)),
+        store=store,
         component_libraries=[LIBRARY, *params.pop("component_libraries", [])],
         editor_options=editor_options,
         agent_sensitive_components=list(params.pop("agent_sensitive_components", [])),
@@ -770,6 +790,148 @@ def _with_moved_admin_sections(params: dict[str, Any]) -> None:
     params["admin_section_redirects"] = redirects
 
 
+# Built-in extensions Panel 1.12 loads cleanly on demand when a view or editor first mounts.
+# deckgl stays eager while registered: Panel 1.12's DeckGLPlotView.initialize() can otherwise
+# race with CartoLibrary when deck.gl arrives after initial page load.
+_DEFERRED_EXTENSIONS = frozenset({"codeeditor", "tabulator", "vega"})
+
+# Components whose visible tile renders a Tabulator table on initial load.
+_TABULATOR_COMPONENTS = frozenset({
+    TABLE_VIEW_ID, DATA_ID, SQL_ID, TABLE_ID, FILTER_ID, METRIC_ID,
+    ANALYSIS_ID, AGGREGATE_ID, SORT_ID, SELECT_ID, DERIVE_ID,
+})
+
+
+def _route_asset_ref(app: Any, pathname: str, search: str) -> tuple[str | None, bool]:
+    """The asset reference the initial request opens and whether title lookup applies."""
+    from panel_flowdash.app import (
+        ASSET_ROUTE_PREFIX, DASH_ROUTE_PREFIX, HOME_BROWSE, home_view,
+    )
+
+    if pathname.startswith(ASSET_ROUTE_PREFIX):
+        return pathname[len(ASSET_ROUTE_PREFIX):].strip("/") or None, False
+    if pathname.startswith(DASH_ROUTE_PREFIX):
+        return pathname[len(DASH_ROUTE_PREFIX):].strip("/") or None, False
+    if (
+        pathname == "/"
+        and not getattr(app, "_wizard_due", False)
+        and getattr(app, "home_dashboard", None)
+        and home_view(search) != HOME_BROWSE
+    ):
+        return str(app.home_dashboard), True
+    return None, False
+
+
+def _route_needed_extensions(app: Any, doc: Any) -> set[str]:
+    """Which deferred extensions the initial route renders immediately, so they stay eager."""
+    import sqlite3
+
+    import panel as pn
+
+    from panel_flowdash.asset_store import (
+        CHAT_KIND, REPORT_KIND, AssetStoreError,
+    )
+    from panel_flowdash.routing import (
+        normalize_route, route_path, url_prefix as flowdash_prefix,
+    )
+
+    if getattr(app, "_permissions_error", None) is not None:
+        return set()
+    authorize = getattr(app, "_authorize_dashboard", None)
+    if not callable(authorize):
+        return set()
+
+    location = pn.state.location
+    try:
+        pathname = route_path() if location is not None else "/"
+    except (AttributeError, RuntimeError, ValueError):
+        pathname = "/"
+    search = (getattr(location, "search", None) or "") if location is not None else ""
+    req = getattr(getattr(doc, "session_context", None), "request", None)
+    if req is not None:
+        raw_uri = getattr(req, "uri", None) or ""
+        if pathname == "/":
+            raw_path = getattr(req, "path", None) or (urlsplit(raw_uri).path if raw_uri else "")
+            if raw_path:
+                prefix = flowdash_prefix(doc)
+                if prefix and (raw_path == prefix or raw_path.startswith(f"{prefix}/")):
+                    raw_path = raw_path[len(prefix):]
+                pathname = normalize_route(raw_path)
+        if not search and raw_uri and "?" in raw_uri:
+            search = "?" + urlsplit(raw_uri).query
+    asset_ref, by_title = _route_asset_ref(app, pathname, search)
+    if not asset_ref:
+        return set()
+    store = getattr(app, "store", None)
+    if store is None:
+        return set()
+    try:
+        if by_title and hasattr(store, "find_by_id_or_title"):
+            default_allow_fn = getattr(app, "_default_allow", None)
+            default_allow = bool(default_allow_fn()) if callable(default_allow_fn) else False
+            model = store.find_by_id_or_title(
+                asset_ref, getattr(app, "_identity", None), default_allow=default_allow,
+            )
+        elif hasattr(store, "get_asset"):
+            model = store.get_asset(asset_ref)
+        else:
+            return set()
+    except (AssetStoreError, sqlite3.Error, OSError, RuntimeError, AttributeError, ValueError, TypeError):
+        return set()
+    if model is None:
+        return set()
+    kind_on = getattr(app, "_kind_on", None)
+    if callable(kind_on) and not kind_on(getattr(model, "kind", None)):
+        return set()
+    try:
+        if not authorize(model, "view"):
+            return set()
+    except (AssetStoreError, sqlite3.Error, RuntimeError, AttributeError, ValueError, TypeError):
+        return set()
+    if getattr(model, "kind", None) == CHAT_KIND:
+        return {"vega", "tabulator"}
+    if getattr(model, "kind", None) == REPORT_KIND:
+        nodes = model.nodes()
+    else:
+        all_nodes = model.nodes()
+        hidden: set[str] = set()
+        for i, item in enumerate(getattr(model, "tile_layout", None) or ()):
+            if not isinstance(item, Mapping) or item.get("visible") is not False:
+                continue
+            node_id = item.get("instance_id")
+            if node_id is None and i < len(all_nodes):
+                node_id = all_nodes[i].instance_id
+            if node_id:
+                hidden.add(node_id)
+        nodes = [node for node in all_nodes if node.instance_id not in hidden]
+    needed: set[str] = set()
+    for node in nodes:
+        if node.component_id == VIEW_ID:
+            needed.add("vega")
+        elif node.component_id in _TABULATOR_COMPONENTS:
+            needed.add("tabulator")
+    return needed
+
+
+def _trim_route_extensions(app: Any, doc: Any) -> None:
+    """Defer unused built-in JS extensions on served sessions so non-chart routes skip them."""
+    import panel as pn
+
+    from bokeh.settings import settings as bokeh_settings
+
+    if doc is None or pn.config.inline or bokeh_settings.resources(default="server") == "inline":
+        return
+    session_ctx = getattr(doc, "session_context", None)
+    if session_ctx is None or not getattr(session_ctx, "server_context", None):
+        return
+    doc_exts = pn.state._extensions_.get(doc)
+    if not doc_exts:
+        return
+    drop = _DEFERRED_EXTENSIONS - _route_needed_extensions(app, doc)
+    if drop:
+        doc_exts[:] = [ext for ext in doc_exts if ext not in drop]
+
+
 def _lumen_session(
     factory: Any, uploads: Uploads | None = None, data: bool = False,
     project_dir: Path | None = None, *, documents: Any = None,
@@ -800,6 +962,7 @@ def _lumen_session(
         if not isinstance(app, FlowDashApp):
             unserve(doc)
             return app
+        _trim_route_extensions(app, doc)
         from .access import attach_access
 
         attach_access(app)
@@ -810,7 +973,8 @@ def _lumen_session(
         if uploads is not None:
             uploads.attach(app)
             attach_source_registry(app, uploads)
-        attach_home(app, _add_data_action(app, uploads) if data else None, f"/{DATA_ROUTE}" if data else None)
+        data_url = route_url(f"/{DATA_ROUTE}") if data else None
+        attach_home(app, _add_data_action(app, uploads) if data else None, data_url)
         attach_answers(app)
         return app
 
@@ -836,9 +1000,9 @@ def _add_data_action(app: Any, uploads: Uploads | None) -> Any:
 
 # What add_text places for each kind; a call naming none is held back for any of them.
 TEXT_IDS = {"heading": "Text/Heading", "markdown": "Text/Markdown", "divider": "Text/Divider"}
-# What add_kpi and add_filter_control place besides Lumen's own nodes; lumen.agent,
-# which needs pydantic-ai, names them too.
-KPI_ID, DATA_ID = "Widgets/KPI", "Lumen/data"
+# What add_kpi, add_filter_control and add_row_map place besides Lumen's own nodes;
+# lumen.agent, which needs pydantic-ai, names them too.
+KPI_ID, EMBED_ID = "Widgets/KPI", "Data/EmbedAndProject"
 CONTROL_IDS = ("Widgets/Select", "Widgets/MultiChoice", "Widgets/RangeSlider", "Widgets/DateRange")
 
 # Lumen's agent tools that place components without FlowDash's add_node, with every
@@ -851,6 +1015,7 @@ COMPONENT_TOOLS: dict[str, tuple[str, ...]] = {
     "add_chart": (VIEW_ID,),
     "add_table": (TABLE_VIEW_ID,),
     "add_map": (DECKGL_ID,),
+    "add_row_map": (EMBED_ID, DECKGL_ID),
     "add_text": tuple(TEXT_IDS.values()),
     "add_kpi": (KPI_ID, DATA_ID, AGGREGATE_ID),
     "add_filter_control": (FILTER_ID, *CONTROL_IDS),

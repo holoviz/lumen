@@ -1,6 +1,6 @@
 """
 lumen.data must stay importable and usable without any LLM library and
-without lumen.ai, whose package __init__ loads the agents, LLM wrappers and UI.
+without lumen.ai, whose LLM wrappers pull in openai and instructor.
 """
 import ast
 import importlib.util

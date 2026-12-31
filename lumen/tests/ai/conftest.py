@@ -3,15 +3,13 @@ import sys
 import param
 import pytest
 
-try:
-    import lumen.ai  # noqa
-except ModuleNotFoundError:
-    pytest.skip("lumen.ai could not be imported, skipping tests.", allow_module_level=True)
+pytest.importorskip("instructor")
+pytest.importorskip("duckdb")
 
 from pydantic import BaseModel
 
 from lumen.ai.llm import Llm, Message
-from lumen.ai.table_stats import TableStatsStore, set_stats_store
+from lumen.data.stats import TableStatsStore, set_stats_store
 from lumen.sources.duckdb import DuckDBSource
 
 

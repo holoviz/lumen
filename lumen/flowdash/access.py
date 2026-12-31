@@ -34,6 +34,7 @@ from collections.abc import (
     Callable, Collection, Mapping, Sequence,
 )
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from panel_flowdash.auth import Identity, Permission
 
@@ -106,11 +107,29 @@ FILE_READERS = frozenset({
 # The functions a Snowflake ``TABLE(...)`` may wrap that only make rows of the values they are given,
 # as ``FLATTEN`` (read as ``EXPLODE``) does. Any other, e.g. ``RESULT_SCAN`` or ``QUERY_HISTORY``, reads data
 # the source's tables do not hold.
-VALUE_TABLE_FUNCTIONS = frozenset({"explode", "flatten", "generator", "split_to_table", "strtok_split_to_table"})
-# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, which hold
-# other people's queries and the names and statistics of every table, read as other data under access rules.
+VALUE_TABLE_FUNCTIONS = frozenset({
+    "explode", "explode_outer", "posexplode", "posexplode_outer", "inline", "inline_outer", "unnest",
+    "json_tuple", "flatten", "generator", "split_to_table", "strtok_split_to_table", "string_split",
+    "open_j_s_o_n", "json_array_elements", "jsonb_array_elements", "json_array_elements_text",
+    "jsonb_array_elements_text", "json_each", "jsonb_each", "json_each_text", "jsonb_each_text",
+    "generate_series", "exploding_generate_series", "range",
+})
+# Schemas and databases of the engine's own views, e.g. Snowflake's SNOWFLAKE.ACCOUNT_USAGE.QUERY_HISTORY, Databricks'
+# system.query.history or SQL Server's sys.dm_exec_requests, which hold other people's queries and the names and
+# statistics of every table, read as other data under access rules.
 METADATA_SCHEMAS = frozenset({"information_schema", "pg_catalog"})
-METADATA_DATABASES = {"snowflake": frozenset({"snowflake"})}
+METADATA_DIALECT_SCHEMAS = {
+    "mssql": frozenset({"sys"}), "tsql": frozenset({"sys"}),
+    "clickhouse": frozenset({"system"}),
+    "duckdb": frozenset({"md_information_schema"}),
+    "mysql": frozenset({"mysql", "performance_schema", "sys"}),
+}
+_SQL_SERVER_DATABASES = frozenset({"master", "msdb", "model", "tempdb"})
+METADATA_DATABASES = {
+    "snowflake": frozenset({"snowflake"}), "databricks": frozenset({"system"}),
+    "mssql": _SQL_SERVER_DATABASES, "tsql": _SQL_SERVER_DATABASES,
+    "trino": frozenset({"system"}),
+}
 # Characters of a table name that make DuckDB read it as a file path (``FROM 'data.csv'``).
 _PATH_CHARS = frozenset("./\\*:?")
 
@@ -1053,20 +1072,36 @@ def rows_function(rows: t.Any) -> str:
     return _function_name(call)
 
 
-def file_reads(sql: str, source: Source) -> list[str]:
+def lateral_function(lateral: t.Any) -> str | None:
     """
-    The file-reading table functions (``read_parquet``, ``glob``, ...), other
-    table functions, file paths read as tables (``FROM 'data.csv'``) and
-    Snowflake stages (``FROM @stage``) that ``sql``, a query on ``source``,
-    uses.
+    The name of what a ``LATERAL x`` or T-SQL ``CROSS/OUTER APPLY x`` reads that is not a subquery,
+    e.g. ``read_files`` for a table function, ``dbo.payroll`` for a table. None only when ``x`` is a
+    subquery (``(SELECT ...)``, ``(VALUES ...)``), whose own tables are checked; any other shape
+    gets a name that is not a value function, so the query check refuses it and it counts as a file read.
     """
+    from sqlglot import exp
+
+    call = lateral.this
+    if isinstance(call, exp.Subquery):
+        return None
+    if isinstance(call, exp.Dot) and isinstance(call.expression, exp.Func):
+        call = call.expression
+    if isinstance(call, exp.Func):
+        return _function_name(call)
+    if (func := call.find(exp.Func)) is not None:
+        return _function_name(func)
+    parts = [part.name for part in (call.flatten() if isinstance(call, exp.Dot) else [call])]
+    return ".".join(parts).lower() or type(call).__name__.lower()
+
+
+def _parse_file_reads(sql: str, dialect: t.Any) -> tuple[str, ...]:
     import sqlglot
 
     from sqlglot import exp
 
-    dialect = getattr(source, "dialect", None)
     parsed = sqlglot.parse_one(sql, read=dialect)
     databases = METADATA_DATABASES.get(str(dialect or "").lower(), frozenset())
+    schemas = METADATA_SCHEMAS | METADATA_DIALECT_SCHEMAS.get(str(dialect or "").lower(), frozenset())
     found: dict[str, None] = {}
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Var):
@@ -1075,15 +1110,36 @@ def file_reads(sql: str, source: Source) -> list[str]:
             found[_function_name(table.this)] = None
         elif _PATH_CHARS & set(table.name):
             found[table.name] = None
-        elif table.db.lower() in METADATA_SCHEMAS or (table.catalog.lower() in databases and table.db):
+        elif table.db.lower() in schemas or (table.catalog.lower() in databases and table.db):
             found[".".join(part.name for part in table.parts)] = None
     for rows in parsed.find_all(exp.TableFromRows):
         if (name := rows_function(rows)) not in VALUE_TABLE_FUNCTIONS:
             found[name] = None
+    for lateral in parsed.find_all(exp.Lateral):
+        if (name := lateral_function(lateral)) is not None and name not in VALUE_TABLE_FUNCTIONS:
+            found[name] = None
     for func in parsed.find_all(exp.Func):
         if (name := _function_name(func)) in FILE_READERS:
             found[name] = None
-    return list(found)
+    return tuple(found)
+
+
+@lru_cache(maxsize=512)
+def _file_reads(sql: str, dialect: str | None) -> tuple[str, ...]:
+    return _parse_file_reads(sql, dialect)
+
+
+def file_reads(sql: str, source: Source) -> list[str]:
+    """
+    The file-reading table functions (``read_parquet``, ``glob``, ...), other
+    table functions, file paths read as tables (``FROM 'data.csv'``) and
+    Snowflake stages (``FROM @stage``) that ``sql``, a query on ``source``,
+    uses.
+    """
+    dialect = getattr(source, "dialect", None)
+    if dialect is not None and not isinstance(dialect, str):
+        return list(_parse_file_reads(sql, dialect))
+    return list(_file_reads(sql, dialect))
 
 
 def access_denied_file_reads(reads: Sequence[str]) -> str:

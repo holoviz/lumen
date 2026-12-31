@@ -876,3 +876,13 @@ def test_sqlalchemy_boolean_filter_uses_the_dialect_literals(sqlalchemy_source, 
          patch.object(SQLAlchemySource, "fetch", return_value=pd.DataFrame()) as fetch:
         sqlalchemy_source.get("test_sql", D=value)
     assert where in fetch.call_args[0][0]
+
+
+def test_sqlite_memory_deadline_query_runs_on_the_calling_thread():
+    source = SQLAlchemySource(url='sqlite://', tables=['t'])
+    try:
+        with source._engine.begin() as conn:
+            conn.execute(text('CREATE TABLE t AS SELECT 7 AS id'))
+        assert source.execute_with_deadline('SELECT id FROM t', 0.5)['id'].tolist() == [7]
+    finally:
+        source.close()

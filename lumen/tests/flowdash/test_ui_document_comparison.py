@@ -23,6 +23,7 @@ from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.project import DOCUMENT_SERVICE, load_project
 from lumen.tests.agent import test_documents
 from lumen.tests.documents.test_index import pages
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
@@ -81,7 +82,7 @@ def test_keyboard_inspection_and_narrow_comparison(page, comparison):
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('Compare guidance and capex across the three quarterly reports.')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     matrix = page.get_by_role('table', name='Document comparison')
     expect(matrix).to_be_visible(timeout=15000)
     expect(matrix.get_by_role('columnheader')).to_have_text(['Report', 'Guidance', 'Capex'])
@@ -98,7 +99,7 @@ def test_keyboard_inspection_and_narrow_comparison(page, comparison):
     expect(page.get_by_role('tooltip')).to_contain_text('Q2 report.pdf')
     badge.press('Enter')
     expect(page.get_by_text('Capex $14M', exact=True)).to_be_visible()
-    expect(page.get_by_text('Page 2 · PDF text', exact=False)).to_contain_text('Q2 report.pdf')
+    expect(page.locator('.lumen-citation-meta-line').first).to_have_text('Q2 report.pdf · p. 2')
     _shot(page, 'inspector')
     page.get_by_role('button', name='Close inspector').click()
     page.set_viewport_size({'width': 390, 'height': 844})

@@ -1,3 +1,6 @@
+import gc
+import weakref
+
 import pytest
 import yaml
 
@@ -9,8 +12,8 @@ from panel_flowdash.agent import (
 )
 
 from lumen.flowdash import (
-    COMPONENTS, DATA_ID, FILTER_ID, SOURCE_ALIASES_KEY, SOURCE_ID, SOURCES_KEY,
-    TABLE_ID, VIEW_ID, bind_source,
+    COMPONENTS, DATA_ID, FILTER_ID, SORT_ID, SOURCE_ALIASES_KEY, SOURCE_ID,
+    SOURCES_KEY, TABLE_ID, VIEW_ID, bind_source,
 )
 from lumen.flowdash.contracts import ref_nodes, usages
 from lumen.flowdash.run import (
@@ -62,7 +65,7 @@ def test_a_table_node_reads_a_table_of_the_source_its_ref_names(source):
     ops = editor({"shop": source})
     ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
     ops.add_node(VIEW_ID, {"spec": BAR}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     pipeline = ops.node_output("sales.pipeline")
     assert isinstance(pipeline, Pipeline) and pipeline.source is source and pipeline.table == "sales"
     assert sorted(pipeline.data["amount"]) == [5, 10, 20]
@@ -140,17 +143,69 @@ def test_the_dashboard_refresh_reads_a_ref_source_again(source):
     assert cleared and ops.node_output("sales.pipeline") is not before
 
 
+def _watchers(source):
+    return len({id(w) for names in source.param.watchers.values() for ws in names.values() for w in ws})
+
+
+def test_the_dashboard_refresh_clears_a_shared_source_once_and_releases_replaced_pipelines():
+    source = DuckDBSource(uri=":memory:")
+    source.connection.execute("CREATE TABLE orders AS SELECT i, i % 2 AS odd FROM range(4) r(i)")
+    ops = editor({"shop": source})
+    for name in ("a", "b", "c"):
+        ops.add_node(TABLE_ID, {"ref": "shop", "table": "orders"}, name=name)
+    ops.add_node(SORT_ID, {"by": ["i"], "descending": True}, name="sorted")
+    ops.connect("a.pipeline", "sorted.pipeline")
+    ops.add_node(FILTER_ID, {"field": "odd"}, name="only_odd")
+    ops.connect("sorted.result", "only_odd.pipeline")
+    ops.add_node(DATA_ID, {}, name="rows")
+    ops.connect("only_odd.filtered", "rows.pipeline")
+    instance(ops, "only_odd").value = 1
+    assert ops.node_output("rows.data")["i"].tolist() == [3, 1]
+    watchers = _watchers(source)
+    replaced = [weakref.ref(ops.node_output(f"{name}.pipeline")) for name in ("a", "b", "c")]
+    replaced += [weakref.ref(ops.node_output(port)) for port in ("sorted.result", "only_odd.filtered")]
+    clear = source.clear_cache
+    cleared = []
+
+    def counted(*events):
+        cleared.append(events)
+        clear(*events)
+
+    source.clear_cache = counted
+    source.connection.execute("INSERT INTO orders VALUES (5, 1)")
+    ops.editor.refresh = True
+    assert len(cleared) == 1
+    assert ops.node_output("rows.data")["i"].tolist() == [5, 3, 1]
+    gc.collect()
+    assert [ref() for ref in replaced] == [None] * 5
+    assert _watchers(source) == watchers
+
+
+def test_node_pipelines_do_not_watch_their_source_but_a_standalone_pipeline_does(source):
+    ops = editor({"shop": source})
+    ops.add_node(TABLE_ID, {"ref": "shop", "table": "sales"}, name="sales")
+    before = _watchers(source)
+    standalone = Pipeline(source=source, table="sales")
+    assert _watchers(source) == before + 1
+    updates = []
+    standalone.param.watch(updates.append, "data")
+    assert len(standalone.data) == 3
+    source.tables = {**source.tables, "sales": "SELECT 'C' AS category, 1 AS amount"}
+    assert updates and list(standalone.data["category"]) == ["C"]
+    assert list(ops.node_output("sales.pipeline").data["category"]) == ["C"]
+
+
 def one_table(**config):
     return {
         "flowdash": 4,
         "nodes": {
             "sales": {"component": "Lumen/table", "config": {"ref": "data", "table": "sales", **config}},
             "only_a": {"component": "Lumen/filter", "config": {"field": "category"}},
-            "chart": {"component": "Lumen/view", "config": {"spec": BAR}},
+            "chart": {"component": "Views/VegaLite", "config": {"spec": BAR}},
         },
         "edges": [
             {"from": "sales.pipeline", "to": "only_a.pipeline"},
-            {"from": "only_a.filtered", "to": "chart.pipeline"},
+            {"from": "only_a.filtered", "to": "chart.data"},
         ],
     }
 
@@ -190,6 +245,18 @@ def test_run_binds_a_table_nodes_ref(source, tmp_path):
     assert report.exit_code == CONTRACT
     assert {"node": "only_a", "message": "Table 'sales' has no column 'category'."} in report.problems
     assert run_dashboard("flowdash: 99\n").exit_code == USAGE
+
+
+def test_run_draws_a_former_lumen_chart_as_a_flowdash_chart(tmp_path):
+    doc = one_table()
+    doc["nodes"]["chart"]["component"] = "Lumen/view"
+    doc["edges"] = [*doc["edges"][:-1], {"from": "only_a.filtered", "to": "chart.pipeline"}]
+    path = tmp_path / "sales.csv"
+    path.write_text("category,amount\nA,1\nB,2\n")
+    report = run_dashboard(yaml.safe_dump(doc), sources={"data": str(path)})
+    assert report.exit_code == OK, report
+    assert report.nodes["chart"]["component"] == VIEW_ID
+    assert report.nodes["chart"]["status"] == "ok"
 
 
 def test_table_nodes_list_after_filters_and_data(source):

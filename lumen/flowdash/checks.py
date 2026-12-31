@@ -13,6 +13,7 @@ import weakref
 
 from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import Future
 from typing import Any
 
 import sqlglot
@@ -22,14 +23,13 @@ from panel_flowdash.config_check import (
 )
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
-from sqlglot.optimizer.qualify import qualify
 from sqlglot.tokens import TokenType
 
 from .._vegalite import (
     extract_transform_as_keys, prepare_vegalite_spec, validate_vegalite_spec,
     vegalite_field_references,
 )
-from ..data.sql import validate_read_only_sql
+from ..data.sql import _parse_read_only_sql, validate_read_only_sql
 from ..data.sql_names import nearest
 from ..data.utils import ANSI_ESCAPE, format_tool_error
 from ..sources.base import BaseSQLSource, QueryTimeoutError
@@ -48,10 +48,17 @@ PROBE_TIMEOUT = 3
 # Queries the engine accepted, remembered per source, so a change of a SQL
 # node's limit or table does not ask the engine again about the same query.
 PROBE_CACHE_SIZE = 32
+CHECK_CACHE_SIZE = 512
 
 _GUARD = threading.Lock()
-_PROBE_LOCKS: weakref.WeakKeyDictionary[BaseSQLSource, threading.Lock] = weakref.WeakKeyDictionary()
+# The last probe of each source to run, done once it has: the next one waits for it.
+_PROBE_TURNS: weakref.WeakKeyDictionary[BaseSQLSource, Future] = weakref.WeakKeyDictionary()
+# The relations a query on each source may use, with the table definitions they were read from.
+_RELATIONS: weakref.WeakKeyDictionary[BaseSQLSource, tuple[Any, tuple[frozenset, frozenset]]] = weakref.WeakKeyDictionary()
 _PROBED: weakref.WeakKeyDictionary[BaseSQLSource, OrderedDict[tuple[str, str], None]] = weakref.WeakKeyDictionary()
+_CHECKED_QUERIES: weakref.WeakKeyDictionary[BaseSQLSource, OrderedDict[tuple[str, str | None, Any], None]] = (
+    weakref.WeakKeyDictionary()
+)
 
 # Keys whose value makes a Vega-Lite chart fetch or link to something.
 URL_KEYS = ("url", "href", "baseURL")
@@ -70,19 +77,65 @@ DENIED_FUNCTIONS = frozenset({
     "pg_reload_conf", "pg_terminate_backend", "pg_cancel_backend",
     # DuckDB: the secrets the engine holds and the databases it has attached
     "which_secret", "duckdb_secrets", "pragma_database_list",
+    # Databricks: secrets, static Java methods, the storage paths of a table's files, outbound
+    # requests and model endpoints, Avro/Protobuf codecs that can read descriptor files or call a
+    # schema registry, and the metastore, sharing recipient and session. Its table functions
+    # (read_files, read_kafka, list_secrets, event_log, ...) are refused as tables the source does not list.
+    "secret", "try_secret", "reflect", "try_reflect", "java_method",
+    "input_file_name", "input_file_block_start", "input_file_block_length", "http_request",
+    "from_avro", "to_avro", "from_protobuf", "to_protobuf", "current_metastore", "current_version",
+    "current_recipient", "current_timezone", "is_member", "is_account_group_member",
+    # SQL Server: definitions, metadata and files of objects the query does not name, keys and
+    # certificates, and the server's settings, logins and identity
+    "object_definition", "object_id", "object_name", "object_schema_name", "schema_id", "col_name",
+    "col_length", "index_col", "ident_current", "stats_date", "file_name", "file_id", "file_idex",
+    "filegroup_name", "filegroup_id", "db_name", "db_id", "original_db_name", "host_name", "host_id",
+    "original_login", "has_perms_by_name", "has_dbaccess", "permissions", "user_name", "user_id",
+    "database_principal_id", "app_name", "session_context", "context_info", "is_srvrolemember",
+    "is_rolemember", "current_request_id", "current_transaction_id", "certencoded", "certprivatekey",
+    "cert_id", "key_id", "key_guid", "key_name", "asymkey_id", "signbycert", "signbyasymkey",
+    "pwdcompare", "pwdencrypt",
+    # MySQL and MariaDB: files on the database server and the session
+    "load_file", "connection_id", "system_user",
+    # SQL Server: the login, the server and object definitions
+    "suser_name", "suser_sname", "suser_id", "suser_sid",
+    "serverproperty", "databasepropertyex", "connectionproperty",
+    "objectproperty", "objectpropertyex",
+    "columnproperty", "schema_name", "type_id", "type_name",
+    "typeproperty", "indexproperty", "indexkey_property",
+    # ClickHouse: the session, the server's settings and files
+    "currentuser", "currentdatabase", "currentschemas", "currentprofiles", "currentroles",
+    "enabledprofiles", "enabledroles", "defaultprofiles", "defaultroles", "getsetting",
+    "getsettingordefault", "getmacro", "getserverport", "hostname", "fqdn", "serveruuid", "displayname",
+    "getclienthttpheader", "file",
 })
 
 # Families of the denied functions above, by name prefix or suffix, e.g.
 # query_to_xml and table_to_xmlschema, pg_ls_dir and pg_ls_logdir, pg_file_write
-# and pg_file_unlink, lo_import and lo_export, or dblink_exec.
-DENIED_PREFIXES = ("pg_ls_", "pg_file_", "dblink", "lo_", "system$")
-DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema")
+# and pg_file_unlink, lo_import and lo_export, dblink_exec, Databricks' ai_* model functions,
+# SQL Server's suser_sid and suser_sname logins, decryptbykey and decryptbycert, its serverproperty,
+# loginproperty, sessionproperty, objectpropertyex and other *property readers, or ClickHouse's dictGet and
+# dictGetString, which read dictionaries the query does not name.
+DENIED_PREFIXES = (
+    "pg_ls_", "pg_file_", "dblink", "lo_", "system$", "ai_", "suser_", "decryptby",
+    "dictget", "dicthas", "dictisin", "joinget", "filesystem",
+    # ClickHouse's structure probes
+    "hascolumnin",
+)
+DENIED_SUFFIXES = ("_to_xml", "_to_xmlschema", "_to_xml_and_xmlschema", "property", "propertyex")
 
 
 def denied_function(name: str) -> bool:
     """Whether a query may not call the scalar function ``name`` (lowercase)."""
-    return name in DENIED_FUNCTIONS or name.startswith(DENIED_PREFIXES) or name.endswith(DENIED_SUFFIXES)
+    return (
+        name in DENIED_FUNCTIONS
+        or name.startswith(DENIED_PREFIXES)
+        or name.endswith(DENIED_SUFFIXES)
+        or "setting" in name
+    )
 
+
+_MYSQL_EXECUTABLE_COMMENT_RE = re.compile(r"/\*\s*(?:M?!|\+)", re.IGNORECASE)
 _CANDIDATE_BINDINGS_RE = re.compile(r'Candidate bindings:\s*(?::\s*)?"([^"]+)"')
 _LINE_BLOCK_RE = re.compile(
     r"(?m)^(?P<prefix>LINE\s+(?P<line>\d+):\s?)(?P<snippet>[^\n]*)\n(?P<carets>[ \t]*\^+)"
@@ -354,12 +407,26 @@ def _read(dialect: str) -> str | None:
     return None if dialect == "any" else dialect
 
 
-def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
-    """
-    The table names a query on ``source`` may use, and the table functions
-    and file references it may use because a declared table is defined by
-    one, e.g. ``read_csv('orders.csv')``.
-    """
+def _tables_token(source: Any) -> Any:
+    """What tells one set of ``source``'s table definitions from another, without reading the tables."""
+    tables = getattr(source, "tables", None)
+    if isinstance(tables, dict):
+        return tuple((k, v if isinstance(v, str) else id(v)) for k, v in tables.items())
+    if isinstance(tables, list):
+        return tuple(tables)
+    return tables
+
+
+def _relations_key(source: BaseSQLSource) -> tuple[Any, int]:
+    return (_tables_token(source), getattr(source, "_cache_generation", 0))
+
+
+def _relations_cached(source: BaseSQLSource) -> tuple[Any, frozenset[str], frozenset[str]]:
+    key = _relations_key(source)
+    with _GUARD:
+        cached = _RELATIONS.get(source)
+    if cached is not None and cached[0] == key:
+        return key, cached[1][0], cached[1][1]
     names = {table.lower() for table in source.get_tables()}
     functions = set()
     tables = source.tables if isinstance(source.tables, dict) else {}
@@ -378,24 +445,39 @@ def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
                 names.add(item.name.lower())
             else:
                 functions.add(item.sql(dialect=_read(source.dialect)))
-    return names, functions
+    frozen_names, frozen_functions = frozenset(names), frozenset(functions)
+    with _GUARD:
+        _RELATIONS[source] = (key, (frozen_names, frozen_functions))
+    return key, frozen_names, frozen_functions
+
+
+def _relations(source: BaseSQLSource) -> tuple[set[str], set[str]]:
+    """
+    The table names a query on ``source`` may use, and the table functions
+    and file references it may use because a declared table is defined by
+    one, e.g. ``read_csv('orders.csv')``. They are read again once the
+    source's table definitions change, its cache is cleared, e.g. by a
+    refresh or ``add_table``, or ``forget_probes`` is called; a table made
+    in the engine's catalog in between is refused until then.
+    """
+    _, names, functions = _relations_cached(source)
+    return set(names), set(functions)
 
 
 def _function_name(func: exp.Func) -> str:
     return (func.name if isinstance(func, exp.Anonymous) else func.sql_name()).lower()
 
 
-def _without_ctes(node: exp.Expression) -> exp.Expression:
-    node = node.copy()
-    for with_ in list(node.find_all(exp.With)):
-        with_.pop()
-    return node
+def _tables_outside_ctes(node: exp.Expression):
+    for child in node.walk(prune=lambda n: isinstance(n, exp.With)):
+        if isinstance(child, exp.Table):
+            yield child
 
 
 def _reads_a_table(parsed: exp.Expression, ctes: dict[str, exp.Expression]) -> bool:
     """Whether the result of ``parsed`` depends on a table, following CTE references into their bodies."""
     def reads(node, visiting):
-        for table in _without_ctes(node).find_all(exp.Table):
+        for table in _tables_outside_ctes(node):
             name = table.name.lower()
             if isinstance(table.this, exp.Identifier) and not table.db and name in ctes:
                 if name not in visiting and reads(ctes[name], visiting | {name}):
@@ -407,7 +489,7 @@ def _reads_a_table(parsed: exp.Expression, ctes: dict[str, exp.Expression]) -> b
     return reads(parsed, frozenset())
 
 
-def _declared(table: exp.Table, names: set[str]) -> bool:
+def _declared(table: exp.Table, names: set[str] | frozenset[str]) -> bool:
     """Whether ``table`` names a declared table, bare or qualified with the default schema and catalog."""
     if table.name.lower() not in names:
         return ".".join(part.name for part in table.parts).lower() in names
@@ -436,9 +518,27 @@ def check_query(
     Whether the query may read the tables it names is left to
     ``sql_access_denial`` and ``hidden_reads``.
     """
-    validate_read_only_sql(sql, source.dialect)
     dialect = _read(source.dialect)
-    parsed = sqlglot.parse_one(sql, read=dialect)
+    cache_key: tuple[str, str | None, Any] | None = None
+    try:
+        rel_key = _relations_key(source)
+        cache_key = (sql, dialect, rel_key)
+        hash(cache_key)
+    except TypeError:
+        cache_key = None
+    if cache_key is not None:
+        with _GUARD:
+            checked = _CHECKED_QUERIES.get(source)
+            if checked is not None and cache_key in checked:
+                checked.move_to_end(cache_key)
+                return
+    parsed = _parse_read_only_sql(sql, source.dialect)
+    if dialect == "mysql" and _MYSQL_EXECUTABLE_COMMENT_RE.search(sql):
+        # MySQL and MariaDB run the body of /*! ... */, /*M! ... */ and optimizer-hint comments, which sqlglot
+        # parses as plain comments, so nothing inside them has been checked.
+        raise _DiagnosticError(CheckDiagnostic(
+            "The query has a comment MySQL executes (/*! ... */, /*M! ... */ or /*+ ... */).", field="sql",
+        ))
     ctes = {cte.alias_or_name.lower(): cte.this for cte in parsed.find_all(exp.CTE)}
     if not _reads_a_table(parsed, ctes):
         raise ValueError("The query reads no table. Select from the source's tables instead of returning literal values.")
@@ -454,7 +554,28 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
-    names, functions = _relations(source)
+    # T-SQL's @@VERSION, @@SERVERNAME and the like read the engine's settings, as ``version`` does.
+    # MySQL's @@version parses as a bare SessionParameter, T-SQL's as a Parameter around one.
+    for param in (*parsed.find_all(exp.Parameter), *parsed.find_all(exp.SessionParameter)):
+        if isinstance(param, exp.SessionParameter) or isinstance(param.this, (exp.Parameter, exp.SessionParameter)):
+            var = param.find(exp.Var)
+            name = var.name if var else ""
+            line, column, end_column = _locate_token(sql, f"@@{name}", dialect=dialect)
+            raise _DiagnosticError(CheckDiagnostic(
+                f"The query reads @@{name}, a setting or variable of the engine.",
+                line=line,
+                column=column,
+                end_column=end_column,
+                field="sql",
+            ))
+    if any(select.args.get("settings") for select in parsed.find_all(exp.Select)):
+        # ClickHouse's SELECT ... SETTINGS changes the engine's settings for the query.
+        raise _DiagnosticError(CheckDiagnostic("The query changes the engine's settings.", field="sql"))
+    if any(select.args.get("format") for select in parsed.find_all(exp.Select)):
+        raise _DiagnosticError(CheckDiagnostic("The query sets the output format.", field="sql"))
+    if any(select.args.get("locks") for select in parsed.find_all(exp.Select)):
+        raise _DiagnosticError(CheckDiagnostic("The query locks rows (FOR UPDATE or FOR SHARE).", field="sql"))
+    rel_key, names, functions = _relations_cached(source)
     for table in parsed.find_all(exp.Table):
         if isinstance(table.this, exp.Identifier):
             if (not table.db and table.name.lower() in ctes) or _declared(table, names):
@@ -491,7 +612,25 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
-    from .access import VALUE_TABLE_FUNCTIONS, rows_function
+    from .access import VALUE_TABLE_FUNCTIONS, lateral_function, rows_function
+
+    # ``, LATERAL f(...)`` and T-SQL ``CROSS APPLY f(...)`` call table functions as FROM does.
+    for lateral in parsed.find_all(exp.Lateral):
+        name = lateral_function(lateral)
+        if name is None or name in VALUE_TABLE_FUNCTIONS:
+            continue
+        call = lateral.this.sql(dialect=dialect)
+        if call in functions:
+            continue
+        line, column, end_column = _locate_token(sql, name, dialect=dialect, is_call=True)
+        raise _DiagnosticError(CheckDiagnostic(
+            f"The query calls {call}; queries may only read the "
+            f"source's tables: {_names(_listed(source, context, assistant))}.",
+            line=line,
+            column=column,
+            end_column=end_column,
+            field="sql",
+        ))
 
     # Snowflake's TABLE(...), e.g. TABLE(RESULT_SCAN(LAST_QUERY_ID())), holds no Table to check above.
     for rows in parsed.find_all(exp.TableFromRows):
@@ -508,6 +647,16 @@ def check_query(
                 end_column=end_column,
                 field="sql",
             ))
+    if cache_key is not None and rel_key == cache_key[2]:
+        try:
+            with _GUARD:
+                checked = _CHECKED_QUERIES.setdefault(source, OrderedDict())
+                checked[cache_key] = None
+                checked.move_to_end(cache_key)
+                while len(checked) > CHECK_CACHE_SIZE:
+                    checked.popitem(last=False)
+        except TypeError:
+            pass
 
 
 def _transform_fields(spec: Any) -> set[str]:
@@ -661,6 +810,8 @@ def check_columns(sql: str, source: BaseSQLSource) -> None:
         if not isinstance(columns, dict):
             return
         schema[name] = {str(column).lower(): "UNKNOWN" for column in columns if column != "__len__"}
+    from sqlglot.optimizer.qualify import qualify
+
     try:
         qualify(parsed.transform(_folded), schema=schema, validate_qualify_columns=True)
     except OptimizeError as exc:
@@ -719,18 +870,21 @@ async def probe_query(sql: str, source: BaseSQLSource, timeout: float | None = N
     probe = SQLLimit(limit=0, write=source.dialect, identify=False).apply(statement)
     # A table the host redefines makes the queries accepted before unknown again.
     key = (statement, repr(source.tables))
+    turn: Future = Future()
     with _GUARD:
         probed = _PROBED.setdefault(source, OrderedDict())
-        lock = _PROBE_LOCKS.setdefault(source, threading.Lock())
         if key in probed:
             probed.move_to_end(key)
             return None
+        previous = _PROBE_TURNS.get(source)
+        _PROBE_TURNS[source] = turn
     deadline = time.monotonic() + timeout
-    while not lock.acquire(blocking=False):
-        if time.monotonic() >= deadline:
-            raise QueryTimeoutError(f"The engine did not get to the query within {timeout} seconds.")
-        await asyncio.sleep(0.02)
     try:
+        if previous is not None and not previous.done():
+            # Waited for on any event loop or thread, and never cancelled: the probe after this one waits for it too.
+            waited, _ = await asyncio.wait({asyncio.wrap_future(previous)}, timeout=max(deadline - time.monotonic(), 0))
+            if not waited:
+                raise QueryTimeoutError(f"The engine did not get to the query within {timeout} seconds.")
         await source.execute_with_timeout(probe, max(deadline - time.monotonic(), 0.01))
     except QueryTimeoutError:
         raise
@@ -739,7 +893,10 @@ async def probe_query(sql: str, source: BaseSQLSource, timeout: float | None = N
     else:
         problem = None
     finally:
-        lock.release()
+        if previous is None or previous.done():
+            turn.set_result(None)
+        else:
+            previous.add_done_callback(lambda _: turn.set_result(None))
     if problem is None:
         with _GUARD:
             probed[key] = None
@@ -749,9 +906,11 @@ async def probe_query(sql: str, source: BaseSQLSource, timeout: float | None = N
 
 
 def forget_probes(source: BaseSQLSource) -> None:
-    """Forget the queries ``source``'s engine accepted, e.g. when the dashboard refreshes."""
+    """Forget the queries ``source``'s engine accepted and the tables it has, e.g. when the dashboard refreshes."""
     with _GUARD:
         _PROBED.pop(source, None)
+        _RELATIONS.pop(source, None)
+        _CHECKED_QUERIES.pop(source, None)
 
 
 def check_unbound_sql(sql: str) -> None:

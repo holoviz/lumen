@@ -268,7 +268,7 @@ Shows all available flags including Panel server options.
 
 ### Ask about local PDFs
 
-On a trusted, single-user POSIX computer, put up to ten PDFs (10 MiB total) in `reports/`. Run this from a directory without a `flowdash.yaml`. The example uses a [running Ollama model](local_models.md).
+On a trusted, single-user POSIX computer, put up to ten PDFs (10 MiB total) in `reports/`. Run this from a directory without a `flowdash.yaml`. The example uses a [running Ollama model](../how-to/models/local-models.md).
 
 ``` bash
 pip install 'lumen[docs]'

@@ -18,7 +18,7 @@ hide:
 
 Lumen connects to your sources, runs SQL where the data lives and works with the model you choose. Dashboards draw hundreds of millions of points with datashader, and every chart, card and map answers the same brush.
 
-[:material-play: Get started](quick_start.md){ .md-button .md-button--primary }
+[:material-play: Get started](get-started/install.md){ .md-button .md-button--primary }
 [Explore 232M ship positions](https://panel-extensions.github.io/panel-flowdash/examples/ship-traffic/){ .md-button }
 
 ```bash
@@ -77,7 +77,7 @@ Questions are suggested from your tables. Each answer is kept as a chat, with it
 
 ![A chat answer quoting a PDF with a numbered source and its citation popover](assets/images/landing/document-citation.webp){ .lumen-shot--dim }
 
-<p class="lumen-card__title" markdown>[Chat with your documents](configuration/flowdash.md#enable-documents-in-a-signed-in-project)</p>
+<p class="lumen-card__title" markdown>[Chat with your documents](how-to/share/signed-in-documents.md)</p>
 
 Ask about PDFs and get numbered sources. Every quote is checked against the page it cites.
 
@@ -99,7 +99,7 @@ Add an answer to a dashboard or a report, or ask the assistant to build one from
 ![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-light.webp#only-light)
 ![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-dark.webp#only-dark)
 
-<p class="lumen-card__title" markdown>[Share one set of definitions](configuration/flowdash.md#metrics)</p>
+<p class="lumen-card__title" markdown>[Share one set of definitions](how-to/data/metrics.md)</p>
 
 Metrics live in `flowdash.yaml`, are checked when the app starts and are used by every dashboard and the assistant.
 
@@ -189,19 +189,19 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-rocket-launch-outline:</span>Install and run</p>
 <p markdown>Serve a CSV with a model in one command, then your own data.</p>
-<p class="lumen-card__links" markdown>[Install and run](quick_start.md) [First dashboard](get-started/first-dashboard.md)</p>
+<p class="lumen-card__links" markdown>[Install and run](get-started/install.md) [First dashboard](get-started/first-dashboard.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-database-outline:</span>Connect data</p>
 <p markdown>Files, DuckDB, PostgreSQL, Snowflake, BigQuery, metrics and the catalog.</p>
-<p class="lumen-card__links" markdown>[SQL databases](configuration/sources.md#database-connections) [Metrics](configuration/flowdash.md#metrics) [Catalog](how-to/data/catalog.md)</p>
+<p class="lumen-card__links" markdown>[SQL databases](how-to/data/sql-databases.md) [Metrics](how-to/data/metrics.md) [Catalog](how-to/data/catalog.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-forum-outline:</span>Chat with data and documents</p>
 <p markdown>Ask, check the steps and SQL, and cite PDFs page by page.</p>
-<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](configuration/flowdash.md#upload-private-pdfs)</p>
+<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](how-to/chat/add-pdfs.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
@@ -213,19 +213,19 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-shield-account-outline:</span>Share, permissions and deploy</p>
 <p markdown>Access rules per source, table and metric; sign-in; a cloud deploy.</p>
-<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Deploy](how-to/share/deploy.md)</p>
+<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Sign in](how-to/share/sign-in.md) [Deploy](how-to/share/deploy.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-brain:</span>Models and providers</p>
 <p markdown>OpenAI, Anthropic, OpenRouter or a local model through Ollama.</p>
-<p class="lumen-card__links" markdown>[Choose models](configuration/llm_providers.md) [Local models](configuration/local_models.md)</p>
+<p class="lumen-card__links" markdown>[Choose models](how-to/models/providers.md) [Local models](how-to/models/local-models.md) [Evaluate](how-to/models/evaluate.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-puzzle-outline:</span>Extend</p>
 <p markdown>Analyses in Python, new sources, tools through MCP, your own components.</p>
-<p class="lumen-card__links" markdown>[Write an analysis](configuration/analyses.md) [Embed](configuration/flowdash.md#in-your-own-app)</p>
+<p class="lumen-card__links" markdown>[Write an analysis](how-to/extend/analyses.md) [Embed](how-to/extend/embed.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
@@ -252,7 +252,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 Until Lumen 2.0 is released, `pip install lumen` gets 1.x. Lumen 2.0 also needs an unreleased panel-flowdash, which builds its components with esbuild, so install both from git with Node.js and `esbuild` on your `PATH`:
 
 ```bash
-pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@69a95df007a2a863b9143694b65efb31f7f443c0" "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
+pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@b64ec738b07e88d8e6e92a2b714bb6f8412f15c5" "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
 ```
 
 </div>

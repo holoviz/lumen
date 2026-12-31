@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 import param
 
-from lumen.ai.analysis import Analysis
+from lumen.analysis import Analysis
 # Internal: Lumen has no public way yet to build the sources `lumen serve` puts in an app's context.
 from lumen.flowdash.app import resolve_sources
 

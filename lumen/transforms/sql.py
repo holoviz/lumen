@@ -5,6 +5,7 @@ import pathlib
 import re
 
 from copy import deepcopy
+from functools import lru_cache
 from typing import ClassVar
 
 import numpy as np
@@ -20,7 +21,6 @@ from sqlglot.expressions import (
     ReadCSV, Select, Semicolon, Star, Subquery, Table, TableAlias, TableSample,
     and_, func, or_, replace_placeholders, select, to_identifier,
 )
-from sqlglot.optimizer import optimize
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import detect_file_encoding
@@ -28,8 +28,13 @@ from .base import (
     Range, Transform, _is_range, parse_conditions, spec_conditions,
 )
 
-Dialect.classes['postgresql'] = Dialect.get('postgres')
-Dialect.classes['mssql'] = Dialect.get('tsql')
+# Register into _classes when available so accessing Dialect.classes does not
+# eagerly import every sqlglot dialect (and sqlglot.optimizer.annotate_types).
+_dialect_classes = getattr(Dialect, '_classes', None)
+if _dialect_classes is None:
+    _dialect_classes = Dialect.classes
+_dialect_classes['postgresql'] = Dialect.get('postgres')
+_dialect_classes['mssql'] = Dialect.get('tsql')
 
 #: Dialects known to support aggregating distinct values into an array, i.e.
 #: `ARRAY_AGG(DISTINCT col)`, which `SQLSchemaStats` depends on.
@@ -186,14 +191,16 @@ class SQLTransform(Transform):
         Expression
             A modified expression that includes the file encoding.
         """
+        if not isinstance(expression, ReadCSV):
+            return expression
+        literal = expression.find(SQLLiteral) or SQLLiteral()
+        if pathlib.Path(literal.this).suffix.lower() != ".csv" or "encoding" in literal.this:
+            return expression
         expr = deepcopy(expression)
-        if isinstance(expr, ReadCSV):
-            read_csv = expr.find(ReadCSV) or ReadCSV()
-            literal = read_csv.find(SQLLiteral) or SQLLiteral()
-            if pathlib.Path(literal.this).suffix.lower() == ".csv" and "encoding" not in literal.this:
-                encoding = detect_file_encoding(file_obj=literal.this)
-                expr.find(ReadCSV).find(SQLLiteral).replace(Identifier(this=f"'{literal.this}', encoding='{encoding}'", is_string=literal.is_string))
-
+        encoding = detect_file_encoding(file_obj=literal.this)
+        expr.find(ReadCSV).find(SQLLiteral).replace(
+            Identifier(this=f"'{literal.this}', encoding='{encoding}'", is_string=literal.is_string)
+        )
         return expr
 
     def _to_subquery(self, expression: Expression, alias: str = "subquery") -> Expression:
@@ -236,6 +243,8 @@ class SQLTransform(Transform):
             SQL string representation
         """
         if self.optimize:
+            from sqlglot.optimizer import optimize
+
             # No schema is available here, and sqlglot >= 30.22 raises on any
             # column it cannot resolve without one.
             expression = optimize(
@@ -452,6 +461,68 @@ class SQLGroupBy(SQLTransform):
         return self.to_sql(expression)
 
 
+@lru_cache(maxsize=1024)
+def _parsed_expression(text: str, dialect: str | None) -> Expression:
+    """
+    A metric's measure, dimension or condition parsed, shared by every
+    aggregation that uses it: copy it before changing it.
+    """
+    return sqlglot.parse_one(text, read=dialect)
+
+
+def _metric_aggregate_key(
+    transform: MetricAggregate, sql_in: str,
+) -> tuple | None:
+    if type(transform) is not MetricAggregate:
+        return None
+    try:
+        key = (
+            sql_in,
+            transform.read,
+            transform.write,
+            transform.identify,
+            transform.pretty,
+            transform.comments,
+            transform.optimize,
+            transform.unsupported_level,
+            transform.error_level,
+            tuple((name, expr) for name, expr in transform.dimensions),
+            tuple((name, expr) for name, expr in transform.measures),
+            tuple(transform.where),
+            tuple((name, bool(desc)) for name, desc in transform.order_by),
+            transform.limit,
+        )
+        hash(key)
+    except (TypeError, ValueError):
+        return None
+    return key
+
+
+@lru_cache(maxsize=1024)
+def _compile_metric_aggregate(
+    sql_in: str,
+    read: str | None,
+    write: str | None,
+    identify: bool,
+    pretty: bool,
+    comments: bool,
+    optimize_flag: bool,
+    unsupported_level: sqlglot.ErrorLevel,
+    error_level: sqlglot.ErrorLevel,
+    dimensions: tuple[tuple[str, str], ...],
+    measures: tuple[tuple[str, str], ...],
+    where: tuple[str, ...],
+    order_by: tuple[tuple[str, bool], ...],
+    limit: int | None,
+) -> str:
+    transform = MetricAggregate(
+        read=read, write=write, identify=identify, pretty=pretty,
+        comments=comments, optimize=optimize_flag,
+        unsupported_level=unsupported_level, error_level=error_level,
+    )
+    return transform._compile(sql_in, dimensions, measures, where, order_by, limit)
+
+
 class MetricAggregate(SQLTransform):
     """
     Aggregates the input query by named expressions, as a metric defines
@@ -487,28 +558,34 @@ class MetricAggregate(SQLTransform):
 
     transform_type: ClassVar[str] = 'sql_metric_aggregate'
 
+    def _compile(
+        self, sql_in: str, dimensions, measures, where, order_by, limit: int | None,
+    ) -> str:
+        def parsed(text: str) -> Expression:
+            return _parsed_expression(text, self.read).copy()
+
+        subquery = self._to_subquery(self.parse_sql(sql_in), "metric_base")
+        selects = [parsed(expr).as_(name, quoted=True, copy=False) for name, expr in (*dimensions, *measures)]
+        expression = select(*selects, copy=False).from_(subquery, copy=False)
+        if where:
+            expression = expression.where(and_(*(parsed(condition) for condition in where), copy=False), copy=False)
+        if dimensions:
+            expression = expression.group_by(*(parsed(expr) for _, expr in dimensions), copy=False)
+        if order_by:
+            expression = expression.order_by(*(
+                Ordered(this=Column(this=Identifier(this=name, quoted=True)), desc=bool(desc), nulls_first=False)
+                for name, desc in order_by
+            ), copy=False)
+        if limit is not None:
+            expression = expression.limit(limit, copy=False)
+        return self.to_sql(expression)
+
     def apply(self, sql_in: str) -> str:
         if not (self.dimensions or self.measures):
             raise ValueError("MetricAggregate needs at least one dimension or measure.")
-
-        def parsed(text: str) -> Expression:
-            return sqlglot.parse_one(text, read=self.read)
-
-        subquery = self._to_subquery(self.parse_sql(sql_in), "metric_base")
-        selects = [parsed(expr).as_(name, quoted=True) for name, expr in [*self.dimensions, *self.measures]]
-        expression = select(*selects).from_(subquery)
-        if self.where:
-            expression = expression.where(and_(*(parsed(condition) for condition in self.where)))
-        if self.dimensions:
-            expression = expression.group_by(*(parsed(expr) for _, expr in self.dimensions))
-        if self.order_by:
-            expression = expression.order_by(*(
-                Ordered(this=Column(this=Identifier(this=name, quoted=True)), desc=bool(desc), nulls_first=False)
-                for name, desc in self.order_by
-            ))
-        if self.limit is not None:
-            expression = expression.limit(self.limit)
-        return self.to_sql(expression)
+        if (key := _metric_aggregate_key(self, sql_in)) is not None:
+            return _compile_metric_aggregate(*key)
+        return self._compile(sql_in, self.dimensions, self.measures, self.where, self.order_by, self.limit)
 
     def input_rows(self, field: str, sql_in: str) -> str | None:
         """
@@ -538,8 +615,12 @@ class SQLLimit(SQLTransform):
     def apply(self, sql_in: str) -> str:
         if self.limit is None:
             return sql_in
+        return self.apply_parsed(self.parse_sql(sql_in), sql_in)
 
-        parsed_expression = self.parse_sql(sql_in)
+    def apply_parsed(self, parsed_expression: Expression, sql_in: str) -> str:
+        """``apply`` on ``sql_in`` already parsed, for a caller that reads the parsed statement too."""
+        if self.limit is None:
+            return sql_in
         if existing_limit := parsed_expression.args.get("limit"):
             if existing_limit.expression and int(existing_limit.expression.this) < self.limit:
                 # if existing limit is less than the new limit
@@ -552,7 +633,7 @@ class SQLLimit(SQLTransform):
             return self.to_sql(parsed_expression.limit(self.limit))
 
         subquery = self._to_subquery(parsed_expression)
-        expression = select("*").from_(subquery).limit(self.limit)
+        expression = select("*", copy=False).from_(subquery, copy=False).limit(self.limit, copy=False)
         return self.to_sql(expression)
 
 
@@ -567,7 +648,9 @@ class SQLDistinct(SQLTransform):
             return sql_in
 
         subquery = self._to_subquery(self.parse_sql(sql_in))
-        expression = select(*[Identifier(this=col, quoted=True) for col in self.columns]).from_(subquery).distinct()
+        expression = select(
+            *[Identifier(this=col, quoted=True) for col in self.columns], copy=False
+        ).from_(subquery, copy=False).distinct(copy=False)
         return self.to_sql(expression)
 
 
@@ -577,7 +660,7 @@ class SQLCount(SQLTransform):
 
     def apply(self, sql_in: str) -> str:
         subquery = self._to_subquery(self.parse_sql(sql_in))
-        expression = select("COUNT(*) as count").from_(subquery)
+        expression = select("COUNT(*) as count", copy=False).from_(subquery, copy=False)
         return self.to_sql(expression)
 
 
@@ -598,9 +681,9 @@ class SQLMinMax(SQLTransform):
             for agg_func in (Min, Max):
                 alias = Identifier(this=(col + f"_{agg_func.__name__.lower()}"), quoted=quoted)
                 minmax.append(
-                    agg_func(this=Column(this=Identifier(this=col, quoted=quoted))).as_(alias)
+                    agg_func(this=Column(this=Identifier(this=col, quoted=quoted))).as_(alias, copy=False)
                 )
-        expression = select(*minmax).from_(subquery)
+        expression = select(*minmax, copy=False).from_(subquery, copy=False)
         return self.to_sql(expression)
 
 
@@ -636,30 +719,32 @@ class SQLSchemaStats(SQLTransform):
     def apply(self, sql_in: str) -> str:
         subquery = self._to_subquery(self.parse_sql(sql_in))
         aggregates: list[Expression] = [
-            Count(this=Star()).as_(Identifier(this=self.count_alias, quoted=True))
+            Count(this=Star()).as_(Identifier(this=self.count_alias, quoted=True), copy=False)
         ]
         for i, col in enumerate(self.enum_columns):
             column = Column(this=Identifier(this=col, quoted=True))
             aggregates.append(
                 ArrayAgg(this=Distinct(expressions=[column])).as_(
-                    Identifier(this=self.enum_alias(i), quoted=True)
+                    Identifier(this=self.enum_alias(i), quoted=True), copy=False
                 )
             )
             # Dialects disagree on whether an array aggregate retains NULLs
             # (and BigQuery rejects them outright), so count the non-null
             # values instead and reinstate NULL from the row count.
             aggregates.append(
-                Count(this=column).as_(
-                    Identifier(this=self.nonnull_alias(i), quoted=True)
+                Count(this=column.copy()).as_(
+                    Identifier(this=self.nonnull_alias(i), quoted=True), copy=False
                 )
             )
         for i, col in enumerate(self.minmax_columns):
             column = Column(this=Identifier(this=col, quoted=True))
-            for agg_func, alias in ((Min, self.min_alias(i)), (Max, self.max_alias(i))):
-                aggregates.append(
-                    agg_func(this=column).as_(Identifier(this=alias, quoted=True))
-                )
-        expression = select(*aggregates).from_(subquery)
+            aggregates.append(
+                Min(this=column).as_(Identifier(this=self.min_alias(i), quoted=True), copy=False)
+            )
+            aggregates.append(
+                Max(this=column.copy()).as_(Identifier(this=self.max_alias(i), quoted=True), copy=False)
+            )
+        expression = select(*aggregates, copy=False).from_(subquery, copy=False)
         return self.to_sql(expression)
 
     @classmethod
@@ -730,6 +815,110 @@ class SQLSort(SQLTransform):
             order.append(f'{column} {"ASC" if asc else "DESC"}')
         expression = select("*").from_(subquery).order_by(*order)
         return self.to_sql(expression)
+
+
+# Aggregation methods by the name ``SQLAggregate`` takes, as SQL functions.
+AGGREGATE_METHODS = {"count": "COUNT", "sum": "SUM", "mean": "AVG", "min": "MIN", "max": "MAX"}
+
+# The output column of a count without columns, which counts rows.
+COUNT_COLUMN = "count"
+
+
+def _quoted_column(name: str) -> Column:
+    # Names come from the input's schema, which has them as the engine spells them.
+    return Column(this=to_identifier(name, quoted=True))
+
+
+def _named(expression: Expression, name: str) -> Alias:
+    return Alias(this=expression, alias=to_identifier(name, quoted=True))
+
+
+class SQLAggregate(SQLTransform):
+    """
+    Groups the rows by ``by`` and aggregates ``columns`` with ``method``,
+    each keeping its name, ordered by the groups. Without ``by`` the whole
+    table is one group; a count without ``columns`` counts rows into a
+    ``count`` column. ``size`` counts every row of a group, including those
+    whose column is null, into each of ``columns``.
+    """
+
+    by = param.List(default=[], item_type=str)
+
+    columns = param.List(default=[], item_type=str)
+
+    method = param.Selector(default="sum", objects=[*AGGREGATE_METHODS, "size"])
+
+    drop_null_keys = param.Boolean(default=False, doc="""
+        Whether to leave out the rows whose ``by`` columns are null, as
+        pandas' ``groupby`` does, rather than group them together.""")
+
+    transform_type: ClassVar[str] = "sql_aggregate"
+
+    def apply(self, sql_in: str) -> str:
+        if self.method == "size":
+            aggregates = [_named(Count(this=Star()), column) for column in self.columns or [COUNT_COLUMN]]
+        elif self.columns:
+            function = AGGREGATE_METHODS[self.method]
+            aggregates = [_named(func(function, _quoted_column(column)), column) for column in self.columns]
+        else:
+            aggregates = [_named(Count(this=Star()), COUNT_COLUMN)]
+        keys = [_quoted_column(column) for column in self.by]
+        expression = select(*keys, *aggregates).from_(self._to_subquery(self.parse_sql(sql_in)))
+        if keys and self.drop_null_keys:
+            expression = expression.where(and_(*(key.copy().is_(Null()).not_() for key in keys)))
+        if keys:
+            expression = expression.group_by(*keys).order_by(
+                *(Ordered(this=key.copy(), nulls_first=False) for key in keys)
+            )
+        return self.to_sql(expression)
+
+
+class SQLOrder(SQLTransform):
+    """
+    Sorts the rows by ``by`` and keeps the first ``limit`` of them, if set.
+    Unlike ``SQLLimit`` the limit is a step of the chain, so a filter added
+    later filters the rows it kept rather than being placed before it.
+    """
+
+    by = param.List(default=[], item_type=str)
+
+    descending = param.ClassSelector(default=False, class_=(bool, list), doc="""
+        Whether to sort descending; a list gives each column of ``by`` its own direction.""")
+
+    limit = param.Integer(default=None, allow_None=True)
+
+    nulls_last = param.Boolean(default=False, doc="""
+        Whether nulls sort last whichever way a column is sorted, as in
+        pandas, rather than where the engine puts them.""")
+
+    transform_type: ClassVar[str] = "sql_order"
+
+    def apply(self, sql_in: str) -> str:
+        expression = select("*").from_(self._to_subquery(self.parse_sql(sql_in)))
+        if self.by:
+            directions = (
+                self.descending if isinstance(self.descending, list) else [self.descending] * len(self.by)
+            )
+            nulls = {"nulls_first": False} if self.nulls_last else {}
+            expression = expression.order_by(*(
+                Ordered(this=_quoted_column(column), desc=bool(desc), **nulls)
+                for column, desc in zip(self.by, directions, strict=True)
+            ))
+        if self.limit is not None:
+            expression = expression.limit(self.limit)
+        return self.to_sql(expression)
+
+
+class SQLSelect(SQLTransform):
+    """Keeps ``columns``, in that order."""
+
+    columns = param.List(default=[], item_type=str)
+
+    transform_type: ClassVar[str] = "sql_select"
+
+    def apply(self, sql_in: str) -> str:
+        subquery = self._to_subquery(self.parse_sql(sql_in))
+        return self.to_sql(select(*map(_quoted_column, self.columns)).from_(subquery))
 
 
 # Dialects, by their SQLAlchemy or sqlglot names, without TRUE and FALSE literals.

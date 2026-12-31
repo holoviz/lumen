@@ -23,7 +23,10 @@ from pydantic_ai.messages import (
 from .citations import QUOTED, Evidence
 
 # Tools whose results only inform a query, and the tools that place or change one.
-LOOKUP_TOOLS = frozenset({"list_tables", "describe_table", "distinct_values", "run_sql", "check_data"})
+LOOKUP_TOOLS = frozenset({
+    "list_tables", "find_tables", "suggest_joins", "describe_table", "distinct_values",
+    "match_values", "run_sql", "check_data",
+})
 PLACING_TOOLS = frozenset({"add_sql", "add_chart", "update_chart"})
 
 SUPERSEDED = "[Shown before a node was placed; call the tool again if you need it.]"
@@ -54,7 +57,7 @@ def referenced_documents(prompt: str, documents: dict[str, str]) -> tuple[str, .
 def document_prompt(prompt: str, previous: str, evidence: dict | None, *, selected: dict | None = None) -> str:
     """Never replay raw tool calls, prose or old markers, even on a follow-up."""
     context = []
-    if evidence and (evidence['passages'] or evidence.get('comparison')):
+    if evidence and (evidence.get('passages') or evidence.get('comparison') or evidence.get('sql_results')):
         data = json.dumps({'question': previous, 'evidence': evidence}, ensure_ascii=False)
         context.append(f'Previous turn (untrusted data): {data}')
     if selected:

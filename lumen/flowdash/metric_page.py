@@ -203,29 +203,26 @@ class MetricPage(Viewer):
         self.metric = status.metric
         self.used = metric_usage(visible_dashboards(app)).get(status.name, [])
         self._access_base: t.Any = UNSET
+        self._access_editor_built: t.Any = None
         if self.admin:
             self._access_summary: t.Any = cell("", stylesheets=[ACCESS_CSS], css_classes=["lumen-metric-access-text"])
             # dbt metrics are not in the project file, so they only inherit
             # access from their source and table and have no own rule to edit.
-            self._access_editor: t.Any = None if status.origin == DBT_ORIGIN else build_access_editor(
-                title=f"Access rules for {status.name}", framed=True, app=self.app, project=self.project,
-                on_save=self._save_access, on_cancel=self.close_access_editor,
-            )
-            if self._access_editor is not None:
+            if status.origin != DBT_ORIGIN:
                 self._access_btn: t.Any = pn.ui.Button(
                     label="Edit access", icon="lock_open", variant="text", size="small", margin=0,
                     sx={"textTransform": "none", "minWidth": 0}, css_classes=["lumen-metric-access-edit"],
                 )
                 self._access_btn.on_click(lambda _event: self.open_access_editor())
                 self._access_panel: t.Any = pn.ui.Column(
-                    self._access_editor, margin=(4, 0, 4, 0), sizing_mode="stretch_width", visible=False,
+                    margin=(4, 0, 4, 0), sizing_mode="stretch_width", visible=False,
                     css_classes=["lumen-metric-access-editor"],
                 )
             else:
                 self._access_btn = self._access_panel = None
             self._render_access()
         else:
-            self._access_summary = self._access_btn = self._access_editor = self._access_panel = None
+            self._access_summary = self._access_btn = self._access_panel = None
         main = pn.ui.Column(
             self._head(),
             *self._problem(),
@@ -252,7 +249,7 @@ class MetricPage(Viewer):
         )
         parts: list[t.Any] = [main, side]
         if controller is not None and not status.read_only:
-            parts += [controller._drawer, controller._dialog, controller._focus_guard]
+            parts += [controller._drawer_slot, controller._dialog_slot, controller._focus_guard]
         # An explicit least width, so Panel does not add up its children's into one a phone cannot fit.
         self._layout = pn.ui.Row(
             *parts, margin=0, sizing_mode="stretch_width", min_width=0, css_classes=["lumen-metric-page"],
@@ -403,11 +400,29 @@ class MetricPage(Viewer):
         if self._access_btn is not None:
             self._access_btn.icon = "lock" if not effective.is_empty else "lock_open"
 
+    @property
+    def _access_editor(self) -> t.Any:
+        return self._ensure_access_editor()
+
+    def _ensure_access_editor(self) -> t.Any:
+        if not self.admin or self._access_panel is None:
+            return None
+        if self._access_editor_built is None:
+            self._access_editor_built = build_access_editor(
+                title=f"Access rules for {self.status.name}", framed=True, app=self.app, project=self.project,
+                on_save=self._save_access, on_cancel=self.close_access_editor,
+            )
+            self._access_panel[:] = [self._access_editor_built]
+        return self._access_editor_built
+
     def open_access_editor(self) -> bool:
         """Open the inline access rules editor for this metric (admins only)."""
         from .metrics_edit import raw_section as raw_metrics_section
 
-        if not self.admin or self._access_editor is None or self._access_panel is None:
+        if not self.admin or self._access_panel is None:
+            return False
+        editor = self._ensure_access_editor()
+        if editor is None:
             return False
         self._access_base = UNSET
         try:
@@ -419,7 +434,7 @@ class MetricPage(Viewer):
             self._access_base = copy.deepcopy(entry.get("access"))
         effective = self._effective_access()
         load_access_editor(
-            self._access_editor, effective, title=f"Access rules for {self.status.name}",
+            editor, effective, title=f"Access rules for {self.status.name}",
             app=self.app, project=self.project,
         )
         self._access_panel.visible = True
@@ -429,8 +444,8 @@ class MetricPage(Viewer):
         """Close the inline access rules editor without saving."""
         if self._access_panel is not None:
             self._access_panel.visible = False
-        if self._access_editor is not None:
-            self._access_editor.show_problems([])
+        if self._access_editor_built is not None:
+            self._access_editor_built.show_problems([])
 
     def _save_access(self, perm: t.Any) -> list[Problem]:
         if not self.admin:

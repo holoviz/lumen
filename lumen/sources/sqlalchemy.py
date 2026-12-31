@@ -37,6 +37,9 @@ MISSING_TABLE_PATTERNS = {
     "mysql": re.compile(r"Table\s+'(?:[^'.]+\.)?([^'.]+)'\s+doesn't exist"),
 }
 
+# SQLAlchemy dialects sqlglot knows by another name, e.g. ClickHouse Connect's clickhousedb://
+SQLGLOT_DIALECTS = {"clickhousedb": "clickhouse"}
+
 
 # Seconds a statement may run, set while execute_with_timeout runs one
 _STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar('_STATEMENT_TIMEOUT', default=None)
@@ -262,10 +265,11 @@ class SQLAlchemySource(BaseSQLSource):
     def dialect(self) -> str:
         """Detect and return the database dialect name."""
         try:
-            return self._url.get_dialect().name
+            name = self._url.get_dialect().name
         except Exception:
             # Fallback to dialect-agnostic (None) if detection fails.
             return None
+        return SQLGLOT_DIALECTS.get(name, name)
 
     def missing_table(self, error: Exception) -> str | None:
         pattern = MISSING_TABLE_PATTERNS.get(self.dialect)
@@ -396,6 +400,12 @@ class SQLAlchemySource(BaseSQLSource):
             return await super().execute_with_timeout(sql_query, timeout, fetch)
         finally:
             _STATEMENT_TIMEOUT.reset(token)
+
+    def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False) -> DataFrame:
+        if self._thread_bound:
+            # Only the calling thread reaches its data, so the timeout cannot apply.
+            return self.fetch(sql_query) if fetch else self.execute(sql_query)
+        return super().execute_with_deadline(sql_query, timeout, fetch)
 
     def _statement_timeout_sql(self) -> str | None:
         """

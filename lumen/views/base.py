@@ -2246,7 +2246,7 @@ class GraphicWalker(View):
             not pipeline.filters
         ):
             sql = pipeline.source.get_sql_expr(pipeline.table)
-            data = pipeline.source._connection.query(sql)
+            data = pipeline.source.relation(sql)
         else:
             data = self.get_data()
         return dict(

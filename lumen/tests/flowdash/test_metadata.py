@@ -7,6 +7,7 @@ restarts (Data view item 1).
 from __future__ import annotations
 
 import json
+import time
 
 from pathlib import Path
 
@@ -22,7 +23,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from lumen.agent.data import _METASET, metaset
 from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.sharing import sharing
-from lumen.data.stats import TableStatsStore, get_stats_store, set_stats_store
+from lumen.data.stats import (
+    TableStats, TableStatsStore, get_stats_store, set_stats_store,
+)
 from lumen.flowdash import DESCRIPTIONS_KEY, SOURCES_KEY
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.catalog import ColumnInfo, table_detail
@@ -316,23 +319,242 @@ def test_table_stats_store_invalidate_whole_source_names_its_disk_entries(tmp_pa
     assert not list((tmp_path / "stats_cache").glob("*.json"))
 
 
+class _Drawer:
+    """
+    A drawer whose background work is queued and run step by step, with
+    statistics the store computes only once `release` is set and the
+    drawer does not wait for.
+    """
+
+    def __init__(self, project, monkeypatch):
+        import threading
+
+        self.store = store = get_stats_store()
+        self.release = threading.Event()
+        self.profiles = []
+        original, within = store.profiler.profile, store.compute_within
+
+        def profile(*args, **kwargs):
+            self.profiles.append(args[1])
+            assert self.release.wait(10)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(store.profiler, "profile", profile)
+        monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: within(src, table, 0))
+        self.view = CatalogSettings(project, editable=True, app=Session(project, admin=True))
+        self.queued = []
+        monkeypatch.setattr(self.view, "_schedule", lambda work, done: self.queued.append((work, done)))
+
+    def run(self, index=0):
+        work, done = self.queued.pop(index)
+        work()
+        done()
+
+    def finish(self):
+        """Let the statistics the opening waits for arrive, and draw them."""
+        pending = self.view._detail.stats_pending
+        self.release.set()
+        pending.result(10)
+        self.run(0)
+
+
+def _bind_orders(source, high):
+    source.tables = {**source.tables, "orders": TABLES["orders"] + " WHERE order_id <= ?"}
+    source.table_params = {"orders": [high]}
+
+
 def test_drawer_shows_stats_that_take_longer_than_it_waits(project, source, monkeypatch):
-    from concurrent.futures import Future
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    assert drawer.view._detail.stats is None and drawer.view._detail.stats_pending is not None
+    drawer.finish()
+    assert drawer.view._detail.stats.rows == 4
+    assert "<th>Nulls</th>" in drawer.view._columns.object
 
-    store = get_stats_store()
-    pending: Future = Future()
-    monkeypatch.setattr(store, "compute_within", lambda src, table, timeout: (None, pending))
-    session = Session(project, admin=True)
-    view = CatalogSettings(project, editable=True, app=session)
-    computed = store.compute(source, "orders")
-    store.invalidate(source, "orders")
 
-    pending.set_result(computed)
-    # Outside a served session the background work runs at once, so the drawer is drawn again with the stats.
-    monkeypatch.setattr(store, "get", lambda src, table: computed if pending.done() and view._detail is not None else None)
-    view.open_table("shop", "orders")
-    assert view._detail.stats is computed
-    assert "<th>Nulls</th>" in view._columns.object
+def test_drawer_shows_the_awaited_stats_without_computing_them_again(project, source, monkeypatch):
+    # A bound query's statistics are not cached, so only the awaited result has them.
+    _bind_orders(source, 3)
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    drawer.finish()
+    assert drawer.view._detail.stats.rows == 3
+    assert drawer.profiles == ["orders"]
+
+
+@pytest.mark.parametrize("change", ["rebind", "refresh"])
+def test_drawer_drops_stats_of_a_query_that_changed_meanwhile(project, source, monkeypatch, change):
+    if change == "rebind":
+        _bind_orders(source, 4)
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    if change == "rebind":
+        source.table_params = {"orders": [2]}
+    # Refreshed outside the drawer, after the statistics were started.
+    invalidate_table(source, "orders")
+    drawer.finish()
+    assert drawer.view._detail.stats is None
+
+
+@pytest.mark.parametrize("match, before, after", [
+    ("1", [1], [1.0]),
+    ("1", [1], [True]),
+    ("0.0", [0.0], [-0.0]),
+], ids=["int-float", "int-bool", "signed-zero"])
+def test_drawer_drops_stats_when_rebound_to_python_equal_sql_distinct_value(
+    project, source, monkeypatch, match, before, after,
+):
+    source.tables = {
+        **source.tables,
+        "orders": TABLES["orders"] + f" WHERE order_id <= CASE WHEN CAST(? AS VARCHAR) = '{match}' THEN 4 ELSE 2 END",
+    }
+    source.table_params = {"orders": before}
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    assert drawer.view._detail.rows == 4 and drawer.view._detail.stats is None
+    # Rebind to a Python-equal but SQL-distinct value and clear only the source
+    # schema cache (no store invalidation).
+    source.table_params = {"orders": after}
+    source.clear_cache()
+    drawer.finish()
+    assert drawer.view._detail.stats is None
+
+
+def test_drawer_revalidates_awaited_unbound_stats_after_table_replacement(tmp_path, monkeypatch):
+    source = DuckDBSource(uri=":memory:", name="shop")
+    source._connection.execute(f"CREATE TABLE orders AS {TABLES['orders']}")
+    source.tables = {"orders": "SELECT * FROM orders"}
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
+    try:
+        store = get_stats_store()
+        real_compute_within = store.compute_within
+        drawer = _Drawer(project, monkeypatch)
+        drawer.view.open_table("shop", "orders")
+        drawer.run(0)
+        assert drawer.view._detail.rows == 4 and drawer.view._detail.stats is None
+        pending = drawer.view._detail.stats_pending
+        drawer.release.set()
+        assert pending.result(10).rows == 4
+
+        # Replace the physical table and clear only the schema cache (no store invalidation).
+        # Leave the stale 4-row profile in the store so _await_stats itself must validate it.
+        source._connection.execute("CREATE OR REPLACE TABLE orders AS SELECT * FROM orders WHERE order_id <= 2")
+        source.clear_cache()
+        assert len(store._memory) == 1
+
+        # Restore normal timeout so the callback's validated lookup recomputes cleanly.
+        monkeypatch.setattr(store, "compute_within", real_compute_within)
+        drawer.run(0)
+        assert drawer.view._detail.rows == 2
+        assert drawer.view._detail.stats is not None
+        assert drawer.view._detail.stats.rows == 2
+        assert drawer.profiles == ["orders", "orders"]
+    finally:
+        source.close()
+
+
+def test_drawer_reawaits_slow_recompute_after_table_replacement(tmp_path, monkeypatch):
+    source = DuckDBSource(uri=":memory:", name="shop")
+    source._connection.execute(f"CREATE TABLE orders AS {TABLES['orders']}")
+    source.tables = {"orders": "SELECT * FROM orders"}
+    project = make_project(tmp_path, "general:\n  admins: [ana]\n", source)
+    project.context[DESCRIPTIONS_KEY] = project.context[UPLOADS_KEY].descriptions
+    try:
+        store = get_stats_store()
+        drawer = _Drawer(project, monkeypatch)
+        drawer.view.open_table("shop", "orders")
+        drawer.run(0)
+        assert drawer.view._detail.rows == 4 and drawer.view._detail.stats is None
+        pending = drawer.view._detail.stats_pending
+        drawer.release.set()
+        assert pending.result(10).rows == 4
+
+        # Replace the physical table without invalidating the stats store and hold the
+        # recompute past the drawer's timeout so _await_stats receives a new pending future.
+        source._connection.execute("CREATE OR REPLACE TABLE orders AS SELECT * FROM orders WHERE order_id <= 2")
+        source.clear_cache()
+        assert len(store._memory) == 1
+
+        drawer.release.clear()
+        drawer.run(0)
+        assert drawer.view._detail.rows == 2
+        assert drawer.view._detail.stats is None
+        assert drawer.view._detail.stats_pending is not None
+        assert drawer.view._detail.stats_pending is not pending
+        assert len(drawer.queued) == 1
+
+        drawer.finish()
+        assert drawer.view._detail.stats is not None
+        assert drawer.view._detail.stats.rows == 2
+        assert drawer.view._detail.stats_pending is None
+        assert drawer.queued == []
+        assert drawer.profiles == ["orders", "orders"]
+    finally:
+        source.close()
+
+
+def test_drawer_does_not_reprofile_a_failed_awaited_profile(project, source, monkeypatch):
+    drawer = _Drawer(project, monkeypatch)
+
+    def failing(src, table, *args, **kwargs):
+        drawer.profiles.append(table)
+        assert drawer.release.wait(10)
+        return TableStats(table=table, computed_at=time.time())
+
+    monkeypatch.setattr(drawer.store.profiler, "profile", failing)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    assert drawer.view._detail.stats_pending is not None
+    drawer.finish()
+    assert drawer.view._detail.stats_pending is None
+    assert drawer.queued == []
+    assert drawer.profiles == ["orders"]
+
+
+def test_drawer_refresh_supersedes_an_unfinished_opening(project, source, monkeypatch):
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    opening = drawer.queued.pop(0)
+    opening[0]()
+    drawer.release.set()
+    drawer.view.refresh_table("shop", "orders")
+    drawer.run(-1)
+    refreshed = drawer.view._detail
+    assert refreshed.stats.rows == 4
+    # The opening read the table before the refresh and finishes after it.
+    opening[1]()
+    assert drawer.view._detail is refreshed and not drawer.queued
+
+
+@pytest.mark.parametrize("then", ["refresh", "reopen"])
+def test_drawer_ignores_stats_awaited_by_an_earlier_opening(project, source, monkeypatch, then):
+    drawer = _Drawer(project, monkeypatch)
+    drawer.view.open_table("shop", "orders")
+    drawer.run(0)
+    first = drawer.view._detail.stats_pending
+    assert first is not None and len(drawer.queued) == 1
+    source.tables = {**source.tables, "orders": TABLES["orders"].replace(
+        ", (3, 'open', NULL, '2026-01-03'), (4, 'open', 40, '2026-01-04')", ""
+    )}
+    if then == "refresh":
+        drawer.release.set()
+        drawer.view.refresh_table("shop", "orders")
+    else:
+        drawer.view.open_table("shop", "orders")
+    # The refresh or the second opening, queued after the first opening's wait.
+    drawer.run(-1)
+    current = drawer.view._detail
+    assert current is not None and current.rows == 2
+    # The first opening's statistics, of 4 rows, arrive last and are dropped.
+    drawer.release.set()
+    assert first.result(10).rows == 4
+    drawer.run(0)
+    assert drawer.view._detail is current and (current.stats is None or current.stats.rows == 2)
 
 
 def test_table_detail_and_drawer_show_table_stats_store_metrics(project, source):

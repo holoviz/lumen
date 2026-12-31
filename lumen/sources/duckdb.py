@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import math
 import os
 import re
 import shutil
 import string
 import sys
 import threading
+import time
 import weakref
 
 from contextlib import contextmanager, nullcontext
@@ -57,6 +59,16 @@ MISSING_TABLE = re.compile(r"Table with name\s+\"?([^\s\"!]+)\"?\s+does not exis
 _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
+def _object_strings(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    df with its pandas string columns cast to object, which DuckDB reads more
+    reliably. A copy: the frame belongs to the caller, e.g. a Pipeline other
+    sessions render or a source's cache, and must not change under them.
+    """
+    strings = df.select_dtypes(include=['string']).columns
+    return df.astype({col: object for col in strings}) if len(strings) else df
+
+
 def _fold_ident(name: str) -> str:
     """
     An identifier as DuckDB compares it: ASCII letters case-insensitively,
@@ -70,18 +82,57 @@ def _fold_ident(name: str) -> str:
 # process shares, a private in-memory database by its connection
 _database_writes: dict[str, int] = {}
 _connection_writes: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_writes_lock = threading.Lock()
 
-def _published_body(definition: str) -> str | None:
+# The cursors running a statement on each connection, which closing it
+# interrupts: DuckDB 2.0 refuses to close a connection while one runs
+_running: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_running_lock = threading.Lock()
+_CONNECTION_BUSY = getattr(duckdb, 'ResourceInUseException', ())
+
+
+@contextmanager
+def _running_on(connection, cursor):
+    with _running_lock:
+        _running.setdefault(connection, set()).add(cursor)
+    try:
+        yield
+    finally:
+        with _running_lock:
+            _running[connection].discard(cursor)
+
+
+def _close(connection, timeout: float = 2) -> None:
     """
-    The body of the connection-wide view a table definition is exposed as:
-    only a query starting with SELECT or a single table function call is.
+    Close ``connection``, interrupting the statements still running on it
+    and on the cursors Lumen opened from it. One that does not stop within
+    ``timeout`` seconds, or that runs on a cursor Lumen did not open, leaves
+    the connection open for the garbage collector rather than raising.
     """
-    stripped = definition.strip()
-    if stripped.upper().startswith('SELECT'):
-        return definition
-    elif TABLE_FUNCTION.match(stripped):
-        return f"SELECT * FROM {stripped}"
-    return None
+    def interrupt(*extra):
+        with _running_lock:
+            cursors = list(_running.get(connection, ()))
+        for cursor in (*extra, *cursors):
+            try:
+                cursor.interrupt()
+            except duckdb.Error:
+                pass
+
+    # DuckDB 1.x closes a connection while its cursors still run a statement
+    # and leaves those running, so they are interrupted before the first attempt
+    interrupt()
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            connection.close()
+            return
+        except _CONNECTION_BUSY:
+            if time.monotonic() >= deadline:
+                break
+            # The connection itself runs the statements of relations read from it
+            interrupt(connection)
+            time.sleep(0.01)
+    log.warning("A DuckDB connection was left open: a statement on it did not stop within %s seconds.", timeout)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -118,6 +169,23 @@ def _name_pattern(names: tuple[str, ...]) -> re.Pattern:
     return re.compile(rf'(?<![\w$])(?:{alternatives})(?![\w$])', re.IGNORECASE)
 
 
+def _read_statement_kind(connection, sql: str) -> tuple[bool, bool]:
+    """
+    Return ``(only_reads, single_select)`` by DuckDB's own parser on
+    ``connection``: ``only_reads`` is True when every statement is a SELECT
+    (including DESCRIBE, SHOW and SUMMARIZE), and ``single_select`` is True
+    when there is exactly one such statement (safe to hand to ``cursor.sql``).
+    """
+    try:
+        statements = connection.extract_statements(sql)
+    except Exception:
+        return False, False
+    if not statements:
+        return False, False
+    only_reads = all(statement.type == duckdb.StatementType.SELECT for statement in statements)
+    return only_reads, only_reads and len(statements) == 1
+
+
 def _only_reads(connection, sql: str) -> bool:
     """
     Whether every statement in sql is a SELECT, which includes DESCRIBE, SHOW
@@ -125,13 +193,118 @@ def _only_reads(connection, sql: str) -> bool:
     it loaded is honoured and nothing is logged. Any other statement, or one
     that does not parse, may write.
     """
-    try:
-        statements = connection.extract_statements(sql)
-    except Exception:
-        return False
-    return bool(statements) and all(
-        statement.type == duckdb.StatementType.SELECT for statement in statements
+    return _read_statement_kind(connection, sql)[0]
+
+
+# DuckDB scalar types whose Arrow-to-pandas conversion matches rel.fetch_df()
+# exactly (including nullable Int/UInt/boolean dtypes, Arrow strings and DATE).
+_ARROW_PANDAS_SAFE_TYPES = frozenset({
+    'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT',
+    'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
+    'FLOAT', 'DOUBLE', 'BOOLEAN', 'VARCHAR', 'DATE',
+    'TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS',
+})
+
+_PARQUET_INT_TYPES = frozenset({
+    'TINYINT', 'SMALLINT', 'INTEGER', 'BIGINT',
+    'UTINYINT', 'USMALLINT', 'UINTEGER', 'UBIGINT',
+})
+_PARQUET_FLOAT_TYPES = frozenset({'FLOAT', 'DOUBLE'})
+_PARQUET_TEMPORAL_TYPES = frozenset({
+    'DATE', 'TIMESTAMP', 'TIMESTAMP_S', 'TIMESTAMP_MS', 'TIMESTAMP_NS',
+})
+_PLAIN_SELECT_STAR_RE = re.compile(r'^\s*SELECT\s+\*\s+FROM\s+"?([^"\s;]+)"?\s*;?\s*$', re.IGNORECASE)
+
+
+def _arrow_nullable_map(pa) -> dict:
+    return {
+        pa.int8(): pd.Int8Dtype(),
+        pa.int16(): pd.Int16Dtype(),
+        pa.int32(): pd.Int32Dtype(),
+        pa.int64(): pd.Int64Dtype(),
+        pa.uint8(): pd.UInt8Dtype(),
+        pa.uint16(): pd.UInt16Dtype(),
+        pa.uint32(): pd.UInt32Dtype(),
+        pa.uint64(): pd.UInt64Dtype(),
+        pa.bool_(): pd.BooleanDtype(),
+    }
+
+
+def _is_arrow_string(pa, dtype) -> bool:
+    return (
+        pa.types.is_string(dtype) or pa.types.is_large_string(dtype)
+        or getattr(pa.types, 'is_string_view', lambda _: False)(dtype)
     )
+
+
+def _arrow_to_pandas(tbl, date_as_object: bool, pa) -> pd.DataFrame:
+    """
+    Convert an Arrow table of scalar columns from DuckDB into a pandas
+    DataFrame matching ``rel.fetch_df(date_as_object=date_as_object)`` dtypes,
+    writability and values, without DuckDB's Python-object VARCHAR / .dt.date
+    round trips.
+    """
+    if tbl.num_rows == 0:
+        cols = {}
+        for field, chunked in zip(tbl.schema, tbl.columns, strict=True):
+            if _is_arrow_string(pa, field.type):
+                cols[field.name] = pd.Series([], dtype=object)
+            elif not date_as_object and pa.types.is_date(field.type):
+                cols[field.name] = pd.Series([], dtype='datetime64[us]')
+            else:
+                cols[field.name] = chunked.to_pandas(date_as_object=date_as_object)
+        return pd.DataFrame(cols, copy=False)
+
+    nullable_map = _arrow_nullable_map(pa)
+    special: list[tuple[int, str, Any, Any, str]] = []
+    for idx, (field, chunked) in enumerate(zip(tbl.schema, tbl.columns, strict=True)):
+        if _is_arrow_string(pa, field.type) and chunked.null_count == tbl.num_rows:
+            # DuckDB's fetch_df() gives an all-NULL VARCHAR column as object None
+            special.append((idx, field.name, field, chunked, 'null_str'))
+        elif chunked.null_count > 0 and field.type in nullable_map:
+            special.append((idx, field.name, field, chunked, 'nullable'))
+        elif pa.types.is_date(field.type):
+            if not date_as_object:
+                special.append((idx, field.name, field, chunked, 'date_us'))
+            elif chunked.null_count > 0:
+                special.append((idx, field.name, field, chunked, 'date_nat'))
+
+    if not special:
+        df = tbl.to_pandas(date_as_object=date_as_object)
+    else:
+        special_names = [name for _, name, _, _, _ in special]
+        if len(special) == tbl.num_columns:
+            df = pd.DataFrame(index=pd.RangeIndex(tbl.num_rows))
+        else:
+            df = tbl.drop_columns(special_names).to_pandas(date_as_object=date_as_object)
+        pc = try_import('pyarrow.compute') if any(kind == 'date_us' for *_, kind in special) else None
+        for idx, name, _field, chunked, kind in special:
+            if kind == 'null_str':
+                col = pd.Series([None] * tbl.num_rows, dtype=object)
+            elif kind == 'nullable':
+                col = chunked.to_pandas(types_mapper=nullable_map.get)
+            elif kind == 'date_us':
+                if pc is not None:
+                    col = pc.cast(chunked, pa.timestamp('us')).to_pandas()
+                else:
+                    col = chunked.to_pandas(date_as_object=False).astype('datetime64[us]')
+            elif chunked.null_count == tbl.num_rows:
+                # DuckDB's fetch_df() gives an all-NULL DATE column as datetime64[s]
+                col = pd.Series(pd.NaT, index=pd.RangeIndex(tbl.num_rows), dtype='datetime64[s]')
+            else:
+                col = chunked.to_pandas(date_as_object=True)
+                arr = col.to_numpy(copy=True)
+                arr[pd.isna(arr)] = pd.NaT
+                col = pd.Series(arr, dtype=object)
+            df.insert(idx, name, col)
+    # Arrow zero-copies numeric and datetime columns into read-only buffers;
+    # copy them so they are writable like DuckDB's fetch_df() results.
+    for blk in df._mgr.blocks:
+        values = blk.values
+        arr = getattr(values, '_ndarray', values)
+        if hasattr(arr, 'flags') and not arr.flags.writeable:
+            blk.values = values.copy()
+    return df
 
 
 class _MirrorRegistration:
@@ -185,9 +358,7 @@ class _MirrorRegistration:
             return
         # from_df and select_dtypes are pandas only, and a mirrored
         # Pipeline hands over whichever library its source produced.
-        df = as_pandas(event.new)
-        for col in df.select_dtypes(include=['string']).columns:
-            df[col] = df[col].astype(object)
+        df = _object_strings(as_pandas(event.new))
         readers[0]._ingest_table(self.table, df)
         for reader in readers:
             reader._refresh_mirror(self._key[1], df)
@@ -196,6 +367,145 @@ class _MirrorRegistration:
 def _quote_ident(ident: str) -> str:
     """Quote a SQL identifier, escaping embedded double quotes."""
     return '"{}"'.format(ident.replace('"', '""'))
+
+
+def _table_body(sql_expr: str) -> str | None:
+    """The query a SQL table expression stands for: a complete query or a table function call."""
+    stripped = sql_expr.strip()
+    # SELECT as a word: a table named selected_data is not a query
+    if re.match(r'SELECT(?![\w$])', stripped, re.IGNORECASE):
+        return sql_expr
+    if TABLE_FUNCTION.match(stripped):
+        return f"SELECT * FROM {stripped}"
+    return None
+
+
+# Types an Arrow snapshot returns unchanged on every supported DuckDB.
+# Aliases (JSON, GEOMETRY before DuckDB 2) report a base id but name
+# themselves differently, so only types named by their id qualify.
+_SNAPSHOT_TYPES = frozenset({
+    'boolean', 'tinyint', 'smallint', 'integer', 'bigint', 'utinyint',
+    'usmallint', 'uinteger', 'ubigint', 'float', 'double', 'decimal',
+    'varchar', 'blob', 'date', 'time', 'timestamp', 'timestamp with time zone',
+    'timestamp_s', 'timestamp_ms', 'timestamp_ns', 'interval',
+})
+_NESTED_SNAPSHOT_TYPES = frozenset({'list', 'array', 'struct', 'map'})
+
+
+def _snapshot_safe(dtype) -> bool:
+    """Whether a column of DuckDB type ``dtype`` keeps its type through an Arrow snapshot."""
+    if dtype.id in _NESTED_SNAPSHOT_TYPES:
+        # An ARRAY also lists its size, which is not a type
+        children = [child for _, child in dtype.children if hasattr(child, 'id')]
+        return bool(children) and all(_snapshot_safe(child) for child in children)
+    return dtype.id in _SNAPSHOT_TYPES and (dtype.id == 'decimal' or str(dtype).lower() == dtype.id)
+
+
+def _mentions(sql: str, name: str) -> bool:
+    """Whether case-folded ``sql`` contains the folded identifier ``name`` as a whole word."""
+    return re.search(rf'(?<![\w$]){re.escape(name)}(?![\w$])', sql) is not None
+
+
+class _Watch:
+    """The deadline of one statement and the cursor running it."""
+
+    __slots__ = ('cursor', 'deadline', 'fired', 'started')
+
+    def __init__(self, deadline: float | None):
+        self.deadline, self.cursor, self.fired, self.started = deadline, None, False, False
+
+
+class _Watchdog:
+    """
+    One daemon thread interrupting the DuckDB cursors whose deadline has
+    passed. DuckDB drops an interrupt that arrives before the statement
+    starts, so a cursor is interrupted again every ``REPEAT`` seconds until
+    its statement returns.
+    """
+
+    REPEAT = 0.05
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._watches: set[_Watch] = set()
+        self._thread: threading.Thread | None = None
+
+    @contextmanager
+    def track(self, cursor, watch: _Watch):
+        """
+        Interrupt ``cursor`` once ``watch`` expires while the block runs, and
+        raise QueryTimeoutError from the error the interrupted statement raises.
+        """
+        if watch.deadline is None:
+            yield
+            return
+        with self._cond:
+            watch.cursor = cursor
+            self._watches.add(watch)
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name='lumen-duckdb-interrupt', daemon=True)
+                self._thread.start()
+            self._cond.notify()
+        try:
+            if time.monotonic() >= watch.deadline:
+                watch.fired = True
+                raise QueryTimeoutError("The query did not start before its deadline.")
+            yield
+        except duckdb.Error as e:
+            if watch.fired:
+                raise QueryTimeoutError("The query was interrupted at its deadline.") from e
+            raise
+        finally:
+            with self._cond:
+                self._watches.discard(watch)
+                watch.cursor = None
+
+    def start(self, watch: _Watch) -> None:
+        """
+        Mark ``watch``'s statement as started, or raise QueryTimeoutError
+        when its deadline has passed, so it opens no cursor.
+        """
+        with self._cond:
+            if watch.deadline is not None and time.monotonic() >= watch.deadline:
+                watch.fired = True
+                raise QueryTimeoutError("The query did not start before its deadline.")
+            watch.started = True
+
+    def expire(self, watch: _Watch) -> None:
+        """Interrupt ``watch``'s statement now, or stop it from starting."""
+        with self._cond:
+            watch.deadline = time.monotonic()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                for watch in self._watches:
+                    if watch.deadline <= now:
+                        watch.fired = True
+                        watch.deadline = now + self.REPEAT
+                        try:
+                            watch.cursor.interrupt()
+                        except Exception:
+                            pass
+                due = min((watch.deadline for watch in self._watches), default=float('inf'))
+                self._cond.wait(None if due == float('inf') else max(due - time.monotonic(), 0))
+
+
+_WATCHDOG = _Watchdog()
+
+
+@contextmanager
+def interrupt_at(cursor, deadline: float | None):
+    """
+    Interrupt the statement ``cursor`` runs in the block once
+    ``time.monotonic()`` passes ``deadline``, raising QueryTimeoutError,
+    also when the deadline has passed before the block starts. A cursor per
+    statement, so the interrupt stops only this one.
+    """
+    with _WATCHDOG.track(cursor, _Watch(deadline)):
+        yield
 
 
 class DuckDBSource(BaseSQLSource):
@@ -216,6 +526,10 @@ class DuckDBSource(BaseSQLSource):
     `initializers` parameter, providing the ability to define DuckDb
     statements to be run when initializing the connection.
     """
+
+    config = param.Dict(default={}, doc="""
+        DuckDB configuration options to open the connection with, e.g. a
+        MotherDuck token as ``motherduck_token``.""")
 
     filter_in_sql = param.Boolean(default=True, doc="""
         Whether to apply filters in SQL or in-memory.""")
@@ -271,6 +585,8 @@ class DuckDBSource(BaseSQLSource):
     def __init__(self, **params):
         connection = params.pop('_connection', None)
         views = params.pop('_views', None)
+        snapshots = params.pop('_snapshots', None)
+        logical = params.pop('_logical', None)
         params["read_only"] = params.get('read_only', params.get("uri") not in (None, ':memory:'))
         super().__init__(**params)
         # A connection handed in belongs to the caller, so close() leaves it open
@@ -283,60 +599,82 @@ class DuckDBSource(BaseSQLSource):
         # mirror exposed on it, and the lock creating them, shared by the sources reusing it,
         # so their tables are not created again, concurrently or at all.
         self._views: tuple[threading.Lock, dict[Any, Any]] = views if connection and views else (threading.Lock(), {})
+        # A source derived from another on its connection, which registers nothing
+        # there: its SQL tables are inlined into the queries reading them
+        derived = bool(connection and views)
+        # The results materialized for this source, by folded table name, as
+        # (name, Arrow table); the cursors reading them see them, nothing else does
+        self._snapshots: dict[str, tuple[str, Any]] = dict(snapshots or {})
+        # The cursor relation() registers snapshots on, opened on first use
+        self._reader = None
+        self._reader_lock = threading.Lock()
+        # The tables added by create_sql_expr_source, here or on the sources this
+        # one derives from, which only exist in the queries reading them
+        self._logical: frozenset[str] = frozenset(
+            self.normalize_table(name) for name in logical or ()
+        ) if derived else frozenset()
         # The body of each view this source exposed on the connection, by folded name
         self._published: dict[str, str] = {}
+        # True only while __init__ populates a brand-new private :memory: connection
+        # with no initializers, where no pre-existing views can exist yet.
+        self._initializing_fresh_memory = False
         if connection:
             self._connection = connection
         else:
-            self._connection = duckdb.connect(self.uri, read_only=self.read_only)
+            self._connection = duckdb.connect(self.uri, read_only=self.read_only, config=dict(self.config))
             for init in self.initializers:
                 self._run_initializer(init)
+            if self.uri == ':memory:' and not self.initializers:
+                self._initializing_fresh_memory = True
 
         # Process tables to handle automatic file detection
         self._file_based_tables = {}
-        if isinstance(self.tables, dict):
-            processed_tables = {}
-            sql_based_tables = {}
-            # First pass: separate file paths from SQL expressions
-            for table_name, table_expr in self.tables.items():
-                if isinstance(table_expr, str) and self._is_file_path(table_expr):
-                    # Must match normalize_table, which every lookup goes
-                    # through. Substituting non-word characters alone left the
-                    # leading underscore an absolute path produces, so the
-                    # registered key did not survive its own normalization and
-                    # the source could not find its own table.
-                    table_name = normalize_table_name(table_name)
-                    self._file_based_tables[table_name] = table_expr
-                else:
-                    sql_based_tables[table_name] = table_expr
+        try:
+            if isinstance(self.tables, dict):
+                processed_tables = {}
+                sql_based_tables = {}
+                # First pass: separate file paths from SQL expressions
+                for table_name, table_expr in self.tables.items():
+                    if isinstance(table_expr, str) and self._is_file_path(table_expr):
+                        # Must match normalize_table, which every lookup goes
+                        # through. Substituting non-word characters alone left the
+                        # leading underscore an absolute path produces, so the
+                        # registered key did not survive its own normalization and
+                        # the source could not find its own table.
+                        table_name = normalize_table_name(table_name)
+                        self._file_based_tables[table_name] = table_expr
+                    else:
+                        sql_based_tables[table_name] = table_expr
 
-            # Second pass: create views for file-based tables
-            for table_name, file_path in self._file_based_tables.items():
-                # Auto-detect file type and create appropriate view
-                read_expr = self._create_file_read_expr(file_path)
-                quoted_table = self._create_view(table_name, read_expr)
-                processed_tables[table_name] = read_expr if quoted_table is None else f"SELECT * FROM {quoted_table}"
+                # Second pass: create views for file-based tables
+                for table_name, file_path in self._file_based_tables.items():
+                    # Auto-detect file type and create appropriate view
+                    read_expr = self._create_file_read_expr(file_path)
+                    quoted_table = self._create_view(table_name, read_expr)
+                    processed_tables[table_name] = read_expr if quoted_table is None else f"SELECT * FROM {quoted_table}"
 
-            # Third pass: process SQL-based tables (which may reference file-based tables)
-            for table_name, sql_expr in sql_based_tables.items():
-                table_alias = self.normalize_table(table_name)
-                # Skip non-string expressions (e.g., dicts)
-                # Prevent recursive view creation
-                equivalent_sql_exprs = (
-                    self.sql_expr.format(table=f'"{table_name}"'),
-                    self.sql_expr.format(table=table_name),
-                )
-                if not isinstance(sql_expr, str) or sql_expr in equivalent_sql_exprs:
+                # Third pass: process SQL-based tables (which may reference file-based tables)
+                for table_name, sql_expr in sql_based_tables.items():
+                    table_alias = self.normalize_table(table_name)
+                    # Skip non-string expressions (e.g., dicts)
+                    # Prevent recursive view creation
+                    equivalent_sql_exprs = (
+                        self.sql_expr.format(table=f'"{table_name}"'),
+                        self.sql_expr.format(table=table_name),
+                    )
+                    if not isinstance(sql_expr, str) or sql_expr in equivalent_sql_exprs:
+                        processed_tables[table_alias] = sql_expr
+                        continue
+
+                    # Expose complete queries and table functions such as read_csv(...)
+                    # of a root source as views so SQL can reference the table by name.
+                    if not derived and (body := _table_body(sql_expr)) is not None:
+                        self._create_view(table_alias, body)
                     processed_tables[table_alias] = sql_expr
-                    continue
 
-                # Expose complete queries and table functions such as
-                # read_csv(...) as views so SQL can reference the table by name.
-                if (body := _published_body(sql_expr)) is not None:
-                    self._create_view(table_alias, body)
-                processed_tables[table_alias] = sql_expr
-
-            self.tables = processed_tables
+                self.tables = processed_tables
+        finally:
+            self._initializing_fresh_memory = False
 
         if (
             self._owns_connection and self.uri and not self.uri.startswith(':memory:')
@@ -369,10 +707,8 @@ class DuckDBSource(BaseSQLSource):
                 df = source.get(src_table)
             else:
                 df = mirror.data
-            df = as_pandas(df)
             try:
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
+                df = _object_strings(as_pandas(df))
                 self._ingest_table(table, df)
             except (duckdb.CatalogException, duckdb.ParserException):
                 continue
@@ -390,10 +726,18 @@ class DuckDBSource(BaseSQLSource):
         # A named in-memory database is shared by name
         return _database_writes, uri if uri.startswith(':memory:') else os.path.realpath(uri)
 
+    def _write_count(self) -> int | None:
+        if (counts := self._write_counts()) is None:
+            return None
+        writes, key = counts
+        with _writes_lock:
+            return writes.get(key, 0)
+
     def _record_write(self) -> None:
         if (counts := self._write_counts()) is not None:
             writes, key = counts
-            writes[key] = writes.get(key, 0) + 1
+            with _writes_lock:
+                writes[key] = writes.get(key, 0) + 1
 
     @contextmanager
     def _writing(self, sql: str | None = None, cursor=None):
@@ -516,6 +860,10 @@ class DuckDBSource(BaseSQLSource):
 
     def _create_view(self, name: str, body: str) -> str | None:
         """Create a view `name` defined by `body`, returning its quoted name or None on failure."""
+        if isinstance(self.uri, str) and self.uri.lower().startswith(("md:", "motherduck:")):
+            # A MotherDuck database is the customer's own: a helper view would persist in it, or replace one of theirs.
+            # Temporary views are per connection, so the table is inlined into the queries that read it instead.
+            return None
         quoted = name if name.startswith('"') and name.endswith('"') else f'"{name}"'
         lock, created = self._views
         unquoted = quoted[1:-1].replace('""', '"')
@@ -529,17 +877,22 @@ class DuckDBSource(BaseSQLSource):
                 with self._connection.cursor() as cursor:
                     # Counted as a write unless the view is provably new: another source,
                     # connection or library may have made the one this replaces
-                    try:
-                        new = previous is None and not any(
-                            _fold_ident(view) == key for (view,) in cursor.execute(
-                                "SELECT view_name FROM duckdb_views() WHERE NOT internal"
-                            ).fetchall()
-                        )
-                    except duckdb.Error:
-                        new = False
+                    if previous is None and self._initializing_fresh_memory:
+                        new = True
+                    else:
+                        try:
+                            new = previous is None and not any(
+                                _fold_ident(view) == key for (view,) in cursor.execute(
+                                    "SELECT view_name FROM duckdb_views() WHERE NOT internal"
+                                ).fetchall()
+                            )
+                        except duckdb.Error:
+                            new = False
                     with nullcontext() if new else self._writing():
                         cursor.execute(f"CREATE OR REPLACE VIEW {quoted} AS {body}")
                 created[key] = self._published[key] = body
+                # Any later write on the database may have replaced the view
+                created[('view_writes', key)] = self._write_count()
         except Exception as e:
             # Queries naming the table then fail with a catalog error that
             # hides this cause, so surface it here.
@@ -547,10 +900,85 @@ class DuckDBSource(BaseSQLSource):
             return None
         return quoted
 
-    def _bind_definitions(self, cursor, sql: str) -> None:
+    def _logical_tables(self) -> dict[str, str]:
+        """
+        The query defining each SQL table create_sql_expr_source added to
+        this source, which every query reading it inlines.
+        """
+        if not self._logical or not isinstance(self.tables, dict):
+            return {}
+        logical = {}
+        for name in self._logical:
+            sql_expr = self.tables.get(name)
+            # A table taking parameters only reads through get(), which binds them
+            if name in self.table_params or not isinstance(sql_expr, str) or (body := _table_body(sql_expr)) is None:
+                continue
+            if _fold_ident(name) in self._snapshots or sql_expr in (
+                self.sql_expr.format(table=name), self.sql_expr.format(table=f'"{name}"')
+            ):
+                continue
+            logical[name] = body
+        return logical
+
+    def _resolve(self, sql: str) -> tuple[str, list[tuple[str, Any]]]:
+        """
+        ``sql`` with the logical tables it reads inlined as CTEs, and the
+        snapshots the statement reads, to register on its cursor.
+        """
+        folded = _fold_ident(sql)
+        # Parsing and inlining costs more than the check, so only SQL naming a logical table pays it
+        if (logical := self._logical_tables()) and any(_mentions(folded, _fold_ident(name)) for name in logical):
+            from ..data.sql import inline_tables
+            try:
+                sql = inline_tables(sql, logical, self.dialect)
+            except (sqlglot.errors.SqlglotError, ValueError):
+                # DuckDB reports what it cannot parse or resolve better than sqlglot
+                pass
+            folded = _fold_ident(sql)
+        snapshots = [snapshot for key, snapshot in self._snapshots.items() if _mentions(folded, key)]
+        return sql, snapshots
+
+    def relation(self, sql: str) -> duckdb.DuckDBPyRelation:
+        """
+        A lazy DuckDB relation for ``sql`` read as this source reads it,
+        with its logical tables inlined, its snapshots visible and its tables
+        read through their current definitions, which stays readable after
+        this call returns, for consumers such as GraphicWalker that take a
+        relation rather than a DataFrame.
+        """
+        sql, snapshots = self._resolve(sql)
+        # A relation reads through the cursor it came from, so the definitions
+        # and snapshots are bound on one this source keeps open rather than one per statement
+        with self._reader_lock:
+            if self._reader is None:
+                self._reader = self._connection.cursor()
+            bound = self._bind_definitions(self._reader, sql, reused=True)
+            if not snapshots and not bound:
+                return self._connection.query(sql)
+            for name, table in snapshots:
+                self._reader.register(name, table)
+            return self._reader.query(sql)
+
+    @contextmanager
+    def _statement(self, sql: str):
+        """A cursor of its own for ``sql``, as it runs on the connection, with the snapshots it reads."""
+        sql, snapshots = self._resolve(sql)
+        with self._connection.cursor() as cursor, _running_on(self._connection, cursor):
+            self._bind_definitions(cursor, sql)
+            for name, table in snapshots:
+                cursor.register(name, table)
+            yield cursor, sql
+
+    def get_sql_expr(self, table: str | dict):
+        if isinstance(table, str) and (snapshot := self._snapshots.get(_fold_ident(self.normalize_table(table)))):
+            return self.sql_expr.format(table=_quote_ident(snapshot[0]))
+        return super().get_sql_expr(table)
+
+    def _bind_definitions(self, cursor, sql: str, reused: bool = False) -> set[str]:
         """
         Bind the current definition of every table `sql` reads, directly or
-        through another definition, as a TEMP view on `cursor`.
+        through another definition, as a TEMP view on `cursor`, and return
+        the folded names of those it bound.
 
         A view on the connection is shared by every source on it and holds
         whichever definition was exposed last, by this source or one derived
@@ -567,17 +995,24 @@ class DuckDBSource(BaseSQLSource):
         or because it reads its own name while the view of that name holds a
         definition this source exposed, makes a query reading it raise rather
         than read the relation it was meant to replace.
+
+        A `reused` cursor may still hold a view an earlier query bound, so
+        every definition read is bound again even where the shared view
+        matches it, and the view of one left unbound is dropped.
         """
         # The tables as assigned, also where a subclass's descriptor hides them
         tables = param.Parameter.__get__(type(self).param['tables'], self, type(self))
         if not isinstance(tables, dict):
-            return
+            return set()
+        # A snapshot or an inlined logical table is read through the cursor's registration or the
+        # query's inlined CTE, which a view of the same name must not shadow
+        unbound = self._snapshots.keys() | {_fold_ident(name) for name in self._logical_tables()}
         definitions = {
             _fold_ident(name): (name, definition) for name, definition in tables.items()
-            if isinstance(definition, str) and definition.strip()
+            if isinstance(definition, str) and definition.strip() and _fold_ident(name) not in unbound
         }
         if not definitions:
-            return
+            return set()
         pattern = _name_pattern(tuple(name for name, _ in definitions.values()))
 
         def reads(text: str) -> set[str]:
@@ -600,8 +1035,9 @@ class DuckDBSource(BaseSQLSource):
             elif self_reference:
                 if key not in file_based and shared is not None and shared == self._published.get(key):
                     blocked[key] = "it reads a table of its own name, and the view of that name holds a definition of this source"
-            elif shared is None or shared != _published_body(definition):
+            elif reused or shared is None or shared != _table_body(definition):
                 bodies[key] = body
+        bound = set()
         while bodies:
             failed = {}
             for key, body in bodies.items():
@@ -609,11 +1045,16 @@ class DuckDBSource(BaseSQLSource):
                     cursor.execute(f"CREATE OR REPLACE TEMP VIEW {_quote_ident(definitions[key][0])} AS {body}")
                 except duckdb.Error as e:
                     failed[key] = e
+                else:
+                    bound.add(key)
             if len(failed) == len(bodies):
                 break
             bodies = {key: bodies[key] for key in failed}
         else:
             failed = {}
+        if reused:
+            for key in seen - bound:
+                cursor.execute(f"DROP VIEW IF EXISTS temp.main.{_quote_ident(definitions[key][0])}")
         if failed:
             existing = {
                 _fold_ident(name) for (name,) in cursor.execute(
@@ -628,13 +1069,7 @@ class DuckDBSource(BaseSQLSource):
             raise duckdb.BinderException(
                 f"Table {definitions[key][0]!r} cannot be read through its current definition: {reason}"
             )
-
-    @contextmanager
-    def _query_cursor(self, sql: str):
-        """A cursor on the connection reading every table `sql` names through its current definition."""
-        with self._connection.cursor() as cursor:
-            self._bind_definitions(cursor, sql)
-            yield cursor
+        return bound
 
     def missing_table(self, error: Exception) -> str | None:
         if not isinstance(error, duckdb.CatalogException) or not (match := MISSING_TABLE.search(str(error))):
@@ -643,38 +1078,60 @@ class DuckDBSource(BaseSQLSource):
         # DuckDB resolves identifiers case-insensitively.
         return next((table for table in self.get_tables() if _fold_ident(table) == _fold_ident(name)), name)
 
+    def _run_until(self, sql_query: str, watch: _Watch, fetch: bool = False):
+        _WATCHDOG.start(watch)
+        with self._statement(sql_query) as (cursor, sql), _WATCHDOG.track(cursor, watch):
+            if fetch:
+                return self._fetch_df(cursor, sql, date_as_object=True, backend=self.dataframe_backend)
+            return self._fetch_df(cursor, sql)
+
+    def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False):
+        """
+        Run the query in this thread on a cursor of its own, interrupted
+        after ``timeout`` seconds, unless a subclass or the instance
+        customises ``execute_with_timeout``, which then runs instead.
+        """
+        customised = type(self).execute_with_timeout is not DuckDBSource.execute_with_timeout
+        if customised or 'execute_with_timeout' in vars(self):
+            return super().execute_with_deadline(sql_query, timeout, fetch)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            return self._run_until(sql_query, _Watch(deadline), fetch)
+        except QueryTimeoutError as e:
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
+
+    @staticmethod
+    async def _stop(work: asyncio.Future, watch: _Watch) -> None:
+        """
+        Interrupt the statement ``work`` runs, or keep it from starting, and
+        wait up to a second for a started one to return and close its cursor,
+        also while it is still opening the cursor. Work that starts after the
+        expiry opens none.
+        """
+        _WATCHDOG.expire(watch)
+        if watch.started:
+            await asyncio.wait([work], timeout=1)
+
     async def execute_with_timeout(self, sql_query: str, timeout: float | None, fetch: bool = False):
-        cursor = self._connection.cursor()
-        timed_out = threading.Event()
-
-        def run():
-            with cursor:
-                if timed_out.is_set():
-                    return None
-                self._bind_definitions(cursor, sql_query)
-                if fetch:
-                    return self._fetch_df(cursor, sql_query, date_as_object=True, backend=self.dataframe_backend)
-                return self._fetch_df(cursor, sql_query)
-
-        work = asyncio.ensure_future(asyncio.to_thread(run))
+        watch = _Watch(None if timeout is None else time.monotonic() + timeout)
+        if timeout is None:
+            # Cancelling still interrupts the statement
+            watch.deadline = float('inf')
+        work = asyncio.ensure_future(asyncio.to_thread(self._run_until, sql_query, watch, fetch))
         # The interrupted statement's error is expected, so asyncio should not report it as never retrieved
         work.add_done_callback(lambda done: done.cancelled() or done.exception())
         try:
-            return await asyncio.wait_for(asyncio.shield(work), timeout)
-        except (TimeoutError, asyncio.CancelledError) as e:
-            # DuckDB drops an interrupt sent just before the statement starts, so it is sent again
-            # until the worker closes the cursor, for up to a second.
-            timed_out.set()
-            for _ in range(20):
-                try:
-                    cursor.interrupt()
-                except duckdb.ConnectionException:
-                    break
-                finished, _ = await asyncio.wait([work], timeout=0.05)
-                if finished:
-                    break
-            if isinstance(e, asyncio.CancelledError):
-                raise
+            # The deadline counts from now, so time spent waiting for a worker thread counts too
+            done, _ = await asyncio.wait([work], timeout=timeout)
+        except asyncio.CancelledError:
+            await self._stop(work, watch)
+            raise
+        if not done:
+            await self._stop(work, watch)
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.")
+        try:
+            return work.result()
+        except QueryTimeoutError as e:
             raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
 
     def _ingest_table(self, name: str, df: pd.DataFrame):
@@ -915,10 +1372,7 @@ class DuckDBSource(BaseSQLSource):
         table_defs = {}
         for name, df in tables.items():
             if isinstance(df, pd.DataFrame):
-                # DuckDB occasionally has issues with the new pandas string dtype
-                for col in df.select_dtypes(include=['string']).columns:
-                    df[col] = df[col].astype(object)
-                source._ingest_table(name, df)
+                source._ingest_table(name, _object_strings(df))
             else:
                 source._connection.from_arrow(df).to_view(name)
             table_defs[name] = source.sql_expr.format(table=name)
@@ -980,7 +1434,14 @@ class DuckDBSource(BaseSQLSource):
         tables: dict[str, str]
             Mapping from table name to SQL expression.
         materialize: bool
-            Whether to materialize new tables
+            Whether to materialize new tables: each is computed once and
+            read from that snapshot, which the new source owns, rather than
+            from its query. A table with a column whose type an Arrow
+            snapshot would change (GEOMETRY, JSON, ENUM, UUID, HUGEINT,
+            BIT, UNION, TIME WITH TIME ZONE and other extension types) is
+            not materialized and is read from its query instead. Either way
+            nothing is added to the connection, so sources derived from one
+            source never see each other's tables.
         params: dict[str, list | dict] | None
             Optional mapping from table name to parameters:
             - list: Positional parameters for ? placeholders
@@ -1035,56 +1496,34 @@ class DuckDBSource(BaseSQLSource):
         if 'uri' not in kwargs and 'initializers' not in kwargs:
             source_params['_connection'] = self._connection
             source_params['_views'] = self._views
+            # A table the new source redefines no longer reads the snapshot
+            redefined = {_fold_ident(table) for table in tables}
+            source_params['_snapshots'] = {
+                key: snapshot for key, snapshot in self._snapshots.items() if key not in redefined
+            }
+            source_params['_logical'] = self._logical | set(tables)
         source_params.pop('name', None)
         source = type(self)(**source_params)
 
-        if not materialize:
-            return source
-
-        for table, sql_expr in tables.copy().items():
-            # Skip file paths - they're already handled by __init__
-            if self._is_file_path(sql_expr):
-                continue
-
-            equivalent_sql_exprs = (
-                self.sql_expr.format(table=f'"{table}"'),
-                self.sql_expr.format(table=table),
-            )
-            if table in (self.tables or {}):
-                # do not need to re-materialize existing
-                continue
-            elif sql_expr in equivalent_sql_exprs:
-                continue
-            table_expr = f'CREATE OR REPLACE TEMP TABLE "{table}" AS ({sql_expr})'
-            with self._query_cursor(table_expr) as cursor:
-                self._execute_resolving_tables(cursor, table_expr, params.get(table))
+        if materialize:
+            logical = source._logical_tables()
+            for table in tables:
+                name = source.normalize_table(table)
+                if table in (self.tables or {}) or name not in logical:
+                    # Existing tables, file paths and plain table names are read as they are
+                    continue
+                with source._statement(f'SELECT * FROM {_quote_ident(name)}') as (cursor, sql):
+                    relation = cursor.sql(sql)
+                    if not all(_snapshot_safe(dtype) for dtype in relation.types):
+                        # Arrow would change a column's type, so the table stays logical
+                        continue
+                    snapshot = relation.to_arrow_table()
+                source._snapshots[_fold_ident(name)] = (name, snapshot)
 
         # Preserve file-based metadata from parent source and merge with
         # any new file-based tables detected during __init__
         source._file_based_tables = {**self._file_based_tables, **source._file_based_tables}
         return source
-
-    def _execute_resolving_tables(self, cursor, sql_expr: str, params: list | dict | None = None):
-        """Execute `sql_expr`, inlining the definition of each table the
-        connection cannot resolve by name, one per CatalogException, so a
-        join across several such tables resolves all of them.
-        """
-        original = None
-        resolved: set[str] = set()
-        while True:
-            try:
-                with self._writing(sql_expr, cursor):
-                    return cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
-            except duckdb.CatalogException as e:
-                original = original or e
-                name = self.missing_table(e)
-                tables = self.tables if isinstance(self.tables, dict) else {}
-                if name not in tables or name in resolved:
-                    if e is original:
-                        raise
-                    raise original from e
-                resolved.add(name)
-                sql_expr = SQLSelectFrom(sql_expr=self.sql_expr, tables={name: tables[name]}).apply(sql_expr)
 
     def _fetch_df(
         self, cursor, sql_expr: str, params: list | dict | None = None,
@@ -1101,14 +1540,35 @@ class DuckDBSource(BaseSQLSource):
         other library would hold the column as opaque bytes, drop it from the
         schema, and render a blank map with nothing raising.
         """
-        with self._writing(sql_expr, cursor):
-            if backend in ('polars', 'pyarrow'):
-                # Through a relation on every version: what execute() returns
-                # has no pl() or arrow() on duckdb 2. pandas stays on execute()
-                # since relations lack fetch_df on duckdb 1.2.
-                rel = cursor.sql(sql_expr, params=params)
-            else:
+        only_reads, single_select = _read_statement_kind(cursor, sql_expr)
+        pa = try_import('pyarrow') if backend not in ('polars', 'pyarrow') and single_select else None
+        if pa is not None:
+            try:
+                rel = cursor.sql(sql_expr, params=params) if params else cursor.sql(sql_expr)
+            except duckdb.Error:
+                # cursor.sql() omits LINE n: caret blocks from binder errors;
+                # fall through to cursor.execute() so error diagnostics match.
                 rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
+            else:
+                types = [str(t) for t in rel.types]
+                if not any(t.startswith('GEOMETRY') for t in types):
+                    cols = rel.columns
+                    if (
+                        hasattr(rel, 'to_arrow_table')
+                        and len(set(cols)) == len(cols)
+                        and all(t in _ARROW_PANDAS_SAFE_TYPES for t in types)
+                    ):
+                        return _arrow_to_pandas(rel.to_arrow_table(), date_as_object, pa)
+                rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
+        else:
+            with nullcontext() if only_reads else self._writing():
+                if backend in ('polars', 'pyarrow'):
+                    # Through a relation on every version: what execute() returns
+                    # has no pl() or arrow() on duckdb 2. pandas stays on execute()
+                    # since relations lack fetch_df on duckdb 1.2.
+                    rel = cursor.sql(sql_expr, params=params)
+                else:
+                    rel = cursor.execute(sql_expr, params) if params else cursor.execute(sql_expr)
         geom_crs = {
             d[0]: (m.group(1) if (m := GEOMETRY_CRS.search(str(d[1]))) else self._missing_crs(sql_expr, d[0]))
             for d in rel.description if str(d[1]).startswith('GEOMETRY')
@@ -1176,8 +1636,8 @@ class DuckDBSource(BaseSQLSource):
         return crs.pop() if len(crs) == 1 else None
 
     def execute(self, sql_query: str, params: list | dict | None = None, *args, **kwargs):
-        with self._query_cursor(sql_query) as cursor:
-            return self._fetch_df(cursor, sql_query, params)
+        with self._statement(sql_query) as (cursor, sql):
+            return self._fetch_df(cursor, sql, params)
 
     def fetch(self, sql_query: str, params: list | dict | None = None, backend: str | None = None):
         """Fetch query results in `dataframe_backend`, or backend if given, built by DuckDB itself.
@@ -1190,9 +1650,9 @@ class DuckDBSource(BaseSQLSource):
         5M row table fetching arrow rather than pandas is an order of
         magnitude quicker and allocates less than half the memory.
         """
-        with self._query_cursor(sql_query) as cursor:
+        with self._statement(sql_query) as (cursor, sql):
             return self._fetch_df(
-                cursor, sql_query, params, date_as_object=True,
+                cursor, sql, params, date_as_object=True,
                 backend=backend or self.dataframe_backend,
             )
 
@@ -1232,6 +1692,132 @@ class DuckDBSource(BaseSQLSource):
             df = Filter.apply_to(df, conditions=conditions)
         return df
 
+    def _parquet_file_for(self, sql_expr: str) -> str | None:
+        """
+        Local Parquet path when ``sql_expr`` reads one unmodified file-based
+        Parquet table whose view still points at that file; None otherwise.
+        """
+        if not self._file_based_tables or not isinstance(sql_expr, str):
+            return None
+        match = _PLAIN_SELECT_STAR_RE.match(sql_expr)
+        if not match:
+            return None
+        table = match.group(1)
+        candidate = self._file_based_tables.get(table)
+        if candidate is None:
+            return None
+        if not candidate.lower().endswith(('.parquet', '.parq')) or '://' in candidate or any(ch in candidate for ch in '*?['):
+            return None
+        # Ensure the table definition and shared view have not been redirected.
+        if isinstance(self.tables, dict) and self.tables.get(table) != sql_expr:
+            return None
+        key = _fold_ident(table)
+        if key in self._snapshots or key in self._logical:
+            return None
+        lock, created = self._views
+        with lock:
+            view_body = created.get(key)
+            written = created.get(('view_writes', key))
+        if view_body is None or view_body != self._published.get(key):
+            return None
+        if written is None or written != self._write_count():
+            return None
+        path = os.path.abspath(os.path.expanduser(candidate))
+        return path if os.path.isfile(path) else None
+
+    def _parquet_schema_stats(
+        self, path: str, min_maxes: list[str]
+    ) -> tuple[int, dict[str, tuple[Any, Any]]] | None:
+        """
+        Read exact row count and column min/max from Parquet row-group footers.
+        Returns None unless every requested column has complete, exact, NaN-free
+        statistics in an allowlisted scalar type.
+        """
+        escaped = path.replace("'", "''")
+        try:
+            with self._connection.cursor() as cursor:
+                if min_maxes:
+                    # Binding the relation reads only the footer and gives the top-level
+                    # column types; parquet_schema() also lists nested fields by bare name.
+                    rel = cursor.sql(f"SELECT * FROM read_parquet('{escaped}')")
+                    col_types = dict(zip(rel.columns, (str(t) for t in rel.types), strict=True))
+                    wanted = set(min_maxes)
+                    for col in min_maxes:
+                        dtype = col_types.get(col)
+                        if dtype not in _PARQUET_INT_TYPES and dtype not in _PARQUET_FLOAT_TYPES and dtype not in _PARQUET_TEMPORAL_TYPES:
+                            return None
+                    rows = cursor.execute(
+                        "SELECT row_group_id, row_group_num_rows, path_in_schema, stats_null_count, "
+                        "stats_min_value, stats_max_value, min_is_exact, max_is_exact, stats_nan_count "
+                        f"FROM parquet_metadata('{escaped}')"
+                    ).fetchall()
+                else:
+                    row = cursor.execute(
+                        f"SELECT COALESCE(SUM(num_rows), 0) FROM parquet_file_metadata('{escaped}')"
+                    ).fetchone()
+                    return (int(row[0]), {}) if row is not None else None
+        except Exception:
+            return None
+
+        if not rows:
+            return None
+
+        rg_rows: dict[int, int] = {}
+        by_col: dict[str, list[tuple]] = {col: [] for col in min_maxes}
+        for rg_id, n_rows, col_name, n_nulls, lo, hi, lo_exact, hi_exact, n_nans in rows:
+            rg_rows[int(rg_id)] = int(n_rows)
+            if col_name in wanted:
+                by_col[col_name].append((int(n_rows), n_nulls, lo, hi, lo_exact, hi_exact, n_nans))
+
+        count = sum(rg_rows.values())
+        n_rgs = len(rg_rows)
+        minmax_values: dict[str, tuple[Any, Any]] = {}
+        for col in min_maxes:
+            entries = by_col[col]
+            if len(entries) != n_rgs:
+                return None
+            dtype = col_types[col]
+            mins, maxs = [], []
+            for n_rows, n_nulls, lo, hi, lo_exact, hi_exact, n_nans in entries:
+                if n_rows == 0:
+                    continue
+                if n_nans:
+                    return None
+                if n_nulls is not None and int(n_nulls) == n_rows:
+                    continue
+                if lo is None or hi is None or lo_exact is False or hi_exact is False:
+                    return None
+                try:
+                    if dtype in _PARQUET_INT_TYPES:
+                        lo_v, hi_v = int(lo), int(hi)
+                    elif dtype in _PARQUET_FLOAT_TYPES:
+                        lo_v, hi_v = float(lo), float(hi)
+                        if math.isnan(lo_v) or math.isnan(hi_v):
+                            return None
+                    else:
+                        lo_v, hi_v = pd.Timestamp(lo), pd.Timestamp(hi)
+                        if pd.isna(lo_v) or pd.isna(hi_v) or lo_v.tzinfo is not None or hi_v.tzinfo is not None:
+                            return None
+                except (TypeError, ValueError):
+                    return None
+                mins.append(lo_v)
+                maxs.append(hi_v)
+            if not mins:
+                return None
+            minmax_values[col] = (min(mins), max(maxs))
+        return count, minmax_values
+
+    def _get_schema_stats(
+        self, sql_expr: str, params: list | dict | None, enums: list[str],
+        min_maxes: list[str], batch: bool | None = None
+    ) -> tuple[int, dict[str, list | None], dict[str, tuple[Any, Any]]]:
+        if batch is not False and not params and (path := self._parquet_file_for(sql_expr)):
+            if (meta := self._parquet_schema_stats(path, min_maxes)) is not None:
+                count, minmax_values = meta
+                enum_values = self._get_enum_values(sql_expr, params, enums)
+                return count, enum_values, minmax_values
+        return super()._get_schema_stats(sql_expr, params, enums, min_maxes, batch=batch)
+
     def _get_table_metadata(self, tables: list[str]) -> dict[str, Any]:
         """
         Generate metadata for all tables or a single table (batched=False) in DuckDB.
@@ -1270,6 +1856,12 @@ class DuckDBSource(BaseSQLSource):
         This method should be called when the source is no longer needed to prevent
         connection leaks and properly clean up server-side resources.
         """
+        if self._reader is not None:
+            try:
+                self._reader.close()
+            except duckdb.Error:
+                pass
+            self._reader = None
         if self._connection is not None and self._owns_connection:
             # Every mirror on the connection ends with it, whichever source still reads it
             lock, exposed = self._views
@@ -1281,6 +1873,6 @@ class DuckDBSource(BaseSQLSource):
             for registration in ended:
                 registration._unwatch()
             self._mirrors = []
-            self._connection.close()
+            _close(self._connection)
         self.stop_mirroring()
         self._connection = None

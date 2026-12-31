@@ -1,17 +1,19 @@
 """Reading nodes, their config, live outputs and wiring through ``DashboardOps``."""
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import contextvars
+import dataclasses
 import logging
 import re
 import weakref
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import Any
 
-import yaml
-
 from panel_flowdash.agent import (
-    DashboardOps, OperationError, OutputUnavailable,
+    DashboardOps, DashboardSnapshot, OperationError, OutputUnavailable,
 )
 from panel_flowdash.editor import MAX_NAME_LENGTH
 
@@ -27,7 +29,7 @@ from ..flowdash.data import hidden_reads_of, metric_tables
 from ..flowdash.documents_tables import document_read
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import table_sql
-from ..flowdash.nodes import _raw_source, lookup_source
+from ..flowdash.nodes import _raw_source, lookup_source, resolving
 from ..pipeline import Pipeline
 from ..transforms.sql import MetricAggregate
 
@@ -113,12 +115,73 @@ def analyses(ops: DashboardOps) -> dict[str, Any]:
     return allowed
 
 
+@dataclasses.dataclass
+class _Read:
+    """The operations a ``one_read`` block reads and their snapshot, taken on first use."""
+
+    ops: DashboardOps
+    snapshot: DashboardSnapshot | None = None
+
+
+_READ: contextvars.ContextVar[_Read | None] = contextvars.ContextVar("lumen_dashboard_read", default=None)
+
+
+@contextlib.contextmanager
+def one_read(ops: DashboardOps) -> Iterator[None]:
+    """
+    Read ``ops``'s dashboard at most once for the helpers below called in
+    the block, e.g. for a listing that looks up the component, inputs and
+    wiring of every node. Use it only around synchronous code that makes no
+    edit: the read is not updated, so an edit or ``await`` in the block
+    would leave the helpers reading the dashboard as it was. Outside such a
+    block each helper reads the dashboard itself.
+    """
+    current = _READ.get()
+    if current is not None and current.ops is ops:
+        yield
+        return
+    token = _READ.set(_Read(ops))
+    try:
+        yield
+    finally:
+        _READ.reset(token)
+
+
+def snapshot(ops: DashboardOps) -> DashboardSnapshot:
+    """
+    The dashboard's nodes and wiring, read once per ``one_read`` block.
+    Like ``ops.get_dashboard()`` it needs an open dashboard and raises
+    ``PermissionError`` when the dashboard hides its definition.
+    """
+    if not ops.has_open_dashboard:
+        ops.get_dashboard()  # raises the operations' error naming the tools that open one
+    current = _READ.get()
+    if current is None or current.ops is not ops:
+        return ops.snapshot()
+    if current.snapshot is None:
+        current.snapshot = ops.snapshot()
+    return current.snapshot
+
+
+def _scoped(ops: DashboardOps) -> DashboardSnapshot | None:
+    """The ``one_read`` block's read of ``ops``'s dashboard, None outside one or without an open dashboard."""
+    current = _READ.get()
+    if current is None or current.ops is not ops or not ops.has_open_dashboard:
+        return None
+    return snapshot(ops)
+
+
 def nodes(ops: DashboardOps, component: str | None = None) -> list[str]:
     """Names of the nodes in the order they were placed, optionally of one component."""
-    return [node["name"] for node in ops.nodes(component)]
+    read = _scoped(ops)
+    return [node["name"] for node in (read.nodes(component) if read is not None else ops.nodes(component))]
 
 
 def component_of(ops: DashboardOps, name: str) -> str:
+    if (read := _scoped(ops)) is not None:
+        if (component := read.component(name)) is None:
+            raise StopIteration(name)
+        return component
     return next(node["component"] for node in ops.nodes() if node["name"] == name)
 
 
@@ -129,22 +192,20 @@ def component_label(ops: DashboardOps, name: str) -> str:
     return spec.title if spec is not None and spec.title else component.split("/")[-1]
 
 
-def free_name(ops: DashboardOps, stem: str) -> str:
+def free_name(ops: DashboardOps, stem: str, *suffixes: str) -> str:
     """
     ``stem``, or ``stem_2``, ``stem_3`` and so on, whichever no node has,
     cut so it stays a valid node name: at most ``MAX_NAME_LENGTH``
-    characters and no ``__``.
+    characters and no ``__``. With ``suffixes`` the derived names must be free too.
     """
     taken = set(nodes(ops))
-    if stem not in taken:
-        return stem
+    name = stem
     n = 2
-    while True:
+    while name in taken or any(name + suffix in taken for suffix in suffixes):
         suffix = f"_{n}"
         name = f"{stem[:MAX_NAME_LENGTH - len(suffix)].rstrip('_') or 'node'}{suffix}"
-        if name not in taken:
-            return name
         n += 1
+    return name
 
 
 def config_of(ops: DashboardOps, name: str) -> dict[str, Any]:
@@ -173,6 +234,20 @@ def output(ops: DashboardOps, name: str, port: str) -> Any:
         raise OperationError(f"{name!r} has failed: {model_error(exc)}") from exc
 
 
+def _feeding(ops: DashboardOps, name: str) -> set[str]:
+    """The names of node ``name`` and of the nodes upstream of it."""
+    inputs: dict[str, set[str]] = {}
+    for edge in snapshot(ops).edges():
+        inputs.setdefault(edge["to"].split(".")[0], set()).add(edge["from"].split(".")[0])
+    found, pending = {name}, [name]
+    while pending:
+        for node in inputs.get(pending.pop(), ()):
+            if node not in found:
+                found.add(node)
+                pending.append(node)
+    return found
+
+
 async def settled(ops: DashboardOps, name: str) -> None:
     """
     Wait until node ``name`` and what feeds it have finished computing, so
@@ -180,8 +255,23 @@ async def settled(ops: DashboardOps, name: str) -> None:
     may still be computing. The result of the wait is not checked: a node
     still computing at the timeout makes ``output`` raise
     ``OperationError`` saying it is pending, which the tool passes on.
+    In a served session Lumen nodes resolve on a worker, which FlowDash
+    does not track, so the runs of ``name`` and the nodes feeding it are
+    waited for too.
     """
-    await ops.settled(names=[name])
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + ops.settle_timeout
+    feeding = _feeding(ops, name)
+    while True:
+        await ops.settled(names=[name], timeout=max(deadline - loop.time(), 0))
+        editor = ops.editor
+        running = resolving(
+            editor.node_component(node) for node, node_name in editor.node_names().items() if node_name in feeding
+        )
+        remaining = deadline - loop.time()
+        if not running or remaining <= 0:
+            return
+        await asyncio.wait([asyncio.wrap_future(future) for future in running], timeout=remaining)
 
 
 def provenance(ops: DashboardOps, name: str) -> Any:
@@ -196,12 +286,17 @@ def provenance(ops: DashboardOps, name: str) -> Any:
 
 def inputs_of(ops: DashboardOps, name: str) -> dict[str, Any]:
     """The literal values set on a node's unconnected inputs."""
-    node = (yaml.safe_load(ops.get_dashboard()).get("nodes") or {}).get(name) or {}
-    return dict(node.get("inputs") or {})
+    return snapshot(ops).inputs(name)
 
 
-def _edges(ops: DashboardOps) -> list[dict[str, str]]:
-    return yaml.safe_load(ops.get_dashboard()).get("edges") or []
+def _incoming(ops: DashboardOps, name: str) -> list[dict[str, str]]:
+    """The edges into node ``name``, as the YAML writes them, in connection order."""
+    return snapshot(ops).incoming(name)
+
+
+def _outgoing(ops: DashboardOps, name: str) -> list[dict[str, str]]:
+    """The edges out of node ``name``, as the YAML writes them, in connection order."""
+    return snapshot(ops).outgoing(name)
 
 
 #: The inputs a node reads its rows from, as opposed to e.g. a filter's value or a SQL node's parameters
@@ -216,7 +311,7 @@ def upstream(ops: DashboardOps, name: str) -> str | None:
     with such an input that nothing feeds has none; one without such an
     input has the node feeding its first connected input.
     """
-    edges = [edge for edge in _edges(ops) if edge["to"].split(".")[0] == name]
+    edges = _incoming(ops, name)
     try:
         spec = ops.editor.component_specs.get(component_of(ops, name))
     except Exception:
@@ -242,10 +337,9 @@ def input_status(ops: DashboardOps, name: str) -> str | None:
     state = ops.editor.graph.get_state(ops.instance_id(name))
     if spec is None or state is None:
         return None
-    dashboard = yaml.safe_load(ops.get_dashboard())
-    node = (dashboard.get("nodes") or {}).get(name) or {}
-    literals = {spec.resolve_name(key) for key in node.get("inputs") or {}}
-    edges = dashboard.get("edges") or []
+    read = snapshot(ops)
+    literals = {spec.resolve_name(key) for key in read.inputs(name)}
+    edges = read.incoming(name)
     # FlowDash's views take an optional input, drawing an empty state without one.
     viewed = {"data"} if view_kind(component_of(ops, name)) else set()
     for port in spec.inputs:
@@ -263,12 +357,12 @@ def input_status(ops: DashboardOps, name: str) -> str | None:
 
 def feeding(ops: DashboardOps, target: str) -> str | None:
     """The output port, as ``node.port``, connected to the input port ``target`` (``node.port``)."""
-    return next((edge["from"] for edge in _edges(ops) if edge["to"] == target), None)
+    return next(iter(feeding_all(ops, target)), None)
 
 
 def feeding_all(ops: DashboardOps, target: str) -> list[str]:
     """Every output port, as ``node.port``, connected to the input port ``target``, in connection order."""
-    return [edge["from"] for edge in _edges(ops) if edge["to"] == target]
+    return [edge["from"] for edge in _incoming(ops, target.split(".", maxsplit=1)[0]) if edge["to"] == target]
 
 
 def _resolved(ops: DashboardOps, output: str) -> str:
@@ -284,7 +378,8 @@ def _resolved(ops: DashboardOps, output: str) -> str:
 def reading(ops: DashboardOps, output: str) -> list[str]:
     """The nodes whose inputs read the output port ``output`` (``node.port``)."""
     output = _resolved(ops, output)
-    return list(dict.fromkeys(edge["to"].split(".")[0] for edge in _edges(ops) if edge["from"] == output))
+    edges = _outgoing(ops, output.split(".")[0])
+    return list(dict.fromkeys(edge["to"].split(".")[0] for edge in edges if edge["from"] == output))
 
 
 def source_of(ops: DashboardOps, ref: str) -> Any:
@@ -424,6 +519,96 @@ def pipeline_port(ops: DashboardOps, name: str) -> str | None:
 # FlowDash's built-in text components and the config field holding each one's text.
 HEADING_ID, MARKDOWN_ID, DIVIDER_ID = "Text/Heading", "Text/Markdown", "Text/Divider"
 TEXT_FIELDS = {HEADING_ID: "text", MARKDOWN_ID: "text", DIVIDER_ID: "label"}
+# FlowDash's Embed and project node, feature-detected from the installed FlowDash.
+EMBED_ID = "Data/EmbedAndProject"
+
+
+class _Placed:
+    """The nodes, edges and edits a tool applied so far, undone in reverse order when a later step fails."""
+
+    def __init__(self, ops):
+        self.ops = ops
+        self.undo: list[Any] = []
+
+    def node(self, component: str, config: dict[str, Any], name: str) -> str:
+        self.ops.add_node(component, config, name=name)
+        self.undo.append(lambda: self.ops.remove_node(name))
+        return name
+
+    def connect(self, source: str, target: str, transform: list[dict[str, Any]] | None = None) -> None:
+        self.ops.connect(source, target, transform)
+        self.undo.append(lambda: self.ops.disconnect(source, target))
+
+    def rewire(self, source: str, target: str, new: str) -> None:
+        self.ops.disconnect(source, target)
+        self.undo.append(lambda: self.ops.connect(source, target))
+        self.connect(new, target)
+
+    def edit(
+        self,
+        name: str,
+        port: str,
+        sources: list[str],
+        config: dict[str, Any],
+        restore: dict[str, Any],
+    ) -> str:
+        """
+        Rewire ``name.port`` to ``sources`` and apply ``config``, returning the edited
+        node (``name``, or the copy ``ExplorationOps`` made of an earlier answer).
+        Registers rollback before mutating so a failure mid-rewire, in ``set_config``,
+        or in a later step removes any copies made or restores wiring before config.
+        """
+        before_nodes = set(nodes(self.ops))
+        before_wired = feeding_all(self.ops, f"{name}.{port}")
+        state: dict[str, Any] = {"target": name, "config_changed": False}
+
+        def _undo() -> None:
+            created = [n for n in nodes(self.ops) if n not in before_nodes]
+            if created:
+                for copy_name in reversed(created):
+                    if copy_name not in nodes(self.ops):
+                        continue
+                    try:
+                        copy_iid = self.ops.instance_id(copy_name)
+                    except (OperationError, KeyError, AttributeError):
+                        copy_iid = copy_name
+                    self.ops.remove_node(copy_name)
+                    for mapping in getattr(self.ops, "_copies", {}).values():
+                        for orig, copy_id in list(mapping.items()):
+                            if copy_id in (copy_name, copy_iid):
+                                mapping.pop(orig, None)
+                return
+            target = state["target"]
+            current = feeding_all(self.ops, f"{target}.{port}")
+            if current != before_wired:
+                for p in current:
+                    self.ops.disconnect(p, f"{target}.{port}")
+                for p in before_wired:
+                    self.ops.connect(p, f"{target}.{port}")
+            if state["config_changed"]:
+                self.ops.set_config(target, restore)
+
+        self.undo.append(_undo)
+        current = feeding_all(self.ops, f"{name}.{port}")
+        if current != sources:
+            for p in current:
+                self.ops.disconnect(p, f"{name}.{port}")
+            for p in sources:
+                self.ops.connect(p, f"{name}.{port}")
+            state["target"] = edited(self.ops, name, before_nodes)
+        self.ops.set_config(name, config)
+        state["config_changed"] = True
+        target = edited(self.ops, name, before_nodes)
+        state["target"] = target
+        return target
+
+    def rollback(self) -> None:
+        for step in reversed(self.undo):
+            try:
+                step()
+            except (OperationError, KeyError, ValueError):
+                pass
+        self.undo.clear()
 
 
 # The run of the operations' latest edit and the copies panel-flowdash's ``ExplorationOps``

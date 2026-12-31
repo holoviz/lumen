@@ -67,9 +67,8 @@ if TYPE_CHECKING:
         register_upload_handler, upload_formats,
     )
     from .views import (  # noqa: F401
-        DECKGL_ID, FORMER_VIEW_IDS, GRID_ID, TABLE_VIEW_ID, VIEW_ID,
-        VIEW_KINDS, ViewKind, alias_former_views, current_view_id,
-        register_chart_hooks, view_kind,
+        DECKGL_ID, GRID_ID, TABLE_VIEW_ID, VIEW_ID, VIEW_KINDS, ViewKind,
+        current_views, migrate_former_views, register_chart_hooks, view_kind,
     )
 
 _EXPORTS = {
@@ -116,8 +115,8 @@ _EXPORTS = {
         "upload_formats",
     ),
     "views": (
-        "DECKGL_ID", "FORMER_VIEW_IDS", "GRID_ID", "TABLE_VIEW_ID", "VIEW_ID", "VIEW_KINDS", "ViewKind",
-        "alias_former_views", "current_view_id", "view_kind",
+        "DECKGL_ID", "GRID_ID", "TABLE_VIEW_ID", "VIEW_ID", "VIEW_KINDS", "ViewKind",
+        "current_views", "migrate_former_views", "view_kind",
     ),
 }
 _MODULES = {name: module for module, names in _EXPORTS.items() for name in names}

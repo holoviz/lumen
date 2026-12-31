@@ -23,6 +23,7 @@ from panel.command import Serve
 from panel.io.application import build_applications
 from panel.io.document import set_curdoc
 from panel.io.server import _match_subpath_routes_last
+from panel_flowdash import users as flowdash_users
 from tornado.httputil import HTTPHeaders, HTTPServerRequest, RequestStartLine
 from tornado.simple_httpclient import HTTPStreamClosedError
 from tornado.testing import AsyncHTTPTestCase, gen_test
@@ -36,7 +37,9 @@ from lumen.documents.policy import Access, Policy
 from lumen.flowdash import documents_routes
 from lumen.flowdash.app import build_project_routes
 from lumen.flowdash.documents_routes import document_patterns
-from lumen.flowdash.project import DOCUMENT_SERVICE, DOCUMENT_SESSION
+from lumen.flowdash.project import (
+    DOCUMENT_SERVICE, DOCUMENT_SESSION, ProjectError,
+)
 from lumen.tests.flowdash._documents import _login
 from lumen.tests.flowdash._serve import parse
 
@@ -326,3 +329,128 @@ class TestDocumentRoutes(AsyncHTTPTestCase):
         _, session = self.bind("reader")
         assert session.content_url(self.current.document_id) is None
         assert session.list()[0].document_id == self.current.document_id
+
+
+class _MountedDocumentRoutes:
+    """Two documents projects in one server, on ``/a`` and ``/b``, each signed in by its own gate."""
+
+    prefix = ""
+
+    def get_app(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.patch = pytest.MonkeyPatch()
+        self.addCleanup(self.patch.undo)
+        self.patch.chdir(folder.name)
+        self.secret = os.urandom(24).hex()
+        self.patch.setenv("PANEL_COOKIE_SECRET", self.secret)
+        self.patch.setenv("PANEL_OAUTH_EXPIRY", "1")
+        self.patch.setattr(pn.config, "authorize_callback", None)
+        self.patch.setattr(pn.config, "oauth_provider", "github")
+        self.patch.setattr(pn.state, "encryption", None)
+        self.patch.setattr(pn.state, "_on_session_created_internal", [])
+        self.patch.setattr(pn.state, "_on_session_destroyed", [])
+        self.context = ApplicationContext(Application(), io_loop=self.io_loop)
+        self.cookie = {user: _login(user, self.secret) for user in ("alice", "bob")}
+        self.mounts, routes, patterns = {}, {}, []
+        for mount in ("/a", "/b"):
+            path = Path(folder.name) / mount.strip("/") / "flowdash.yaml"
+            path.parent.mkdir()
+            self.save(path)
+            mounted, project = build_project_routes(project=path, url_prefix=self.prefix, mount=mount)
+            assert list(mounted) == [mount]
+            service = project.context[DOCUMENT_SERVICE]
+            store = service._store.with_access(lambda *_: Access("alice", write=True))
+            collection = store.create_collection()
+            store.set_policy(collection, Policy(readers=frozenset({"bob"})))
+            current = store.publish(
+                store.prepare(collection, "external"), BytesIO(_PDF), title="Private report",
+                parser_profile=service._config.launcher.profile,
+            )
+            url = f"{self.prefix}{mount}/lumen/documents/{current.document_id}/versions/{current.version}/content"
+            self.mounts[mount] = {"path": path, "project": project, "service": service, "url": url, "route": mounted}
+            routes.update(mounted)
+            patterns.extend(document_patterns(service))
+        assert len(patterns) == 2
+        command = LumenServe(argparse.ArgumentParser())
+        command._flowdash_apps = build_applications(routes)
+        for mount in self.mounts:
+            for user in ("alice", "bob"):
+                self.bind(mount, user)
+        args = parse(str(self.mounts["/a"]["path"]), *(["--prefix", self.prefix] if self.prefix else []))
+        app = BokehTornado(
+            command.customize_applications(args, {}), prefix=self.prefix, cookie_secret=self.secret,
+            auth_provider=OAuthProvider(), extra_patterns=patterns,
+        )
+        _match_subpath_routes_last(app)
+        return app
+
+    def save(self, path, **sections):
+        settings = {
+            "project_id": path.parent.name, "storage": str(path.parent / "private"), "image": "a" * 64,
+            "access": {"allow_users": ["alice", "bob"]},
+        }
+        data = {"general": {"admins": ["auth:alice"]}, "documents": settings, **sections}
+        path.write_text(yaml.safe_dump(data))
+
+    def bind(self, mount, user):
+        request = HTTPServerRequest(
+            start_line=RequestStartLine("GET", f"{self.prefix}{mount}/", "HTTP/1.1"),
+            headers=HTTPHeaders({"Host": "localhost", "Cookie": self.cookie[user]}),
+        )
+        session = self.io_loop.run_sync(lambda: self.context.create_session_if_needed(f"{mount}-{user}", request))
+        self.addCleanup(lambda: None if session.destroyed else session.destroy())
+        with set_curdoc(session.document):
+            app = self.mounts[mount]["route"][mount]()
+            self.addCleanup(app.store.close)
+            self.addCleanup(app.editor.dispose)
+        handle = app.editor.context[DOCUMENT_SESSION]
+        assert handle.content_url(handle.list()[0].document_id) == self.mounts[mount]["url"]
+
+    def pdf(self, url, user):
+        response = self.fetch(url, headers={"Cookie": self.cookie[user], "Range": "bytes=0-4"})
+        return response.body if response.code == 206 else response.code
+
+    def test_each_mount_serves_its_documents_by_its_own_gate(self):
+        a, b = self.mounts["/a"], self.mounts["/b"]
+        assert a["service"]._gate is not b["service"]._gate
+        assert (a["service"]._gate.url_prefix, b["service"]._gate.url_prefix) == (f"{self.prefix}/a", f"{self.prefix}/b")
+        for mount in self.mounts.values():
+            for user in ("alice", "bob"):
+                assert self.pdf(mount["url"], user) == b"%PDF-"
+        # Invitation-only sign-in on /a refuses both there; /b's gate still admits them.
+        self.save(a["path"], users={"access": "invited"})
+        for user in ("alice", "bob"):
+            assert self.pdf(a["url"], user) == 404
+            assert self.pdf(b["url"], user) == b"%PDF-"
+
+    def test_a_document_is_served_only_on_its_own_mount(self):
+        a = self.mounts["/a"]["url"]
+        for url in (a.replace("/a/", "/b/", 1), a.replace("/a/", "/c/", 1), a.replace("/a/", "/", 1)):
+            assert self.pdf(url, "alice") == 404
+
+    def test_a_mount_without_an_app_refuses(self):
+        service = self.mounts["/a"]["service"]
+        service.capture_gate(self.prefix, "/c")
+        assert service._gate is None
+        assert document_patterns(service) == []
+
+    def test_a_documents_project_serves_on_one_mount(self):
+        with pytest.raises(ProjectError, match="one mount"):
+            build_project_routes(project=self.mounts["/a"]["project"], url_prefix=self.prefix, mount="/b")
+
+
+@pytest.mark.skipif(not hasattr(flowdash_users, "mount_gate"), reason="Needs FlowDash's mounts")
+class TestMountedDocumentRoutes(_MountedDocumentRoutes, AsyncHTTPTestCase):
+    pass
+
+
+@pytest.mark.skipif(not hasattr(flowdash_users, "mount_gate"), reason="Needs FlowDash's mounts")
+class TestMountedDocumentRoutesUnderPrefix(_MountedDocumentRoutes, AsyncHTTPTestCase):
+    prefix = _PREFIX
+
+
+def test_a_mount_needs_a_flowdash_with_mounts(tmp_path, monkeypatch):
+    monkeypatch.delattr(flowdash_users, "mount_gate", raising=False)
+    with pytest.raises(ValueError, match="per-app mounts"):
+        build_project_routes(project_dir=tmp_path, mount="/a")

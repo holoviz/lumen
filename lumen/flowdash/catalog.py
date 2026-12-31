@@ -39,7 +39,7 @@ from collections.abc import (
 )
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlglot
 
@@ -52,10 +52,15 @@ from .access import (
     normalize_access, parse_access, session_identity,
 )
 from .audit import record_query
-from .documents_tables import document_read, require_access
+from .documents_tables import (
+    assistant_allows_document_source, document_read, require_access,
+)
 from .project import (
     Problem, Project, ProjectError, Section, register_section,
 )
+
+if TYPE_CHECKING:
+    from ..data.stats import TableStats
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +221,6 @@ class ProjectCatalog:
             return self._catalog
         with self._lock:
             if data is not self._data:
-                self._data = data
                 try:
                     value = self.project.get(SECTION)
                 except ProjectError as exc:
@@ -225,6 +229,9 @@ class ProjectCatalog:
                     logger.warning("Not using the project file's catalog: %s", error_text(exc))
                 else:
                     self._catalog = value if isinstance(value, Catalog) else Catalog()
+                # Only now: readers that see the new data skip the lock and
+                # must get the catalog, and its access rules, loaded from it.
+                self._data = data
             return self._catalog
 
     @property
@@ -242,9 +249,9 @@ class ProjectCatalog:
 
 def raw_section(project: Project) -> dict[str, Any]:
     """The ``catalog:`` section as plain YAML data, as the project file has it now."""
-    from panel_flowdash.project import current_raw_section
+    from .project import cached_raw_section
 
-    value = current_raw_section(project, SECTION)
+    value = cached_raw_section(project, SECTION)
     return value if isinstance(value, dict) else {}
 
 
@@ -302,7 +309,7 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
         from panel_flowdash import dashboard_context
 
         context = dashboard_context()
-    if document_read(source):
+    if document_read(source) and not assistant_allows_document_source(source, context):
         return TableNames(source.tables)
     catalog = context.get(CATALOG_KEY)
     hidden_by_ref = getattr(catalog, "hidden", None)
@@ -316,6 +323,31 @@ def hidden_tables(source: Source, context: Mapping[str, Any] | None = None) -> T
     return _with_legacy_names(root, hidden) if hidden else TableNames()
 
 
+def is_catalog_hidden(
+    source: Source | None, ref: str | None, table: str | None, context: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether ``table`` of ``source`` (or ``ref``) is turned off for the assistant in ``context``'s catalog."""
+    if not table:
+        return False
+    if context is None:
+        from panel_flowdash import dashboard_context
+
+        context = dashboard_context()
+    catalog = context.get(CATALOG_KEY)
+    hidden_by_ref = getattr(catalog, "hidden", None)
+    if not hidden_by_ref:
+        return False
+    from .nodes import lookup_source
+
+    root = _root(source) if isinstance(source, Source) else None
+    target = str(table).strip().lower()
+    return any(
+        ((ref is not None and hidden_ref == ref) or (root is not None and lookup_source(hidden_ref, context) is root))
+        and any(str(name).strip().lower() == target for name in tables)
+        for hidden_ref, tables in hidden_by_ref.items()
+    )
+
+
 def assistant_tables(
     source: Source, context: Mapping[str, Any] | None = None, listed: Sequence[str] | None = None,
 ) -> list[str]:
@@ -324,7 +356,7 @@ def assistant_tables(
     without those turned off, of ``listed`` when given instead of listing
     them again.
     """
-    if document_read(source):
+    if document_read(source) and not assistant_allows_document_source(source, context):
         return []
     hidden = hidden_tables(source, context)
     return [table for table in authorized_tables(source, context, listed=listed) if table not in hidden]
@@ -436,6 +468,8 @@ def _catalog_readable(source: Source) -> bool:
 
 def known_tables(source: Source) -> list[str] | None:
     """The tables ``source`` listed last, however long ago, or None when it has not listed them or failed to."""
+    if read := document_read(source):
+        return [read.table] if _catalog_readable(source) else None
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
     if entry is None or entry[1] is None or not _catalog_readable(source):
@@ -445,6 +479,8 @@ def known_tables(source: Source) -> list[str] | None:
 
 def listing_error(source: Source) -> str | None:
     """Why ``source`` could not list its tables the last time it tried, if it could not."""
+    if document_read(source):
+        return None
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
     return None if entry is None else entry[2]
@@ -452,6 +488,8 @@ def listing_error(source: Source) -> str | None:
 
 def listing_due(source: Source) -> bool:
     """Whether ``source``'s tables should be listed: never listed, or listed longer than ``LISTING_TTL`` ago."""
+    if document_read(source):
+        return False
     with _CACHE_LOCK:
         entry = _LISTINGS.get(source)
     return entry is None or time.monotonic() - entry[0] > LISTING_TTL
@@ -517,6 +555,11 @@ def forget_catalog(source: Source, table: str | None = None) -> None:
             _INFOS.pop(source, None)
         elif (infos := _INFOS.get(source)) is not None:
             infos.pop(table, None)
+    try:
+        from .table_cards import mark_table_cards_dirty
+    except Exception:
+        return
+    mark_table_cards_dirty(source)
 
 
 def catalog_tables(
@@ -567,7 +610,7 @@ def unlisted_refs(context: Mapping[str, Any]) -> list[str]:
     from .nodes import host_sources
 
     with _CACHE_LOCK:
-        return [ref for ref, source in host_sources(context).items() if source not in _LISTINGS]
+        return [ref for ref, source in host_sources(context).items() if not document_read(source) and source not in _LISTINGS]
 
 
 @dataclass
@@ -831,6 +874,7 @@ def table_detail(
     include_sample: bool = True,
     visible: Collection[str] | None = None,
     ref: str | None = None,
+    stats: TableStats | None = None,
 ) -> TableDetail:
     """
     The columns of ``table`` with their types, statistics, value ranges and
@@ -841,7 +885,8 @@ def table_detail(
     Reading the schema and computing ``TableStatsStore`` statistics query
     the table; run this off the event loop. Statistics not cached yet are
     waited for at most ``stats_timeout`` seconds (``stats_pending`` is then
-    the future that keeps computing them) unless ``compute_stats``. Reading
+    the future that keeps computing them) unless ``compute_stats``, or
+    ``stats`` already computed for the table are shown as given. Reading
     the sample goes into the session's audit log under ``ref``, the
     source's ref, when given.
     """
@@ -860,17 +905,21 @@ def table_detail(
     except Exception as exc:
         schema = {}
         detail.error = detail.error or safe_error(exc)
-    stats = None
-    if not document_read(source):
+    # Document reads never share statistics, not even ones passed in.
+    store = None
+    if document_read(source):
+        stats = None
+    else:
+        store = get_stats_store()
+    if stats is None and store is not None:
         try:
-            store = get_stats_store()
             if compute_stats:
                 stats = store.compute(source, table)
             elif (stats := store.get(source, table)) is None:
                 stats, detail.stats_pending = store.compute_within(source, table, stats_timeout)
         except Exception as exc:
             logger.debug("Could not compute TableStatsStore stats for %r: %s", table, type(exc).__name__)
-    if stats is not None and stats.columns:
+    if stats is not None and stats.columns and store is not None:
         try:
             # Joins to the other profiled tables, which the drawer marks as inferred.
             store.infer_references(source, [table])

@@ -2,7 +2,7 @@ import pytest
 import yaml
 
 pytest.importorskip("pydantic_evals")
-pytest.importorskip("lumen.ai")
+pytest.importorskip("duckdb")
 
 from lumen.agent.headless import TurnResult
 from lumen.agent.sessions import (

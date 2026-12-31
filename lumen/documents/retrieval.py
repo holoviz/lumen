@@ -6,6 +6,7 @@ import sqlite3
 import unicodedata
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
 from .chunking import (
@@ -56,27 +57,115 @@ def exact_extract(quote: str, value: str) -> bool:
     return any(_trim(cuts, *match.span()) == match.span() for match in re.finditer(re.escape(value), quote))
 
 
+def _has_quads(page: Page, start: int, end: int) -> bool:
+    quads = page.quads
+    if hasattr(quads, 'has_any'):
+        return quads.has_any(start, end)
+    return any(quads[start:end])
+
+
 def _visible(page: Page, start: int, end: int):
     quote = page.text[start:end]
-    if quote.strip() and any(page.quads[start:end]):
+    if quote.strip() and _has_quads(page, start, end):
         yield page.resolve(quote, start=start)
 
 
+def _block_box(page: Page, start: int, end: int) -> tuple[float, float, float, float, bool] | None:
+    """Bounding box and stacking axis (True for y, False for x) of visible glyphs in [start, end)."""
+    quads = [q for q in page.quads[start:end] if q is not None]
+    if not quads:
+        return None
+    xs = [point[0] for q in quads for point in q]
+    ys = [point[1] for q in quads for point in q]
+    # A character quad's p0 -> p3 vector follows the line-stacking axis (y on unrotated text, x on 90-deg OCR).
+    first = quads[0]
+    stack_y = abs(first[3][1] - first[0][1]) >= abs(first[3][0] - first[0][0])
+    return min(xs), min(ys), max(xs), max(ys), stack_y
+
+
+def _separated(prev: tuple[float, float, float, float, bool] | None,
+               curr: tuple[float, float, float, float, bool] | None) -> bool:
+    if prev is None or curr is None or prev[4] != curr[4]:
+        return True
+    if prev[4]:
+        thickness = max(prev[3] - prev[1], curr[3] - curr[1], 1.0)
+        gap = max(prev[1] - curr[3], curr[1] - prev[3])
+    else:
+        thickness = max(prev[2] - prev[0], curr[2] - curr[0], 1.0)
+        gap = max(prev[0] - curr[2], curr[0] - prev[2])
+    return gap > thickness
+
+
+def _layout_group(groups, start: int, end: int):
+    for group in groups:
+        if group.start <= start and end <= group.end:
+            return group
+    return None
+
+
+def _in_table(group, cells, start: int, end: int) -> bool:
+    if group is not None and group.kind == 'table':
+        return True
+    return any(a < end and start < b for a, b, _, _ in cells)
+
+
+def _emit_span(page: Page, cuts: dict, start: int, end: int):
+    offset = start
+    while offset < end:
+        limit = min(end, offset + 1024)
+        left, right = _trim(cuts, offset, limit)
+        if right <= offset:
+            # The remaining number alone exceeds the anchor limit.
+            offset = cuts[limit][1]
+            continue
+        yield from _visible(page, left, right)
+        offset = right
+
+
 def passages(page: Page, start: int = 0):
-    """Split long lines at the anchor limit without normalizing the source text."""
+    """Group adjacent compatible lines up to the anchor limit without normalizing the source text."""
     cuts = _number_cuts(page.text)
+    groups = tuple(page.groups())
+    cells = page.cell_ranges()
+    run_start = run_end = None
+    run_group = None
+    prev_box = None
     for block in page.blocks:
         end = block.start + len(block.text.rstrip('\r\n'))
         offset = max(start, block.start)
-        while offset < end:
-            limit = min(end, offset + 1024)
-            left, right = _trim(cuts, offset, limit)
-            if right <= offset:
-                # The remaining number alone exceeds the anchor limit.
-                offset = cuts[limit][1]
-                continue
-            yield from _visible(page, left, right)
-            offset = right
+        if offset >= end:
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            continue
+        box = _block_box(page, offset, end) if page.text[offset:end].strip() else None
+        if box is None:
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            continue
+        group = _layout_group(groups, offset, end)
+        if _in_table(group, cells, offset, end):
+            if run_start is not None:
+                yield from _emit_span(page, cuts, run_start, run_end)
+                run_start = run_end = None
+                prev_box = None
+            yield from _emit_span(page, cuts, offset, end)
+            continue
+        if (run_start is not None and (
+            end - run_start > 1024 or group != run_group or _separated(prev_box, box)
+        )):
+            yield from _emit_span(page, cuts, run_start, run_end)
+            run_start = run_end = None
+        if run_start is None:
+            run_start = offset
+            run_group = group
+        run_end = end
+        prev_box = box
+    if run_start is not None:
+        yield from _emit_span(page, cuts, run_start, run_end)
 
 
 def _phrase_pattern(phrase):
@@ -112,35 +201,64 @@ def _matches(page: Page, query: str):
 class SearchResult:
     """Verbatim context and the exact source ranges of the matches in each span.
 
-    Heading-only hits have no match ranges. A partial result can contain useful
-    evidence but cannot establish absence.
+    Heading-only and semantic-only hits have no match ranges. The strategy
+    records hybrid retrieval or the reason for lexical fallback.
+    Partial results can contain useful evidence but cannot establish absence.
     """
 
     status: Literal['ok', 'not_found', 'partial', 'index_unavailable']
     hits: tuple[Anchor | SectionAnchor, ...] = ()
     offsets: tuple[tuple[tuple[int, int], ...], ...] = ()
+    strategy: str = 'lexical'
     not_indexed: bool = False
+
+
+@lru_cache(maxsize=256)
+def _compiled_phrase(phrase: str) -> re.Pattern:
+    prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
+    suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
+    return re.compile(prefix + _phrase_pattern(phrase) + suffix)
+
+
+@lru_cache(maxsize=4096)
+def _fold_len(char: str) -> int:
+    return len(fold(char))
 
 
 def _ranges(text, start, phrase, terms, cuts):
     literal = fold(text)
-    prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
-    suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
-    matches = [m.span() for m in re.finditer(prefix + _phrase_pattern(phrase) + suffix, literal)]
+    matches = [m.span() for m in _compiled_phrase(phrase).finditer(literal)]
     if not matches:
         matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
     return _original_ranges(text, start, matches, cuts)
 
 
 def _original_ranges(text, start, matches, cuts):
+    matches = list(matches)
+    if not matches:
+        return ()
     # One glyph can produce several searchable characters (e.g. the ffi ligature).
-    original = range(start, start + len(text)) if text.isascii() else [
-        start + i for i, char in enumerate(text) for _ in fold(char)
-    ]
+    if text.isascii():
+        original = range(start, start + len(text))
+    else:
+        original = []
+        append = original.append
+        extend = original.extend
+        for i, char in enumerate(text):
+            pos = start + i
+            if char.isascii():
+                append(pos)
+            else:
+                n = _fold_len(char)
+                if n == 1:
+                    append(pos)
+                elif n > 1:
+                    extend((pos,) * n)
     ranges = []
+    end_limit = start + len(text)
     for a, b in matches:
         left, right = original[a], original[b - 1] + 1
-        while right < start + len(text) and unicodedata.combining(text[right - start]):
+        while right < end_limit and unicodedata.combining(text[right - start]):
             right += 1
         if left in cuts:
             left = cuts[left][0]
@@ -165,22 +283,34 @@ def _candidates(rows, read, sources, phrase, terms):
             groups[key] = dict(table_windows(source))
         source, cuts, ranges = sources[key]
         a, b = row['start'], row['end']
-        if group := groups[key].get((a, b)):
+        group = groups[key].get((a, b))
+        if group:
             # A header boosts the row group but cannot stand in for a matched cell.
-            for ref in group.refs:
-                for left, right in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts):
-                    yield row, key, left, right
-            continue
-        matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
-        for left, right in matches or ((a, a + 1),):
-            yield row, key, left, right
+            matches = [
+                match for ref in group.refs
+                for match in _ranges(source.text[ref.start:ref.end], ref.start, phrase, terms, cuts)
+            ]
+        else:
+            matches = ranges[a, b] = _ranges(source.text[a:b], a, phrase, terms, cuts)
+        if matches:
+            for left, right in matches:
+                yield row, key, left, right, False
+        elif row['semantic_only']:
+            # A dense score locates a chunk, not a particular word within it.
+            if group:
+                # Cite one cell so a wide group cannot consume the entire hit budget.
+                ref = group.refs[0]
+                a, b = ref.start, ref.end
+            yield row, key, a, b, True
+        elif not group:
+            yield row, key, a, a + 1, False
 
 
-def _merge(spans, key, start, end, left, right):
+def _merge(spans, key, start, end, left, right, lower, upper):
     """Coalesce adjacent context without dropping a higher-ranked match."""
     merged = []
     for i, (other, lo, hi, _) in enumerate(spans):
-        if key != other or start >= hi or end <= lo:
+        if key != other or start > hi or end < lo or hi <= lower or lo >= upper:
             continue
         if max(end, hi) - min(start, lo) <= 1024:
             start, end = min(start, lo), max(end, hi)
@@ -201,12 +331,18 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if candidate is None:
             partial = True
             break
-        row, key, left, right = candidate
-        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
-            continue
+        row, key, left, right, semantic_only = candidate
         source, cuts, _ = sources[key]
         text = source.text
-        size = min(budget, 1024, right - left + 512)
+        if semantic_only:
+            left, right = _trim(cuts, left, min(right, left + min(budget, 1024)))
+            if right <= left:
+                continue
+            size = right - left
+        else:
+            size = min(budget, 1024, right - left + 512)
+        if any(other == key and lo <= left and right <= hi for other, lo, hi, _ in spans):
+            continue
         lo, hi = 0, len(text)
         if source.tables or (isinstance(source, Page) and source.layout):
             bounds = next(((a, b) for a, b in source.search_ranges() if a <= left < b), None)
@@ -220,7 +356,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
         if start > left or end < right:
             partial = True
             continue
-        combined = _merge(spans, key, start, end, left, right)
+        combined = _merge(spans, key, start, end, left, right, lo, hi)
         if not combined:
             continue
         start, end, merged = combined
@@ -230,7 +366,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
             partial = True
             continue
         quote = text[start:end]
-        if not quote.strip() or (isinstance(source, Page) and not any(source.quads[start:end])):
+        if not quote.strip() or (isinstance(source, Page) and not _has_quads(source, start, end)):
             continue
         for i in reversed(merged):
             _, lo, hi, _ = spans.pop(i)
@@ -394,6 +530,7 @@ class Search:
     errors: set[str] = field(default_factory=set)
     versions: dict[str, str] = field(default_factory=dict)
     matched: bool = False
+    strategy: str = 'lexical'
 
     @property
     def more(self):
@@ -412,6 +549,7 @@ class Search:
                 self.index = len(self.documents)
                 return []
             self.index = len(self.documents)
+            self.strategy = result.strategy
             if result.status in ('partial', 'index_unavailable'):
                 self.errors.add(result.status)
             self.versions.update((hit.document_id, hit.version) for hit in result.hits if isinstance(hit, Anchor))

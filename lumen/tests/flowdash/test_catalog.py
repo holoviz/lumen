@@ -1,4 +1,6 @@
 """The project file's ``catalog:`` section and the admin view's Catalog section, without a browser."""
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -439,6 +441,7 @@ def test_a_refresh_reads_the_project_file_and_parses_its_access_rules_once(tmp_p
 def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_rows_again(project, monkeypatch):
     from concurrent.futures import Future
 
+    from lumen.data.stats import get_stats_store
     from lumen.flowdash import catalog_admin as module
 
     samples = []
@@ -452,7 +455,78 @@ def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_ro
         return result
 
     monkeypatch.setattr(module, "table_detail", detail)
+    monkeypatch.setattr(type(get_stats_store()), "is_current", lambda self, source, table, pending: True)
     view = _settings(project)
     view.open_table("shop", "orders")
     assert samples == [True, False]
     assert "paid" in view._sample.object and view._detail.sample is not None
+
+
+def test_cached_raw_section_caches_unchanged_yaml_and_observes_in_place_writes(tmp_path, monkeypatch):
+    """cached_raw_section skips re-parsing unchanged files, returns deep copies, and observes same-size writes."""
+    from lumen.flowdash import project as project_mod
+    from lumen.flowdash.project import cached_raw_section, load_project
+
+    path = tmp_path / "flowdash.yaml"
+    path.write_text("catalog:\n  shop:\n    tables:\n      orders:\n        assistant: true\n")
+    proj = load_project(path)
+
+    parses = []
+    orig_parse = project_mod.parse_project_data
+
+    def counting_parse(*args, **kwargs):
+        parses.append(1)
+        return orig_parse(*args, **kwargs)
+
+    monkeypatch.setattr(project_mod, "parse_project_data", counting_parse)
+
+    first = cached_raw_section(proj, "catalog")
+    second = cached_raw_section(proj, "catalog")
+    assert first == second
+    assert len(parses) == 1
+
+    # Mutating a returned copy must not pollute the cache.
+    first["shop"]["tables"]["orders"]["assistant"] = False
+    assert cached_raw_section(proj, "catalog")["shop"]["tables"]["orders"]["assistant"] is True
+    assert len(parses) == 1
+
+    # A same-length in-place rewrite must invalidate immediately via content digest.
+    path.write_text("catalog:\n  shop:\n    tables:\n      orders:\n        assistant: 0000\n")
+    third = cached_raw_section(proj, "catalog")
+    assert third["shop"]["tables"]["orders"]["assistant"] == 0
+    assert len(parses) == 2
+
+    # Broken YAML fails closed instead of returning the cached section.
+    path.write_text("catalog:\n  shop: [\n")
+    with pytest.raises(ProjectError):
+        cached_raw_section(proj, "catalog")
+
+
+def test_catalog_settings_keeps_the_alert_for_a_broken_project_file(project):
+    Path(project.path).write_text("catalog:\n  shop: [\n")
+    view = _settings(project)
+    assert view._alert.visible
+
+
+def test_catalog_settings_lists_the_sources_once_on_first_load(project, monkeypatch):
+    calls = []
+    original = CatalogSettings._list_sources
+
+    def counting(self):
+        calls.append(1)
+        return original(self)
+
+    monkeypatch.setattr(CatalogSettings, "_list_sources", counting)
+    monkeypatch.setattr(CatalogSettings, "_schedule", lambda self, work, done: None)
+    _settings(project)
+    assert len(calls) == 1
+
+
+def test_refresh_table_before_the_drawer_is_built_does_not_touch_the_spinner(project, monkeypatch):
+    view = _settings(project)
+    monkeypatch.setattr(CatalogSettings, "_schedule", lambda self, work, done: None)
+    row = view.rows()[0]
+    view.__dict__["selected"] = (row["ref"], row["table"])
+    assert view._drawer_built is None
+    view.refresh_table(row["ref"], row["table"])
+    assert view._drawer_built is None

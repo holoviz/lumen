@@ -11,6 +11,7 @@ from lumen.data.catalog import (
 from lumen.data.stats import (
     EXACT, SAMPLED, TYPES_ONLY, ColumnStats, TableStats,
 )
+from lumen.data.utils import slug_to_table_name
 
 SEP = SOURCE_TABLE_SEPARATOR
 
@@ -88,7 +89,8 @@ def _pin_metaset():
         },
     }
     docs = [DocumentChunk(filename="glossary.md", text="Paid orders exclude refunds.", similarity=0.83)]
-    return Metaset(query="revenue by region", catalog=catalog, schemas=schemas, docs=docs, stats=stats)
+    stats.update({slug: TableStats.from_json_schema(slug_to_table_name(slug), schema) for slug, schema in schemas.items()})
+    return Metaset(query="revenue by region", catalog=catalog, docs=docs, stats=stats)
 
 
 CASES = {

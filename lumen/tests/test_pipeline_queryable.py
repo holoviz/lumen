@@ -541,6 +541,135 @@ class TestAggregationAndMetricPushdown:
         assert unapplied == []
         assert p_empty.column_span("online") is None
 
+    @pytest.mark.parametrize("sql, filtered_on", [
+        ("SELECT * FROM t", "rows"),
+        ("SELECT ts, v FROM t", "rows"),
+        ("SELECT raw_ts AS ts, v FROM aliased", "rows"),
+        ("SELECT ts, SUM(v) AS v FROM t GROUP BY ts", "rows"),
+        ("SELECT ts + INTERVAL 0 DAY AS ts, v FROM t", "result"),
+        ("SELECT ts, v FROM t LIMIT 10", "result"),
+        ("SELECT DATE_TRUNC('day', ts) AS ts, v FROM t", "result"),
+    ], ids=["star", "named", "aliased", "grouped", "computed", "limited", "truncated"])
+    def test_time_dimension_named_like_its_column_keeps_whole_buckets(self, sql, filtered_on):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "ts": pd.to_datetime(["2025-01-01", "2025-01-15", "2025-02-03"]),
+            "v": [10, 20, 40],
+        })
+        src = DuckDBSource.from_df({"t": df, "aliased": df.rename(columns={"ts": "raw_ts"})})
+        src.tables = {"sales": sql}
+        monthly = MetricAggregate(
+            dimensions=[("ts", "DATE_TRUNC('month', ts)")],
+            measures=[("total", "SUM(v)")],
+            columns=["ts", "v"],
+            temporal=["ts"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p = Pipeline(source=src, table="sales", sql_transforms=[monthly])
+        jan, feb = dt.datetime(2025, 1, 1), dt.datetime(2025, 2, 1)
+
+        # A point or a set picks whole months
+        for pred, expected in [
+            (Eq("ts", jan), [30]),
+            (Predicate("ts", "in", (jan, feb)), [30, 40]),
+        ]:
+            filtered, unapplied = p.apply_filters([pred])
+            assert unapplied == []
+            assert sorted(filtered.to_frame()["total"].to_list()) == expected
+            # The month filter applies to the base rows when it can, else to the base query's result
+            sql_out = filtered.compiled_sql()
+            assert ("_lumen_filtered" in sql_out) is (filtered_on == "result")
+            assert "DATE_TRUNC('MONTH'" in sql_out.upper().split("GROUP BY")[0]
+
+        # A range still filters the rows' own times
+        days, unapplied = p.apply_filters([Predicate("ts", "range", (dt.datetime(2025, 1, 10), feb))])
+        assert unapplied == []
+        assert days.to_frame()["total"].to_list() == [20]
+
+    @pytest.mark.parametrize("limit", ["", " LIMIT 10"], ids=["pushed", "limited"])
+    def test_truncated_dimension_shadowing_an_output_column_filters_on_its_truncation(self, limit):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "order_date": pd.to_datetime(["2025-01-01", "2025-01-15", "2025-02-03"]),
+            "ts": pd.to_datetime(["2024-06-01"] * 3),
+            "country": ["x", "x", "x"],
+            "nation": ["a", "b", "b"],
+            "v": [10, 20, 40],
+        })
+        src = DuckDBSource.from_df({"t": df})
+        src.tables = {
+            "by_month": f"SELECT order_date, ts, v FROM t{limit}",
+            "by_nation": f"SELECT country, nation, v FROM t{limit}",
+        }
+        monthly = MetricAggregate(
+            dimensions=[("ts", "DATE_TRUNC('month', order_date)")],
+            measures=[("total", "SUM(v)")],
+            columns=["order_date", "ts", "v"],
+            temporal=["ts"],
+            read="duckdb",
+            write="duckdb",
+        )
+        by_nation = MetricAggregate(
+            dimensions=[("country", "nation")],
+            measures=[("total", "SUM(v)")],
+            columns=["country", "nation", "v"],
+            read="duckdb",
+            write="duckdb",
+        )
+        p_month = Pipeline(source=src, table="by_month", sql_transforms=[monthly])
+        p_nation = Pipeline(source=src, table="by_nation", sql_transforms=[by_nation])
+        jan, feb = dt.datetime(2025, 1, 1), dt.datetime(2025, 2, 1)
+
+        for p, pred, expected in [
+            (p_month, Eq("ts", jan), [30]),
+            # Any other dimension named like an output column leaves the predicate on that column
+            (p_nation, Eq("country", "x"), [10, 60]),
+        ]:
+            filtered, unapplied = p.apply_filters([pred])
+            assert unapplied == []
+            assert sorted(filtered.to_frame()["total"].to_list()) == expected
+
+    @pytest.mark.parametrize("dimension", [
+        "DATE(ts, 'start of month')",
+        "STRFTIME('%Y-%m-01', ts)",
+    ], ids=["date", "strftime"])
+    def test_sqlite_time_dimension_named_like_its_column_keeps_whole_buckets(self, tmp_path, dimension):
+        pytest.importorskip("sqlalchemy")
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+
+        db_path = tmp_path / "sales.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE t (raw_ts TEXT, v REAL)")
+        conn.executemany(
+            "INSERT INTO t VALUES (?, ?)",
+            [("2025-01-01", 10.0), ("2025-01-15", 20.0), ("2025-02-03", 40.0)],
+        )
+        conn.commit()
+        conn.close()
+
+        src = SQLAlchemySource(
+            url=f"sqlite:///{db_path}",
+            tables={"sales": "SELECT raw_ts AS ts, v FROM t"},
+        )
+        monthly = MetricAggregate(
+            dimensions=[("ts", dimension)],
+            measures=[("total", "SUM(v)")],
+            columns=["ts", "v"],
+            temporal=["ts"],
+            read="sqlite",
+            write="sqlite",
+        )
+        p = Pipeline(source=src, table="sales", sql_transforms=[monthly])
+        filtered, unapplied = p.apply_filters([Eq("ts", dt.date(2025, 1, 1))])
+        assert unapplied == []
+        assert filtered.to_frame()["total"].to_list() == [30.0]
+        assert "_lumen_filtered" not in filtered.compiled_sql()
+
     def test_compiled_input_sql_holds_the_predicates_that_filter_before_a_step(self):
         pytest.importorskip("duckdb")
         from lumen.sources.duckdb import DuckDBSource
@@ -672,7 +801,7 @@ class TestAggregationAndMetricPushdown:
     def test_blocked_column_past_raw_sql_aggregation_reports_unapplied(self):
         p_raw = _make_duckdb_pipeline()
         agg_src = p_raw.source.create_sql_expr_source(
-            {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}
+            {"by_state": "SELECT state, SUM(mw) AS total_mw FROM fleet GROUP BY state"}, materialize=False
         )
         p = Pipeline(source=agg_src, table="by_state")
 
@@ -739,6 +868,20 @@ class TestQueryHashCaching:
         v1.to_frame()
         assert len(calls) == 2
 
+    @pytest.mark.parametrize("materialize", [True, False])
+    def test_native_types_of_a_derived_table(self, materialize):
+        pytest.importorskip("duckdb")
+        from lumen.data.queryable import _source_sql_column_types
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(
+            uri=":memory:", tables={"events": "SELECT * FROM raw"},
+            initializers=["CREATE TABLE raw AS SELECT DATE '2025-01-01' AS day, 10.0::DOUBLE AS mw"],
+        )
+        derived = src.create_sql_expr_source({"daily": "SELECT day, mw FROM events"}, materialize=materialize)
+        derived = derived.create_sql_expr_source({"top": "SELECT * FROM daily"}, materialize=materialize)
+        assert _source_sql_column_types(derived, "top", "duckdb") == {"day": "DATE", "mw": "DOUBLE"}
+
     def test_base_column_meta_is_cached_across_sql_compilations(self, monkeypatch):
         """Base-column native type lookup runs at most once until schema invalidation."""
         pytest.importorskip("duckdb")
@@ -776,7 +919,11 @@ class TestQueryHashCaching:
         # Mutating schema invalidates both output and base column meta caches
         p.schema["extra"] = {"type": "string"}
         assert p._base_column_meta_cache is None
+        # Without predicates the SQL needs no column types.
         assert p.compiled_sql() is not None
+        assert calls == 1
+        p_day, unapplied = p.apply_filters([Predicate("day", "eq", dt.date(2025, 1, 1))])
+        assert unapplied == [] and p_day.compiled_sql() is not None
         assert calls == 2
 
 
@@ -895,6 +1042,69 @@ class TestFiltersAreNeverDropped:
         expected = p.data.sort_values("state").to_dict("list")
         assert p.to_frame().to_pandas().sort_values("state").to_dict("list") == expected
         assert p.distinct_values("state") == sorted(expected["state"])
+
+    def test_input_rows_and_choices_keep_a_limit_before_a_later_step(self):
+        pytest.importorskip("duckdb")
+        from lumen.flowdash.choices import distinct_values
+        from lumen.flowdash.nodes import fetch, input_rows_sql
+        from lumen.sources.duckdb import DuckDBSource
+        from lumen.transforms.sql import SQLFilter
+
+        src = DuckDBSource(uri=":memory:")
+        src.connection.execute("CREATE TABLE nums AS SELECT i FROM range(10) r(i)")
+        p = Pipeline(source=src, table="nums", _lean=True, sql_transforms=[
+            SQLLimit(limit=2, write="duckdb"), SQLFilter(conditions=[("i", 5)], write="duckdb"),
+        ])
+        assert len(fetch(p, 100)) == 0
+        assert "LIMIT 2" in input_rows_sql(p, "i")
+        assert distinct_values(p, "i") == []
+
+    def test_choices_and_column_values_leave_null_out_of_their_count(self):
+        pytest.importorskip("duckdb")
+        from lumen.flowdash.choices import distinct_values
+        from lumen.flowdash.nodes import column_values
+        from lumen.sources.duckdb import DuckDBSource
+
+        src = DuckDBSource(uri=":memory:")
+        src.connection.execute("CREATE TABLE t AS SELECT * FROM (VALUES (NULL), ('a'), ('b'), ('c'), ('d')) v(x)")
+        p = Pipeline(source=src, table="t", _lean=True)
+        assert distinct_values(p, "x", limit=3) is None
+        assert distinct_values(p, "x", limit=4) == ["a", "b", "c", "d"]
+        assert column_values(p, "x", limit=2) == ["a", "b"]
+
+    def test_a_filtered_copy_compiles_once_for_its_check_and_its_fetch(self, monkeypatch):
+        pytest.importorskip("duckdb")
+        from lumen.data import predicates as P
+        from lumen.flowdash.nodes import (
+            conditioned_pipeline, fetch, table_pipeline,
+        )
+
+        base = table_pipeline(_make_duckdb_pipeline().source, "fleet", limit=100)
+        compiles = []
+        push = P.push_predicates_into_sql
+
+        def counted(sql, *args, **kwargs):
+            compiles.append(sql)
+            return push(sql, *args, **kwargs)
+
+        monkeypatch.setattr(P, "push_predicates_into_sql", counted)
+        filtered = conditioned_pipeline(base, [("state", ["TX"]), ("year", (2005, None))], limit=100)
+        assert fetch(filtered, 100)["year"].to_list() == [2010]
+        assert len(compiles) == 1
+
+    def test_the_compiled_plan_follows_mutated_steps_and_a_reloaded_source(self):
+        source = _make_duckdb_pipeline().source
+        limit = SQLLimit(limit=3, write="duckdb")
+        p = Pipeline(source=source, table="fleet", sql_transforms=[limit], _lean=True)
+        p_tx, _ = p.apply_filters([Predicate("state", "eq", "TX")])
+        assert sorted(p_tx.to_frame()["year"].to_list()) == [2001, 2010]
+        limit.limit = 1
+        assert "LIMIT 1" in p_tx.compiled_sql()
+        assert len(p_tx.to_frame()) == 1
+        limit.limit = 3
+        source.tables = {"fleet": "SELECT * FROM fleet WHERE year > 2005"}
+        assert "2005" in p_tx.compiled_sql()
+        assert p_tx.to_frame()["year"].to_list() == [2010]
 
     def test_trailing_limit_applies_after_predicates(self):
         p_raw = _make_duckdb_pipeline()

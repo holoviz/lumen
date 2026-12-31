@@ -49,7 +49,7 @@ def brushed_dashboard(source, spec=BRUSH):
     ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
     ops.connect("data.source", "sales.source")
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     ops.add_node(FILTER_ID, {}, name="brushed")
     ops.connect("sales.pipeline", "brushed.pipeline")
     ops.connect("chart.selection", "brushed.selection")
@@ -161,7 +161,7 @@ def test_chart_cannot_read_the_filter_its_selection_drives(source):
     ops.add_node(VIEW_ID, {"spec": BRUSH}, name="loop")
     ops.add_node(FILTER_ID, {}, name="loop_filter")
     ops.connect("sales.pipeline", "loop_filter.pipeline")
-    ops.connect("loop_filter.filtered", "loop.pipeline")
+    ops.connect("loop_filter.filtered", "loop.data")
     with pytest.raises(Exception, match="cycle"):
         ops.connect("loop.selection", "loop_filter.selection")
 
@@ -311,13 +311,20 @@ def test_no_selection_warnings(spec):
 
 def test_agent_that_can_place_filter_nodes_is_told_how_to_link_selections(monkeypatch):
     pytest.importorskip("pydantic_ai")
+    from panel_flowdash.agent import TOOLS
+    from panel_flowdash.agent.assistant import Offer
+
     from lumen.agent import assistant
 
     given = []
-    monkeypatch.setattr(
-        assistant, "create_flowdash_agent",
-        lambda *args, **kwargs: given.append(kwargs["instructions"]) or assistant.Agent("test"),
-    )
+
+    def offered(*args, **kwargs):
+        # The instructions of a run offered every FlowDash tool the agent is created with.
+        tools = {tool.__name__ for tool in TOOLS} if kwargs["tools"] is None else set(kwargs["tools"])
+        given.append(kwargs["instructions"](Offer(frozenset(tools))))
+        return assistant.Agent("test")
+
+    monkeypatch.setattr(assistant, "create_flowdash_agent", offered)
     assistant.create_agent("test")
     assistant.create_agent("test", dashboard_tools="layout")
     assistant.create_agent("test", dashboard_tools=None)

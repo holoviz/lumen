@@ -1,5 +1,7 @@
 import sqlite3
 
+from contextlib import closing
+
 import pandas as pd
 import pytest
 
@@ -38,7 +40,7 @@ def sqlite_source(tmp_path):
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     path = tmp_path / "sales.db"
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
         SALES.to_sql("sales", connection, index=False)
     return SQLAlchemySource(url=f"sqlite:///{path}", tables=["sales"])
 
@@ -295,7 +297,7 @@ def test_a_view_charts_a_transformed_pipeline(source):
     ops = chain(source, (AGGREGATE_ID, {"by": ["region"], "columns": ["amount"]}))
     spec = {"mark": "bar", "encoding": {"x": {"field": "region", "type": "nominal"}, "y": {"field": "amount", "type": "quantitative"}}}
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("step0.result", "chart.pipeline")
+    ops.connect("step0.result", "chart.data")
     with pytest.raises(OperationError, match="nope"):
         ops.set_config("chart", {"spec": {**spec, "encoding": {"x": {"field": "nope", "type": "nominal"}}}})
 
@@ -312,7 +314,7 @@ def _doc(*steps, view_fields=()):
         previous = f"step{i}.result"
     encoding = {f"c{i}": {"field": field} for i, field in enumerate(view_fields)}
     doc["nodes"]["chart"] = {"component": VIEW_ID, "config": {"spec": {"mark": "bar", "encoding": encoding}}}
-    doc["edges"].append({"from": previous, "to": "chart.pipeline"})
+    doc["edges"].append({"from": previous, "to": "chart.data"})
     return doc
 
 

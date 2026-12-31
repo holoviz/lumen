@@ -18,18 +18,19 @@ import re
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import sqlglot
 
 from sqlglot import exp
 from sqlglot.errors import OptimizeError, SqlglotError
-from sqlglot.optimizer.qualify import qualify
-from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from ..sources.base import BaseSQLSource, Source
 from ..transforms.sql import SQLLimit
+
+if TYPE_CHECKING:
+    from sqlglot.optimizer.scope import Scope
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +321,8 @@ class _Resolver:
 
     def through(self, scope: Scope, name: str, seen: frozenset = frozenset()) -> bool:
         """Record column ``name`` of a derived table on the table it selects ``*`` from."""
+        from sqlglot.optimizer.scope import Scope
+
         if id(scope) in seen or not isinstance(scope.expression, exp.Select):
             return False
         if name.lower() in {s.alias_or_name.lower() for s in scope.expression.selects}:
@@ -337,6 +340,8 @@ class _Resolver:
         return False
 
     def resolve(self, scope: Scope, column: exp.Column, outputs: set[str]):
+        from sqlglot.optimizer.scope import Scope
+
         sources = scope.sources
         if column.table:
             source = sources.get(column.table)
@@ -366,6 +371,9 @@ def _scopes(parsed: exp.Expression, schema: dict, dialect: str | None) -> tuple[
     The query levels of ``parsed``, qualified as far as the schema allows,
     and whether its columns are left as written because qualify gave up.
     """
+    from sqlglot.optimizer.qualify import qualify
+    from sqlglot.optimizer.scope import traverse_scope
+
     # A qualified column the schema lacks makes qualify refuse the query; read
     # without the schema it is kept as written, so a check can say it is missing.
     # Without a schema, output aliases in HAVING or GROUP BY make qualify give up,
@@ -428,6 +436,8 @@ def query_columns(sql: str, schema: Schema | None = None, dialect: str | None = 
                 resolver.add(pivot.this, column.name)
         found.add(resolver.table(pivot.this))
         found.partly(f"It pivots {pivot.this.name}, whose output columns are not recorded.")
+    from sqlglot.optimizer.scope import Scope
+
     for scope in scopes:
         for source in scope.sources.values():
             if _is_table(source):

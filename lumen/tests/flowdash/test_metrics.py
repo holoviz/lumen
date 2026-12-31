@@ -1,8 +1,12 @@
 import dataclasses
 import datetime as dt
+import gc
 import logging
 import re
 import sqlite3
+import weakref
+
+from contextlib import closing
 
 import pytest
 import sqlglot
@@ -18,8 +22,8 @@ from panel_flowdash.selection import Predicate, Selection
 from lumen.data.predicates import Eq
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, METRIC_ID, METRICS_KEY, SOURCES_KEY,
-    SQL_ID, VIEW_ID, bind_source, fetch, filtered_pipeline, metric_pipeline,
-    pipeline_sql,
+    SQL_ID, VIEW_ID, bind_source, compile_sql, fetch, filtered_pipeline,
+    metric_pipeline, pipeline_sql,
 )
 from lumen.flowdash.app import build_routes
 from lumen.flowdash.choices import metric_presets
@@ -29,7 +33,7 @@ from lumen.flowdash.metrics import (
 )
 from lumen.flowdash.nodes import (
     column_values, globally_filtered, metric_dimensions, pipeline_queryable,
-    result_source, result_table, set_row_ceiling,
+    result_query, result_source, result_table, set_row_ceiling,
 )
 from lumen.flowdash.project import (
     PROJECT_FILE, ProjectError, load_project, parse_project, project_beside,
@@ -89,7 +93,7 @@ def duck(source):
 @pytest.fixture
 def lite(tmp_path):
     path = tmp_path / "turbines.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE turbines (p_name TEXT, t_state TEXT, p_year INTEGER, online TEXT, t_cap INTEGER)")
         conn.executemany("INSERT INTO turbines VALUES (?, ?, ?, ?, ?)", ROWS)
     return SQLAlchemySource(url=f"sqlite:///{path}")
@@ -285,6 +289,19 @@ def test_structured_metric_pipeline(duck):
     assert run(pipeline) == [("TX", 6.0, 3), ("IA", 1.0, 1)]
 
 
+def test_a_dropped_metric_pipeline_and_its_source_are_collected():
+    # Its result entry refers to the source the pipeline watches; a cache keyed weakly
+    # by the pipeline kept both, and every DuckDB connection's threads, alive.
+    source = DuckDBSource(uri=":memory:", tables={"turbines": values_sql()})
+    capacity = metrics_for(source)["capacity"]
+    pipeline = metric_pipeline(capacity, source, Query(["capacity_mw"], ["state"]))
+    assert result_query(pipeline)[0] is source
+    refs = [weakref.ref(pipeline), weakref.ref(source)]
+    del pipeline, source, capacity
+    gc.collect()
+    assert [ref() for ref in refs] == [None, None]
+
+
 def test_filter_on_a_column_of_the_rows_is_applied_before_aggregation(duck):
     capacity = metrics_for(duck)["capacity"]
     by_year = metric_pipeline(capacity, duck, Query(["capacity_mw"], ["year"], order_by=["year"]))
@@ -409,9 +426,9 @@ def west(tmp_path):
     from sqlalchemy import create_engine, event
 
     main, attached = tmp_path / "main.db", tmp_path / "west.db"
-    with sqlite3.connect(attached) as conn:
+    with closing(sqlite3.connect(attached)) as conn, conn:
         conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
-    with sqlite3.connect(main) as conn:
+    with closing(sqlite3.connect(main)) as conn, conn:
         conn.execute("CREATE TABLE orders AS SELECT 22 AS id, 'a' AS kind")
     engine = create_engine(f"sqlite:///{main}")
     event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
@@ -528,9 +545,9 @@ def sales(tmp_path):
     from sqlalchemy import create_engine, event
 
     main, attached = tmp_path / "main.db", tmp_path / "west.db"
-    with sqlite3.connect(attached) as conn:
+    with closing(sqlite3.connect(attached)) as conn, conn:
         conn.execute("CREATE TABLE sales AS SELECT 11 AS id, 'a' AS kind UNION ALL SELECT 12, 'b'")
-    with sqlite3.connect(main) as conn:
+    with closing(sqlite3.connect(main)) as conn, conn:
         conn.execute("CREATE TABLE sales AS SELECT 22 AS id, 'a' AS kind UNION ALL SELECT 23, 'b'")
     engine = create_engine(f"sqlite:///{main}")
     event.listen(engine, "connect", lambda conn, _: conn.execute(f"ATTACH DATABASE '{attached}' AS west"))
@@ -748,7 +765,7 @@ def test_a_global_range_filter_on_a_truncated_time_dimension_offers_the_span_of_
     spec = {"mark": "bar", "encoding": {"x": {"field": "online", "type": "temporal"},
                                         "y": {"field": "turbines", "type": "quantitative"}}}
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("by_week.pipeline", "chart.pipeline")
+    ops.connect("by_week.pipeline", "chart.data")
     chart = instance(ops, "chart")
     everything = chart._last_frame.to_pandas().values.tolist()
     editor = ops.editor
@@ -880,7 +897,7 @@ def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "p_name", "type": "nominal"}, "y": {"field": "capacity_kw", "type": "quantitative"}}}},
         name="chart")
-    ops.connect("top.pipeline", "chart.pipeline")
+    ops.connect("top.pipeline", "chart.data")
     assert len(output(ops, "top", "data")) == 2
     provenance, _ = ops.editor.node_provenance(ops.instance_id("chart"))
     assert (provenance.label, provenance.icon) == ("Metric: top_projects, first 2 rows", "warning")
@@ -925,7 +942,7 @@ def test_metric_node_in_a_dashboard(dashboard):
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "online", "type": "temporal"}, "y": {"field": "capacity_mw", "type": "quantitative"}}}},
         name="chart")
-    ops.connect("by_state.filtered", "chart.pipeline")
+    ops.connect("by_state.filtered", "chart.data")
 
     frame = output(ops, "rows", "data")
     assert [(s, str(o)[:4], v) for s, o, v in frame.values.tolist()] == [("TX", "2001", 1.5), ("TX", "2010", 4.5)]
@@ -1027,7 +1044,7 @@ def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(d
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"]}, name="total")
     ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="kpi")
-    ops.connect("total.pipeline", "kpi.pipeline")
+    ops.connect("total.pipeline", "kpi.data")
     kpi = instance(ops, "kpi")
     assert list(kpi.__flowdash_columns__()) == ["capacity_mw", "state", "year", "online"]
     # The values the metric aggregates: Alta came online before the default `since`.
@@ -1057,7 +1074,7 @@ def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_a
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                              "order_by": ["state"]}, name="by_state")
     ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
-    ops.connect("by_state.pipeline", "chart.pipeline")
+    ops.connect("by_state.pipeline", "chart.data")
     chart = instance(ops, "chart")
     assert list(chart.__flowdash_columns__()) == ["state", "capacity_mw", "year", "online"]
     chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("IA",)),
@@ -1088,7 +1105,7 @@ def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_di
         ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                                  "order_by": ["state"]}, name="by_state")
         ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
-        ops.connect("by_state.pipeline", "chart.pipeline")
+        ops.connect("by_state.pipeline", "chart.data")
         chart = instance(ops, "chart")
         assert chart.__flowdash_column_values__("region") == ["north", "south"]
         assert not chart.__flowdash_apply_filters__({"region": Predicate("region", "in", ("south",))})
@@ -1475,3 +1492,193 @@ def test_dimension_types_mark_time_dimensions_and_the_rest_as_categories():
     }
     assert dimension_types({"d": Dimension("d", "d", time=True)}) == {"d": "datetime"}
     assert dimension_types({"d": {"column": "d", "time": True}}) == {"d": "categorical"}
+
+
+async def test_a_served_metric_node_resolves_off_the_event_loop_and_the_assistant_waits_for_it(dashboard, monkeypatch):
+    import threading
+
+    from lumen.agent import _graph
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    threads = []
+    metric_pipeline_ = flowdash_nodes.metric_pipeline
+
+    def recording(*args, **kwargs):
+        threads.append(threading.get_ident())
+        return metric_pipeline_(*args, **kwargs)
+
+    monkeypatch.setattr(flowdash_nodes, "metric_pipeline", recording)
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"], "dimensions": ["state"]}, name="by_state")
+    node = instance(ops, "by_state")
+    assert node._object is None and node._resolving is not None
+    await _graph.settled(ops, "by_state")
+    assert node._resolving.done() and node._error is None
+    assert set(read_output(ops, "by_state", "data")["state"]) == {"IA", "TX"}
+    assert threads and threading.get_ident() not in threads
+
+    ops.set_config("by_state", {"dimensions": []})
+    ops.set_config("by_state", {"dimensions": ["year"]})
+    await _graph.settled(ops, "by_state")
+    assert list(read_output(ops, "by_state", "data").columns) == ["year", "turbines"]
+
+
+def test_a_metric_node_outside_a_served_session_resolves_at_once(dashboard):
+    dashboard.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"]}, name="total")
+    node = instance(dashboard, "total")
+    assert node._resolving is None and node._object is not None
+
+
+async def test_a_superseded_metric_run_leaves_the_source_of_the_run_applied(dashboard, monkeypatch):
+    import asyncio
+    import sys
+    import threading
+
+    from lumen.agent import _graph
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    ops = dashboard
+    ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"]}, name="total")
+    node = instance(ops, "total")
+    await _graph.settled(ops, "total")
+    source = node.source
+    assert source is not None
+
+    # The first run waits until the second run has been applied, then reads a stand-in source.
+    stale, entered, release = object(), threading.Event(), threading.Event()
+    lookup, metric_pipeline_ = flowdash_nodes.lookup_source, flowdash_nodes.metric_pipeline
+
+    def stalled_lookup(*args):
+        # Access and config checks look the source up too; only the node's own lookup stalls.
+        if entered.is_set() or sys._getframe(1).f_code.co_name != "_resolve":
+            return lookup(*args)
+        entered.set()
+        release.wait(5)
+        return stale
+
+    def stand_in(metric, read, *args, **kwargs):
+        return metric_pipeline_(metric, source if read is stale else read, *args, **kwargs)
+
+    monkeypatch.setattr(flowdash_nodes, "lookup_source", stalled_lookup)
+    monkeypatch.setattr(flowdash_nodes, "metric_pipeline", stand_in)
+    ops.set_config("total", {"dimensions": ["state"]})
+    superseded = node._resolving
+    assert await asyncio.to_thread(entered.wait, 5)
+    ops.set_config("total", {"dimensions": ["year"]})
+    await _graph.settled(ops, "total")
+    assert node.source is source
+    release.set()
+    await asyncio.wait_for(asyncio.wrap_future(superseded), 5)
+    assert node.source is source
+    assert list(read_output(ops, "total", "data").columns) == ["year", "turbines"]
+
+
+async def test_settling_a_node_does_not_wait_for_an_unrelated_node_still_resolving(dashboard):
+    import asyncio
+
+    from concurrent.futures import Future
+
+    from lumen.agent import _graph
+
+    dashboard.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"]}, name="total")
+    dashboard.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"]}, name="other")
+    instance(dashboard, "other")._resolving = Future()
+    await asyncio.wait_for(_graph.settled(dashboard, "total"), 2)
+
+
+async def test_a_metric_run_that_raises_on_its_worker_is_still_settled(dashboard, monkeypatch):
+    import asyncio
+
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    monkeypatch.setattr(flowdash_nodes, "_in_served_session", lambda: True)
+    monkeypatch.setattr(flowdash_nodes, "in_session", lambda work: lambda: 1 / 0)
+    dashboard.add_node(METRIC_ID, {"metric": "capacity", "measures": ["turbines"]}, name="total")
+    node = instance(dashboard, "total")
+    await asyncio.wait_for(asyncio.wrap_future(node._resolving), 5)
+    assert node._object is None and "division by zero" in node._error
+
+
+def _top_rows(source, node):
+    """A pipeline whose own limit keeps its top 2 rows of ``name`` and ``cap``, from a SQL node or a SQL metric."""
+    if node == "sql":
+        sql = "SELECT p_name AS name, t_cap AS cap FROM turbines ORDER BY t_cap DESC"
+        return compile_sql(source, sql, "top", limit=2), ("name", "cap")
+    metric = metrics_for(source)["top_projects"]
+    return metric_pipeline(metric, source, Query(limit=2, parameters={"n": 50})), ("p_name", "capacity_kw")
+
+
+@pytest.mark.parametrize("queryable", [False, True], ids=["pipeline", "queryable"])
+@pytest.mark.parametrize("steps", [
+    lambda name, cap: [{"op": "sort", "column": cap, "ascending": True}, {"op": "head", "n": 1}],
+    lambda name, cap: [{"op": "group", "by": name, "column": cap, "how": "sum"}],
+], ids=["sort-head", "group"])
+@pytest.mark.parametrize("node", ["sql", "metric"])
+def test_edge_steps_read_the_rows_a_node_limits_itself_to(duck, node, steps, queryable):
+    from panel_flowdash.transforms import apply_transform, parse_transform
+
+    pipeline, columns = _top_rows(duck, node)
+    transform = parse_transform(steps(*columns))
+    rows = fetch(pipeline)
+    assert len(rows) == 2
+    expected = apply_transform(transform, rows).reset_index(drop=True)
+    out = apply_transform(transform, pipeline_queryable(pipeline) if queryable else pipeline)
+    if not isinstance(out, type(expected)):
+        out = out.to_frame().to_pandas()
+    assert out.reset_index(drop=True).to_dict("list") == expected.to_dict("list")
+
+
+def test_metric_schema_cache_reuses_limit0_and_invalidates(duck, monkeypatch):
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    metric = metrics_for(duck)["capacity"]
+    calls = []
+    real_execute = flowdash_nodes.execute
+
+    def counting_execute(source, sql, timeout=flowdash_nodes.QUERY_TIMEOUT):
+        calls.append(sql)
+        return real_execute(source, sql, timeout)
+
+    monkeypatch.setattr(flowdash_nodes, "execute", counting_execute)
+
+    p1 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    p2 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 1
+    assert p1.schema == p2.schema
+
+    # Mutating one pipeline's schema must not corrupt the cached entry.
+    p1.schema["turbines"]["extra"] = True
+    p3 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 1
+    assert "extra" not in p3.schema["turbines"]
+
+    # clear_cache invalidates the cached metric schema.
+    duck.clear_cache()
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 2
+
+    # _forget_source_caches also invalidates it.
+    flowdash_nodes._forget_source_caches(duck)
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 3
+
+    # Sources with cache_data=False never reuse cached metric schemas.
+    duck.cache_data = False
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize("dialect, offset", [
+    ("tsql", True), ("mssql", True), ("fabric", True), ("duckdb", False), ("postgres", False), ("any", False),
+])
+def test_derived_table_adds_offset_on_every_sql_server_dialect(dialect, offset):
+    from lumen.flowdash.nodes import _derived_table
+
+    sql = "SELECT a FROM t ORDER BY a"
+    out = _derived_table(sql, dialect)
+    assert ("OFFSET" in out.upper()) is offset
+    if not offset:
+        assert out == sql

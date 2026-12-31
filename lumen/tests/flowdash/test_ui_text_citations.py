@@ -19,6 +19,7 @@ from lumen.documents.extractors.text import extract
 from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.tests.flowdash import test_ui_document_scope
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
 reports_chat = test_ui_document_scope.reports_chat
@@ -45,7 +46,7 @@ def test_ask_opens_the_second_identically_named_section(page, reports_chat):
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Revenue increased by 8%', timeout=15000)
     assert calls
@@ -53,8 +54,12 @@ def test_ask_opens_the_second_identically_named_section(page, reports_chat):
     badge.click()
     quote = page.get_by_text('Revenue increased by 8%. <b>Verified</b>', exact=True)
     expect(quote).to_be_visible()
-    expect(page.get_by_text('section html:4', exact=False).filter(visible=True).first).to_be_visible()
+    meta = page.locator('.lumen-citation-meta-line').first
+    expect(meta).to_contain_text('Survey.html · Annual results')
+    expect(meta).not_to_contain_text('html:4')
     _shot(page, 'DX37-chat-section')
+    meta.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text('section html:4')
     page.get_by_role('button', name='Open in Data').click()
     expect(page).to_have_url(re.compile('/data/documents/[a-f0-9]{32}/[a-f0-9]{32}$'))
     expect(page.get_by_text('Section html:4 · Characters 0:', exact=False)).to_be_visible(timeout=15000)

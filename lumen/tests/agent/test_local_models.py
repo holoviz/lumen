@@ -239,10 +239,10 @@ async def test_a_tool_call_ollama_cannot_parse_goes_back_to_the_model(status):
     assert "Invalid JSON" in told
 
 
-# Tool calls gpt-oss:20b made in the scenarios that Ollama could not parse, and the tools they were for.
+# Malformed gpt-oss:20b scenario calls with the current tool parameter names.
 SEEN = [
     ('{"data":"earthquakes_summary","aggregate":null,"column":"total_quakes","decimals":0,"distinct_by":null,'
-     '"format":"","label":"Total quakes","name":"total_quakes_kpi","unit":"","}', "add_kpi"),
+     '"format":"","label":"Total quakes","node_id":"total_quakes_kpi","unit":"","}', "add_kpi"),
     ('{"name":"bill_scatter","changes":{"encoding":{"x":{"field":"bill_depth_mm"},"y":{"field":"bill_length_mm"}}}',
      "update_chart"),
     ('{"add_layers":[{"mark":"line","encoding":{"y":{"field":"rolling_avg","title":"3-month rolling avg",'
