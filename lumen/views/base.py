@@ -21,7 +21,6 @@ from typing import (
 from weakref import WeakKeyDictionary, WeakSet
 
 import hvplot.pandas  # type: ignore  # noqa: F401
-import numpy as np
 import pandas as pd
 import panel as pn
 import param  # type: ignore
@@ -1024,7 +1023,7 @@ class IndicatorView(View):
             params['data'] = self.get_data()
         else:
             value = self.get_value()
-            if (not isinstance(value, type(None) | str) and np.isnan(value)):
+            if pd.isna(value):
                 value = None
             params['value'] = value
         return params
