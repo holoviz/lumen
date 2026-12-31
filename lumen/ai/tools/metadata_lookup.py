@@ -141,12 +141,11 @@ class MetadataLookup(VectorLookupTool):
         Sync the vector store with updated context.
         Only processes new sources that haven't been added yet.
         """
+        context.setdefault("tables_metadata", {})
+
         sources = context.get("sources", [])
         if not sources:
             return
-
-        if "tables_metadata" not in context:
-            context["tables_metadata"] = {}
 
         update_task = asyncio.create_task(self._update_vector_store(context))
         self._track_update_task(update_task)
@@ -465,9 +464,9 @@ class MetadataLookup(VectorLookupTool):
         relevant_tables : set[str] | None
             Set of relevant table slugs. If None, includes all table-associated docs.
         """
-        if self.document_vector_store:
+        if self.document_vector_store is not None:
             doc_store = self.document_vector_store
-            filters = {}
+            filters = {} if self.document_vector_store is not self.vector_store else {"type": "document"}
         else:
             doc_store = self.vector_store
             filters = {"type": "document"}
@@ -532,6 +531,7 @@ class MetadataLookup(VectorLookupTool):
 
     async def _gather_info(self, messages: list[dict[str, str]], context: TContext) -> MetadataLookupOutputs:
         """Gather relevant information about the tables based on the user query."""
+        context.setdefault("tables_metadata", {})
         query = messages[-1]["content"]
         query_filters = {
             "type": self._item_type_name,

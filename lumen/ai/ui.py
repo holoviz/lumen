@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import glob
+import io
 import os
 import tempfile
 import traceback
 
+from collections.abc import Iterable
 from contextlib import contextmanager
 from functools import partial
 from io import StringIO
@@ -45,6 +48,7 @@ from .agents import (
 )
 from .config import (
     DEMO_MESSAGES, GETTING_STARTED_SUGGESTIONS, SOURCE_TABLE_SEPARATOR,
+    get_markitdown,
 )
 from .context import TContext
 from .controls import (
@@ -52,6 +56,10 @@ from .controls import (
     SourceCatalog, TableExplorer, UploadSourceControls,
 )
 from .controls.ingest.constants import XARRAY_EXTENSIONS
+from .controls.ingest.utils import (
+    extract_filename_from_url, extract_metadata_content,
+    unique_document_filename,
+)
 from .coordinator import Coordinator, Plan, Planner
 from .editors import AnalysisOutput, LumenEditor, SQLEditor
 from .export import export_notebook
@@ -491,6 +499,14 @@ class UI(Viewer):
         or inferred from the tools provided."""
     )
 
+    document_sources = param.Parameter(default=None, doc="""
+        Initial document sources to index into the document vector store and
+        register in the source catalog. Supports a file path or Path (including
+        glob patterns), URL, document dict (with 'text' and optional 'metadata',
+        or 'filename' and 'content'), a list/tuple of entries, or a dict mapping
+        document names to paths, URLs, or document dicts."""
+    )
+
     _llm_status = param.String(default='verifying', doc="""
         The current LLM connection status. Either 'verifying', 'connected', or an error message.""")
 
@@ -527,7 +543,10 @@ class UI(Viewer):
                 self.llm.logfire_tags = self.logfire_tags
             else:
                 log_debug(f"LLM {type(self.llm).__name__} does not support logfire logging.")
+        self._document_entries: list[dict[str, Any]] = []
+        self._document_sync_lock: asyncio.Lock | None = None
         self._configure_context(data)
+        self._configure_document_sources()
         self._configure_interface(interface)
         self._configure_coordinator()
         self._configure_session()
@@ -569,6 +588,8 @@ class UI(Viewer):
     ):
         # messages can be anything submitted through chat area input
         log_debug(f"New Message: \033[91m{format_msg_content(messages)!r}\033[0m", show_sep="above")
+        if self._document_entries:
+            await self._sync_document_sources()
         context = self.context if context is None else context
         await self._coordinator.respond(messages, context)
 
@@ -585,6 +606,215 @@ class UI(Viewer):
         self.context["sources"] = sources = resolve_data(data)
         if sources:
             self.context["source"] = sources[-1]
+
+    @staticmethod
+    def _document_entry_from_path(
+        path: Path, filename: str | None = None, metadata: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Read a local file into a normalized initial-document entry."""
+        raw = path.read_bytes()
+        ext = path.suffix.lstrip(".").lower()
+        content = extract_metadata_content(io.BytesIO(raw), ext)
+        resolved_name = filename or path.name
+        entry_meta = {"source": str(path), **(metadata or {})}
+        entry: dict[str, Any] = {
+            "filename": resolved_name,
+            "display_name": resolved_name.rsplit(".", 1)[0],
+            "content": content,
+            "metadata": entry_meta,
+        }
+        if ext == "pdf":
+            entry["raw_bytes"] = raw
+        return entry
+
+    @staticmethod
+    def _filename_from_url(url: str) -> str:
+        """Derive a document filename with extension fallback from a URL."""
+        filename, guessed = extract_filename_from_url(url)
+        return f"{filename}.txt" if guessed else filename
+
+    @staticmethod
+    def _document_entry_from_url(
+        url: str, filename: str | None = None, metadata: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Build a pending URL initial-document entry fetched during async sync."""
+        resolved_name = filename or UI._filename_from_url(url)
+        entry_meta = {"source": url, **(metadata or {})}
+        return {
+            "filename": resolved_name,
+            "display_name": resolved_name.rsplit(".", 1)[0],
+            "content": None,
+            "url": url,
+            "metadata": entry_meta,
+        }
+
+    @classmethod
+    def _normalize_document_source_item(
+        cls,
+        item: Any,
+        index: int,
+        explicit_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Normalize a single document source item into catalog/vector entries."""
+        if explicit_name is not None and not explicit_name.strip():
+            raise ValueError("Document name cannot be empty.")
+
+        if isinstance(item, dict):
+            if "text" in item:
+                if item["text"] is None:
+                    raise ValueError("Document 'text' cannot be None.")
+                meta = dict(item.get("metadata") or {})
+                raw_name = explicit_name or meta.get("filename") or meta.get("source")
+                if explicit_name is not None:
+                    filename = explicit_name
+                elif raw_name is None:
+                    filename = f"document_{index}.txt"
+                elif isinstance(raw_name, str) and raw_name.startswith(("http://", "https://")):
+                    filename = cls._filename_from_url(raw_name)
+                elif meta.get("filename"):
+                    filename = str(raw_name)
+                else:
+                    filename = Path(str(raw_name)).name
+                entry: dict[str, Any] = {
+                    "filename": filename,
+                    "display_name": filename.rsplit(".", 1)[0],
+                    "content": str(item["text"]),
+                    "metadata": meta,
+                }
+                if "raw_bytes" in item:
+                    entry["raw_bytes"] = item["raw_bytes"]
+                return [entry]
+            if "filename" in item and "content" in item:
+                if item["content"] is None:
+                    raise ValueError("Document 'content' cannot be None.")
+                meta = dict(item.get("metadata") or {})
+                filename = explicit_name or str(item["filename"])
+                if not filename.strip():
+                    raise ValueError("Document 'filename' cannot be empty.")
+                entry = {
+                    "filename": filename,
+                    "display_name": str(item.get("display_name") or filename.rsplit(".", 1)[0]),
+                    "content": str(item["content"]),
+                    "metadata": meta,
+                }
+                if "raw_bytes" in item:
+                    entry["raw_bytes"] = item["raw_bytes"]
+                return [entry]
+            if "filename" in item or "content" in item:
+                raise ValueError("Document dict must contain 'text' or both 'filename' and 'content'.")
+            entries: list[dict[str, Any]] = []
+            for key, value in item.items():
+                entries.extend(cls._normalize_document_source_item(value, index + len(entries), explicit_name=str(key)))
+            return entries
+
+        if isinstance(item, (str, Path)):
+            raw = str(item)
+            if not raw.strip():
+                raise ValueError("Document source path cannot be empty.")
+            if raw.startswith(("http://", "https://")):
+                return [cls._document_entry_from_url(raw, filename=explicit_name)]
+
+            path = Path(item)
+            if path.is_file():
+                return [cls._document_entry_from_path(path, filename=explicit_name)]
+            if path.is_dir():
+                raise ValueError(
+                    f"Document path is a directory: {raw}. Pass file paths or a glob pattern."
+                )
+            if glob.has_magic(raw):
+                matched_paths = [Path(p) for p in sorted(glob.glob(raw)) if Path(p).is_file()]
+                return [cls._document_entry_from_path(p) for p in matched_paths]
+            raise FileNotFoundError(f"Document file not found: {raw}")
+
+        raise TypeError(
+            f"Cannot load document source of type {type(item).__name__}. Pass a file "
+            "path, Path, glob pattern, URL, document dict (with 'text' and optional "
+            "'metadata'), or a list/dict of them."
+        )
+
+    def _configure_document_sources(self):
+        """Validate and normalize initial ``document_sources``."""
+        self._document_entries = []
+        if self.document_sources is None:
+            return
+
+        if isinstance(self.document_sources, Iterable) and not isinstance(
+            self.document_sources, (str, bytes, Path, dict)
+        ):
+            items = list(self.document_sources)
+        else:
+            items = [self.document_sources]
+
+        entries: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            entries.extend(self._normalize_document_source_item(item, idx))
+        self._document_entries = entries
+
+    def _register_initial_documents(self):
+        """Register already-loaded initial documents on ``_source_catalog``."""
+        if not self._document_entries or not hasattr(self, "_source_catalog"):
+            return
+
+        existing = [m["filename"] for m in self._source_catalog._available_metadata]
+        for entry in self._document_entries:
+            if entry.get("registered") or entry["content"] is None:
+                continue
+            unique_name = unique_document_filename(entry["filename"], existing)
+            entry["filename"] = unique_name
+            entry["display_name"] = unique_name.rsplit(".", 1)[0]
+            existing.append(unique_name)
+            catalog_entry: dict[str, Any] = {
+                "filename": unique_name,
+                "display_name": entry["display_name"],
+                "content": entry["content"],
+                "metadata": dict(entry.get("metadata", {})),
+            }
+            if "raw_bytes" in entry:
+                catalog_entry["raw_bytes"] = entry["raw_bytes"]
+            self._source_catalog._available_metadata.append(catalog_entry)
+            entry["registered"] = True
+
+    async def _sync_document_sources(self):
+        """Fetch any pending URL documents and upsert initial documents into the vector store."""
+        if not self._document_entries or not hasattr(self, "_source_catalog"):
+            return
+
+        if self._document_sync_lock is None:
+            self._document_sync_lock = asyncio.Lock()
+
+        async with self._document_sync_lock:
+            for entry in self._document_entries:
+                if entry["content"] is None and not entry.get("failed") and "url" in entry:
+                    try:
+                        doc = await asyncio.to_thread(get_markitdown().convert_url, entry["url"])
+                    except Exception as e:
+                        entry["failed"] = True
+                        self.param.warning(f"Failed to load document source {entry['url']!r}: {e}")
+                    else:
+                        entry["content"] = doc.text_content
+
+            self._register_initial_documents()
+
+            unsynced = [e for e in self._document_entries if not e.get("synced") and e["content"] is not None]
+            if unsynced:
+                doc_store = self.document_vector_store if self.document_vector_store is not None else self._coordinator.vector_store
+                if doc_store is not None:
+                    items = [
+                        {
+                            "text": entry["content"],
+                            "metadata": {
+                                **entry.get("metadata", {}),
+                                "filename": entry["filename"],
+                                "type": "document",
+                            },
+                        }
+                        for entry in unsynced
+                    ]
+                    await doc_store.upsert(items)
+                for entry in unsynced:
+                    entry["synced"] = True
+
+            self._source_catalog.sync(self.context)
 
     @wrap_logfire(span_name="Initialize LLM")
     async def _initialize_new_llm(self):
@@ -1269,9 +1499,17 @@ class UI(Viewer):
 
         # Set up actions for the ChatAreaInput speed dial
         # Use document_vector_store if available, otherwise fall back to main vector_store
-        doc_store = self.document_vector_store or self._coordinator.vector_store
+        doc_store = self.document_vector_store if self.document_vector_store is not None else self._coordinator.vector_store
         self._source_catalog = SourceCatalog(context=self.context, vector_store=doc_store)
         self.context["source_catalog"] = self._source_catalog
+        self._register_initial_documents()
+        if self._document_entries:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                state.onload(self._sync_document_sources)
+            else:
+                state.execute(self._sync_document_sources)
 
         # Watch for visibility changes and schedule async handler
         def _schedule_visibility_change(event):
@@ -1468,6 +1706,12 @@ class UI(Viewer):
         if "table" in context:
             global_context["table"] = context["table"]
 
+        if global_context is self.context and hasattr(self, '_source_catalog'):
+            if self._document_entries:
+                await self._sync_document_sources()
+            else:
+                self._source_catalog.sync(self.context)
+
         self._propagate_sources_to_exploration(global_context)
 
         # Guard against early calls during init when components don't exist yet
@@ -1480,9 +1724,6 @@ class UI(Viewer):
         # Only update source catalog and input tabs for truly global sources
         if global_context is not self.context:
             return
-
-        if hasattr(self, '_source_catalog'):
-            self._source_catalog.sync(self.context)
 
         if self._cta is not None:
             self._cta.object = self._get_status_text()
@@ -2829,6 +3070,8 @@ class ExplorerUI(UI):
         log_debug(f"New Message: \033[91m{format_msg_content(messages)!r}\033[0m", show_sep="above")
         self._update_main_view()
         with self._busy():
+            if self._document_entries:
+                await self._sync_document_sources()
             exploration = self._exploration['view']
             is_home = self._exploration['view'] is self._home
             context = dict(exploration.context)

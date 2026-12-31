@@ -2633,3 +2633,210 @@ async def test_a_click_on_a_point_in_an_exploration_finds_its_row_by_number(expl
     # Vega-Lite sends whole floats as JSON integers
     editor.component._panel.selection.param.update(**{CLICK: [{"bill": 58}, {"flipper": 181}, {"species": "A"}]})
     assert box.visible and box[0].object == "**Selected:** bill: 58, flipper: 181, species: A"
+
+
+async def test_explorer_ui_initial_document_sources_dicts(llm, test_source):
+    """Initial document dicts with text/metadata are indexed and linked to initial tables (gh-949)."""
+    from lumen.ai.agents.document_list import DocumentListAgent
+    from lumen.ai.tools.document_llm_tools import make_document_vector_llm_tools
+    from lumen.ai.tools.metadata_lookup import MetadataLookup
+
+    ui = ExplorerUI(
+        data=test_source,
+        document_sources=[
+            {
+                "text": "Fiscal year starts in April and excludes tax.",
+                "metadata": {"source": "docs/sales_metadata.txt", "owner": "analytics"},
+            }
+        ],
+        llm=llm,
+    )
+    await ui._sync_document_sources()
+
+    assert [m["filename"] for m in ui._source_catalog._available_metadata] == ["sales_metadata.txt"]
+    assert ui._source_catalog._available_metadata[0]["metadata"]["owner"] == "analytics"
+    assert ui.context["visible_docs"] == {"sales_metadata.txt"}
+    assert test_source.metadata["test_table"]["docs"] == ["sales_metadata.txt"]
+
+    stored = ui.document_vector_store.filter_by({"filename": "sales_metadata.txt", "type": "document"})
+    assert len(stored) == 1
+    assert stored[0]["metadata"]["owner"] == "analytics"
+
+    lookup = MetadataLookup(
+        vector_store=ui.vector_store,
+        document_vector_store=ui.document_vector_store,
+    )
+    chunks = await lookup._query_documents("fiscal year", ui.context)
+    assert [c.filename for c in chunks] == ["sales_metadata.txt"]
+
+    doc_tools = make_document_vector_llm_tools(ui.context)
+    assert len(doc_tools) == 2
+    assert "sales_metadata.txt" in doc_tools[0].function()
+    assert DocumentListAgent()._get_items({"metaset": SimpleNamespace(has_docs=True, docs=chunks)}) == {
+        "Documents": ["sales_metadata.txt"]
+    }
+
+
+async def test_explorer_ui_initial_document_sources_glob_mapping_and_dedup(llm, test_source, tmp_path):
+    """Initial document_sources support glob patterns, explicit dict mappings, duplicate filenames, and a dedicated store."""
+    from lumen.ai.embeddings import NumpyEmbeddings
+    from lumen.ai.vector_store import NumpyVectorStore
+
+    first = tmp_path / "a_metadata.txt"
+    first.write_text("Alpha policy notes", encoding="utf-8")
+    second = tmp_path / "b_metadata.txt"
+    second.write_text("Beta policy notes", encoding="utf-8")
+    guide = tmp_path / "guide.md"
+    guide.write_text("# Guide\nColumn definitions", encoding="utf-8")
+    dup_dir = tmp_path / "nested"
+    dup_dir.mkdir()
+    dup_guide = dup_dir / "guide.md"
+    dup_guide.write_text("# Nested Guide", encoding="utf-8")
+
+    doc_store = NumpyVectorStore(embeddings=NumpyEmbeddings())
+    main_store = NumpyVectorStore(embeddings=NumpyEmbeddings())
+    ui = ExplorerUI(
+        data=test_source,
+        document_sources=[
+            str(tmp_path / "*_metadata.txt"),
+            guide,
+            dup_guide,
+            {"custom_notes.md": first},
+        ],
+        vector_store=main_store,
+        document_vector_store=doc_store,
+        llm=llm,
+    )
+    await ui._sync_document_sources()
+
+    filenames = [m["filename"] for m in ui._source_catalog._available_metadata]
+    assert filenames == ["a_metadata.txt", "b_metadata.txt", "guide.md", "guide_1.md", "custom_notes.md"]
+    assert len(doc_store.filter_by({"type": "document"})) == 5
+    assert main_store.filter_by({"type": "document"}) == []
+
+
+async def test_explorer_ui_initial_document_sources_without_data(llm, tmp_path):
+    """ExplorerUI accepts document_sources without initial tabular data."""
+    from lumen.ai.tools.metadata_lookup import MetadataLookup
+
+    doc = tmp_path / "notes.md"
+    doc.write_text("Standalone documentation note", encoding="utf-8")
+
+    ui = ExplorerUI(document_sources=doc, llm=llm)
+    await ui._sync_document_sources()
+
+    assert ui.context["sources"] == []
+    assert [m["filename"] for m in ui._source_catalog._available_metadata] == ["notes.md"]
+    lookup = MetadataLookup(
+        vector_store=ui.vector_store,
+        document_vector_store=ui.document_vector_store,
+    )
+    chunks = await lookup._query_documents("standalone note", ui.context)
+    assert [c.filename for c in chunks] == ["notes.md"]
+
+
+async def test_explorer_ui_initial_document_sources_url_async(llm):
+    """URL document_sources are converted asynchronously via markitdown rather than blocking __init__."""
+    mock_mdit = MagicMock()
+    mock_mdit.convert_url.return_value = SimpleNamespace(text_content="Remote doc body")
+
+    with patch("lumen.ai.ui.get_markitdown", return_value=mock_mdit):
+        ui = ExplorerUI(document_sources="https://example.com/manual.md", llm=llm)
+        mock_mdit.convert_url.assert_not_called()
+        await ui._sync_document_sources()
+
+    mock_mdit.convert_url.assert_called_once_with("https://example.com/manual.md")
+    assert [m["filename"] for m in ui._source_catalog._available_metadata] == ["manual.md"]
+    assert ui._source_catalog._available_metadata[0]["content"] == "Remote doc body"
+
+
+@pytest.mark.parametrize(
+    ("bad_source", "exc_type"),
+    [
+        ("nonexistent_document_file.md", FileNotFoundError),
+        ("", ValueError),
+        ("   ", ValueError),
+        ({"": "doc.md"}, ValueError),
+        ({"filename": "only_name.md"}, ValueError),
+        ({"text": None}, ValueError),
+        (12345, TypeError),
+    ],
+)
+def test_explorer_ui_invalid_document_sources_raise(llm, bad_source, exc_type):
+    with pytest.raises(exc_type):
+        ExplorerUI(document_sources=bad_source, llm=llm)
+
+
+def test_explorer_ui_directory_document_source_raises(llm, tmp_path):
+    with pytest.raises(ValueError, match="directory"):
+        ExplorerUI(document_sources=tmp_path, llm=llm)
+
+
+async def test_explorer_ui_initial_document_sources_pdf_and_non_utf8(llm, tmp_path):
+    """PDF raw_bytes and non-UTF-8 text files are preserved cleanly across catalog and document store."""
+    pdf_path = tmp_path / "manual.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%test")
+    latin1_path = tmp_path / "latin1.txt"
+    latin1_path.write_bytes("Café résumé notes".encode("latin-1"))
+
+    mock_mdit = MagicMock()
+    mock_mdit.convert_stream.return_value = SimpleNamespace(text_content="Extracted PDF text")
+    with patch("lumen.ai.config.get_markitdown", return_value=mock_mdit):
+        ui = ExplorerUI(document_sources=[pdf_path, latin1_path], llm=llm)
+        await ui._sync_document_sources()
+
+    entries = {m["filename"]: m for m in ui._source_catalog._available_metadata}
+    assert entries["manual.pdf"]["content"] == "Extracted PDF text"
+    assert entries["manual.pdf"]["raw_bytes"] == b"%PDF-1.4\n%test"
+    assert "notes" in entries["latin1.txt"]["content"]
+
+
+async def test_explorer_ui_initial_document_sources_url_failure_does_not_abort(llm):
+    """A failing URL document logs a warning without preventing other document sources from indexing."""
+    mock_mdit = MagicMock()
+    mock_mdit.convert_url.side_effect = RuntimeError("network down")
+
+    with patch("lumen.ai.ui.get_markitdown", return_value=mock_mdit):
+        ui = ExplorerUI(
+            document_sources=["https://example.com/guide", {"text": "Local fallback", "metadata": {"filename": "local.md"}}],
+            llm=llm,
+        )
+        await ui._sync_document_sources()
+
+    assert [m["filename"] for m in ui._source_catalog._available_metadata] == ["local.md"]
+    assert len(ui.document_vector_store.filter_by({"filename": "local.md", "type": "document"})) == 1
+
+
+async def test_explorer_ui_doc_only_metadata_lookup_respond_does_not_keyerror(llm, tmp_path):
+    """MetadataLookup.respond works cleanly on doc-only UI context without tables_metadata."""
+    from lumen.ai.tools.metadata_lookup import MetadataLookup
+
+    doc = tmp_path / "policy.md"
+    doc.write_text("Refund window is 30 days.", encoding="utf-8")
+
+    ui = ExplorerUI(document_sources=doc, llm=llm)
+    await ui._sync_document_sources()
+    ctx = {
+        "sources": [],
+        "source_catalog": ui._source_catalog,
+        "vector_store": ui.vector_store,
+        "document_vector_store": ui.document_vector_store,
+    }
+    lookup = MetadataLookup(vector_store=ui.vector_store, document_vector_store=ui.document_vector_store)
+    _, out = await lookup.respond([{"role": "user", "content": "refund window"}], ctx)
+    assert out["metaset"].has_docs
+    assert out["metaset"].docs[0].filename == "policy.md"
+
+
+async def test_explorer_ui_late_source_associates_initial_documents(llm, test_source, tmp_path):
+    """Uploading/syncing a table after doc-only startup associates initial docs with the new table."""
+    doc = tmp_path / "guide.md"
+    doc.write_text("Late association guide.", encoding="utf-8")
+
+    ui = ExplorerUI(document_sources=doc, llm=llm)
+    await ui._sync_document_sources()
+    assert ui.context["sources"] == []
+
+    await ui._sync_sources(SimpleNamespace(new={"source": test_source}))
+    assert "guide.md" in ui.context["visible_docs"]
+    assert test_source.metadata["test_table"]["docs"] == ["guide.md"]

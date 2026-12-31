@@ -360,6 +360,7 @@ class SourceCatalog(Viewer):
         doc_entry = {
             "text": content,
             "metadata": {
+                **metadata_info.get("metadata", {}),
                 "filename": filename,
                 "type": "document",
             },
@@ -416,6 +417,7 @@ class SourceCatalog(Viewer):
 
         if "visible_docs" not in self.context:
             self.context["visible_docs"] = set()
+        visible_slugs = self.context.setdefault("visible_slugs", set())
 
         for source in sources:
             for table in source.get_tables():
@@ -425,12 +427,18 @@ class SourceCatalog(Viewer):
                 for meta_filename in unassociated:
                     if meta_filename not in associations:
                         associations.append(meta_filename)
-                self.context["visible_slugs"].add(table_slug)
+                visible_slugs.add(table_slug)
 
         for meta_filename in unassociated:
             self.context["visible_docs"].add(meta_filename)
 
         for meta_filename in unassociated:
+            if (
+                self.vector_store is not None
+                and hasattr(self.vector_store, "filter_by")
+                and self.vector_store.filter_by({"filename": meta_filename, "type": "document"}, limit=1)
+            ):
+                continue
             asyncio.create_task(self._sync_metadata_to_vector_store(meta_filename))  # noqa: RUF006
 
     def _collect_associated_metadata(self, sources: list) -> set:

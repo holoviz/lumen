@@ -125,6 +125,17 @@ ui = lmai.ExplorerUI(
 
 1. Available to all agents
 
+### Preload documents
+
+Pass documentation, schema notes, or metadata files at startup via `document_sources`:
+
+``` py title="Pre-load documentation"
+ui = lmai.ExplorerUI(
+    data='penguins.csv',
+    document_sources=['docs/schema.md', '*_metadata.txt']
+)
+```
+
 ### Custom notebook export
 
 ``` py title="Add preamble to exports"
@@ -208,6 +219,7 @@ Quick reference:
 | `coordinator_params` | dict | Coordinator configuration |
 | `default_agents` | list | Replace default agents |
 | `demo_inputs` | list | Demo prompts for the coordinator |
+| `document_sources` | str/Path/URL/dict/list | Initial documents or metadata files to index |
 | `document_vector_store` | VectorStore | Vector store for document tools |
 | `export_functions` | dict | Map exporter names to export functions |
 | `interface` | type | Chat interface class |

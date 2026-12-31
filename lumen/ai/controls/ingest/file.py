@@ -12,12 +12,14 @@ from panel_material_ui import Button, Column as MuiColumn
 
 from ....sources.duckdb import DuckDBSource
 from ....util import detect_file_encoding
-from ...config import get_markitdown
 from ...utils import log_debug
 from .base import BaseSourceControls
 from .constants import TABLE_EXTENSIONS
 from .file_row import UploadedFileRow
-from .utils import FileReadResult, read_file_to_dataframes
+from .utils import (
+    FileReadResult, extract_metadata_content, read_file_to_dataframes,
+    unique_document_filename,
+)
 
 
 class FileSourceControls(BaseSourceControls):
@@ -249,19 +251,7 @@ class FileSourceControls(BaseSourceControls):
     # ──────────────────────────────────────────────────────────────────────────
 
     def _extract_metadata_content(self, file_obj: io.BytesIO, extension: str) -> str:
-        file_obj.seek(0)
-        if extension in ("md", "txt", "yaml", "yml"):
-            content = file_obj.read()
-            return content.decode("utf-8") if isinstance(content, bytes) else content
-        if extension == "json":
-            content = file_obj.read()
-            if isinstance(content, bytes):
-                content = content.decode("utf-8")
-            try:
-                return json.dumps(json.loads(content), indent=2)
-            except json.JSONDecodeError:
-                return content
-        return get_markitdown().convert_stream(file_obj, file_extension=extension).text_content
+        return extract_metadata_content(file_obj, extension)
 
     def _add_metadata_file(self, card: UploadedFileRow) -> int:
         try:
@@ -270,11 +260,8 @@ class FileSourceControls(BaseSourceControls):
             filename = base_filename
             if self.source_catalog:
                 existing = [m["filename"] for m in self.source_catalog._available_metadata]
-                if filename in existing:
-                    counter = 1
-                    while filename in existing:
-                        filename = f"{card.filename}_{counter}.{card.extension}"
-                        counter += 1
+                filename = unique_document_filename(base_filename, existing)
+                if filename != base_filename:
                     self._message_placeholder.param.update(
                         object=f"Renamed duplicate: {base_filename} → {filename}",
                         visible=True,
