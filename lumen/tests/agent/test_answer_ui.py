@@ -121,6 +121,8 @@ _TOOL_WORDS = [
     ("add_metric", {"metric": "revenue", "name": "rev", "dimensions": ["region"]}, "Used the metric revenue"),
     ("add_analysis", {"data": "paid", "analysis": "Trend", "name": "t"}, "Ran Trend"),
     ("add_kpi", {"data": "paid", "name": "k", "label": "Revenue"}, "Added the KPI Revenue"),
+    ("add_kpi", {"data": "paid", "node_id": "revenue"}, "Added the KPI revenue"),
+    ("add_kpi", {"data": "paid", "node_id": None, "name": "revenue"}, "Added the KPI revenue"),
     ("add_filter_control", {"data": "paid", "column": "status", "name": "f"}, "Added a filter on status"),
     ("add_filter_control", {"data": "paid", "column": "status", "name": "f", "chart": "c"}, "Made c filter by clicking"),
     ("check_data", {"node": "paid"}, "Checked paid for problems"),

@@ -79,6 +79,25 @@ def find_tables(args: Mapping[str, Any], _result: Any) -> StepText:
     )
 
 
+def suggest_joins(args: Mapping[str, Any], _result: Any) -> StepText:
+    tables = [t for t in args.get("tables") or [] if isinstance(t, str)]
+    detail = ", ".join(tables)
+    return StepText(
+        "Checked join suggestions", detail, "checked join suggestions",
+        running="Checking join suggestions", failed="Couldn't check join suggestions",
+    )
+
+
+def match_values(args: Mapping[str, Any], _result: Any) -> StepText:
+    column = _name(args.get("column"), "a column")
+    where = f" in {args['table']}" if args.get("table") else ""
+    detail = f"for {args['query']!r}" if args.get("query") else ""
+    return StepText(
+        f"Matched values of {column}{where}", detail, "matched values",
+        running=f"Matching values of {column}", failed=f"Couldn't match values of {column}",
+    )
+
+
 def describe_table(args: Mapping[str, Any], _result: Any) -> StepText:
     table = _name(args.get("table"), "a table")
     columns = [c for c in args.get("columns") or [] if isinstance(c, str)]
@@ -215,7 +234,8 @@ def add_analysis(args: Mapping[str, Any], _result: Any) -> StepText:
 
 
 def add_kpi(args: Mapping[str, Any], _result: Any) -> StepText:
-    label = _name(args.get("label"), "") or _name(args.get("column"), "") or _name(args.get("name"), "")
+    node_id = args.get("node_id") or args.get("name")
+    label = _name(args.get("label"), "") or _name(args.get("column"), "") or _name(node_id, "")
     return StepText(
         f"Added the KPI {label}" if label else "Added a KPI", summary="added a KPI", running="Adding a KPI",
         failed=f"Couldn't add the KPI {label}" if label else "Couldn't add a KPI",
@@ -260,14 +280,28 @@ DOCUMENT_STEPS = {
     "quote_passage": StepText(
         "Checked a quote", running="Checking a quote", summary="checked a quote", failed="Couldn't check a quote",
     ),
+    "list_document_tables": StepText(
+        "Listed document tables", running="Listing document tables", summary="listed document tables",
+        failed="Couldn't list document tables",
+    ),
+    "preview_document_table": StepText(
+        "Previewed a document table", running="Previewing a document table", summary="previewed a document table",
+        failed="Couldn't preview a document table",
+    ),
+    "quote_document_cell": StepText(
+        "Quoted a table cell", running="Quoting a table cell", summary="quoted a table cell",
+        failed="Couldn't quote a table cell",
+    ),
 }
 
 STEP_TEXT = {
     **DOCUMENT_STEPS,
     "list_tables": list_tables,
     "find_tables": find_tables,
+    "suggest_joins": suggest_joins,
     "describe_table": describe_table,
     "distinct_values": distinct_values,
+    "match_values": match_values,
     "run_sql": run_sql,
     "check_data": check_data,
     "add_sql": add_sql,

@@ -247,7 +247,8 @@ async def test_pdf_version_change_mid_comparison_invalidates_the_turn():
 async def test_charge_one_budget_and_do_not_issue_truncated_markers():
     library = TextLibrary([('Long', 'amount ' + 'x' * 240), ('Short', 'guidance 3')])
     ctx, turn = await _context(library)
-    turn.limit, turn.spent = 1200, 500
+    turn.requests, turn.spent = [(0, turn.window - 4 * 1200)], 500
+    assert turn.limit == 1200
     result = await compare_documents(ctx, list(turn.titles), ['amount', 'guidance'])
     assert turn.spent == 500 + len(json.dumps(result).encode()) <= turn.limit
     first, second = [row['cells'][i] for i, row in enumerate(result['rows'])]

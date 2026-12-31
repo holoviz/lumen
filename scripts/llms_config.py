@@ -85,11 +85,38 @@ SECTIONS = {
         ),
     },
     ("Set up", "Pick an LLM and connect your data sources."): {
-        "configuration/llm_providers.md": (
-            "LLM providers", "OpenAI, Anthropic, Google, Mistral, Ollama, Llama.cpp, keyless Kilo and others, and choosing models",
+        "how-to/models/providers.md": (
+            "Choose models and providers",
+            "configure pydantic-ai models with --agent-model, the model picker, flowdash.yaml ai: and Python",
         ),
-        "configuration/sources.md": (
-            "Data sources", "what lumen.read and the app take: files, URLs, DataFrames, xarray, databases, remote Parquet and Zarr",
+        "how-to/models/local-models.md": (
+            "Run on local models",
+            "run Lumen's assistant on Ollama, configure context length and review local model benchmarks",
+        ),
+        "how-to/models/evaluate.md": (
+            "Evaluate the assistant",
+            "replay dashboard scenarios, run SQL eval suites and check offline document retrieval and citations",
+        ),
+        "how-to/data/files-and-folders.md": (
+            "Serve files and folders", "CSV, Parquet, JSON, folders, URLs, geospatial files, xarray grids, lumen.read and source/table naming",
+        ),
+        "how-to/data/sql-databases.md": (
+            "Connect a SQL database", "DuckDB, SQLite, PostgreSQL, MySQL, Snowflake, BigQuery, Databricks, DuckDB initializers and table statistics",
+        ),
+        "how-to/data/admin-sources.md": (
+            "Let admins connect sources in the app", "Admin > Sources connectors, encrypted credentials and outbound host/path rules",
+        ),
+        "how-to/data/catalog.md": (
+            "Choose what the assistant may read", "catalog: section, per-table assistant switches, descriptions and LLM enrichment",
+        ),
+        "how-to/data/metrics.md": (
+            "Define shared metrics", "metrics: section with measures, dimensions, grains, parameters, SQL metrics and startup checks",
+        ),
+        "how-to/data/dbt-metrics.md": (
+            "Use dbt Semantic Layer metrics", "metrics: dbt: configuration, compiled SQL vs structured metrics and caching",
+        ),
+        "how-to/data/uploads.md": (
+            "Let people upload tables", "uploads: section, --upload-dir, Add data dialog and custom upload handlers",
         ),
     },
     ("App and dashboards", "The FlowDash app that lumen serve opens."): {
@@ -98,9 +125,35 @@ SECTIONS = {
         ),
         "configuration/cli.md": ("Command line", "lumen serve options, including --documents"),
     },
-    ("Customize and extend", "Add analyses and packaged components."): {
-        "extending.md": ("Extending Lumen", "where custom components plug in"),
-        "configuration/analyses.md": ("Analyses", "custom deterministic analyses the LLM can call"),
+    ("Share, permissions and deploy", "Access control, sign-in, hosted documents and cloud deployment."): {
+        "how-to/share/access-rules.md": (
+            "Control who sees which data",
+            "access: rules on catalog sources, tables, metrics and analyses, inheritance, SQL guardrails and check.py",
+        ),
+        "how-to/share/sign-in.md": (
+            "Sign in and share",
+            "basic auth for trials, OAuth for teams, cookie secrets and naming the first admin",
+        ),
+        "how-to/share/signed-in-documents.md": (
+            "Enable documents for signed-in users",
+            "documents: section in flowdash.yaml, roots, uploads, collection access, trash and retention",
+        ),
+        "how-to/share/hosted-pdf-queue.md": (
+            "Run a hosted PDF queue",
+            "rootless Podman parser image, PodmanLauncher limits, PDF byte-range endpoint and OutboundPolicy",
+        ),
+        "how-to/share/deploy.md": (
+            "Deploy to a cloud host",
+            "container image with Litestream SQLite replication, secrets, OAuth redirect and Cloud Run deploy",
+        ),
+    },
+    ("Customize and extend", "Add analyses, sources, tools, custom agents, components and embedded servers."): {
+        "how-to/extend/analyses.md": ("Write an analysis", "Analysis subclasses, --analysis, Lumen/analysis nodes and access rules"),
+        "how-to/extend/sources.md": ("Add a source type", "Source and BaseSQLSource subclasses, admin connectors and upload handlers"),
+        "how-to/extend/tools.md": ("Give the assistant tools", "MCP servers, Data Integrations, Tool nodes, approvals and agent_toolsets"),
+        "how-to/extend/assistant.md": ("Customize the assistant", "agent_instructions, create_agent, dashboard_tools, Explore agent and AgentSession"),
+        "how-to/extend/components.md": ("Add your own components", "component_libraries, __flowdash_agent_tools__ and the extension Copier template"),
+        "how-to/extend/embed.md": ("Embed Lumen in your app", "build_routes, build_project_routes, url_prefix, mount and hosted PDF range routes"),
     },
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),

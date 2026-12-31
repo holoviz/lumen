@@ -77,7 +77,7 @@ Questions are suggested from your tables. Each answer is kept as a chat, with it
 
 ![A chat answer quoting a PDF with a numbered source and its citation popover](assets/images/landing/document-citation.webp){ .lumen-shot--dim }
 
-<p class="lumen-card__title" markdown>[Chat with your documents](configuration/flowdash.md#enable-documents-in-a-signed-in-project)</p>
+<p class="lumen-card__title" markdown>[Chat with your documents](how-to/share/signed-in-documents.md)</p>
 
 Ask about PDFs and get numbered sources. Every quote is checked against the page it cites.
 
@@ -99,7 +99,7 @@ Add an answer to a dashboard or a report, or ask the assistant to build one from
 ![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-light.webp#only-light)
 ![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-dark.webp#only-dark)
 
-<p class="lumen-card__title" markdown>[Share one set of definitions](configuration/flowdash.md#metrics)</p>
+<p class="lumen-card__title" markdown>[Share one set of definitions](how-to/data/metrics.md)</p>
 
 Metrics live in `flowdash.yaml`, are checked when the app starts and are used by every dashboard and the assistant.
 
@@ -195,13 +195,13 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-database-outline:</span>Connect data</p>
 <p markdown>Files, DuckDB, PostgreSQL, Snowflake, BigQuery, metrics and the catalog.</p>
-<p class="lumen-card__links" markdown>[SQL databases](configuration/sources.md#database-connections) [Metrics](configuration/flowdash.md#metrics) [Catalog](how-to/data/catalog.md)</p>
+<p class="lumen-card__links" markdown>[SQL databases](how-to/data/sql-databases.md) [Metrics](how-to/data/metrics.md) [Catalog](how-to/data/catalog.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-forum-outline:</span>Chat with data and documents</p>
 <p markdown>Ask, check the steps and SQL, and cite PDFs page by page.</p>
-<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](configuration/flowdash.md#upload-private-documents)</p>
+<p class="lumen-card__links" markdown>[Check an answer](how-to/chat/check-an-answer.md) [Add PDFs](how-to/chat/add-pdfs.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
@@ -213,19 +213,19 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-shield-account-outline:</span>Share, permissions and deploy</p>
 <p markdown>Access rules per source, table and metric; sign-in; a cloud deploy.</p>
-<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Deploy](how-to/share/deploy.md)</p>
+<p class="lumen-card__links" markdown>[Access rules](how-to/share/access-rules.md) [Sign in](how-to/share/sign-in.md) [Deploy](how-to/share/deploy.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-brain:</span>Models and providers</p>
 <p markdown>OpenAI, Anthropic, OpenRouter or a local model through Ollama.</p>
-<p class="lumen-card__links" markdown>[Choose models](configuration/llm_providers.md) [Local models](configuration/local_models.md)</p>
+<p class="lumen-card__links" markdown>[Choose models](how-to/models/providers.md) [Local models](how-to/models/local-models.md) [Evaluate](how-to/models/evaluate.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-puzzle-outline:</span>Extend</p>
 <p markdown>Analyses in Python, new sources, tools through MCP, your own components.</p>
-<p class="lumen-card__links" markdown>[Write an analysis](configuration/analyses.md) [Embed](configuration/flowdash.md#in-your-own-app)</p>
+<p class="lumen-card__links" markdown>[Write an analysis](how-to/extend/analyses.md) [Embed](how-to/extend/embed.md)</p>
 </div>
 
 <div class="lumen-card" markdown>

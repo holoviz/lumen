@@ -3,21 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import re
 import weakref
 
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import takewhile
-from typing import Any
+from typing import Any, Literal
 
 import sqlglot
 import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
 from panel_flowdash.agent.yaml_format import dashboard_from_dict
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai import (
+    FunctionToolset, ModelRetry, RunContext, Tool,
+)
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
@@ -38,6 +42,7 @@ from ..data.stats import get_stats_store
 from ..data.utils import (
     clean_sql, format_error, log_debug, slug_to_table_name,
 )
+from ..documents.column_cards import format_column_suggestions
 from ..documents.table_cards import format_table_card
 from ..flowdash import (
     AGGREGATE_ID, ANALYSIS_ID, DATA_ID, FILTER_ID, METRIC_ID, QUERY_TIMEOUT,
@@ -53,7 +58,10 @@ from ..flowdash.access import (
 from ..flowdash.analysis import analysis_doc, analysis_param_summary
 from ..flowdash.audit import record_query
 from ..flowdash.catalog import hidden_reads, turned_off
-from ..flowdash.documents_tables import DENIED, document_project, document_read
+from ..flowdash.documents_tables import (
+    DENIED, active_document_sql, assistant_allows_document_source, confined,
+    document_project, document_read,
+)
 from ..flowdash.home import scope_of
 from ..flowdash.metrics import Metric
 from ..flowdash.nodes import (
@@ -70,6 +78,7 @@ from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
+from ._tools import clone_tools
 from .edits import STATE_HEADER, escape
 from .facts import answer_notes, query_notes, table_notes
 from .notices import refused
@@ -103,7 +112,7 @@ METRIC_FIELD_CHARS = 80
 METRIC_NAMES_CHARS = 600
 
 # The tools whose results show the model a table's name, and so count as looking at it.
-LOOKING_TOOLS = ("list_tables", "find_tables", "describe_table", "distinct_values")
+LOOKING_TOOLS = ("list_tables", "find_tables", "suggest_joins", "describe_table", "distinct_values", "match_values")
 # Whether a query may only read tables the model has looked at, see ``looked_at``. Off until
 # measured: scripted conversations that place SQL without listing tables first trip it.
 REQUIRE_LOOKING = True
@@ -125,6 +134,77 @@ def invalidate_metaset(source: Source) -> None:
 _HOST_ALIAS = re.compile(r"app\d*:.+")
 
 
+def _doc_blocked(source: Any, context: Mapping[str, Any] | None) -> bool:
+    """Whether ``source`` is a published document source not authorized for this assistant turn."""
+    return document_read(source) is not None and not assistant_allows_document_source(source, context)
+
+
+def _doc_project_blocked(context: Mapping[str, Any]) -> bool:
+    """Whether a document project hides dashboard/SQL state because no document-SQL turn is active."""
+    return document_project(context) and active_document_sql() is None
+
+
+def _document_source_listing(src: BaseSQLSource, name: str, tables: Sequence[str]) -> str:
+    """Format a published document source's schema from its confined engine, never touching shared stats."""
+    lines = []
+    for table in tables:
+        try:
+            schema = dict(src.get_schema(table))
+        except Exception:
+            schema = {}
+        rows = schema.pop("__len__", None)
+        cols = ", ".join(
+            f"{col} ({spec.get('type', 'unknown') if isinstance(spec, dict) else spec})"
+            for col, spec in schema.items()
+        )
+        size = f" ({rows} rows)" if isinstance(rows, int) else ""
+        lines.append(f"- {table}{size}: {cols}" if cols else f"- {table}{size}")
+    return f"{len(tables)} table(s) in source {name!r} ({src.dialect} SQL, published document table):\n" + "\n".join(lines)
+
+
+def _document_source_detail(src: BaseSQLSource, table: str, columns: list[str] | None = None) -> str:
+    """Describe a published document table without touching the shared stats store."""
+    schema = dict(src.get_schema(table))
+    rows = schema.pop("__len__", None)
+    wanted = {c.strip().strip('"').lower() for c in columns} if columns else None
+    lines = [f"Table {table!r}" + (f" ({rows} rows)" if isinstance(rows, int) else "") + ":"]
+    for col, spec in schema.items():
+        if wanted is not None and str(col).lower() not in wanted:
+            continue
+        kind = spec.get("type", "unknown") if isinstance(spec, dict) else spec
+        lines.append(f"- {col}: {kind}")
+    return "\n".join(lines)
+
+
+async def _document_distinct_values(src: BaseSQLSource, table: str, column: str, like: str | None = None) -> str:
+    """Return distinct values for one column of a published document table directly from its confined connection."""
+    schema = dict(await asyncio.to_thread(src.get_schema, table))
+    schema.pop("__len__", None)
+    col = next((c for c in schema if str(c).lower() == column.strip().strip('"').lower()), None)
+    if col is None:
+        raise ModelRetry(f"Column {column!r} not found in {table!r}. Columns: {', '.join(map(str, schema))}.")
+    q_table = f'"{table.replace(chr(34), chr(34) * 2)}"'
+    q_col = f'"{str(col).replace(chr(34), chr(34) * 2)}"'
+    where = ""
+    if like:
+        escaped = (
+            like.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+            .replace("'", "''")
+            .lower()
+        )
+        where = f" WHERE LOWER(CAST({q_col} AS VARCHAR)) LIKE '%{escaped}%' ESCAPE '\\'"
+    sql = f"SELECT {q_col} AS value, COUNT(*) AS count FROM {q_table}{where} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 20"
+    frame = await src.execute_with_timeout(sql, QUERY_TIMEOUT)
+    if frame is None or frame.empty:
+        return f"No distinct values found for {col!r} in {table!r}."
+    lines = [f"Distinct values of {col!r} in {table!r}:"]
+    for val, cnt in zip(frame.iloc[:, 0].tolist(), frame.iloc[:, 1].tolist(), strict=True):
+        lines.append(f"- {val!r}: {int(cnt)}")
+    return "\n".join(lines)
+
+
 def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source | None]]:
     """
     The sources the agent can read, by name: each source node by its node
@@ -136,17 +216,20 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     ops = deps.ops
     context = ops.editor.context
     scope = scope_of(ops)
+    doc_proj = document_project(context)
     found: dict[str, tuple[str | None, Source | None]] = {}
     for name in _graph.nodes(ops, SOURCE_ID):
-        if document_project(context):
+        if doc_proj:
             ref = _graph.config_of(ops, name).get("ref")
             bound = lookup_source(ref, context)
-            if bound is None or document_read(bound):
+            if bound is None or _doc_blocked(bound, context) or (not document_read(bound) and not confined(bound)):
                 continue
         try:
             value = _graph.output(ops, name, "source")
         except OperationError:
             value = None
+        if isinstance(value, Source) and (_doc_blocked(value, context) or (doc_proj and not confined(value))):
+            continue
         if isinstance(value, Source) and not can_access_source(value, context):
             continue
         if isinstance(value, Source) and scope is not None and not scope.allows_source(value):
@@ -155,7 +238,7 @@ def _sources_by_name(deps: FlowDashDeps) -> dict[str, tuple[str | None, Source |
     shown = {id(value) for _, value in found.values() if value is not None}
     aliases = _graph.host_aliases(ops)
     for ref, value in authorized_sources(context).items():
-        if document_read(value):
+        if _doc_blocked(value, context) or (doc_proj and not confined(value)):
             continue
         if scope is not None and not scope.allows_source(value):
             continue
@@ -171,8 +254,8 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     if source in found:
         name = source
     elif source is not None and (value := lookup_source(_graph.host_ref(deps.ops, source), context)) is not None:
-        if document_read(value):
-            raise ModelRetry(DENIED)
+        if _doc_blocked(value, context):
+            raise ModelRetry(refused(DENIED, "access", source, source=value, context=context))
         if not can_access_source(value, context):
             raise ModelRetry(refused(access_denied_source(source), "access", source))
         name = next((n for n, (_, v) in found.items() if v is value), source)
@@ -209,8 +292,8 @@ def _find(deps: FlowDashDeps, source: str | None, table: str | None = None) -> t
     node, value = found[name]
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"Source {name!r} has no SQL source yet.")
-    if document_read(value):
-        raise ModelRetry(DENIED)
+    if _doc_blocked(value, context):
+        raise ModelRetry(refused(DENIED, "access", name, source=value, context=context))
     if not can_access_source(value, context):
         raise ModelRetry(refused(access_denied_source(name), "access", name, source=value, context=context))
     if (scope := scope_of(deps.ops)) is not None and not scope.allows_source(value):
@@ -274,7 +357,7 @@ def allow_host_sources(ops) -> None:
         if component == SOURCE_ID and set(config) == {"ref"}:
             source = bound_sources(ops.editor).get(config["ref"])
             if source is not None:
-                return not document_read(source)
+                return not _doc_blocked(source, ops.editor.context)
         return allow(component, config)
 
     allow_source.host_sources = True
@@ -643,7 +726,10 @@ def preview(frame, shown: Disclosure, capped: bool = False, checks: bool = True)
     return text
 
 
-async def result_notes(source: BaseSQLSource, sql: str, frame, shown: Disclosure | None = None) -> list[str]:
+async def result_notes(
+    source: BaseSQLSource, sql: str, frame, shown: Disclosure | None = None,
+    *, context: Mapping[str, Any] | None = None,
+) -> list[str]:
     """
     The facts a query's result is reported with: whether it answers
     anything, where the dates it reads end when it reads today's date, and
@@ -658,7 +744,9 @@ async def result_notes(source: BaseSQLSource, sql: str, frame, shown: Disclosure
         root, statement = expand(sql, source)
     except (ValueError, sqlglot.errors.SqlglotError):
         return notes
-    return notes + await query_notes(root, statement, frame, _stats_of(root), shown)
+    return notes + await query_notes(
+        root, statement, frame, _stats_of(root), shown, context=context, _answer_empty=bool(notes),
+    )
 
 
 _REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -715,7 +803,7 @@ def resolve_input(deps: FlowDashDeps, name: str | None) -> tuple[str, BaseSQLSou
         raise ModelRetry(str(exc)) from exc
     if not isinstance(value, BaseSQLSource):
         raise ModelRetry(f"SQL node {name!r} has no result yet.")
-    if document_read(value):
+    if _doc_blocked(value, deps.ops.editor.context):
         raise ModelRetry(DENIED)
     return name, value
 
@@ -1079,7 +1167,7 @@ def earlier_results(ops) -> str | None:
     source. Their columns come from the results, not from the catalog of
     the source's tables.
     """
-    if document_project(ops.editor.context):
+    if _doc_project_blocked(ops.editor.context):
         return None
     with _graph.one_read(ops):
         names = [n for n in reversed(_graph.nodes(ops)) if _graph.component_of(ops, n) in (SQL_ID, METRIC_ID)]
@@ -1090,7 +1178,7 @@ def earlier_results(ops) -> str | None:
 
 
 def _node_line(ops, name: str, sql_chars: int | None) -> str | None:
-    if document_project(ops.editor.context):
+    if _doc_project_blocked(ops.editor.context):
         return None
     line = _describe_node(ops, name, sql_chars)
     if line is None or _graph.component_of(ops, name) == METRIC_ID:
@@ -1340,7 +1428,7 @@ def placed_nodes(ops) -> str | None:
     did not place itself. At most ``NODES_SHOWN`` are listed, followed by
     how many more there are.
     """
-    if document_project(ops.editor.context):
+    if _doc_project_blocked(ops.editor.context):
         return None
     limit = NODES_SHOWN
     with _graph.one_read(ops):
@@ -1414,7 +1502,7 @@ def read_refusal(src: Source, sql: str, name: str | None, context=None, scope=No
     the assistant, files and table functions may not be read either, as a
     kept table may be defined by one. Raises what ``expand`` raises.
     """
-    if document_read(src):
+    if _doc_blocked(src, context):
         return DENIED
     root, statement = expand(sql, src)
     for source, query in [(src, sql), *([(root, statement)] if root is not src else [])]:
@@ -1427,7 +1515,7 @@ def read_refusal(src: Source, sql: str, name: str | None, context=None, scope=No
                 return refused(turned_off(read), "turned_off", name, read, source=source, context=context)
         if refusal := refuse_reads(scope, query, source, name, context):
             return refusal
-        if (hidden or scope is not None) and (reads := file_reads(query, source)):
+        if (hidden or scope is not None or document_read(source)) and (reads := file_reads(query, source)):
             return refused(kept_file_reads(reads), "turned_off" if hidden else "scope", name, source=source,
                            context=context)
     return None
@@ -1448,7 +1536,7 @@ def table_refusal(ops, name: str, src: Source, table: str) -> str | None:
     it off or the chat's scope leaves it out.
     """
     context, scope = ops.editor.context, scope_of(ops)
-    if document_read(src):
+    if _doc_blocked(src, context):
         return DENIED
     if not can_access_table(src, table, context):
         return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
@@ -1466,7 +1554,7 @@ def lineage_refusal(ops, node: str) -> str | None:
     from the assistant.
     """
     context = ops.editor.context
-    if document_project(context):
+    if _doc_project_blocked(context):
         return DENIED
     with _graph.one_read(ops):
         return _lineage_refusal(ops, node, context, scope_of(ops))
@@ -1526,7 +1614,7 @@ async def _accessible_table_count_async(
         found = {
             ref: (None, src)
             for ref, src in authorized_sources(context).items()
-            if not document_read(src) and (scope is None or scope.allows_source(src))
+            if not _doc_blocked(src, context) and (scope is None or scope.allows_source(src))
         }
     live = [value for _, value in found.values() if value is not None]
     if not live:
@@ -1676,7 +1764,7 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
         text += "Nodes on the dashboard, most recent first:\n" + placed + "\n\n"
     found = _sources_by_name(ctx.deps)
     scope = scope_of(ops)
-    if scope is not None and not document_project(ops.editor.context):
+    if scope is not None and not _doc_project_blocked(ops.editor.context):
         text += f"This chat is limited to this data: {scope.describe()}.\n\n"
     threshold = _table_search_threshold(ops.editor.context)
     if source is None:
@@ -1714,6 +1802,12 @@ async def list_tables(ctx: RunContext[FlowDashDeps], source: str | None = None, 
             + f"Source {name!r} ({src.dialect} SQL) has {len(tables):,} tables, too many to list. "
             f"Call find_tables(query, source={name!r}) to locate relevant tables, then describe_table(table, {name!r})."
         )
+    if document_read(src):
+        others = ", ".join(n for n in found if n != name)
+        listing = _document_source_listing(src, name, tables)
+        if others:
+            listing = listing.replace("):", f"; other sources: {others}):", 1)
+        return text + listing
     meta = await metaset(src, tables)
     await note_tables(src, meta, meta.get_top_tables(SCHEMA_TABLES_SHOWN))
     others = ", ".join(n for n in found if n != name)
@@ -1750,6 +1844,11 @@ async def describe_table(
     if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
         return refusal
     tables = _scoped_tables(ctx.deps.ops, src, scope)
+    if document_read(src):
+        if table.strip() not in tables:
+            raise ModelRetry(f"No table {table!r}. Tables: {', '.join(tables)}.")
+        record_query(src, tables=[table.strip()], context=context, tool="describe_table")
+        return _document_source_detail(src, table.strip(), columns)
     meta = await metaset(src, tables)
     slug = f"{src.name}{SOURCE_TABLE_SEPARATOR}{table.strip()}"
     if slug not in meta.catalog:
@@ -1759,6 +1858,114 @@ async def describe_table(
     await note_tables(src, meta, [slug])
     wanted = {c.strip().strip('"').lower() for c in columns} if columns else None
     return meta.table_detail(slug, include_lineage=False, columns=wanted)
+
+
+async def suggest_joins(
+    ctx: RunContext[FlowDashDeps],
+    tables: list[str] | None = None,
+    source: str | None = None,
+    kind: Literal["all", "join", "union"] = "all",
+    limit: int = 8,
+) -> str:
+    """Suggest joins, unions and unit mismatches across authorized tables using column cards and key overlap.
+
+    Returns suggestions only: always confirm key cardinality, unmatched rows and units with run_sql.
+
+    Args:
+        tables: Optional table names to focus on (one table finds partners; two or more compares them).
+        source: Optional source name to restrict suggestions to.
+        kind: "all" (default), "join", or "union".
+        limit: Maximum suggestions per section (1 to 20, default 8).
+    """
+    k = max(1, min(int(limit), 20))
+    ops = ctx.deps.ops
+    context = ops.editor.context
+    found = _sources_by_name(ctx.deps)
+    live_sources = {name: src for name, (_, src) in found.items() if src is not None}
+    resolved_source: str | None = None
+    if source is not None:
+        if source in live_sources:
+            resolved_source = source
+        else:
+            name, _ = resolve_source(ctx.deps, source)
+            resolved_source = name
+    manager = project_table_cards(context)
+    thread_bound = any(getattr(src, "_thread_bound", False) for src in live_sources.values())
+    if thread_bound:
+        result = manager.suggest_joins(
+            context, ops=ops, sources=live_sources, tables=tables,
+            source_filter=resolved_source, kind=kind, limit=k,
+            assistant=True, include_documents=False,
+        )
+    else:
+        result = await asyncio.to_thread(
+            manager.suggest_joins,
+            context, ops=ops, sources=live_sources, tables=tables,
+            source_filter=resolved_source, kind=kind, limit=k,
+            assistant=True, include_documents=False,
+        )
+    return format_column_suggestions(result, include_samples=shares_values())
+
+
+async def match_values(
+    ctx: RunContext[FlowDashDeps],
+    table: str,
+    column: str,
+    query: str,
+    source: str | None = None,
+    limit: int = 8,
+) -> str:
+    """Match a user term, abbreviation or typo against real stored values of a categorical column.
+
+    Args:
+        table: Table name.
+        column: Column name.
+        query: What the user said (e.g. "NYC", "UK", "Californa").
+        source: Source name; defaults to the one with the table.
+        limit: Maximum matched values to return (1 to 20, default 8).
+    """
+    if not isinstance(query, str) or not query.strip():
+        raise ModelRetry("Provide a non-empty value query to match.")
+    k = max(1, min(int(limit), 20))
+    name, src = resolve_source(ctx.deps, source, table)
+    table = _canonical_table(src, table)
+    context = ctx.deps.ops.editor.context
+    if not can_access_table(src, table, context):
+        return refused(access_denied_tables([table], name), "access", name, [table], source=src, context=context)
+    if (refusal := _turned_off(ctx.deps, src, table, name)) is not None:
+        return refusal
+    scope = scope_of(ctx.deps.ops)
+    if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
+        return refusal
+    if not shares_values(column):
+        return f"The values of {column!r} are withheld: data sharing or personal-data rules hide them."
+    manager = project_table_cards(context)
+    live_sources = {name: src}
+    if getattr(src, "_thread_bound", False):
+        result = manager.match_values(
+            name, table, column, query, context, ops=ctx.deps.ops, sources=live_sources, limit=k, assistant=True,
+        )
+    else:
+        result = await asyncio.to_thread(
+            manager.match_values,
+            name, table, column, query, context, ops=ctx.deps.ops, sources=live_sources, limit=k, assistant=True,
+        )
+    if result is None:
+        return f"No indexed categorical values available for {table}.{column}; try distinct_values instead."
+    if not result.matches:
+        return f"No stored values of {table}.{column} matched {query!r}. Call distinct_values to inspect values."
+    lines = [f"Matched stored values for {query!r} in {table}.{column}:"]
+    for m in result.matches:
+        rows = f", {m.count} rows" if m.count else ""
+        lines.append(f"- {m.value!r} ({m.reason}, score={m.score:.2f}{rows})")
+    if result.best is not None and result.best.value != query.strip():
+        lines.append(
+            f"Best match: {result.best.value!r}. Use this exact stored value in SQL and mention in your answer "
+            f"that you matched {query.strip()!r} to {result.best.value!r}."
+        )
+    elif result.ambiguous:
+        lines.append("Multiple values match closely; confirm which one the user means or include all relevant ones.")
+    return "\n".join(lines)
 
 
 async def distinct_values(
@@ -1783,13 +1990,34 @@ async def distinct_values(
     if (refusal := _out_of_scope(scope, src, table, name, context)) is not None:
         return refusal
     tables = _scoped_tables(ctx.deps.ops, src, scope)
+    if document_read(src):
+        if table.strip() not in tables:
+            raise ModelRetry(f"No table {table!r}. Tables: {', '.join(tables)}.")
+        record_query(src, tables=[table.strip()], context=context, tool="distinct_values")
+        return await _document_distinct_values(src, table.strip(), column, like)
     # Only the tables the session may read, so neither resolution nor its errors reach the others
-    return await execute_distinct_values(
+    text = await execute_distinct_values(
         table, column, like, sources={(src.name, t): src for t in tables},
         metaset=await metaset(src, tables),
         timeout=QUERY_TIMEOUT,
         on_query=lambda: record_query(src, tables=[table.strip()], context=context, tool="distinct_values"),
     )
+    if like and text.startswith("No values of ") and shares_values(column):
+        manager = project_table_cards(context)
+        live_sources = {name: src}
+        if getattr(src, "_thread_bound", False):
+            matched = manager.match_values(
+                name, table, column, like, context, ops=ctx.deps.ops, sources=live_sources, limit=6, assistant=True,
+            )
+        else:
+            matched = await asyncio.to_thread(
+                manager.match_values,
+                name, table, column, like, context, ops=ctx.deps.ops, sources=live_sources, limit=6, assistant=True,
+            )
+        if matched is not None and matched.matches:
+            rendered = ", ".join(f"{m.value!r} ({m.reason}, {m.count} rows)" for m in matched.matches)
+            text += f"\nClosest matched values: {rendered}."
+    return text
 
 
 async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = None) -> str:
@@ -1826,7 +2054,10 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     if not shown.labels:
         return text
     notes = [] if capped else answer_notes(frame, shown)
-    notes += await query_notes(root, statement, frame, _stats_of(root), shown)
+    notes += await query_notes(
+        root, statement, frame, _stats_of(root), shown, context=context,
+        _answer_empty=None if capped else bool(notes),
+    )
     return text + "".join(f"\nNote: {note}" for note in notes)
 
 
@@ -1864,11 +2095,29 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
     return lint(frame, node_shown(ctx.deps.ops, node, frame))
 
 
+@functools.lru_cache(maxsize=1)
+def _base_data_tools() -> tuple[Tool[FlowDashDeps], ...]:
+    return tuple(
+        FunctionToolset[FlowDashDeps](
+            [
+                list_tables, find_tables, suggest_joins, describe_table,
+                distinct_values, match_values, run_sql,
+            ],
+            max_retries=2,
+        ).tools.values()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _check_data_tool() -> Tool[FlowDashDeps]:
+    return FunctionToolset[FlowDashDeps]([check_data], max_retries=2).tools["check_data"]
+
+
 def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:
     """
-    The data tools: list_tables, find_tables, describe_table, distinct_values and run_sql,
-    and with ``check`` check_data, whose findings add_sql already reports.
+    The data tools: list_tables, find_tables, suggest_joins, describe_table,
+    distinct_values, match_values and run_sql, and with ``check`` check_data,
+    whose findings add_sql already reports.
     """
-    return FunctionToolset[FlowDashDeps](
-        [list_tables, find_tables, describe_table, distinct_values, run_sql, *([check_data] if check else [])], max_retries=2,
-    )
+    tools = (*_base_data_tools(), _check_data_tool()) if check else _base_data_tools()
+    return FunctionToolset[FlowDashDeps](clone_tools(tools), max_retries=2)

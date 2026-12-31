@@ -38,6 +38,8 @@ dependencies = [
     "jinja2 >3.0",
     "jsonschema",
     "markdown-it-py",
+    # linkify-it-py 3.0 removed LinkifyIt.pretest, which markdown-it-py's linkify rule calls.
+    "linkify-it-py <3",
     "narwhals >=2",
     "nbformat",
     "numpy",
@@ -57,6 +59,7 @@ dependencies = [
     "pydantic >=2.8.0",
     "pyyaml",
     "requests",
+    "ruamel.yaml >=0.19",
     "sqlglot[c] >=26.26.0",
     "tabulate",
     "tiktoken",
