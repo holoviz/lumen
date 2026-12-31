@@ -2161,7 +2161,7 @@ class JoinedSource(Source):
             else:
                 df = pd.merge(df, df_merge, left_on=left_key,
                               right_on=right_key, how='outer')
-        if query:
+        if query and df is not None:
             return FilterTransform.apply_to(df, conditions=list(query.items()))
         return df  # type: ignore
 
