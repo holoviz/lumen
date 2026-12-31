@@ -83,7 +83,7 @@ async def test_conditional_sync_across_restarts_replaces_only_after_validation(w
     assert (await sync()).unchanged == 1
     assert b'If-None-Match: "first"' in wire.request(1)
     assert b'If-Modified-Since: Wed, 21 Oct 2015' in wire.request(1)
-    assert worker._parse.await_count == 1
+    assert worker.read_pages.await_count == 1
     wire.reply(headers='Content-Type: text/html\r\n', body=b'<img src="https://files.example.org">')
     assert (await sync()).state == 'failed'
     assert len(wire.writers) == 3
@@ -100,7 +100,7 @@ async def test_conditional_sync_across_restarts_replaces_only_after_validation(w
     wire.reply('304 Not Modified')
     assert (await sync()).unchanged == 1
     assert b'If-Modified-Since:' in wire.request(5) and b'If-None-Match:' not in wire.request(5)
-    assert worker._parse.await_count == 2
+    assert worker.read_pages.await_count == 2
     wire.reply('403 Forbidden')
     assert (await sync()).state == 'failed'
     assert not setup.store.list()

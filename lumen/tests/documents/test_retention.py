@@ -172,10 +172,10 @@ def test_cleanup_skips_live_blobs_and_search_rechecks_once(repository, monkeypat
     index = PassageIndex(repository)
     for key in ('one', 'two', 'three'):
         publish(index, collection, 'glacier', key=key)
-    connect = Mock(wraps=store.sqlite3.connect)
-    monkeypatch.setattr(store.sqlite3, 'connect', connect)
+    acquire = Mock(wraps=repository._pool.acquire)
+    monkeypatch.setattr(repository._pool, 'acquire', acquire)
     assert len(index.search('glacier').hits) == 3
-    assert connect.call_count == 2  # Ranking snapshot, then a fresh authorization snapshot.
+    assert acquire.call_count == 2  # Ranking snapshot, then a fresh authorization snapshot.
     lock = Mock(wraps=store.blobs.fcntl.flock)
     monkeypatch.setattr(store.blobs.fcntl, 'flock', lock)
     assert repository.cleanup() == 0

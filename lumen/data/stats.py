@@ -678,6 +678,17 @@ def _percent(rows: int, total: int | None) -> float:
     return min(100.0, max(0.001, 100.0 * rows * 1.5 / total))
 
 
+@functools.lru_cache(maxsize=512)
+def _parse_duckdb_tables(definition: str) -> tuple[str, ...]:
+    try:
+        tree = sqlglot.parse_one(definition, read="duckdb")
+    except Exception:
+        return ()
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    names = {t.name.lower() for t in tree.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
+    return tuple(sorted(names))
+
+
 class DuckDBStatsAdapter(StatsAdapter):
 
     local = True
@@ -719,13 +730,7 @@ class DuckDBStatsAdapter(StatsAdapter):
     def _referenced_tables(self, table: str) -> list[str]:
         if name := self.bare_name(table):
             return [name.split(".")[-1].strip('"`').lower()]
-        try:
-            tree = sqlglot.parse_one(self.definition(table), read="duckdb")
-        except Exception:
-            return []
-        ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-        names = {t.name.lower() for t in tree.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
-        return sorted(names)
+        return list(_parse_duckdb_tables(self.definition(table)))
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
         from ..sources.base import QueryTimeoutError
