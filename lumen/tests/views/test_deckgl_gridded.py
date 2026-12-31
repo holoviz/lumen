@@ -72,3 +72,10 @@ def test_deckgl_rejects_ambiguous_numeric_field():
     df = pd.DataFrame([[1, 2, 3, 4]], columns=["lon", "lat", 1, "col_1"])
     with pytest.raises(ValueError, match="col_1"):
         _deckgl_view(df)._get_params()
+
+
+def test_deckgl_layer_data_keeps_duplicate_string_columns():
+    df = pd.DataFrame([[1, 2, 3, 4]], columns=["lon", "lat", "a", "a"])
+    with pytest.warns(UserWarning, match="not unique"):
+        records = DeckGLView._layer_data(df)
+    assert records[0]["lon"] == 1 and records[0]["lat"] == 2 and "a" in records[0]

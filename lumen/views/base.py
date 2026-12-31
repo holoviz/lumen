@@ -2068,10 +2068,12 @@ class DeckGLView(View):
                 else:
                     label = str(col).replace('-', 'neg_').replace('.', '_')
                     fields.append(f'col_{label}')
+            renamed = pd.Index(fields)
+            dupes = set(renamed[renamed.duplicated(keep=False)])
+            clashes = [f for f, c in zip(fields, df.columns, strict=True) if not isinstance(c, str) and f in dupes]
+            if clashes:
+                raise ValueError(f"Ambiguous deck.gl field {clashes[0]!r}. Rename the columns before rendering.")
             df = df.set_axis(fields, axis='columns')
-        if not df.columns.is_unique:
-            name = df.columns[df.columns.duplicated()][0]
-            raise ValueError(f"Ambiguous deck.gl field {name!r}. Rename the columns before rendering.")
         return df.to_dict(orient='records')
 
     def _get_params(self) -> dict[str, Any]:
