@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import os
 import sys
 
@@ -13,7 +14,7 @@ from lumen.documents import (
     DocumentError, DocumentLibrary, PageGeometry, library as library_module,
     worker,
 )
-from lumen.documents.extractors import pdf
+from lumen.documents.extractors import limits, pdf
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Requires descriptor-relative directory opens')
 pytest.importorskip('pypdfium2')
@@ -202,31 +203,49 @@ def test_parser_memory_limit_is_reported(monkeypatch):
 def test_memory_cap_respects_host_limits(monkeypatch, soft, hard, expected):
     import signal
 
-    monkeypatch.setattr(pdf.sys, 'platform', 'linux')
+    monkeypatch.setattr(limits.sys, 'platform', 'linux')
+    monkeypatch.setattr(limits, '_reserved_data', lambda: 0)
     monkeypatch.setattr(signal, 'signal', Mock())
     resource = Mock(RLIM_INFINITY=-1)
     resource.getrlimit.return_value = tuple(n * 1024**2 if n >= 0 else n for n in (soft, hard))
-    pdf.limit_resources(resource)
+    limits.limit_resources(resource)
     resource.setrlimit.assert_any_call(resource.RLIMIT_DATA, (expected * 1024**2,) * 2)
+
+
+def test_free_threaded_startup_reservation_is_not_charged_to_the_helper(monkeypatch):
+    import signal
+
+    monkeypatch.setattr(limits.sys, 'platform', 'linux')
+    monkeypatch.setattr(limits.sys, '_is_gil_enabled', lambda: False, raising=False)
+    monkeypatch.setattr(signal, 'signal', Mock())
+    monkeypatch.setattr('builtins.open', lambda *a, **k: io.BytesIO(b'Name: x\nVmData:\t  1048576 kB\n'))
+    assert limits._reserved_data() == 1024**3
+    resource = Mock(RLIM_INFINITY=-1)
+    resource.getrlimit.return_value = (-1, -1)
+    limits.limit_resources(resource, 512 * 1024**2, 30)
+    resource.setrlimit.assert_any_call(resource.RLIMIT_DATA, (1536 * 1024**2,) * 2)
+    monkeypatch.setattr(limits.sys, '_is_gil_enabled', lambda: True, raising=False)
+    assert limits._reserved_data() == 0
 
 
 def test_helper_cannot_spawn_processes_write_files_or_run_unbounded(monkeypatch):
     import signal
 
     monkeypatch.setattr(signal, 'signal', ignore := Mock())
-    monkeypatch.setattr(pdf.sys, 'platform', 'linux')
+    monkeypatch.setattr(limits.sys, 'platform', 'linux')
+    monkeypatch.setattr(limits, '_reserved_data', lambda: 0)
     resource = Mock(RLIM_INFINITY=-1)
     resource.getrlimit.return_value = (-1, -1)
-    pdf.limit_resources(resource, 256 * 1024**2, 30)
-    limits = {call.args[0]: call.args[1] for call in resource.setrlimit.call_args_list}
-    assert limits == {
+    limits.limit_resources(resource, 256 * 1024**2, 30)
+    applied = {call.args[0]: call.args[1] for call in resource.setrlimit.call_args_list}
+    assert applied == {
         resource.RLIMIT_CPU: (30, 30), resource.RLIMIT_FSIZE: (1024**2,) * 2,
         resource.RLIMIT_DATA: (256 * 1024**2,) * 2, resource.RLIMIT_NPROC: (0, 0),
     }
     ignore.assert_called_once_with(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit.reset_mock()
-    monkeypatch.setattr(pdf.sys, 'platform', 'darwin')
-    pdf.limit_resources(resource)
+    monkeypatch.setattr(limits.sys, 'platform', 'darwin')
+    limits.limit_resources(resource)
     assert {call.args[0] for call in resource.setrlimit.call_args_list} == {resource.RLIMIT_CPU, resource.RLIMIT_FSIZE}
 
 
@@ -577,13 +596,13 @@ async def test_sync_reprocesses_pages_read_by_the_previous_parser(tmp_path, queu
     assert current.startswith('layout-v3:')
     collection = queue.store.create_collection(Policy(assistant=True))
 
-    async def previous_parser(data, doc, version, extraction, number, **kwargs):
-        return page(Version(doc, version, extraction, 'previous'), f'Visible {_OCR_TEXT}')
+    async def previous_parser(data, doc, version, extraction, numbers=None, **kwargs):
+        return [page(Version(doc, version, extraction, 'previous'), f'Visible {_OCR_TEXT}', n) for n in (numbers or [1])]
 
     with monkeypatch.context() as patched:
         patched.setattr(library_module, '_profile', lambda: current.replace('layout-v3:', 'layout-v2:'))
         patched.setattr(pdf, 'LAYOUT', 2)
-        patched.setattr(worker, 'read_page', previous_parser)
+        patched.setattr(worker, 'read_pages', previous_parser)
         job = SyncJob(queue, collection, LocalConnector(tmp_path), trusted=True)
         assert (await job.run()).ready == 1
         assert job.index.search('glacier').hits
@@ -700,11 +719,11 @@ def _linux_peak_memory(monkeypatch, status):
             raise status
         return BytesIO(status)
 
-    monkeypatch.setattr(pdf, 'sys', SimpleNamespace(platform='linux'))
-    monkeypatch.setattr(pdf, 'open', fake_open, raising=False)
+    monkeypatch.setattr(limits, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(limits, 'open', fake_open, raising=False)
     inherited = Mock()
     inherited.getrusage.return_value.ru_maxrss = 4 * 1024**2
-    return pdf.peak_memory(inherited)
+    return limits.peak_memory(inherited)
 
 
 def test_peak_memory_reads_vmhwm_on_linux(monkeypatch):
@@ -721,3 +740,20 @@ def test_peak_memory_reads_vmhwm_on_linux(monkeypatch):
 ], ids=['missing', 'unreadable', 'no-vmhwm', 'empty-vmhwm', 'malformed-vmhwm'])
 def test_peak_memory_falls_back_to_getrusage_in_bytes(monkeypatch, status):
     assert _linux_peak_memory(monkeypatch, status) == 4 * 1024**3
+
+
+async def test_failed_concurrent_batch_fails_only_its_document(tmp_path, queue, monkeypatch):
+    (tmp_path / 'long.pdf').write_bytes(make_pdf(line('long')))
+    (tmp_path / 'short.pdf').write_bytes(make_pdf(line('short')))
+
+    async def read_pages(data, doc, version, extraction, numbers=None, **kwargs):
+        count = 40 if b'(long)' in data else 1
+        numbers = numbers or list(range(1, min(count, pdf.MAX_BATCH) + 1))
+        if 33 in numbers:
+            raise DocumentError('memory_limit', 'Page needs more memory.')
+        return [page(Version(doc, version, extraction, 'profile'), f'Text {n}', n, count) for n in numbers]
+
+    monkeypatch.setattr(worker, 'read_pages', read_pages)
+    job = SyncJob(queue, queue.store.create_collection(Policy(assistant=True)), LocalConnector(tmp_path), trusted=True)
+    result = await job.run()
+    assert (result.ready, result.failed) == (1, 1)

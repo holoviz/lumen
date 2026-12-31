@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pandas as pd
 import param
 import pytest
-import yaml
 
 from lumen.pipeline import DataFrame as PipelineDataFrame, Pipeline
 from lumen.sources.base import InMemorySource, RESTSource, Source
@@ -360,14 +359,6 @@ def test_pipeline_dataframe_backend_rejects_unknown():
         Pipeline(source=source, table="t", dataframe_backend="nonesuch")
 
 
-def test_describe_data_accepts_any_backend(constructor):
-    """describe_data converts internally so callers do not have to."""
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import describe_data_sync
-    summary = describe_data_sync(constructor({"i": [0, 1, 2], "s": ["a", "b", "c"]}))
-    assert "data_shape" in summary
-
-
 def test_uncached_source_may_return_a_lazy_frame():
     """A Source that skips the cache can hand back a frame it has not read."""
     pl = pytest.importorskip("polars")
@@ -401,69 +392,6 @@ def test_pipeline_collects_a_lazy_frame_for_its_own_backend():
 
     pipeline = Pipeline(source=ScanSource(), table="t", dataframe_backend="polars")
     assert isinstance(pipeline.data, pl.DataFrame)
-
-
-def test_describe_data_samples_before_converting():
-    """The summary reads 5000 rows, so only 5000 rows may reach pandas."""
-    pl = pytest.importorskip("polars")
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import PROFILE_SAMPLE_ROWS, describe_data_sync
-
-    converted = []
-    original = pl.DataFrame.to_pandas
-
-    def spy(self, *args, **kwargs):
-        converted.append(self.height)
-        return original(self, *args, **kwargs)
-
-    rows = PROFILE_SAMPLE_ROWS * 4
-    frame = pl.DataFrame({"i": range(rows), "s": ["a", "b", "c", "d"] * (rows // 4)})
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(pl.DataFrame, "to_pandas", spy)
-        describe_data_sync(frame)
-    assert converted == [PROFILE_SAMPLE_ROWS]
-
-
-def test_describe_data_reports_true_shape_when_sampled(constructor):
-    """Sampling must not shrink the row count the summary reports."""
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import PROFILE_SAMPLE_ROWS, describe_data_sync
-
-    rows = PROFILE_SAMPLE_ROWS + 1000
-    summary = yaml.safe_load(describe_data_sync(constructor({
-        "i": list(range(rows)), "f": [float(i) for i in range(rows)],
-    })))
-    assert summary["summary"]["data_shape"] == [rows, 2]
-    assert summary["summary"]["is_sampled"]
-    assert summary["stats"]["i"]["count"] == PROFILE_SAMPLE_ROWS
-
-
-def test_describe_data_matches_pandas_across_backends(constructor):
-    """Below the sampling threshold every backend describes the same frame."""
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import describe_data_sync
-
-    data = {
-        "i": list(range(200)),
-        "f": [i / 3 for i in range(200)],
-        "s": ["foo", "bar"] * 100,
-    }
-    summary = yaml.safe_load(describe_data_sync(constructor(data)))
-    expected = yaml.safe_load(describe_data_sync(pd.DataFrame(data)))
-    assert summary["summary"] == expected["summary"]
-    assert summary["stats"].keys() == expected["stats"].keys()
-    assert summary["stats"]["s"]["nunique"] == expected["stats"]["s"]["nunique"]
-
-
-async def test_get_frame_skips_the_pandas_conversion(constructor):
-    """The summary callers take the source's own frame; everyone else pandas."""
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import get_data, get_frame
-
-    frame = constructor({"i": [0, 1, 2]})
-    pipeline = Pipeline(source=InMemorySource(tables={"t": frame}), table="t")
-    assert type(await get_frame(pipeline)) is type(frame)
-    assert isinstance(await get_data(pipeline), pd.DataFrame)
 
 
 @pytest.mark.parametrize("backend", [None, "pandas", "polars", "pyarrow"])
@@ -521,130 +449,6 @@ def test_sql_source_backend_change_clears_the_cache():
     assert isinstance(source.get("t"), pd.DataFrame)
     source.dataframe_backend = "polars"
     assert isinstance(source.get("t"), pl.DataFrame)
-
-
-@pytest.mark.parametrize("backend", ["polars", "pyarrow"])
-async def test_sql_summary_reads_the_source_frame_unconverted(backend):
-    """The LLM summary path takes the source's own frame, not a pandas copy.
-
-    This is the end of the chain the dataframe_backend param exists for: a
-    DuckDB source builds polars or arrow, the Pipeline keeps it, and the
-    summary is generated from it without the whole frame ever reaching pandas.
-    """
-    pytest.importorskip("duckdb")
-    pytest.importorskip(backend)
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import describe_data_sync, get_frame
-    from lumen.sources.duckdb import DuckDBSource
-
-    def source(**params):
-        return DuckDBSource(
-            uri=":memory:", tables={"t": "SELECT * FROM t"},
-            initializers=[
-                "CREATE TABLE t AS SELECT i::BIGINT AS n, "
-                "('c' || (i % 3)::VARCHAR) AS g FROM range(50) tbl(i)"
-            ],
-            **params,
-        )
-
-    frame = await get_frame(Pipeline(source=source(dataframe_backend=backend), table="t"))
-    assert as_narwhals(frame).implementation.name.lower() == backend
-    assert len(frame) == 50  # what the empty-result check reads
-
-    expected = await get_frame(Pipeline(source=source(), table="t"))
-    assert isinstance(expected, pd.DataFrame)
-    assert describe_data_sync(frame) == describe_data_sync(expected)
-
-
-@pytest.mark.parametrize("backend", [None, "polars", "pyarrow"])
-async def test_empty_result_is_detectable_on_any_backend(backend):
-    """The SQL agent rejects an empty result with len, not the pandas .empty."""
-    pytest.importorskip("duckdb")
-    if backend is not None:
-        pytest.importorskip(backend)
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import get_frame
-    from lumen.sources.duckdb import DuckDBSource
-
-    source = DuckDBSource(
-        tables={"e": "SELECT * FROM (VALUES (1, 'a')) AS t(n, g) WHERE n > 99"},
-        dataframe_backend=backend,
-    )
-    frame = await get_frame(Pipeline(source=source, table="e"))
-    assert len(frame) == 0
-    assert as_narwhals(frame).columns == ["n", "g"]  # empty of rows, not columns
-
-
-def test_describe_data_keeps_decimal_and_date_numeric():
-    """A money or date column must be described, not listed as an enum.
-
-    The constructor fixture cannot express this: it builds from a dict, and a
-    dict of Decimal or date lands on object in pandas, which is the very dtype
-    under test. Each backend's frame is built with its own type instead.
-    """
-    pl = pytest.importorskip("polars")
-    pa = pytest.importorskip("pyarrow")
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import describe_data_sync
-
-    rows = 200
-    decimals = [Decimal(f"{i}.50") for i in range(rows)]
-    dates = [dt.date(2020, 1, 1) + dt.timedelta(days=i) for i in range(rows)]
-    # A null is what makes an integer widen, so the column has to carry one.
-    ints = [None if i % 50 == 0 else i for i in range(rows)]
-    labels = ["a", "b"] * (rows // 2)
-
-    frames = [
-        pd.DataFrame({
-            "amount": [i + 0.5 for i in range(rows)],
-            "day": pd.to_datetime(dates),
-            "n": pd.array(ints, dtype="Int64"),
-            "g": labels,
-        }),
-        # pandas produces object columns of Decimal and date for a DECIMAL or
-        # DATE result of its own, so this is not only about other libraries.
-        pd.DataFrame({
-            "amount": decimals,
-            "day": dates,
-            "n": pd.array(ints, dtype="Int64"),
-            "g": labels,
-        }),
-        pl.DataFrame({
-            "amount": pl.Series(decimals, dtype=pl.Decimal(12, 2)),
-            "day": pl.Series(dates, dtype=pl.Date),
-            "n": pl.Series(ints, dtype=pl.Int64),
-            "g": labels,
-        }),
-        pa.table({
-            "amount": pa.array(decimals, pa.decimal128(12, 2)),
-            "day": pa.array(dates, pa.date32()),
-            "n": pa.array(ints, pa.int64()),
-            "g": labels,
-        }),
-    ]
-    summaries = [describe_data_sync(frame) for frame in frames]
-
-    # safe_load is the assertion, not a convenience: an object column of
-    # Decimal renders as !!python/object/apply, which SafeLoader refuses.
-    expected, *rest = [yaml.safe_load(summary) for summary in summaries]
-    assert expected["stats"]["amount"]["mean"] == 100
-    assert "enum" not in expected["stats"]["day"]
-    assert expected["tail"]["n"] == 198
-    for summary in rest:
-        assert summary == expected
-
-
-def test_describe_data_summarises_a_dask_frame():
-    """A dask frame answers shape with a Delayed, so it must be computed."""
-    dd = pytest.importorskip("dask.dataframe")
-    pytest.importorskip("lumen.ai.utils", reason="lumen.ai needs its AI and SQL dependencies")
-    from lumen.ai.utils import PROFILE_SAMPLE_ROWS, describe_data_sync
-
-    rows = PROFILE_SAMPLE_ROWS + 1000
-    frame = pd.DataFrame({"i": range(rows), "s": ["a", "b"] * (rows // 2)})
-    summary = yaml.safe_load(describe_data_sync(dd.from_pandas(frame, npartitions=4)))
-    assert summary["summary"]["data_shape"] == [rows, 2]
-    assert summary["stats"]["i"]["count"] == PROFILE_SAMPLE_ROWS
 
 
 def _exploration_source(**params):

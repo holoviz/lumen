@@ -626,7 +626,7 @@ def test_a_connector_source_offers_its_fields_again_without_its_secrets(project,
     assert "snowflake://LUMEN@acme/ANALYTICS" in _text(view) and "hunter2" not in _text(view)
     view.reconnect(next(s for s in view.sources if s.ref == "sales"))
     dialog = view.catalog._upload_dialog
-    assert dialog.connecting and dialog._connector.value == "snowflake" and dialog._ref.value == "sales"
+    assert dialog.connecting and dialog.connector.name == "snowflake" and dialog._ref.value == "sales"
     assert dialog.values()["account"] == "acme" and dialog.values()["password"] == ""
 
 

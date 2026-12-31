@@ -28,7 +28,7 @@ from lumen.evals.results import Output
 from lumen.evals.runner import artifacts_path, evaluate
 from lumen.evals.scoring import CheckResult
 from lumen.evals.subjects import resolve_subject
-from lumen.flowdash import DECKGL_ID, SQL_ID, current_view_id
+from lumen.flowdash import DECKGL_ID, SQL_ID, current_views
 
 from .cases import DATASET, metrics, source
 
@@ -197,10 +197,10 @@ def test_session_becomes_case_with_rerun_expectations():
 
 def test_map_session_places_a_deckgl_map_of_its_query():
     session = load_session(SESSIONS / "turbines_map.yaml")
-    dashboard = yaml.safe_load(session.turns[-1].dashboard)
-    # The session was recorded under the map's former id and input name.
-    (name,) = [name for name, node in dashboard["nodes"].items() if current_view_id(node["component"]) == DECKGL_ID]
-    (edge,) = [edge for edge in dashboard["edges"] if edge["to"] in (f"{name}.pipeline", f"{name}.data")]
+    # The session was recorded under the map's former id and input name, which load as the current ones.
+    dashboard = current_views(yaml.safe_load(session.turns[-1].dashboard))
+    (name,) = [name for name, node in dashboard["nodes"].items() if node["component"] == DECKGL_ID]
+    (edge,) = [edge for edge in dashboard["edges"] if edge["to"] == f"{name}.data"]
     sql = dashboard["nodes"][edge["from"].split(".")[0]]
     assert sql["component"] == SQL_ID and "xlong" in sql["config"]["sql"] and "ylat" in sql["config"]["sql"]
     # The map reads the coordinates the query returns, under their own names or aliases.

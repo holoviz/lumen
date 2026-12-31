@@ -10,7 +10,7 @@ from playwright.sync_api import expect
 from pydantic_ai.messages import TextPart
 
 from lumen.sources.duckdb import DuckDBSource
-from lumen.tests.ai._scripted import DESCRIBE, TABLES, Scripted
+from lumen.tests.notebook._scripted import DESCRIBE, TABLES, Scripted
 
 
 @pytest.fixture(autouse=True)

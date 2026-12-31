@@ -1,5 +1,7 @@
 import sqlite3
 
+from contextlib import closing
+
 import pytest
 import yaml
 
@@ -48,7 +50,7 @@ def duckdb_source():
 
 def sqlite_source(tmp_path):
     path = tmp_path / "orders.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE orders (id INTEGER, customer TEXT, region TEXT, amount INTEGER, status TEXT)")
         conn.executemany("INSERT INTO orders VALUES (?, ?, ?, ?, ?)", ORDERS)
     return SQLAlchemySource(url=f"sqlite:///{path}")
@@ -207,7 +209,7 @@ def test_a_refresh_runs_a_table_node_on_a_result_once(executed):
 
 def test_a_result_table_is_renamed_from_a_table_differing_only_in_case(tmp_path):
     path = tmp_path / "cased.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE Orders (id INTEGER, customer TEXT, region TEXT, amount INTEGER, status TEXT)")
         conn.executemany("INSERT INTO Orders VALUES (?, ?, ?, ?, ?)", ORDERS)
     source = SQLAlchemySource(url=f"sqlite:///{path}")

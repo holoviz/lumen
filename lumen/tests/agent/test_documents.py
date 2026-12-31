@@ -158,7 +158,10 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
     assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
-    assert all(tools == {'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents'} for _, tools in hosted.calls)
+    assert all(tools == {
+        'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+        'list_document_tables', 'preview_document_table', 'quote_document_cell',
+    } for _, tools in hosted.calls)
     assert 'OTHER' not in repr(hosted.calls) and 'FORGED' not in repr(hosted.calls)
     session = host.agent_session
     for runner in session.runners:
@@ -251,7 +254,10 @@ async def test_hosted_tools_and_notices_use_the_same_selection(hosted, user):
 
     host = hosted.open(user)
     _scope(host, DOCUMENT_PREFIX + hosted.first, 'table::orders')
-    assert [d.document_id for d in scope_of(host.agent_session.ops).documents] == [hosted.first]
+    mixed = scope_of(host.agent_session.ops)
+    assert [d.document_id for d in mixed.documents] == [hosted.first]
+    assert mixed.denied == ('table::orders',)
+    _scope(host, DOCUMENT_PREFIX + hosted.first)
     hosted.steps.extend([
         ('read_passage', {'document_id': hosted.second, 'page': 1}),
         ('read_passage', {'document_id': hosted.first, 'page': 1}),
@@ -615,6 +621,7 @@ async def test_verified_answer_and_private_diagnostics(reports, tmp_path):
     for messages, info in requests:
         assert {t.name for t in info.function_tools} == {
             'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
+            'list_document_tables', 'preview_document_table', 'quote_document_cell',
         }
         assert str(tmp_path) not in repr(messages)
         for forbidden in ('quads', 'geometry', '%PDF', page.version):
@@ -1008,8 +1015,9 @@ async def test_turn_budget_charges_each_call_and_truncates_before_issuing_marker
 
 
 async def test_large_page_never_sends_more_than_the_call_limit(tmp_path, pdf):
+    line_text = 'detailed regional survey observation and reference notes ' * 2
     content = b' '.join(
-        f'BT /F 6 Tf 20 {y} Td (Column {y} amount 28.4) Tj ET'.encode() for y in range(780, 20, -8)
+        f'BT /F 4 Tf 10 {y} Td (Column {y} {line_text}amount 28.4) Tj ET'.encode() for y in range(780, 30, -5)
     )
     (tmp_path / 'long.pdf').write_bytes(pdf.make_pdf(content))
     with DocumentLibrary.from_folder(tmp_path) as library:
@@ -1023,6 +1031,151 @@ async def test_large_page_never_sends_more_than_the_call_limit(tmp_path, pdf):
     payload = requests[-1][0][-1].parts[-1].content
     assert payload['truncated'] and payload['passages'] and len(json.dumps(payload)) <= 12_000
     assert 'truncated' in turn.output
+
+
+async def test_resumed_read_passage_clears_truncation_while_unread_keeps_notice(tmp_path, pdf):
+    line_text = 'detailed regional survey observation and reference notes ' * 2
+    content = b' '.join(
+        f'BT /F 4 Tf 10 {y} Td (Column {y} {line_text}amount 28.4) Tj ET'.encode() for y in range(780, 230, -5)
+    )
+    (tmp_path / 'long.pdf').write_bytes(pdf.make_pdf(content))
+    with DocumentLibrary.from_folder(tmp_path) as library:
+        doc, = await library.list()
+
+        def resume(data):
+            assert data['truncated'] and data['passages']
+            last = data['passages'][-1]
+            return ToolCallPart('read_passage', {
+                'document_id': doc.document_id, 'page': 1, 'start': last['start'] + len(last['quote']),
+            })
+
+        def skip_ahead(data):
+            assert data['truncated'] and data['passages']
+            last = data['passages'][-1]
+            return ToolCallPart('read_passage', {
+                'document_id': doc.document_id, 'page': 1, 'start': last['start'] + len(last['quote']) + 200,
+            })
+
+        # Stopping after a truncated read keeps the limitation notice on a cited answer.
+        stopped_model, _ = scripted(
+            ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
+            lambda data: f'Column 780 amount 28.4 {data["passages"][0]["marker"]}',
+            profile={'context_window': 160_000},
+        )
+        with closing(DocumentAgentSession(stopped_model, library, allow_document_text=True)) as session:
+            stopped = await session.ask('What was column 780?')
+        assert stopped.citations and 'truncated' in stopped.output
+
+        # Resuming from the end of the truncated read and finishing the page clears the notice.
+        resumed_model, _ = scripted(
+            ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
+            resume,
+            lambda data: f'Final amount 28.4 {data["passages"][-1]["marker"]}',
+            profile={'context_window': 160_000},
+        )
+        with closing(DocumentAgentSession(resumed_model, library, allow_document_text=True)) as session:
+            resumed = await session.ask('Read the whole page.')
+        assert resumed.citations and 'truncated' not in resumed.output and 'could not finish' not in resumed.output
+
+        # Skipping past the unread gap keeps the limitation notice even when the tail finishes.
+        skipped_model, _ = scripted(
+            ToolCallPart('read_passage', {'document_id': doc.document_id, 'page': 1}),
+            skip_ahead,
+            lambda data: f'Final amount 28.4 {data["passages"][-1]["marker"]}',
+            profile={'context_window': 160_000},
+        )
+        with closing(DocumentAgentSession(skipped_model, library, allow_document_text=True)) as session:
+            skipped = await session.ask('Read the whole page.')
+        assert skipped.citations and 'truncated' in skipped.output
+
+
+async def test_page_specific_question_over_three_small_pdfs_has_no_limitation_notice(hosted):
+    from pathlib import Path
+
+    from lumen.documents.extractors.pdf import _extract
+    from lumen.documents.policy import Policy
+    from lumen.documents.worker import _decode
+    from lumen.flowdash.home import COLLECTION_PREFIX
+
+    examples = Path(__file__).resolve().parents[3] / 'examples' / 'documents'
+    pdfs = sorted(examples.glob('*.pdf'))
+    assert len(pdfs) == 3
+
+    question = (
+        'According to page 1 of usgs-mcs2025-rare-earths.pdf, '
+        'what was U.S. domestic production in 2024? Quote the exact sentence.'
+    )
+    target_quote = 'An estimated 45,000 tons of REO in mineral concentrates were produced and were valued at $260 million.'
+
+    def read_rare_earths(listing):
+        rare = next(d for d in listing['documents'] if d['title'] == 'usgs-mcs2025-rare-earths.pdf')
+        return ToolCallPart('read_passage', {'document_id': rare['document_id'], 'page': 1})
+
+    def quote_sentence(data):
+        assert data['status'] == 'ok' and not data['truncated']
+        match = next(p for p in data['passages'] if '45,000 tons of REO' in p['quote'])
+        return ToolCallPart('quote_passage', {'marker': match['marker'], 'quote': target_quote})
+
+    # Local folder library (3 USGS PDFs).
+    model, _ = scripted(
+        ToolCallPart('list_documents', {}),
+        read_rare_earths,
+        quote_sentence,
+        lambda data: f'"{target_quote}" {data["passages"][0]["marker"]}',
+        profile={'context_window': 160_000},
+    )
+    with DocumentLibrary.from_folder(examples) as library, closing(
+        DocumentAgentSession(model, library, allow_document_text=True)
+    ) as session:
+        turn = await session.ask(question)
+    assert turn.citations and not turn.error
+    assert target_quote in turn.output
+    assert 'could not finish' not in turn.output and 'truncated' not in turn.output
+
+    # Hosted indexed collection with the same 3 USGS PDFs.
+    def extract_pdf(stream, version):
+        raw = stream.read()
+        number = 1
+        while True:
+            page = _decode(
+                json.dumps(_extract(raw, number)).encode(),
+                version.document_id, version.version, version.extraction_id, number,
+            )
+            yield page
+            if number == page.page_count:
+                break
+            number += 1
+
+    collection = hosted.owner.create_collection()
+    hosted.owner.set_policy(collection, Policy(assistant=True, readers=frozenset({'bob'})))
+    for pdf_path in pdfs:
+        hosted.index.publish(
+            hosted.owner._store.prepare(collection, pdf_path.stem),
+            BytesIO(pdf_path.read_bytes()),
+            title=pdf_path.name,
+            parser_profile=hosted.service._config.launcher.profile,
+            extract=extract_pdf,
+        )
+    hosted.models['test']._profile = {'context_window': 160_000}
+    host = hosted.open('bob')
+    _scope(host, COLLECTION_PREFIX + collection)
+    hosted.steps.extend([
+        ('list_documents', {}),
+        lambda data: ('read_passage', {
+            'document_id': next(d['document_id'] for d in data['documents'] if d['title'] == 'usgs-mcs2025-rare-earths.pdf'),
+            'page': 1,
+        }),
+        lambda data: ('quote_passage', {
+            'marker': next(p['marker'] for p in data['passages'] if '45,000 tons of REO' in p['quote']),
+            'quote': target_quote,
+        }),
+        lambda data: f'"{target_quote}" {data["passages"][0]["marker"]}',
+    ])
+    slot = await _ask(host, question)
+    answer_text = slot[2].object
+    assert '45,000 tons of REO in mineral concentrates' in answer_text
+    assert '260 million' in answer_text
+    assert 'could not finish' not in answer_text and 'truncated' not in answer_text
 
 
 async def test_narrowed_quote_cannot_turn_part_of_a_number_into_evidence(reports):
@@ -1052,6 +1205,273 @@ async def test_cannot_quote_text_not_returned_by_the_tool(reports):
         parts = answer_parts(session, turn)
     assert parts.steps[-1].status == 'error' and 'Café' not in repr(parts.steps)
     assert 'marker' not in repr(requests[-1][0][-1].parts[-1].content)
+
+
+@pytest.mark.parametrize('mode', ['both', 'layout_only', 'cells_only'])
+def test_passages_keeps_detected_tables_at_row_granularity(mode):
+    from lumen.documents.models import LayoutSpan, TableCandidate, TableCell
+
+    lines = [
+        'Summary line one.',
+        'Summary line two.',
+        'Country Tons',
+        'United States 45,000',
+        'China 270,000',
+        'Burma 31,000',
+        'Total',
+        'Footnote text.',
+    ]
+    text = '\r\n'.join(lines)
+    quads = []
+    offsets = []
+    cursor = 0
+    for idx, line in enumerate(lines):
+        offsets.append((cursor, cursor + len(line)))
+        y_top = 700 - idx * 12
+        y_bot = y_top - 10
+        quad = ((40, y_top), (200, y_top), (200, y_bot), (40, y_bot))
+        quads.extend([quad] * len(line))
+        cursor += len(line)
+        if idx < len(lines) - 1:
+            quads.extend([None, None])
+            cursor += 2
+
+    region = (40, 600, 300, 680)
+    table_indices = range(2, 7)
+    layout = tuple(
+        LayoutSpan(offsets[i][0], offsets[i][1], 'table', region)
+        for i in table_indices
+    ) if mode in ('both', 'layout_only') else ()
+
+    rows = []
+    for row_idx, line_idx in enumerate(table_indices):
+        start, end = offsets[line_idx]
+        line = lines[line_idx]
+        if ' ' in line:
+            label, value = line.rsplit(' ', 1)
+            split = start + len(label)
+            rows.append((
+                TableCell(row_idx, 0, label, ((start, split),)),
+                TableCell(row_idx, 1, value, ((split + 1, end),)),
+            ))
+        else:
+            rows.append((TableCell(row_idx, 0, line, ((start, end),)),))
+    table = TableCandidate(
+        candidate_id='tbl-1', document_id='doc', version='version', extraction_id='extraction',
+        method='ruled', caption='', headers=('Country', 'Tons'), rows=tuple(rows),
+        confidence=0.95, warnings=(), header_rows=1, pages=(1,),
+    )
+    box = (0, 0, 600, 800)
+    page = Page(
+        'doc', 'version', 'extraction', 1, 1, PageGeometry(box, box, 0, 1),
+        'ok', text, tuple(quads), layout=layout,
+        tables=(table,) if mode in ('both', 'cells_only') else (),
+    )
+
+    anchors = list(passages(page))
+    assert [a.quote for a in anchors] == [
+        'Summary line one.\r\nSummary line two.',
+        'Country Tons',
+        'United States 45,000',
+        'China 270,000',
+        'Burma 31,000',
+        'Total',
+        'Footnote text.',
+    ]
+
+    total_anchor = anchors[5]
+    if mode in ('both', 'cells_only'):
+        assert total_anchor.cell == rows[-1][0]
+        assert total_anchor.candidate_id == 'tbl-1'
+        assert Citation.from_anchor(total_anchor, 'report.pdf').source_method == 'Table cell (tbl-1:r5:c1)'
+
+    us_source = Citation.from_anchor(anchors[2], 'report.pdf')
+    marker = '[[0123456789abcdef01234567]]'
+    assert cited_answer(f'U.S. production was 45,000 tons {marker}', {marker: us_source}) == (
+        'U.S. production was 45,000 tons [1]', [us_source],
+    )
+    assert cited_answer(f'U.S. production was 270,000 tons {marker}', {marker: us_source}) is None
+
+
+@pytest.mark.parametrize(('text', 'quote', 'start', 'expected_status', 'expected_value'), [
+    (
+        'An estimated 45,000\r\ntons were produced.',
+        'An estimated 45,000 tons were produced.',
+        None,
+        'ok',
+        'An estimated 45,000\r\ntons were produced.',
+    ),
+    (
+        'rare\r\nearths and rare\r\nearths',
+        'rare earths',
+        None,
+        'error',
+        'Use an exact visible quote and a start offset for repeated text.',
+    ),
+    (
+        'An estimated 45,000\r\ntons were produced.',
+        'An estimated 45,000 tons',
+        0,
+        'error',
+        'Use an exact visible quote and a start offset for repeated text.',
+    ),
+    (
+        'Output 145,000\r\ntons total.',
+        '45,000 tons',
+        None,
+        'error',
+        'Include the whole number in the quote.',
+    ),
+    (
+        'Output\r\n45,000 tons.',
+        'Output 45',
+        None,
+        'error',
+        'Include the whole number in the quote.',
+    ),
+])
+async def test_quote_passage_wrapped_line_matching(text, quote, start, expected_status, expected_value):
+    from lumen.agent.documents import (
+        DocumentAccess, DocumentDeps, DocumentTurn, quote_passage,
+    )
+
+    page = text_page(text)
+    library = SimpleNamespace(read=AsyncMock(return_value=page))
+    model = FunctionModel(lambda messages, info: ModelResponse([TextPart('NO_ANSWER')]))
+    access = DocumentAccess(library, model, allowed=True)
+    turn = DocumentTurn(access, model, 'Quote the sentence.')
+    turn.titles = {'doc': 'report.pdf'}
+    delivered = turn.deliver([page.resolve(text, start=0)])
+    marker = delivered['passages'][0]['marker']
+    ctx = SimpleNamespace(deps=DocumentDeps(turn), run_id=turn.run_id, model=model)
+
+    result = await quote_passage(ctx, marker, quote, start=start)
+    assert result['status'] == expected_status
+    if expected_status == 'ok':
+        narrowed = result['passages'][0]
+        assert narrowed['quote'] == expected_value
+        assert turn.evidence[narrowed['marker']].quote == expected_value
+    else:
+        assert result['reason'] == expected_value
+
+
+async def test_document_chat_sizes_evidence_to_the_loaded_ollama_context(monkeypatch):
+    pytest.importorskip('pydantic_ai.providers.ollama')
+    import httpx
+
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModel
+    from pydantic_ai.providers.ollama import OllamaProvider
+
+    from lumen.agent import local
+    from lumen.documents.text import TextLibrary
+
+    monkeypatch.setattr(local, 'CONTEXTS', {})
+
+    async def loaded_context(base_url, name):
+        return 65_536
+
+    monkeypatch.setattr(local, 'loaded_context', loaded_context)
+    library = TextLibrary([(f'Cobalt {i}', f'Cobalt use {i}: ' + 'superalloys and batteries ' * 12) for i in range(40)])
+    results = []
+
+    def event(data):
+        return f'data: {json.dumps(data)}\n\n'
+
+    def chunk(delta, finish=None):
+        return {'id': 'x', 'object': 'chat.completion.chunk', 'created': 0, 'model': 'qwen4:35b-a3b',
+                'choices': [{'index': 0, 'finish_reason': finish, 'delta': {'role': 'assistant', **delta}}],
+                'usage': {'prompt_tokens': 5_000, 'completion_tokens': 10, 'total_tokens': 5_010}}
+
+    def respond(request):
+        tools = [m for m in json.loads(request.content)['messages'] if m['role'] == 'tool']
+        if not tools:
+            call = {'index': 0, 'id': 'c1', 'type': 'function',
+                    'function': {'name': 'search_documents', 'arguments': json.dumps({'query': 'cobalt'})}}
+            body = event(chunk({'content': None, 'tool_calls': [call]}, 'tool_calls'))
+        else:
+            results.append(json.loads(tools[-1]['content']))
+            body = event(chunk({'content': 'NO_ANSWER'}, 'stop'))
+        return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=body + 'data: [DONE]\n\n')
+
+    client = AsyncOpenAI(api_key='x', base_url='http://ollama.test/v1', max_retries=0,
+                         http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)))
+    model = OpenAIChatModel('qwen4:35b-a3b', provider=OllamaProvider(openai_client=client))
+    assert model.context_window is None
+    with closing(DocumentAgentSession(model, library, allow_document_text=True)) as session:
+        await session.ask('What are the main uses of cobalt?')
+
+    assert local.CONTEXTS == {('http://ollama.test/v1/', 'qwen4:35b-a3b'): 65_536}
+    result, = results
+    # A 16k window left about 3 KB of evidence for the whole turn.
+    assert len(json.dumps(result['passages'])) > 8_000
+
+
+def test_document_turn_says_when_the_evidence_budget_is_used_up():
+    from lumen.agent.documents import BUDGET_SPENT, DocumentTurn
+
+    text = 'Cobalt is used in batteries and superalloys.'
+    page = text_page(text)
+    turn = DocumentTurn(SimpleNamespace(library=None), SimpleNamespace(context_window=16_384), 'cobalt')
+    turn.titles = {'doc': 'cobalt.pdf'}
+    first = turn.deliver([page.resolve(text, start=0)], status='ok', more=True)
+    assert first['passages'] and 'reason' not in first
+
+    turn.spent = turn.limit - 50
+    spent = turn.deliver([page.resolve(text, start=0)], status='ok', more=True)
+    assert spent['passages'] == []
+    assert spent['status'] == 'incomplete'
+    assert spent['more'] is False
+    assert spent['reason'] == BUDGET_SPENT
+
+    # A scan with nothing yet found and no room left stops instead of asking for more pages.
+    empty = turn.deliver([], status='incomplete', more=True)
+    assert empty['more'] is False
+    assert empty['reason'] == BUDGET_SPENT
+
+
+def test_cited_answer_wrapped_quote_matching():
+    marker = '[[0123456789abcdef01234567]]'
+
+    wrapped_text = 'An estimated 45,000\r\ntons were produced.'
+    wrapped = Citation.from_anchor(text_page(wrapped_text).resolve(wrapped_text), 'report.pdf')
+    assert cited_answer(f'"An estimated 45,000 tons" {marker}', {marker: wrapped}) == (
+        '"An estimated 45,000 tons" [1]', [wrapped],
+    )
+
+    mixed_text = 'An estimated 45,000\r\ntons. Later: An estimated 45,000 tons.'
+    mixed = Citation.from_anchor(text_page(mixed_text).resolve(mixed_text), 'report.pdf')
+    assert cited_answer(f'"An estimated 45,000 tons" {marker}', {marker: mixed}) is None
+
+    repeated_text = 'rare\r\nearths and rare\r\nearths'
+    repeated = Citation.from_anchor(text_page(repeated_text).resolve(repeated_text), 'report.pdf')
+    assert cited_answer(f'"rare earths" {marker}', {marker: repeated}) is None
+
+
+def test_document_tool_error_reasons_are_mapped():
+    import ast
+
+    from pathlib import Path
+
+    from lumen.agent import documents as agent_documents
+
+    tree = ast.parse(Path(agent_documents.__file__).read_text(encoding='utf-8'))
+    tool_names = {tool.__name__ for tool in agent_documents.DOCUMENT_TOOLS}
+    returned_reasons = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in tool_names:
+            for child in ast.walk(node):
+                if isinstance(child, ast.Dict):
+                    for key, value in zip(child.keys, child.values, strict=True):
+                        if (isinstance(key, ast.Constant) and key.value == 'reason' and
+                                isinstance(value, ast.Constant) and isinstance(value.value, str)):
+                            returned_reasons.add(value.value)
+
+    assert returned_reasons
+    unshown = {'Context limit. Reply [].'}
+    doc_error_codes = {'missing_extra', 'corrupt', 'needs_ocr', 'changed', 'limit'}
+    assert returned_reasons - unshown == set(agent_documents._ERROR_REASONS) - doc_error_codes
+    assert all(isinstance(msg, str) and msg.strip() for msg in agent_documents._ERROR_REASONS.values())
 
 
 def test_document_agent_resolves_ollama_and_uses_request_model_settings(monkeypatch):

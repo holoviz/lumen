@@ -1,6 +1,7 @@
 """Helpers shared by the FlowDash node tests."""
 
 import asyncio
+import inspect
 import re
 import time
 
@@ -21,6 +22,21 @@ async def settle(seconds=0.5):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         await asyncio.sleep(0.01)
+
+
+async def wait_for(predicate, timeout=15, message=None):
+    """Run the event loop until ``predicate()`` returns something truthy, and return it."""
+    deadline = time.monotonic() + timeout
+    while not (result := predicate()):
+        if time.monotonic() >= deadline:
+            if message is None:
+                try:
+                    message = inspect.getsource(predicate).strip()
+                except (OSError, TypeError):
+                    message = repr(predicate)
+            raise AssertionError(f"Still falsy after {timeout} seconds: {message}")
+        await asyncio.sleep(0.01)
+    return result
 
 
 def read_output(ops, name, port):

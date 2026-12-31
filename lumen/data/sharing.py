@@ -56,7 +56,7 @@ _PII_VALUE = re.compile(
 def _env_share() -> str:
     value = os.environ.get("LUMEN_AI_SHARE", "").strip().lower() or "sample"
     if value not in SHARE_LEVELS:
-        # A typo must not break import lumen.ai, nor share more than meant
+        # A typo must not break importing Lumen, nor share more than meant
         warnings.warn(
             f"LUMEN_AI_SHARE={value!r} is not one of {', '.join(SHARE_LEVELS)}; sharing nothing (\"none\").",
             stacklevel=2,

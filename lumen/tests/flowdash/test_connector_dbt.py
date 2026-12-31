@@ -234,7 +234,7 @@ def test_the_dialog_offers_the_sql_sources_and_hides_what_only_a_source_has(proj
     assert fields["source"].options == ["orders"] and fields["source"].value == "orders"
     assert fields["auth_token"].__class__.__name__ == "PasswordInput"
     assert not dialog._ref.visible and not dialog._assistant_row.visible
-    dialog._connector.value = "location"
+    dialog.pick("location")
     assert dialog._ref.visible and dialog._assistant_row.visible
 
 

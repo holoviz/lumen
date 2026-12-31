@@ -57,14 +57,14 @@ def test_views_through_a_star_and_on_a_table_node_read_table_columns():
         ("everything", "Lumen/sql", {"sql": "SELECT * FROM orders"}),
         ("customers", "Lumen/table", {"table": "customers"}),
         edges=[
-            ("everything.pipeline", "chart.pipeline"),
+            ("everything.pipeline", "chart.data"),
             ("customers.pipeline", "only_east.pipeline"),
-            ("only_east.filtered", "map.pipeline"),
+            ("only_east.filtered", "map.data"),
         ],
     )
-    doc["nodes"]["chart"] = {"component": "Lumen/view", "config": {"spec": {"encoding": {"x": {"field": "status"}, "y": {"field": "nope"}}}}}
+    doc["nodes"]["chart"] = {"component": "Views/VegaLite", "config": {"spec": {"encoding": {"x": {"field": "status"}, "y": {"field": "nope"}}}}}
     doc["nodes"]["only_east"] = {"component": "Lumen/filter", "config": {"field": "region"}}
-    doc["nodes"]["map"] = {"component": "Lumen/view", "config": {"spec": {"encoding": {"color": {"field": "customer"}}}}}
+    doc["nodes"]["map"] = {"component": "Views/VegaLite", "config": {"spec": {"encoding": {"color": {"field": "customer"}}}}}
     found = {u.node: (u.coverage, tables(u)) for u in usages(doc, "data", SCHEMA, "duckdb")}
     assert found == {
         "everything": (PARTIAL, {"orders": []}),

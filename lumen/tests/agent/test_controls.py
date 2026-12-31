@@ -7,7 +7,10 @@ import yaml
 
 pytest.importorskip("duckdb")
 
-from panel_flowdash.agent import TOOLS as FLOWDASH_TOOLS, OperationError
+from panel_flowdash.agent import (
+    TOOLS as FLOWDASH_TOOLS, FlowDashDeps, OperationError,
+)
+from panel_flowdash.agent.assistant import Offer
 from pydantic_ai import ModelRetry
 from pydantic_ai.messages import (
     ModelResponse, RetryPromptPart, TextPart, ToolCallPart,
@@ -120,6 +123,33 @@ def test_add_kpi_reuses_the_value_of_a_one_cell_sql_node(ctx, session):
                       "caption": ("Custom query: SUM(t_cap) / 1000.0 over all rows of turbines, computed by its own SQL "
                                   "query; no metric was used.")}
     assert instance(session.ops, "capacity_kpi").value == 8.5
+
+
+def test_add_kpi_suggests_a_free_node_id_for_another_card(ctx, session):
+    schema = kpi_toolset().tools["add_kpi"].tool_def.parameters_json_schema
+    assert "node_id" in schema["required"] and "name" not in schema["properties"]
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw FROM turbines")
+    add_kpi(ctx, "totals", "headline", column="turbines")
+    with pytest.raises(ModelRetry, match=r"'headline' is taken.*node_id='headline_2'"):
+        add_kpi(ctx, "totals", "headline", column="capacity_kw")
+    add_kpi(ctx, "totals", "headline_2", column="capacity_kw")
+    assert top_bar(session) == ["headline", "headline_2"]
+    assert instance(session.ops, "headline").value == 5
+    assert instance(session.ops, "headline_2").value == 8500
+
+
+@pytest.mark.parametrize(("node_id", "options", "collision"), [
+    ("headline", {}, "headline_turbines"),
+    ("totals", {"column": "turbines"}, "totals_turbines"),
+    ("headline", {"aggregate": "count"}, "headline_agg"),
+])
+def test_add_kpi_retry_avoids_taken_card_and_helper_ids(ctx, session, node_id, options, collision):
+    session.add_sql("totals", "SELECT COUNT(*) AS turbines, SUM(t_cap) AS capacity_kw FROM turbines")
+    session.add_sql(collision, "SELECT 1 AS existing FROM turbines LIMIT 1")
+    with pytest.raises(ModelRetry, match=rf"{collision!r} is taken.*node_id='{node_id}_2'"):
+        add_kpi(ctx, "totals", node_id, **options)
+    add_kpi(ctx, "totals", f"{node_id}_2", **options)
+    assert top_bar(session)
 
 
 def test_add_kpi_splits_a_row_of_several_measures_into_one_kpi_each(ctx, session):
@@ -878,8 +908,10 @@ def _surface(monkeypatch, **kwargs):
     (create_explore_agent if kwargs.pop("explore", False) else create_agent)("test", **kwargs)
     offered = {name for toolset in given["toolsets"] for name in toolset.tools}
     fd = given["tools"]
-    offered |= {tool.__name__ for tool in FLOWDASH_TOOLS} if fd is None else set(fd)
-    return given["instructions"], offered
+    configured = {tool.__name__ for tool in FLOWDASH_TOOLS} if fd is None else set(fd)
+    offered |= configured
+    # The instructions of a run offered every FlowDash tool the agent has
+    return given["instructions"](Offer(frozenset(configured))), offered
 
 
 TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS} | {
@@ -925,6 +957,23 @@ def test_instructions_name_only_tools_the_agent_has(monkeypatch, kwargs):
     text, offered = _surface(monkeypatch, **kwargs)
     problems = prompt_tool_problems(text, offered)
     assert not problems, f"The instructions name tools the agent cannot call: {', '.join(problems)}"
+
+
+@pytest.mark.parametrize("tools", ["data", "layout", None], ids=["data", "layout", "all"])
+@pytest.mark.parametrize("profile", ["chat", "explore", "dashboard_edit", "report_edit", "report_insert"])
+async def test_each_run_is_told_only_of_the_tools_it_is_offered(monkeypatch, profile, tools):
+    monkeypatch.setattr(FlowDashDeps, "profile", property(lambda self: profile))
+    seen = []
+    model = FunctionModel(lambda messages, info: seen.append(info) or ModelResponse(parts=[TextPart("ok")]))
+    agent = create_agent(model, dashboard_tools=tools)
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=agent)
+    try:
+        await agent.run("Hi", deps=session.deps)
+    finally:
+        session.close()
+    [info] = seen
+    problems = prompt_tool_problems(info.instructions, {tool.name for tool in info.function_tools})
+    assert not problems, f"The instructions name tools the run cannot call: {', '.join(problems)}"
 
 
 def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch):
@@ -974,7 +1023,7 @@ async def test_playtest_kpis_requested_by_name_show_in_the_top_bar():
     session, _ = _layout_session(
         ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "headline", "sql": sql}),
-        ("add_kpi", {"data": "headline", "name": "kpi"}),
+        ("add_kpi", {"data": "headline", "node_id": "kpi"}),
         "Added three KPI cards in the top bar.",
     )
     try:
