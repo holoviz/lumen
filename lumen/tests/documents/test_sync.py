@@ -614,3 +614,25 @@ def test_ocr_window_keeps_page_order_and_bounds_concurrency(monkeypatch):
     assert [p.text for p in out] == [f'P{n}' if s == 'needs_ocr' else f'p{n}' for n, s in enumerate(statuses, 1)]
     assert progress == list(range(1, statuses.count('needs_ocr') + 1))
     assert 1 < peak <= 4
+
+
+def test_ocr_progress_reports_each_page_while_a_window_peer_still_runs(monkeypatch):
+    from lumen.documents import sync
+
+    monkeypatch.setattr(sync.os, 'cpu_count', lambda: 4)
+    version = Version('doc', 'v', 'e', 'test')
+    pages = [replace(page(version, f'p{n}', n, 2), status='needs_ocr') for n in (1, 2)]
+    progress = []
+    seen = []
+
+    class Parser:
+        async def call(self, operation, data, source, language, launcher):
+            if source.page == 2:
+                while not progress:
+                    await asyncio.sleep(0)
+                seen.append(list(progress))
+            return replace(source, status='ok')
+
+    list(sync._recognize(Parser(), iter(pages), b'', 'eng', None, progress.append))
+    assert seen == [[1]]
+    assert progress == [1, 2]

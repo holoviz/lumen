@@ -74,12 +74,14 @@ def prioritize(db, collection, external_id):
                (collection, external_id))
 
 
-async def _recognize_batch(parser, batch, data, language, launcher):
+async def _recognize_batch(parser, batch, data, language, launcher, recognized):
     slots = asyncio.Semaphore(min(4, os.cpu_count() or 1))
 
     async def one(page):
         async with slots:
-            return await parser.call(ocr.recognize, data, page, language, launcher)
+            result = await parser.call(ocr.recognize, data, page, language, launcher)
+        recognized()
+        return result
 
     try:
         async with asyncio.TaskGroup() as group:
@@ -96,16 +98,18 @@ def _recognize(parser, pages, data, language, launcher, progress=None):
     with asyncio.Runner() as runner:
         pending, scans = [], []
 
-        def flush():
+        def recognized():
             nonlocal done
+            done += 1
+            if progress:
+                progress(done)
+
+        def flush():
             if scans:
                 batch = [pending[i] for i in scans]
-                results = runner.run(_recognize_batch(parser, batch, data, language, launcher))
+                results = runner.run(_recognize_batch(parser, batch, data, language, launcher, recognized))
                 for i, page in zip(scans, results, strict=True):
                     pending[i] = page
-                    done += 1
-                    if progress:
-                        progress(done)
             yield from pending
             pending.clear()
             scans.clear()
