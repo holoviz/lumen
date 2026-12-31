@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import re
 
+from collections.abc import Callable
+
 import pandas as pd
 import panel as pn
 import param
@@ -65,7 +67,7 @@ class CatalogSourceControls(BaseSourceControls):
 
     _supports_tools = True
 
-    _cached_catalog_tools: list[tuple[str, callable]] | None = None
+    _cached_catalog_tools: list[tuple[str, Callable]] | None = None
 
     __abstract = True
 
@@ -166,7 +168,7 @@ class CatalogSourceControls(BaseSourceControls):
         """
         parts = []
         for col in self.search_columns:
-            if col in entry.index and pd.notna(entry[col]):
+            if col in entry.index and pd.notna(entry[col]):  # pyright: ignore[reportGeneralTypeIssues]
                 parts.append(f"{col}: {entry[col]}")
         return ". ".join(parts)
 
@@ -251,7 +253,7 @@ class CatalogSourceControls(BaseSourceControls):
                 "_control_id": id(self),
             }
             for col in self.filter_columns:
-                if col in row.index and pd.notna(row[col]):
+                if col in row.index and pd.notna(row[col]):  # pyright: ignore[reportGeneralTypeIssues]
                     val = row[col]
                     metadata[col] = val if isinstance(val, (str, int, float, bool)) else str(val)
 
@@ -306,7 +308,7 @@ class CatalogSourceControls(BaseSourceControls):
 
     def as_tools(
         self, query: str | None = None, top_k: int = 5,
-    ) -> list[tuple[str, callable]]:
+    ) -> list[tuple[str, Callable]]:
         """Return ``(name, callable)`` pairs for SourceAgent / SourceLookup.
 
         Exposes one tool that searches the catalog via vector similarity

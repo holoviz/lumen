@@ -275,7 +275,7 @@ class Plan(Section):
                 if "pipeline" in task.output_schema.__annotations__:
                     return idx
             elif isinstance(task, TaskGroup):
-                for subtask in task:
+                for subtask in task:  # pyright: ignore[reportGeneralTypeIssues]
                     if isinstance(subtask, ActorTask) and "pipeline" in subtask.output_schema.__annotations__:
                         return idx
         return
@@ -286,6 +286,7 @@ class Plan(Section):
         """
 
         outputs = []
+        out_context = context
         # Create feedback suffix to add to user message
         feedback_suffix = f"Be mindful of: {self._tasks[failed_index].title!r}Previously, it was reported that: {error_message!r}. Try a different approach."
         # Re-run from the provider until the failed task
@@ -546,8 +547,8 @@ class Coordinator(Viewer, VectorLookupToolUser):
             llm=llm, agents=instantiated, interface=interface, vector_store=vector_store,
             document_vector_store=document_vector_store, context=context, llm_tools=llm_tools, **params
         )
-        for tools in self._tools.values():
-            for tool in tools:
+        for prompt_tools in self._tools.values():
+            for tool in prompt_tools:
                 state.execute(partial(tool.prepare, context))
 
     @wrap_logfire(span_name="Chat Invoke")

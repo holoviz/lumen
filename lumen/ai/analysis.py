@@ -70,7 +70,7 @@ class Analysis(param.ParameterizedFunction):
         config_options = [
             p for p in self.param
             if p not in Analysis.param
-            and (self.param[p].precedence is None or self.param[p].precedence >= 0)
+            and (self.param[p].precedence or 0) >= 0
         ]
         if not config_options:
             return None

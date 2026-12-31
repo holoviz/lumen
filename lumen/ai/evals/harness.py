@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import subprocess
 import warnings
 
@@ -10,6 +11,7 @@ from dataclasses import (
     asdict, dataclass, field, fields, replace,
 )
 from datetime import UTC, datetime
+from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from typing import (
@@ -222,7 +224,8 @@ class Expected:
     rows: list[list[Any]] | None = field(default=None, metadata=_outcome("rows"))
     view_type: str | None = field(default=None, metadata=_architecture("view_type"))
     columns: list[str] | None = field(default=None, metadata=_outcome("columns"))
-    answer_contains: str | None = field(default=None, metadata=_outcome("answer"))
+    # Strings match literal substrings. Numbers match complete values in the answer.
+    answer_contains: str | int | float | None = field(default=None, metadata=_outcome("answer"))
     listing_contains: str | None = field(default=None, metadata=_outcome("listing"))
     chart_mark: str | None = field(default=None, metadata=_outcome("chart_mark"))
     chart_fields: dict[str, str] | None = field(default=None, metadata=_outcome("chart_fields"))
@@ -259,6 +262,27 @@ class Expected:
 # Expectations added after evaluator version 2, left out of a case's fingerprint while unset so
 # the fingerprints of cases that do not use them stay as they were.
 _UNSET_UNFINGERPRINTED = {"turn_reads": None, "stable_turns": False}
+
+
+def _answer_contains(answer: str, expected: str | int | float) -> bool:
+    """Match literal text or a complete signed decimal value in the answer."""
+    if isinstance(expected, str):
+        return expected in answer
+    if isinstance(expected, bool):
+        return False
+
+    # A hyphen between digits separates range endpoints, unlike a leading minus.
+    answer = answer.replace("\N{MINUS SIGN}", "-")
+    answer = re.sub(r"(?<=\d)-(?=\d)", " ", answer)
+    # Keep signs, grouping and fractional digits together. Allow a currency code
+    # after the amount, but reject suffixes that scale it (35k, 35%).
+    numbers = re.finditer(
+        r"(?<![\w.+-])([+-]?)[$£€₹]?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+        r"(?:USD)?(?!\w|[.,]\d|%)",
+        answer,
+    )
+    target = Decimal(str(expected))
+    return any(Decimal(m[1] + m[2].replace(",", "")) == target for m in numbers)
 
 
 def _rows_match(rows: list[list[Any]] | None, expected: list[list[Any]]) -> bool:
@@ -525,7 +549,7 @@ class LumenSubject:
         turns = []
         for prompt in inputs.prompts:
             before = len(interface.objects)
-            previous_plan = None if inputs.agents else ui._exploration["view"].plan
+            previous_plan = None if inputs.agents else ui._exploration["view"].plan  # pyright: ignore[reportPossiblyUnboundVariable]
             previous_tasks = tuple(previous_plan) if previous_plan is not None else ()
             plan = None
             interface.send(prompt, user="User", respond=False)
@@ -538,8 +562,8 @@ class LumenSubject:
                             await asyncio.wait_for(plan.execute(), timeout=120)
                         context.update(plan.out_context)
                     else:
-                        await asyncio.wait_for(ui._chat_invoke(prompt, "User", interface), timeout=120)
-                        plan = ui._exploration["view"].plan
+                        await asyncio.wait_for(ui._chat_invoke(prompt, "User", interface), timeout=120)  # pyright: ignore[reportPossiblyUnboundVariable]
+                        plan = ui._exploration["view"].plan  # pyright: ignore[reportPossiblyUnboundVariable]
                     if plan is previous_plan and (plan is None or all(task in previous_tasks for task in plan)):
                         plan = None
                     turn = _snapshot(prompt, plan, interface.objects[before:], previous_tasks if plan is previous_plan else ())
@@ -553,12 +577,11 @@ class LumenSubject:
                         turn.task_errors = [*(turn.task_errors or []), error]
                     else:
                         turn = Turn(prompt, "error", error, [], [], None, None, None, None, [], task_errors=[error])
-                finally:
-                    calls = scope.records
-                    turn.tool_calls = [ToolCall(call.name, call.arguments, call.result[:MAX_TOOL_RESULT_LENGTH]) for call in tool_calls if isinstance(call, ToolCall)]
-                    if calls:
-                        costs = [call.cost_usd for call in calls]
-                        turn.usage = Usage(sum(call.input_tokens for call in calls), sum(call.output_tokens for call in calls), sum(call.cached_tokens for call in calls), sum(costs) if all(cost is not None for cost in costs) else None)
+                calls = scope.records
+                turn.tool_calls = [ToolCall(call.name, call.arguments, call.result[:MAX_TOOL_RESULT_LENGTH]) for call in tool_calls if isinstance(call, ToolCall)]
+                if calls:
+                    costs = [call.cost_usd for call in calls]
+                    turn.usage = Usage(sum(call.input_tokens for call in calls), sum(call.output_tokens for call in calls), sum(call.cached_tokens for call in calls), sum(costs) if all(cost is not None for cost in costs) else None)
             turns.append(turn)
             if turn.status in ("error", "timeout"):
                 break
@@ -640,7 +663,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
         if expected.view_type is not None:
             checks["view_type"] = expected.view_type in last.view_types
         if expected.answer_contains is not None:
-            checks["answer"] = expected.answer_contains in (last.answer or "")
+            checks["answer"] = _answer_contains(last.answer or "", expected.answer_contains)
         if expected.listing_contains is not None:
             checks["listing"] = expected.listing_contains in (last.listing or "")
         if expected.chart_mark is not None:

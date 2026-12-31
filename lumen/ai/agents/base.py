@@ -5,7 +5,6 @@ from typing import Any
 import panel as pn
 import param
 
-from panel.chat import ChatInterface
 from panel.viewable import Viewer
 from panel_material_ui.chat import ChatMessage
 
@@ -69,10 +68,6 @@ class Agent(Viewer, ToolUser, ContextProvider):
             state.config = Config(raise_with_notifications=True)
         else:
             state.config.raise_with_notifications = True
-
-    async def _interface_callback(self, contents: list | str, user: str, instance: ChatInterface):
-        await self.respond(contents)
-        self._retries_left = 1
 
     @property
     def _steps_layout(self):

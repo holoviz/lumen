@@ -7,7 +7,9 @@ from abc import abstractmethod
 from collections.abc import Iterable, Iterator
 from functools import partial
 from types import FunctionType
-from typing import Any, Self, final
+from typing import (
+    Any, Self, final, overload,
+)
 
 import panel as pn
 import param
@@ -365,7 +367,13 @@ class TaskGroup(Task):
     def __iter__(self) -> Iterator[Task]:
         return iter(self._tasks)
 
-    def __getitem__(self, index) -> Task:
+    @overload
+    def __getitem__(self, index: int) -> Task: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[Task]: ...
+
+    def __getitem__(self, index: int | slice) -> Task | list[Task]:
         return self._tasks[index]
 
     def __contains__(self, value: Any):
@@ -638,7 +646,7 @@ class TaskGroup(Task):
         self._view[:] = list(self._view) + list(other._view)
         self.context = merge_contexts(LWW, [self.context, other.context])
         self.out_context = merge_contexts(LWW, [self.context, self.out_context])
-        self.history += [h for h in other.history if h not in self.history]
+        self.history += [h for h in other.history if h not in self.history]  # pyright: ignore[reportOperatorIssue]
         self._init_views()
         return self
 
@@ -1479,11 +1487,11 @@ class ActorTask(ExecutableTask):
             self._add_outputs(views, out_context)
 
     @property
-    def input_schema(self):
+    def input_schema(self):  # pyright: ignore[reportIncompatibleVariableOverride]
         return self.actor.input_schema
 
     @property
-    def output_schema(self):
+    def output_schema(self):  # pyright: ignore[reportIncompatibleVariableOverride]
         return self.actor.output_schema
 
     async def _update_spec(self, *events: param.parameterized.Event):

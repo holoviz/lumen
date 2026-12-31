@@ -1,3 +1,4 @@
+import contextlib
 import json
 
 from pathlib import Path
@@ -959,6 +960,36 @@ class TestDocumentListAgentIntegration:
         # Should return unique, sorted filenames
         assert items == {"Documents": ["readme.md", "schema.md"]}
 
+    @pytest.mark.parametrize("catalog_metadata", [None, [{"filename": "other.md", "content": "Other"}]])
+    async def test_document_list_row_preview_falls_back_to_visible_chunks(self, catalog_metadata):
+        metaset = Metaset(
+            query="test",
+            catalog={},
+            docs=[
+                DocumentChunk(filename="readme.md", text="chunk 1", similarity=0.9),
+                DocumentChunk(filename="readme.md", text="chunk 2", similarity=0.8),
+                DocumentChunk(filename="schema.md", text="chunk 3", similarity=0.7),
+            ]
+        )
+        context = {"metaset": metaset}
+        if catalog_metadata is not None:
+            context["source_catalog"] = SimpleNamespace(_available_metadata=catalog_metadata)
+        row_content = DocumentListAgent()._create_row_content(context, "Documents")
+
+        preview = row_content({"Documents": "readme.md"})
+        assert preview[0].object == "chunk 1\n\nchunk 2"
+        assert row_content({"Documents": "missing.md"}).object == "*No preview available*"
+
+    async def test_document_list_row_preview_uses_catalog_content(self):
+        metaset = Metaset(
+            query="test", catalog={}, docs=[DocumentChunk(filename="readme.md", text="chunk 1", similarity=0.9)]
+        )
+        catalog = SimpleNamespace(_available_metadata=[{"filename": "readme.md", "content": "Full text"}])
+        row_content = DocumentListAgent()._create_row_content(
+            {"metaset": metaset, "source_catalog": catalog}, "Documents"
+        )
+        assert row_content({"Documents": "readme.md"})[0].object == "Full text"
+
     async def test_document_list_agent_no_docs(self):
         """Test that DocumentListAgent doesn't apply when no docs."""
         # Metaset without docs
@@ -1630,3 +1661,71 @@ async def test_sql_revise_without_op_replaces_a_line_with_a_cast(llm):
         SQLAgent(llm=llm), "Use b", [], {}, spec="SELECT a::INT AS a\nFROM t", language="sql"
     )
     assert revised == "SELECT b::INT AS a\nFROM t"
+
+
+class _CompilingDbtClient:
+
+    def __init__(self, sql):
+        self.sql = sql
+
+    @contextlib.asynccontextmanager
+    async def session(self):
+        yield
+
+    async def compile_sql(self, **kwargs):
+        return self.sql
+
+
+def _dbtsl_agent(llm, sql, slug="revenue_by_region"):
+    from lumen.ai.agents.dbtsl import DbtslAgent, DbtslQueryParams
+
+    source = DuckDBSource(tables={"orders": "SELECT * FROM (VALUES ('a', 1), ('b', 2)) AS t(region, revenue)"})
+    agent = DbtslAgent(llm=llm, source=source, environment_id=1)
+    llm.set_responses([
+        DbtslQueryParams(chain_of_thought="Sum revenue.", expr_slug=slug, metrics=["revenue"], group_by=["region"], limit=10)
+    ] * 3)
+    agent._instantiate_client = lambda **kwargs: _CompilingDbtClient(sql)
+    return agent, source
+
+
+async def test_dbtsl_agent_respond_keeps_metrics_and_adds_table_catalog(llm):
+    from lumen.ai.schemas import DbtslMetaset, Metaset
+
+    agent, source = _dbtsl_agent(llm, "SELECT region, SUM(revenue) AS revenue FROM orders GROUP BY region")
+    dbtsl_metaset = DbtslMetaset(query="Revenue?", metrics={})
+    _, outputs = await agent.respond(
+        [{"role": "user", "content": "Revenue by region?"}], {"source": source, "dbtsl_metaset": dbtsl_metaset}
+    )
+    assert outputs["dbtsl_metaset"] is dbtsl_metaset
+    assert isinstance(outputs["metaset"], Metaset)
+    assert outputs["table"] == "revenue_by_region"
+    assert outputs["sql"].startswith("SELECT region")
+    assert len(outputs["pipeline"].data) == 2
+
+
+@pytest.mark.parametrize("sql", [
+    "DROP TABLE orders",
+    "SELECT 1; DELETE FROM orders",
+    "INSERT INTO orders VALUES ('c', 3)",
+])
+async def test_dbtsl_agent_rejects_non_read_only_sql_before_materializing(llm, sql):
+    agent, source = _dbtsl_agent(llm, sql)
+    with (
+        patch.object(source, "create_sql_expr_source") as create,
+        patch("asyncio.sleep", AsyncMock()),
+        pytest.raises(RetriesExceededError),
+    ):
+        await agent._create_valid_query([{"role": "user", "content": "Revenue?"}], {"dbtsl_metaset": None})
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("slug, expected", [
+    ('x" AS (SELECT 1); DROP TABLE orders; --', "x_as_select_1_drop_table_orders"),
+    ("Monthly Revenue!", "monthly_revenue"),
+    ("2024", "dbtsl_2024"),
+    ("!!!", "dbtsl"),
+    ("orders", "orders_derived_1"),
+])
+def test_dbtsl_agent_reduces_slug_to_a_fresh_identifier(llm, slug, expected):
+    agent, _ = _dbtsl_agent(llm, "SELECT 1")
+    assert agent._safe_expr_slug(slug) == expected

@@ -25,9 +25,8 @@ class ContextModel(TypedDict):
 @dataclass(frozen=True)
 class AccumulateSpec:
     from_key: str
-    # how to extend: either "accumulate" a list or a callable that takes a list of all from_key
-    # values and may process them in some way.
-    func: str = Callable[[list[Any]], Any] | Literal["extend"]
+    # a callable that takes a list of all from_key values and may process them in some way
+    func: Callable[[list[Any]], Any] = list
     # provide to remove duplicates; can be "value" or a callable(item)->hashable
     dedupe_by: str | Callable[[Any], Any] | None = None
     # if contexts also supply the accumulator field directly, do we include those too?
@@ -122,7 +121,7 @@ class LWW(TypedDict):
 
 
 def merge_contexts(
-    schema: type[TypedDict],
+    schema: type[Mapping[str, Any]],
     contexts: list[Mapping[str, Any]],
     *,
     lww_keys: Iterable[str] | None = None,   # override keys for last-write-wins
@@ -134,7 +133,7 @@ def merge_contexts(
 
     Parameters
     ----------
-    schema: type[TypedDict]
+    schema: type[Mapping[str, Any]]
         The schema to merge the contexts according to.
     contexts: list[Mapping[str, Any]]
         The list of contexts to merge.
@@ -225,7 +224,7 @@ def unwrap_field_type(tp: Any) -> Any:
 def is_typed_dict(tp: Any) -> bool:
     return isinstance(tp, type) and issubclass(tp, dict) and hasattr(tp, "__required_keys__")
 
-def schema_fields(schema: type[TypedDict]) -> dict[str, dict[str, Any]]:
+def schema_fields(schema: type[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
     """
     { key: { 'type': <inner type>, 'required': bool, 'meta': [...] } }
     """
@@ -244,7 +243,7 @@ def _accumulate_from_key(meta: list[Any]) -> str | None:
             return m[1]
     return None
 
-def input_dependency_keys(schema: type[TypedDict]) -> set[str]:
+def input_dependency_keys(schema: type[Mapping[str, Any]]) -> set[str]:
     """
     Keys that, if invalidated, require rerunning a task with this inputs schema.
     Includes the field names themselves PLUS any ('accumulate','<from_key>') sources.

@@ -1,7 +1,8 @@
 import asyncio
 
+from collections.abc import Callable
 from types import FunctionType
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 import param
 
@@ -145,7 +146,7 @@ class FunctionTool(Tool):
 
     @property
     def inputs(self):
-        return TypedDict(f"{self.function.__name__}Inputs", {f: Any for f in self.requires})
+        return TypedDict(f"{self.function.__name__}Inputs", {f: Any for f in self.requires})  # pyright: ignore[reportGeneralTypeIssues]
 
     async def respond(
         self, messages: list[Message], context: TContext, **kwargs: dict[str, Any]
@@ -158,12 +159,13 @@ class FunctionTool(Tool):
         if any(field not in self.requires and field not in kwargs for field in self._model.model_fields):
             model_kwargs = await self._invoke_prompt("main", messages, context, response_model=self._model, max_retries=3)
         arguments = dict(model_kwargs, **{k: context[k] for k in self.requires}, **kwargs)
-        if param.parameterized.iscoroutinefunction(self.function):
-            result = await self.function(**arguments)
+        function = cast(Callable, self.function)
+        if param.parameterized.iscoroutinefunction(function):
+            result = await function(**arguments)
         elif self.run_in_thread:
-            result = await asyncio.to_thread(self.function, **arguments)
+            result = await asyncio.to_thread(function, **arguments)
         else:
-            result = self.function(**arguments)
+            result = function(**arguments)
         if isinstance(result, (View, Viewable)):
             return [result], {}
         elif self.render_output:

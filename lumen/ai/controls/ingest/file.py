@@ -344,7 +344,7 @@ class FileSourceControls(BaseSourceControls):
                     if source is None:
                         source_id = f"{self.source_name_prefix}{self._count:06d}"
                         source = DuckDBSource(uri=":memory:", ephemeral=True, name=source_id, tables={})
-                        self._count += 1
+                        self._count += 1  # pyright: ignore[reportOperatorIssue]
                 table_name = card.alias
                 filename = f"{card.filename}.{card.extension}"
                 source.metadata.setdefault(table_name, {})["filename"] = filename

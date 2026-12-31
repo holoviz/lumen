@@ -468,7 +468,7 @@ class Metaset:
                 details = ()
                 continue
             stats = self.get_stats(slug)
-            if stats is not None and stats.method in (SAMPLED, ESTIMATED) and detail == "full":
+            if stats is not None and stats.method in (SAMPLED, ESTIMATED) and detail == "full":  # pyright: ignore[reportPossiblyUnboundVariable]
                 uncertain = True
             if stats is None or stats.method == TYPES_ONLY:
                 degraded = degraded or bool(entry.columns or (stats and stats.columns))
@@ -792,7 +792,7 @@ class DbtslMetadata:
     name: str
     similarity: float
     description: str | None = None
-    dimensions: dict[str, list] = field(default_factory=dict)
+    dimensions: dict[str, dict] = field(default_factory=dict)
     queryable_granularities: list[str] = field(default_factory=list)
 
     def __str__(self) -> str:

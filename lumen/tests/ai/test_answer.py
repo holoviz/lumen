@@ -11,6 +11,7 @@ import warnings
 from typing import Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import holoviews as hv
 import pandas as pd
 import panel as pn
 import pytest
@@ -44,6 +45,7 @@ from lumen.ai.coordinator.planner import make_plan_model
 from lumen.ai.editors import VegaLiteEditor
 from lumen.ai.models import ReplaceLine, RetrySpec
 from lumen.ai.report import ActorTask, TaskGroup
+from lumen.ai.selection import _axes
 from lumen.ai.sharing import sharing
 from lumen.ai.usage import Usage, record_usage
 from lumen.config import SOURCE_TABLE_SEPARATOR
@@ -2350,6 +2352,79 @@ def test_a_tap_on_a_map_with_a_time_slider_picks_the_step_on_screen():
     answer._streams[-1].event(x=0.9, y=0.1)
     (row,) = answer.selection.to_dict("records")
     assert (row["lon"], row["lat"], row["v"]) == (1.0, 0.0, 1.0)
+
+
+def test_a_chart_with_a_slider_and_no_x_or_y_reads_its_axes_from_the_step_on_screen():
+    frame = pd.DataFrame({
+        "lon": [1.0, 2.0, 3.0, 4.0], "lat": [5.0, 6.0, 7.0, 8.0],
+        "mag": [4.5, 5.5, 4.7, 5.6], "mag_class": ["Light", "Moderate", "Light", "Moderate"],
+    })
+    pipeline = Pipeline(source=read({"quakes": frame}), table="quakes")
+    view = hvPlotView(pipeline=pipeline, kind="points", c="mag", groupby=["mag_class"])
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    answer.__panel__()
+    stream = answer._streams[-1]
+    # Before any step is drawn there are no axes to read, so a tap selects nothing
+    stream.event(x=3.9, y=7.9)
+    assert answer.selection is None
+    view._panel.object["Moderate"]
+    stream.event(x=3.9, y=7.9)
+    (row,) = answer.selection.to_dict("records")
+    assert (row["lon"], row["lat"], row["mag_class"]) == (4.0, 8.0, "Moderate")
+
+
+def test_the_axes_of_a_step_drawn_over_tiles_are_the_datas_not_the_tiles():
+    points = pd.DataFrame({"lon": [1.0, 2.0], "lat": [3.0, 4.0], "kind": ["a", "b"]})
+    dmap = hv.DynamicMap(
+        lambda kind: hv.Tiles() * hv.Points(points[points.kind == kind], ["lon", "lat"]), kdims="kind",
+    ).redim.values(kind=["a", "b"])
+    assert _axes(dmap) is None
+    dmap["a"]
+    assert _axes(dmap) == ("lon", "lat")
+
+
+@pytest.mark.parametrize("by", ["c", ["c", "d"]])
+def test_a_tap_on_a_slider_chart_split_by_category_reads_the_axes_of_a_layer(by):
+    frame = pd.DataFrame({
+        "lon": [1.0, 2.0, 3.0, 4.0], "lat": [5.0, 6.0, 7.0, 8.0],
+        "g": ["a", "a", "b", "b"], "c": ["x", "y", "x", "y"], "d": ["p", "q", "p", "q"],
+    })
+    pipeline = Pipeline(source=read({"t": frame}), table="t")
+    view = hvPlotView(pipeline=pipeline, kind="points", groupby=["g"], by=by)
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    answer.__panel__()
+    view._panel.object["b"]
+    answer._streams[-1].event(x=3.9, y=7.9)
+    (row,) = answer.selection.to_dict("records")
+    assert (row["lon"], row["lat"]) == (4.0, 8.0)
+
+
+def test_a_tap_on_a_slider_chart_with_a_category_axis_selects_nothing():
+    frame = pd.DataFrame({"category": ["A", "B", "A", "B"], "value": [1.0, 2.0, 3.0, 4.0], "g": ["a", "a", "b", "b"]})
+    pipeline = Pipeline(source=read({"t": frame}), table="t")
+    view = hvPlotView(pipeline=pipeline, kind="scatter", x="category", y="value", groupby=["g"])
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    answer.__panel__()
+    view._panel.object["a"]
+    answer._streams[-1].event(x=0.5, y=1.0)
+    assert answer.selection is None
+
+
+def test_a_tap_on_a_slider_chart_skips_rows_without_a_position():
+    frame = pd.DataFrame({"lon": [1.0, 2.0, None], "lat": [5.0, None, 7.0], "g": ["a", "a", "b"]})
+    pipeline = Pipeline(source=read({"t": frame}), table="t")
+    view = hvPlotView(pipeline=pipeline, kind="points", groupby=["g"])
+    answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
+    answer.__panel__()
+    view._panel.object["a"]
+    answer._streams[-1].event(x=2.0, y=5.0)
+    (row,) = answer.selection.to_dict("records")
+    assert (row["lon"], row["lat"]) == (1.0, 5.0)
+    # Every row of this step lacks a position, so there is nothing to pick
+    view._panel.object["b"]
+    answer.selection = None
+    answer._streams[-1].event(x=1.0, y=7.0)
+    assert answer.selection is None
 
 
 async def test_ask_about_sends_the_rows_and_the_answer_before(llm, frame_source):

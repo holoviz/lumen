@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import (
-    TYPE_CHECKING, Any, Literal, NotRequired, TypedDict,
+    TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast,
 )
 from urllib.parse import urlsplit
 
@@ -139,7 +139,7 @@ def inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
     """Resolve local ``$ref``s so providers that reject ``$defs`` (e.g. Gemini) accept the schema."""
     defs = schema.get("$defs", {})
 
-    def resolve(node):
+    def resolve(node) -> Any:
         if isinstance(node, dict):
             ref = node.get("$ref")
             if isinstance(ref, str) and ref.startswith("#/$defs/"):
@@ -186,6 +186,7 @@ LLM_PROVIDERS = {
     'mlx': 'MLX',
     'litellm': 'LiteLLM',
     'openrouter': 'OpenRouter',
+    'orcarouter': 'OrcaRouter',
     'kilo': 'Kilo',
     'codex-cli': 'CodexCli',
     'claude-code': 'ClaudeCode',
@@ -566,12 +567,12 @@ class Llm(param.Parameterized):
             return await self.run_client(model_spec, messages, **kwargs)
         started = time.perf_counter()
         model = model_spec.get("model", "unknown") if isinstance(model_spec, dict) else self.model_kwargs.get(model_spec, {}).get("model", str(model_spec))
-        try:
-            with self.capture_usage() as usage:
-                result = await self.run_client(model_spec, messages, **kwargs)
-        except Exception as exc:
-            record_trace(self, ModelCall(model, messages, None, time.perf_counter() - started, repr(exc), usage.records))
-            raise
+        with self.capture_usage() as usage:
+            try:
+                result: Any = await self.run_client(model_spec, messages, **kwargs)
+            except Exception as exc:
+                record_trace(self, ModelCall(model, messages, None, time.perf_counter() - started, repr(exc), usage.records))
+                raise
         if not kwargs.get("stream") or not hasattr(result, "__aiter__"):
             record_trace(self, ModelCall(model, messages, result, time.perf_counter() - started, usage=usage.records))
             return result
@@ -607,7 +608,7 @@ class Llm(param.Parameterized):
         response_model: type[BaseModel] | None = None,
         model: str | None = None,
         **kwargs
-    ) -> Callable:
+    ) -> partial:
         """Get cached client callable - base or instructor-wrapped depending on response_model."""
         mode = kwargs.pop("mode", self.mode)
 
@@ -1148,7 +1149,7 @@ class Llm(param.Parameterized):
             if hasattr(tool, "_model"):
                 tool_instances[tool.name] = tool  # type: ignore[assignment]
                 if tool_context is not None:
-                    tool_contexts[tool.name] = tool_context
+                    tool_contexts[tool.name] = tool_context  # pyright: ignore[reportFunctionMemberAccess]
                 tool_specs.append(cls._tool_spec_from_tool(tool))  # type: ignore[arg-type]
             else:
                 tool_specs.append(tool)  # type: ignore[arg-type]
@@ -1413,7 +1414,7 @@ class Llm(param.Parameterized):
         if isinstance(tool, FunctionTool):
             if inspect.iscoroutinefunction(tool.function):
                 return await tool.function(**arguments)
-            return await asyncio.to_thread(tool.function, **arguments)
+            return await asyncio.to_thread(cast(Callable, tool.function), **arguments)
         raise TypeError(f"Unsupported tool type for {tool.name!r}: {type(tool)!r}")
 
     async def _run_tool_calls(
@@ -1523,7 +1524,7 @@ class Llm(param.Parameterized):
             earlier = state.results.get(key)
             if earlier is None:
                 earlier = contents[first[key]]
-            contents[i] = DUPLICATE_TOOL_CALL_NOTE + earlier
+            contents[i] = DUPLICATE_TOOL_CALL_NOTE + cast(str, earlier)
 
         if submission is not None:
             rejection = await self._check_submission(state, parsed[submission][1])
@@ -1629,7 +1630,7 @@ class Llm(param.Parameterized):
             return
 
         string = ""
-        chunks = await self.invoke(
+        chunks: Any = await self.invoke(
             messages,
             system=system,
             response_model=response_model,
@@ -2166,7 +2167,7 @@ class _AcpProcess:
         return response["result"]
 
     async def _read(self):
-        async for line in self.process.stdout:
+        async for line in self.process.stdout:  # pyright: ignore[reportOptionalIterable]
             try:
                 message = json.loads(line)
             except json.JSONDecodeError:
@@ -2592,7 +2593,7 @@ class OpenAI(Llm, OpenAIMixin):
         if self.api == "responses":
             mode = self._resolve_openai_mode(mode)
         if self.interceptor:
-            self.interceptor.patch_client(base_client, mode="store_inputs")
+            self.interceptor.patch_client(base_client, mode="store_inputs")  # pyright: ignore[reportCallIssue]
         wrapped = instructor.from_openai(base_client, mode=mode)
         if self.interceptor:
             self.interceptor.patch_client_response(wrapped)
@@ -2918,7 +2919,7 @@ class AzureOpenAI(Llm, AzureOpenAIMixin):
 
     def _create_instructor_client(self, base_client: Any, mode: Mode) -> Any:
         if self.interceptor:
-            self.interceptor.patch_client(base_client, mode="store_inputs")
+            self.interceptor.patch_client(base_client, mode="store_inputs")  # pyright: ignore[reportCallIssue]
         wrapped = super()._create_instructor_client(base_client, mode)
         if self.interceptor:
             self.interceptor.patch_client_response(wrapped)
@@ -3091,7 +3092,7 @@ class Anthropic(Llm, AnthropicMixin):
         response_model: type[BaseModel] | None = None,
         model: str | None = None,
         **kwargs
-    ) -> Callable:
+    ) -> partial:
         mode = kwargs.pop("mode", self.mode)
 
         if self._base_client is None:
@@ -3131,7 +3132,7 @@ class Anthropic(Llm, AnthropicMixin):
                 content_blocks: list[dict[str, Any]] = []
                 if msg.get("content"):
                     content_blocks.append({"type": "text", "text": msg["content"]})
-                for tc in msg["tool_calls"]:
+                for tc in msg.get("tool_calls", []):
                     name, args, call_id = self._parse_tool_call(tc)
                     content_blocks.append({
                         "type": "tool_use",
@@ -3707,7 +3708,7 @@ class Google(Llm, GenAIMixin):
             # Model message containing tool calls → function_call parts
             if role == "model" and message.get("tool_calls"):
                 parts = []
-                for tc in message["tool_calls"]:
+                for tc in message.get("tool_calls", []):
                     name, args, _ = cls._parse_tool_call(tc)
                     part: dict[str, Any] = {"function_call": {"name": name, "args": args}}
                     # Preserve thought_signature required by Gemini 3 models
@@ -4532,6 +4533,67 @@ class OpenRouter(OpenAI):
 
     def models(self) -> set[str]:
         """Return the set of available model identifiers from OpenRouter."""
+        headers = {}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        response = requests.get(
+            f"{self.endpoint.rstrip('/')}/models",
+            headers=headers,
+            timeout=5,
+        )
+        if response.status_code != 200:
+            return set()
+
+        return {
+            model["id"]
+            for model in response.json().get("data", [])
+            if model.get("id")
+        }
+
+
+class OrcaRouter(OpenAI):
+    """
+    An LLM implementation using the OrcaRouter API.
+
+    OrcaRouter provides an OpenAI-compatible endpoint that routes requests to
+    models from multiple providers. Set the ``ORCAROUTER_API_KEY`` environment
+    variable or pass ``api_key`` directly. The provider is auto-detected when
+    ``ORCAROUTER_API_KEY`` is present, or can be selected explicitly with
+    ``--provider orcarouter``.
+    """
+
+    api_key_env_var: str = PROVIDER_ENV_VARS["orcarouter"]
+
+    display_name = param.String(
+        default="OrcaRouter",
+        constant=True,
+        doc="Display name for UI",
+    )
+
+    endpoint = param.String(
+        default="https://api.orcarouter.ai/v1",
+        doc="The OrcaRouter API endpoint.",
+    )
+
+    model_kwargs = param.Dict(default={
+        "default": {"model": "orcarouter/auto"},
+    })
+
+    select_models = param.List(default=[
+        "orcarouter/auto",
+        "orcarouter/free",
+        "orcarouter/fusion",
+        "orcarouter/fusion-mini",
+        "orcarouter/fusion-flash",
+        "openai/gpt-6.1-sol",
+        "anthropic/claude-sonnet-5.5",
+        "google/gemini-3.1-pro-preview",
+        "deepseek/deepseek-v4.1-flash",
+    ], constant=True, doc="Available OrcaRouter models for selection dropdowns.")
+
+    def models(self) -> set[str]:
+        """Return the set of available model identifiers from OrcaRouter."""
         headers = {}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"

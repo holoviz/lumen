@@ -10,15 +10,15 @@ Select the agent that will provide the user with the output they requested. You 
 Here's the choice of experts and their uses:
 {% for agent in agents %}
 - `{{ agent | normalized_name }}`
-  Provides: {{ agent.provides }}
+  Provides: {{ provides[agent | normalized_name] }}
   Info: {{ agent.purpose.strip().split() | join(' ') }}
 {% endfor %}
 {% if tools -%}
 Here's a list of tools:
 {% for tool in tools %}
 - `{{ tool | normalized_name }}`
-  Requires: {{ tool.requires }}
-  Provides: {{ tool.provides }}
+  Requires: {{ requires[tool | normalized_name] }}
+  Provides: {{ provides[tool | normalized_name] }}
   Info: {{ tool.purpose.strip().split() | join(' ') }}
 {% endfor %}
 {%- endif %}

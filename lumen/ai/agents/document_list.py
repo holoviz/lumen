@@ -48,18 +48,21 @@ class DocumentListAgent(BaseListAgent):
                 return Markdown("*No preview available*")
 
             filename = row[self._column_name]
-
-            # Check if we have raw PDF bytes in the source catalog
+            meta = None
             if source_catalog:
-                for meta in source_catalog._available_metadata:
-                    if meta["filename"] == filename and "raw_bytes" in meta:
-                        return PDF(meta["raw_bytes"], height=500, max_width=1200, sizing_mode="stretch_width")
+                meta = next(
+                    (meta for meta in source_catalog._available_metadata if meta["filename"] == filename), None
+                )
+            if meta is not None and "raw_bytes" in meta:
+                return PDF(meta["raw_bytes"], height=500, max_width=1200, sizing_mode="stretch_width")
 
-            # Fall back to markdown preview from extracted content
-            for meta in source_catalog._available_metadata:
-                if meta["filename"] == filename:
-                    full_content = meta.get("content")
-                    break
+            if meta is not None and meta.get("content"):
+                full_content = meta["content"]
+            else:
+                chunks = [doc.text for doc in metaset.docs or [] if doc.filename == filename]
+                if not chunks:
+                    return Markdown("*No preview available*")
+                full_content = "\n\n".join(chunks)
 
             return Column(
                 Markdown(full_content, sizing_mode='stretch_width'),

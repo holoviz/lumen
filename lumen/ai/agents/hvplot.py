@@ -198,7 +198,7 @@ class hvPlotAgent(BaseViewAgent):
             spec["x"] = labels[0]
         # Longitude and latitude covering every pair once are a grid, which
         # points draw as a cloud of dots with no value on them
-        if (
+        if (  # pyright: ignore[reportGeneralTypeIssues]
             spec.get("kind") in ("points", "scatter") and _is_lon_lat(spec, data)
             and not is_geodataframe(data) and len(data) > 1
             and data[x].nunique() * data[y].nunique() == len(data)
@@ -265,7 +265,7 @@ class hvPlotAgent(BaseViewAgent):
             frames *= max(data[column].nunique(), 1)
         # Rasterizing and datashading need datashader, which is not a dependency
         datashader = importlib.util.find_spec("datashader") is not None
-        if datashader and spec.get("kind") in GRIDDED_KINDS and len(data) / frames > GRID_RASTERIZE_CELLS:
+        if datashader and spec.get("kind") in GRIDDED_KINDS and len(data) / frames > GRID_RASTERIZE_CELLS:  # pyright: ignore[reportGeneralTypeIssues]
             # Counted per frame: each slider step draws one frame's cells
             spec["rasterize"] = True
         if datashader and len(data) > 20000 and spec["kind"] in ("line", "scatter", "points"):

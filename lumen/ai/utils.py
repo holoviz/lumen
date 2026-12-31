@@ -121,13 +121,12 @@ def fuse_messages(messages: list[dict], max_user_messages: int = 2) -> list[dict
     if user_indices:
         first_user_index = user_indices[0] if len(user_indices) <= max_user_messages else user_indices[-max_user_messages]
         last_user_index = user_indices[-1]
-        last_user_message = messages[last_user_index]
     else:
         first_user_index = 0
         last_user_index = -1
     history_messages = messages[first_user_index:last_user_index]
     if not history_messages:
-        return [last_user_message] if user_indices else []
+        return [messages[last_user_index]] if user_indices else []
     formatted_history = "\n\n".join(
         f"{msg['role'].capitalize()}: {content_to_text(msg['content'])}"
         for msg in history_messages
@@ -137,7 +136,7 @@ def fuse_messages(messages: list[dict], max_user_messages: int = 2) -> list[dict
         "role": "system",
         "content": f"<Chat History>\n{formatted_history}\n</Chat History>"
     }
-    return [system_prompt] if last_user_index == -1 else [system_prompt, last_user_message]
+    return [system_prompt] if last_user_index == -1 else [system_prompt, messages[last_user_index]]
 
 
 def get_template_loader(
@@ -650,7 +649,7 @@ def describe_data_sync(
 
     for col in df.columns:
         if isinstance(df[col].iloc[0], pd.Timestamp):
-            df[col] = pd.to_datetime(df[col])
+            df[col] = pd.to_datetime(df[col])  # pyright: ignore[reportCallIssue]
 
     describe_df = df.describe(percentiles=[])
     columns_to_drop = ["min", "max", "count", "top", "freq"] # present if any numeric or object
@@ -688,7 +687,7 @@ def describe_data_sync(
     # Low-cardinality integer columns (e.g. status codes, ratings)
     for col in df.select_dtypes(include=["int64"]).columns:
         nunique = df[col].nunique()
-        if nunique <= 10:
+        if nunique <= 10:  # pyright: ignore[reportGeneralTypeIssues]
             if col not in df_describe_dict:
                 df_describe_dict[col] = {}
             unique_values = sorted(df[col].dropna().unique().tolist())
@@ -743,8 +742,8 @@ def describe_data_sync(
     n_rows, n_cols = shape
 
     # Add head and tail samples (2 rows each); deduplicate if identical
-    head_sample = df.head(2).to_dict('records')
-    tail_sample = df.tail(2).to_dict('records')
+    head_sample = df.head(2).to_dict('records')  # pyright: ignore[reportCallIssue]
+    tail_sample = df.tail(2).to_dict('records')  # pyright: ignore[reportCallIssue]
 
     summary = {
         "n_cells": size,
@@ -1894,7 +1893,7 @@ def column_tooltips(sql_query: str, dialect: str | None, columns: tuple[str, ...
             traced = select.copy()
             traced.expressions[i] = projection.as_(name)
         try:
-            node = lineage(name, traced, schema=None, dialect=dialect)
+            node = lineage(name, traced, schema=None, dialect=dialect)  # pyright: ignore[reportCallIssue]
         except sqlglot.errors.SqlglotError:
             continue
         root = _root_expression(node)

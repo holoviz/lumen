@@ -12,7 +12,9 @@ from panel.widgets.base import WidgetBase
 
 from ..base import MultiTypeComponent
 from ..state import state
-from ..util import disallow_refs, is_ref, resolve_module_reference
+from ..util import (
+    disallow_refs, is_ref, refuse_file_path, resolve_module_reference,
+)
 
 if TYPE_CHECKING:
     from panel.viewable import Viewable
@@ -327,6 +329,7 @@ class Widget(Variable):
         deserialized = {}
         for k, v in params.items():
             if k in widget_type.param:
+                refuse_file_path(f"Widget variable {self.name!r}", k, widget_type.param[k], v)
                 try:
                     v = widget_type.param[k].deserialize(v)
                 except Exception:

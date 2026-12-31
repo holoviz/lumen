@@ -10,7 +10,7 @@ import traceback
 
 from copy import deepcopy
 from io import BytesIO, StringIO
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import param
 import vl_convert as vlc
@@ -235,7 +235,7 @@ class LumenEditor(Viewer):
             spec = {"type": "panel", "object": spec}
         if pipeline is not None and 'pipeline' in spec:
             del spec['pipeline']
-        return type(component).from_spec(spec, pipeline=pipeline)
+        return cast(type[View], type(component)).from_spec(spec, pipeline=pipeline)
 
     @classmethod
     def validate_spec(cls, spec):
@@ -404,7 +404,7 @@ class VegaLiteEditor(LumenEditor):
         spec_dict = dict(spec_dict, spec=spec)
         if pipeline is not None:
             spec_dict.pop('pipeline')
-        return type(component).from_spec(spec_dict, pipeline=pipeline)
+        return cast(type[View], type(component)).from_spec(spec_dict, pipeline=pipeline)
 
     @staticmethod
     def _supplies_geometry(data: dict) -> bool:
@@ -496,7 +496,7 @@ class DeckGLEditor(LumenEditor):
         spec_dict = dict(spec_dict, spec=spec)
         if pipeline is not None:
             spec_dict.pop('pipeline', None)
-        return type(component).from_spec(spec_dict, pipeline=pipeline)
+        return cast(type[View], type(component)).from_spec(spec_dict, pipeline=pipeline)
 
     @classmethod
     def validate_spec(cls, spec: dict[str, Any]) -> dict[str, Any]:
@@ -608,7 +608,7 @@ class AnalysisOutput(LumenEditor):
 
     async def _rerun(self, event):
         if inspect.iscoroutinefunction(self.analysis.__call__):
-            view = await self.analysis(self.pipeline, self.context)
+            view = await self.analysis(self.pipeline, self.context)  # pyright: ignore[reportOptionalCall, reportGeneralTypeIssues]
         else:
             view = await asyncio.to_thread(self.analysis, self.pipeline, self.context)
         view = as_panel(view)
@@ -684,7 +684,7 @@ class SQLEditor(LumenEditor):
             elif col_schema.get("format") == "datetime":
                 return "calendar_month"
             return "text_fields"
-        return self._filter_icons.get(col_type, "help")
+        return self._filter_icons.get(col_type or "", "help")
 
     def _filter_tooltip(self, col_schema: dict[str, Any]) -> str:
         # Hover hint showing the column's filterable range (min .. max) or, for
@@ -883,7 +883,7 @@ class MultiChartEditor(LumenEditor):
         # failing the export of the ones that did.
         editors = [editor for editor in self.chart_editors if editor.spec]
         if fmt == "yaml":
-            return StringIO("---\n".join(editor.spec for editor in editors))
+            return StringIO("---\n".join(cast(str, editor.spec) for editor in editors))
         if fmt == "html":
             # Rebuilt rather than saved live: the live stack caches panes
             # rendered in the dashboard theme.
