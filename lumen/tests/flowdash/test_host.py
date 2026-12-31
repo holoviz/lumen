@@ -392,6 +392,9 @@ def test_column_check_refuses_columns_missing_in_every_case(dialect, sql):
 async def test_a_failed_probe_rewrite_does_not_hold_the_sources_lock(source, monkeypatch):
     from lumen.transforms.sql import SQLLimit
 
+    # The test is about the lock, not the engine's speed: a loaded runner must not turn the second probe into a timeout.
+    monkeypatch.setattr(checks_module, "PROBE_TIMEOUT", 60)
+
     def broken(self, sql):
         raise ValueError("cannot rewrite")
 

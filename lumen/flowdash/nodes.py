@@ -75,7 +75,7 @@ from panel_flowdash.util import is_failure
 from ..data import predicates as P
 from ..data.predicates import Range
 from ..data.relations import OuterRelations
-from ..data.sql import _legal_order
+from ..data.sql import _legal_order, is_sql_server
 from ..data.utils import ANSI_ESCAPE
 from ..pipeline import (
     ROW_CEILING, Pipeline, SQLPlan, distinct_sql,
@@ -220,6 +220,12 @@ _SESSION_CACHES: weakref.WeakKeyDictionary[Any, dict[str, weakref.WeakKeyDiction
 # Bumped when a source's shared entries are dropped, so a read that started earlier
 # cannot store its rows afterwards.
 _GENERATIONS: weakref.WeakKeyDictionary[Source, int] = weakref.WeakKeyDictionary()
+# Metric column schemas from LIMIT 0 queries, shared across sessions per root source
+# while the source's token, caches and write revision stay unchanged.
+_METRIC_SCHEMA_CACHE_SIZE = 512
+_METRIC_SCHEMAS: weakref.WeakKeyDictionary[Source, OrderedDict[tuple, tuple[tuple, dict[str, Any]]]] = (
+    weakref.WeakKeyDictionary()
+)
 # The shared entries each pipeline's rows went into or came from, so replacing the
 # pipeline drops them without rebuilding its SQL on what may be an obsolete source.
 _SHARED_KEYS: weakref.WeakKeyDictionary[Pipeline, list[tuple[weakref.ref, Any]]] = (
@@ -374,6 +380,7 @@ def _forget_source_caches(source: Any) -> None:
     with _SOURCE_CACHE_LOCK:
         for target in lineage:
             _GENERATIONS[target] = _GENERATIONS.get(target, 0) + 1
+            _METRIC_SCHEMAS.pop(target, None)
         for stores in list(_SESSION_CACHES.values()):
             for store in stores.values():
                 for target in lineage:
@@ -688,6 +695,8 @@ def _derived_table(sql: str, dialect: str) -> str:
     Server a top-level ORDER BY gets ``OFFSET 0 ROWS``, without which it
     refuses one there; elsewhere ``sql`` is unchanged.
     """
+    if not is_sql_server(dialect):
+        return sql
     try:
         tree = sqlglot.parse_one(sql, read=dialect)
     except sqlglot.errors.SqlglotError:
@@ -2427,7 +2436,7 @@ class LumenNode(Viewer):
         return self._object
 
     def __panel__(self):
-        return pn.panel(self._render)
+        return pn.ui.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
 
 
 class GlobalFilterTarget:
@@ -3018,9 +3027,6 @@ class PipelineNode(GlobalFilterTarget, LumenNode):
         preview = fetch(self._shown(pipeline), PREVIEW_ROWS)
         return data_table(preview)
 
-    def __panel__(self):
-        return pn.ui.ParamMethod(self._render, lazy=True, sizing_mode="stretch_both")
-
 
 @register(
     component=True, page=False, title="Lumen Table", icon="table_chart",
@@ -3119,17 +3125,31 @@ class FilterNode(PipelineNode):
 
     _waiting = "Waiting for a pipeline and a field"
 
+    def __init__(self, **params):
+        self.matched_values: list[tuple[str, str]] = []
+        super().__init__(**params)
+
     @param.depends("pipeline", "value", "selection", "field", watch=True, on_init=True)
     def _refresh(self, *events):
         super()._refresh()
 
     def _resolve(self) -> Pipeline | None:
         if self.pipeline is None or not (self.field or self.selection is not None):
+            self.matched_values = []
             return None
         limit = row_ceiling(self.editor)
         pipeline = self.pipeline
+        self.matched_values = []
         if self.field:
-            pipeline = filtered_pipeline(pipeline, self.field, self.value, limit)
+            value = self.value
+            if filter_value(value) and (isinstance(value, str) or (isinstance(value, list) and any(isinstance(v, str) for v in value))):
+                from .choices import match_filter_value
+
+                value, matched = match_filter_value(
+                    pipeline, self.field, value, context=self._context, allow_live=False,
+                )
+                self.matched_values = matched
+            pipeline = filtered_pipeline(pipeline, self.field, value, limit)
         if self.selection is not None and not self.selection.empty:
             selection = self.selection
             shapes = [p for p in selection.predicates if p.op == "within"]
@@ -3167,26 +3187,103 @@ def _read_tables(sql: str, source: BaseSQLSource) -> dict[str, list[str]]:
     return read
 
 
-def _metric_schema(metric: Metric, query: Query, pipeline: Pipeline, timeout: float) -> dict[str, Any]:
+def _metric_schema_refs(caches: tuple) -> tuple | None:
+    try:
+        return tuple(None if cache is None else weakref.ref(cache) for cache in caches)
+    except TypeError:
+        return None
+
+
+def _same_metric_caches(refs: tuple, caches: tuple) -> bool:
+    return len(refs) == len(caches) and all(
+        (cache is None) if ref is None else ref() is cache for ref, cache in zip(refs, caches, strict=True)
+    )
+
+
+def _decorate_metric_schema(schema: dict[str, Any], metric: Metric) -> dict[str, Any]:
+    for name, spec in schema.items():
+        field = metric.measures.get(name) or metric.dimensions.get(name)
+        if field is None:
+            continue
+        if field.format:
+            spec["d3_format"] = field.format
+        if field.description:
+            spec["description"] = field.description
+    return schema
+
+
+def _metric_schema(
+    metric: Metric,
+    query: Query,
+    pipeline: Pipeline,
+    timeout: float,
+    *,
+    cache_source: Source | None = None,
+    cache_sql: str | None = None,
+) -> dict[str, Any]:
     """
     The schema of a metric pipeline's columns, from the engine's answer to
     its query without rows, with each measure's and dimension's ``d3_format``
     and ``description``.
     """
-    plan = sql_plan(pipeline)
+    plan = None
+    if cache_sql is None:
+        plan = sql_plan(pipeline)
+        if plan is None:
+            raise ValueError(f"The pipeline of metric {metric.name!r} does not compile to one SQL statement.")
+    target_source = cache_source if cache_source is not None else root_of(query_source_of(pipeline.source))
+    cache_key: tuple | None = None
+    refs: tuple | None = None
+    state = None
+    if (
+        document_read(pipeline.source) is None
+        and not getattr(pipeline.source, "table_params", None)
+        and not (_PRIMED.get() or {})
+        and (state := source_token(target_source)) is not None
+        and (refs := _metric_schema_refs(state[1])) is not None
+    ):
+        revision = target_source._revision() if hasattr(target_source, "_revision") else None
+        if cache_sql is not None:
+            sql_key: Any = cache_sql
+        elif pipeline.source is target_source:
+            sql_key = plan.sql
+        else:
+            tables = getattr(pipeline.source, "tables", None)
+            sql_key = (plan.sql, tables.get(pipeline.table) if isinstance(tables, dict) else None)
+        candidate = (state[0], revision, sql_key, _temporal(pipeline))
+        try:
+            hash(candidate)
+        except TypeError:
+            cache_key = None
+        else:
+            cache_key = candidate
+    if cache_key is not None and state is not None:
+        with _SOURCE_CACHE_LOCK:
+            cached = _METRIC_SCHEMAS.get(target_source)
+            entry = cached.get(cache_key) if cached is not None else None
+            if entry is not None and _same_metric_caches(entry[0], state[1]):
+                cached.move_to_end(cache_key)
+                return _decorate_metric_schema(copy.deepcopy(entry[1]), metric)
     if plan is None:
-        raise ValueError(f"The pipeline of metric {metric.name!r} does not compile to one SQL statement.")
+        plan = sql_plan(pipeline)
+        if plan is None:
+            raise ValueError(f"The pipeline of metric {metric.name!r} does not compile to one SQL statement.")
     frame = execute(pipeline.source, SQLLimit(limit=0, write=pipeline.source.dialect).apply(plan.sql), timeout)
-    schema = get_dataframe_schema(_parse_temporal(pipeline, frame))["items"]["properties"]
-    for name in schema:
-        field = metric.measures.get(name) or metric.dimensions.get(name)
-        if field is None:
-            continue
-        if field.format:
-            schema[name]["d3_format"] = field.format
-        if field.description:
-            schema[name]["description"] = field.description
-    return schema
+    raw_schema = get_dataframe_schema(_parse_temporal(pipeline, frame))["items"]["properties"]
+    if cache_key is not None and refs is not None:
+        with _SOURCE_CACHE_LOCK:
+            # Store only if the source did not change while the LIMIT 0 query ran.
+            now_state = _cache_state(target_source)
+            now_rev = target_source._revision() if hasattr(target_source, "_revision") else None
+            if (
+                now_state is not None
+                and tuple((g, t) for g, _, t in now_state) == cache_key[0]
+                and now_rev == cache_key[1]
+                and _same_metric_caches(refs, tuple(c for _, c, _ in now_state))
+            ):
+                cached = _METRIC_SCHEMAS.setdefault(target_source, OrderedDict())
+                _bounded_set(cached, cache_key, (refs, copy.deepcopy(raw_schema)), _METRIC_SCHEMA_CACHE_SIZE)
+    return _decorate_metric_schema(raw_schema, metric)
 
 
 def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = RESULT_LIMIT,
@@ -3259,7 +3356,11 @@ def metric_pipeline(metric: Metric, source: Source, query: Query, limit: int = R
             sql_transforms=[prefilter, SQLLimit(limit=cap, write=dialect)],
         )
         result = sql if query.limit is None else SQLLimit(limit=query.limit, write=dialect).apply(sql)
-    pipeline.schema = _metric_schema(metric, query, pipeline, timeout)
+    pipeline.schema = _metric_schema(
+        metric, query, pipeline, timeout,
+        cache_source=original,
+        cache_sql=checked if metric.form == "structured" else sql,
+    )
     # The metric's whole result, not capped at ``limit``, for a SQL node to read.
     _set_result_entry(pipeline, [(original, _free_table(source, table or metric.name), result, pipeline.schema), None])
     return pipeline

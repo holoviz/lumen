@@ -1560,3 +1560,215 @@ def test_pending_stats_know_whether_they_are_current(numbers_source, busy_pool, 
     busy_pool.set()
     assert pending.result(10).rows == 8
     assert store.is_current(derived, "v", pending) is (change == "none")
+
+
+class _IntSubclass(int):
+    pass
+
+
+class _CustomBinding:
+    pass
+
+
+@pytest.mark.parametrize("before, after", [
+    ([1], [1.0]),
+    ([1], [True]),
+    ([1.0], [True]),
+    ([0.0], [-0.0]),
+    ([float("nan")], [float("-nan")]),
+    ([1], (1,)),
+    ({"n": 1}, {"n": 1.0}),
+    ({"n": 1}, {"n": True}),
+    ({"n": 0.0}, {"n": -0.0}),
+], ids=[
+    "int-float", "int-bool", "float-bool", "signed-zero", "signed-nan",
+    "list-tuple", "dict-int-float", "dict-int-bool", "dict-signed-zero",
+])
+def test_is_current_distinguishes_python_equal_bindings(numbers_source, busy_pool, before, after):
+    store = TableStatsStore(cache_dir=None)
+    sql = "SELECT $n AS x" if isinstance(before, dict) else "SELECT ? AS x"
+    derived = numbers_source.create_sql_expr_source({"v": sql}, params={"v": before})
+    _, pending = store.compute_within(derived, "v", 0)
+    derived.table_params = {"v": after}
+    assert store.is_current(derived, "v", pending) is False
+    busy_pool.set()
+    pending.result(10)
+
+
+def test_is_current_distinguishes_decimal_numpy_and_tz_bindings(numbers_source, busy_pool):
+    import datetime as dt
+    import decimal
+
+    import numpy as np
+
+    pairs = [
+        ([decimal.Decimal("1")], [decimal.Decimal("1.0")]),
+        ([decimal.Decimal("0.0")], [decimal.Decimal("-0.0")]),
+        ([np.int64(1)], [np.int32(1)]),
+        ([np.int64(1)], [1]),
+        ([np.float64(0.0)], [np.float64(-0.0)]),
+        ([np.datetime64("2026-01-01", "D")], [np.datetime64("2026-01-01", "s")]),
+        (
+            [dt.datetime(2026, 1, 1, 0, 0, tzinfo=dt.timezone.utc)],
+            [dt.datetime(2026, 1, 1, 1, 0, tzinfo=dt.timezone(dt.timedelta(hours=1)))],
+        ),
+    ]
+    store = TableStatsStore(cache_dir=None)
+    for before, after in pairs:
+        derived = numbers_source.create_sql_expr_source({"v": "SELECT ? AS x"}, params={"v": before})
+        _, pending = store.compute_within(derived, "v", 0)
+        assert store.is_current(derived, "v", pending) is True
+        derived.table_params = {"v": after}
+        assert store.is_current(derived, "v", pending) is False, f"{before!r} vs {after!r}"
+    busy_pool.set()
+
+
+def test_is_current_accepts_identical_supported_bindings(numbers_source, busy_pool):
+    import datetime as dt
+    import decimal
+
+    store = TableStatsStore(cache_dir=None)
+    cases = [
+        ("SELECT ? AS x", [1], [1]),
+        ("SELECT ? AS x", [0.0], [0.0]),
+        ("SELECT ? AS x", [float("nan")], [float("nan")]),
+        ("SELECT ? AS x", [decimal.Decimal("1.0")], [decimal.Decimal("1.0")]),
+        ("SELECT ? AS x", [dt.date(2026, 1, 1)], [dt.date(2026, 1, 1)]),
+        ("SELECT $a AS a, $b AS b", {"a": 1, "b": 2}, {"a": 1, "b": 2}),
+    ]
+    for sql, first, second in cases:
+        derived = numbers_source.create_sql_expr_source({"v": sql}, params={"v": first})
+        _, pending = store.compute_within(derived, "v", 0)
+        derived.table_params = {"v": second}
+        assert store.is_current(derived, "v", pending) is True, f"{first!r} vs {second!r}"
+    busy_pool.set()
+
+
+def test_is_current_rejects_unverifiable_bindings(numbers_source, busy_pool):
+    import datetime as dt
+
+    class _OffsetTZ(dt.tzinfo):
+        def utcoffset(self, _dt):
+            return dt.timedelta(0)
+
+        def dst(self, _dt):
+            return dt.timedelta(0)
+
+        def tzname(self, _dt):
+            return "CUSTOM"
+
+    cyclic: list = []
+    cyclic.append(cyclic)
+    store = TableStatsStore(cache_dir=None)
+    for params in [
+        [_IntSubclass(1)],
+        [_CustomBinding()],
+        [memoryview(b"abc")],
+        [dt.datetime(2026, 1, 1, tzinfo=_OffsetTZ())],
+        cyclic,
+    ]:
+        derived = numbers_source.create_sql_expr_source({"v": "SELECT ? AS x"}, params={"v": params})
+        _, pending = store.compute_within(derived, "v", 0)
+        assert store.is_current(derived, "v", pending) is False, f"{params!r} should be unverifiable"
+    busy_pool.set()
+
+
+async def test_cancelling_schedule_before_yielding_releases_flight():
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i", "u": "SELECT 7 AS j"})
+    store = TableStatsStore(cache_dir=None)
+    try:
+        for _ in range(10):
+            tasks = store.schedule(source, ["t", "u"])
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            store.invalidate(source, "t")
+            store.invalidate(source, "u")
+        assert store._flights == {}
+        assert store._tasks == {}
+        store.clear()
+        assert store._flights == {}
+    finally:
+        source.close()
+
+
+async def test_cancelling_one_scheduled_owner_keeps_flight_for_other_owner(monkeypatch):
+    source = DuckDBSource(uri=":memory:", tables={"t": "SELECT 42 AS i"})
+    store = TableStatsStore(cache_dir=None)
+    main_loop = asyncio.get_running_loop()
+    first_queued = asyncio.Event()
+    slots: dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+    slots_lock = threading.Lock()
+
+    def blocked_slot(_identity: str) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with slots_lock:
+            sem = slots.setdefault(loop, asyncio.Semaphore(0))
+        if loop is main_loop:
+            first_queued.set()
+        return sem
+
+    monkeypatch.setattr(store, "_async_slot", blocked_slot)
+    second_started = threading.Event()
+    second_done = threading.Event()
+    second_loop_ref: list[asyncio.AbstractEventLoop] = []
+    second_result: list = []
+    thread: threading.Thread | None = None
+    try:
+        # First owner schedules on the current loop and queues on its blocked slot.
+        first = store.schedule(source, ["t"])
+        assert len(store._flights) == 1
+        flight = next(iter(store._flights.values()))
+
+        # A second loop schedules the same table while the flight is unclaimed.
+        def run_other_loop():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                async def body():
+                    with slots_lock:
+                        slots[loop] = asyncio.Semaphore(0)
+                    second_loop_ref.append(loop)
+                    other = store.schedule(source, ["t"])
+                    second_started.set()
+                    second_result.extend(await asyncio.gather(*other))
+
+                loop.run_until_complete(body())
+            finally:
+                loop.close()
+                second_done.set()
+
+        thread = threading.Thread(target=run_other_loop)
+        thread.start()
+        assert await asyncio.to_thread(second_started.wait, 10)
+        await asyncio.wait_for(first_queued.wait(), 10)
+        assert flight.claimed is False
+
+        # Cancelling the first task while queued must NOT release the shared
+        # unclaimed flight while the second owner still holds it.
+        for task in first:
+            task.cancel()
+        await asyncio.gather(*first, return_exceptions=True)
+        assert flight in store._flights.values()
+        assert flight.claimed is False
+
+        # Release the second loop's slot so the remaining owner claims and finishes it.
+        second_loop = second_loop_ref[0]
+        with slots_lock:
+            second_sem = slots[second_loop]
+        second_loop.call_soon_threadsafe(second_sem.release)
+        assert await asyncio.to_thread(second_done.wait, 10)
+        thread.join(10)
+        assert len(second_result) == 1 and second_result[0].rows == 1
+        assert store._flights == {}
+    finally:
+        if thread is not None and second_loop_ref and not second_done.is_set():
+            with slots_lock:
+                sem = slots.get(second_loop_ref[0])
+            if sem is not None:
+                try:
+                    second_loop_ref[0].call_soon_threadsafe(sem.release)
+                except RuntimeError:
+                    pass
+            thread.join(10)
+        source.close()

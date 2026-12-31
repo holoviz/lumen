@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import logging
 import os
+import sys
 import tempfile
 import threading
 import typing as t
@@ -109,14 +110,12 @@ def _identity_name(app: t.Any) -> str:
 
 
 def _invalidate_agent_metaset(source: Source) -> None:
-    from .home import forget_columns
-
-    forget_columns(source)
-    try:
-        from ..agent.data import invalidate_metaset
-    except Exception:
-        return
-    invalidate_metaset(source)
+    if (home := sys.modules.get("lumen.flowdash.home")) is not None:
+        home.forget_columns(source)
+    if (table_cards := sys.modules.get("lumen.flowdash.table_cards")) is not None:
+        table_cards.mark_table_cards_dirty(source)
+    if (agent_data := sys.modules.get("lumen.agent.data")) is not None:
+        agent_data.invalidate_metaset(source)
 
 
 def apply_descriptions(

@@ -16,5 +16,6 @@ Welcome to the Lumen API documentation. Browse the modules below:
 
 These API modules are for reference. For practical guides on using these components, see:
 
-- [Data Sources](../configuration/sources.md) — Connect to databases and files
-- [LLM Providers](../configuration/llm_providers.md) — Configure your AI models
+- [Connect a SQL database](../how-to/data/sql-databases.md): connect to databases and warehouses
+- [Serve files and folders](../how-to/data/files-and-folders.md): load files, folders, geospatial data and xarray grids
+- [Choose models and providers](../how-to/models/providers.md): Configure your AI models

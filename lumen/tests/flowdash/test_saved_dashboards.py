@@ -243,12 +243,12 @@ def test_a_store_saves_its_former_views_as_flowdash_views(tmp_path):
 
 def test_a_stored_luad_dashboard_loads_its_former_views_as_flowdash_views(tmp_path):
     store = AssetStore(str(tmp_path / "dashboards.db"))
-    before = _stored(store)
-    asset_id, model = next(
-        (asset_id, model) for asset_id, model in before.items()
-        if asset_id in {a["asset_id"] for a in json.loads((FIXTURES / "luad_dashboards.json").read_text())}
-        and model.get("kind", "dashboard") == "dashboard" and _former(model)
-    )
+    # Named rather than taken from the store's recency order: ``updated_at``
+    # has one-second resolution, so which asset comes first depends on how
+    # long saving the fixtures took.
+    asset_id = "cell-atlas"
+    model = _stored(store)[asset_id]
+    assert model.get("kind", "dashboard") == "dashboard" and _former(model)
     views = {item["instance_id"]: item["component_id"] for item in model["items"] if item["instance_id"] in _former(model)}
     migrate_former_views(store)
 
