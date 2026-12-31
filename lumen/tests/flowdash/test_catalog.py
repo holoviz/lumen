@@ -506,3 +506,27 @@ def test_catalog_settings_keeps_the_alert_for_a_broken_project_file(project):
     Path(project.path).write_text("catalog:\n  shop: [\n")
     view = _settings(project)
     assert view._alert.visible
+
+
+def test_catalog_settings_lists_the_sources_once_on_first_load(project, monkeypatch):
+    calls = []
+    original = CatalogSettings._list_sources
+
+    def counting(self):
+        calls.append(1)
+        return original(self)
+
+    monkeypatch.setattr(CatalogSettings, "_list_sources", counting)
+    monkeypatch.setattr(CatalogSettings, "_schedule", lambda self, work, done: None)
+    _settings(project)
+    assert len(calls) == 1
+
+
+def test_refresh_table_before_the_drawer_is_built_does_not_touch_the_spinner(project, monkeypatch):
+    view = _settings(project)
+    monkeypatch.setattr(CatalogSettings, "_schedule", lambda self, work, done: None)
+    row = view.rows()[0]
+    view.__dict__["selected"] = (row["ref"], row["table"])
+    assert view._drawer_built is None
+    view.refresh_table(row["ref"], row["table"])
+    assert view._drawer_built is None
