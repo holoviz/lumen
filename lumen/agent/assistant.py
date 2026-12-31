@@ -1,7 +1,6 @@
 """The FlowDash agent with Lumen's data and authoring tools."""
 from __future__ import annotations
 
-import copy
 import dataclasses
 import functools
 import json
@@ -32,6 +31,7 @@ from pydantic_ai.messages import (
 
 from ..flowdash import SOURCE_ID
 from . import _graph, documents
+from ._tools import clone_tools
 from .authoring import (
     AUTHORING_TOOL_NAMES, EMBED_ID, CheckedConfig, _refused, authoring_toolset,
 )
@@ -830,10 +830,10 @@ def create_document_sql_agent(
     """
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
-    doc_tools = FunctionToolset[DocumentSqlDeps](list(map(copy.copy, _document_tools())), sequential=True)
+    doc_tools = FunctionToolset[DocumentSqlDeps](clone_tools(_document_tools()), sequential=True)
     data = data_toolset()
     safe_authoring = FunctionToolset[DocumentSqlDeps](
-        list(map(copy.copy, _document_sql_authoring_tools())),
+        clone_tools(_document_sql_authoring_tools()),
         max_retries=3, sequential=True,
     )
     kpi = kpi_toolset()
@@ -885,7 +885,7 @@ def create_document_agent(model: Any, *, instructions: str = "", model_settings:
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
     text = documents.INSTRUCTIONS + "\nNever put links or images in your replies." + (f"\n{instructions}" if instructions else "")
-    tools = FunctionToolset[documents.DocumentDeps](list(map(copy.copy, _document_tools())), sequential=True)
+    tools = FunctionToolset[documents.DocumentDeps](clone_tools(_document_tools()), sequential=True)
     agent = Agent(
         model, deps_type=documents.DocumentDeps, name="FlowDash", instructions=text, model_settings=settings,
         toolsets=[tools],

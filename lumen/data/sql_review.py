@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -189,10 +189,14 @@ def _materialized_facts(source: Any, tables: list[str]) -> dict[str, TableFacts]
     }
 
 
-def _has_unpredicated_join(tree: exp.Expression) -> bool:
-    """Whether any SELECT has a join without USING, an equality ON, or a spatial predicate."""
+def _joins_without_predicate(tree: exp.Expression) -> Iterator[tuple[exp.Expression, exp.Expression]]:
+    """
+    The (FROM, joined) pairs of every SELECT in ``tree`` joined without
+    USING, an equality ON or a spatial predicate in ON or WHERE.
+    """
     for select in tree.find_all(exp.Select):
         joins = select.args.get("joins") or []
+        # sqlglot 26 and later call it from_
         from_ = select.args.get("from_") or select.args.get("from")
         if not joins or from_ is None or _spatial(select.args.get("where")):
             continue
@@ -200,13 +204,12 @@ def _has_unpredicated_join(tree: exp.Expression) -> bool:
             on, using = join.args.get("on"), join.args.get("using")
             if using or _spatial(on) or (on is not None and on.find(exp.EQ)):
                 continue
-            return True
-    return False
+            yield from_.this, join.this
 
 
-def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | None:
+def _review_shape(sql: str, source: Any) -> exp.Expression | None:
     """
-    ``sql`` parsed in the dialect to review it in, or None when the review
+    ``sql`` parsed in the source's dialect, or None when the review
     could find nothing: the query does not parse, or calls no spatial
     function, has no unpredicated join and ``source`` knows no column units.
     It lists no tables, so it costs no query.
@@ -221,9 +224,10 @@ def _review_shape(sql: str, source: Any) -> tuple[exp.Expression, str | None] | 
         (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).upper().startswith("ST_")
         for node in tree.find_all(exp.Func)
     )
-    if not (spatial or _has_unpredicated_join(tree) or callable(getattr(source, "column_units", None))):
+    unpredicated = next(_joins_without_predicate(tree), None) is not None
+    if not (spatial or unpredicated or callable(getattr(source, "column_units", None))):
         return None
-    return tree, read
+    return tree
 
 
 def _read_tables(tree: exp.Expression, tables: list[str], allowed: Collection[str] | None = None) -> list[str]:
@@ -238,16 +242,15 @@ def _read_tables(tree: exp.Expression, tables: list[str], allowed: Collection[st
     return sorted(listed_reads(tree, tables))
 
 
-def _review_plan(sql: str, source: Any) -> tuple[exp.Expression, list[str], str | None] | None:
-    """The parsed query, tables of ``source`` that ``sql`` reads and dialect, or None when the review could find nothing."""
-    if (shape := _review_shape(sql, source)) is None:
+def _review_plan(sql: str, source: Any) -> tuple[exp.Expression, list[str]] | None:
+    """The parsed query and the tables of ``source`` it reads, or None when the review could find nothing."""
+    if (tree := _review_shape(sql, source)) is None:
         return None
-    tree, read = shape
     try:
         read_tables = _read_tables(tree, source.get_tables())
     except Exception:
         return None
-    return (tree, read_tables, read) if read_tables else None
+    return (tree, read_tables) if read_tables else None
 
 
 def review_source_sql(sql: str, source: Any) -> list[str]:
@@ -259,7 +262,7 @@ def review_source_sql(sql: str, source: Any) -> list[str]:
     """
     if (plan := _review_plan(sql, source)) is None:
         return []
-    tree, tables, _ = plan
+    tree, tables = plan
     return _review_tree(tree, table_facts(source, tables))
 
 
@@ -279,9 +282,8 @@ async def areview_source_sql(
     lowercased, are described when given: those the caller's session may
     read, or a function giving them of the listed tables.
     """
-    if (shape := _review_shape(sql, source)) is None:
+    if (tree := _review_shape(sql, source)) is None:
         return []
-    tree, _ = shape
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     try:
@@ -427,32 +429,12 @@ def _unpredicated_joins(tree: exp.Expression, tables: dict[str, TableFacts]) -> 
         qualified = ".".join(part for part in parts if part)
         return any(key == qualified or may_name(parts, key.split(".")) for key in with_geometry)
 
-    findings = []
-    for select in tree.find_all(exp.Select):
-        joins = select.args.get("joins") or []
-        # sqlglot 26 and later call it from_
-        from_ = select.args.get("from_") or select.args.get("from")
-        if not joins or from_ is None:
-            continue
-        first = from_.this
-        if not stored(first):
-            continue
-        where = select.args.get("where")
-        spatial_where = _spatial(where)
-        for join in joins:
-            other = join.this
-            if not stored(other):
-                continue
-            on, using = join.args.get("on"), join.args.get("using")
-            spatial_on = _spatial(on)
-            if spatial_on or spatial_where or using or (on is not None and not spatial_on and on.find(exp.EQ)):
-                continue
-            findings.append(
-                f"{first.name} and {other.name} both have geometry but are joined without a spatial "
-                "predicate, which pairs every row with every row. Join ON ST_Intersects, ST_Within or "
-                "ST_Contains of their geometries."
-            )
-    return findings
+    return [
+        f"{first.name} and {other.name} both have geometry but are joined without a spatial "
+        "predicate, which pairs every row with every row. Join ON ST_Intersects, ST_Within or "
+        "ST_Contains of their geometries."
+        for first, other in _joins_without_predicate(tree) if stored(first) and stored(other)
+    ]
 
 
 def _unit_mismatches(tree: exp.Expression, tables: dict[str, TableFacts]) -> list[str]:

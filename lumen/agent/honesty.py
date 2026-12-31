@@ -19,7 +19,7 @@ from pydantic_ai.exceptions import ToolRetryError
 from pydantic_ai.messages import ToolReturn
 
 from . import _graph
-from .data import LOOKING_TOOLS, run_stats_scope
+from .data import LOOKING_TOOLS
 from .documents import DOCUMENT_TOOLS
 from .edits import append, kind
 
@@ -183,8 +183,7 @@ class TurnGuard(AbstractCapability[Any]):
 
     async def wrap_run(self, ctx, *, handler):
         try:
-            with run_stats_scope():
-                return await handler()
+            return await handler()
         finally:
             self._runs.pop(ctx.run_id or "", None)
 

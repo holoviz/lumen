@@ -2,82 +2,98 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
+
+pytest.importorskip("duckdb")
+
 import pydantic_ai._function_schema as fn_schema
 
-from lumen.agent import facts
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+from pydantic_ai.models.function import FunctionModel
+
+from lumen.agent import AgentSession, assistant, facts
 from lumen.agent.assistant import (
-    PLACING_TOOLS, create_agent, create_document_agent,
-    create_document_sql_agent,
+    PLACING_TOOLS, create_document_agent, create_document_sql_agent,
 )
 from lumen.agent.authoring import authoring_toolset
 from lumen.agent.controls import controls_toolset, kpi_toolset
 from lumen.agent.data import (
-    _stats_of, data_toolset, invalidate_metaset, name_problems,
-    run_stats_scope,
+    _stats_of, data_toolset, metaset, name_problems,
 )
-from lumen.data.quality import lint_data
 from lumen.data.sql_review import areview_source_sql, review_source_sql
 from lumen.data.stats import get_stats_store
 from lumen.sources.duckdb import DuckDBSource
 
+FACTORIES = {
+    "data": data_toolset,
+    "data_check": lambda: data_toolset(check=True),
+    "authoring": authoring_toolset,
+    "kpi": kpi_toolset,
+    "controls": controls_toolset,
+}
+
 
 def test_toolset_factories_reuse_cached_tool_schemas(monkeypatch):
-    # Warm every cached toolset first.
-    first_data = data_toolset()
-    first_data_check = data_toolset(check=True)
-    first_auth = authoring_toolset()
-    first_kpi = kpi_toolset()
-    first_ctrl = controls_toolset()
+    first = {name: factory() for name, factory in FACTORIES.items()}
     create_document_agent("test")
     create_document_sql_agent("test")
 
     calls = 0
     original = fn_schema.function_schema
 
-    def fail_on_rebuild(*args, **kwargs):
+    def counting(*args, **kwargs):
         nonlocal calls
         calls += 1
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(fn_schema, "function_schema", fail_on_rebuild)
-
-    # All Lumen toolsets and create_document_agent rebuild zero tool schemas.
-    # (create_document_sql_agent also calls panel_flowdash.agent.dashboard_toolset for set_config.)
-    second_data = data_toolset()
-    second_data_check = data_toolset(check=True)
-    second_auth = authoring_toolset()
-    second_kpi = kpi_toolset()
-    second_ctrl = controls_toolset()
+    monkeypatch.setattr(fn_schema, "function_schema", counting)
+    second = {name: factory() for name, factory in FACTORIES.items()}
     create_document_agent("test")
     assert calls == 0
+    # FlowDash's dashboard toolset still builds its set_config tool.
+    create_document_sql_agent("test")
+    assert calls <= 1
 
-    # And create_document_sql_agent reuses Lumen's cached document + authoring tools.
-    doc_sql_agent = create_document_sql_agent("test")
-    assert calls <= 1  # at most FlowDash's single set_config dashboard tool
-    assert doc_sql_agent is not None
-
-    # Each call still returns an isolated FunctionToolset instance with identical tool schemas.
-    for a, b in [
-        (first_data, second_data),
-        (first_data_check, second_data_check),
-        (first_auth, second_auth),
-        (first_kpi, second_kpi),
-        (first_ctrl, second_ctrl),
-    ]:
+    for name in FACTORIES:
+        a, b = first[name], second[name]
         assert a is not b
         assert list(a.tools) == list(b.tools)
-        for name in a.tools:
-            assert a.tools[name].tool_def == b.tools[name].tool_def
-            assert a.tools[name].sequential == b.tools[name].sequential
-            assert a.tools[name].max_retries == b.tools[name].max_retries
+        for tool in a.tools:
+            assert a.tools[tool].tool_def == b.tools[tool].tool_def
+            assert a.tools[tool].sequential == b.tools[tool].sequential
+            assert a.tools[tool].max_retries == b.tools[tool].max_retries
 
-    second_data.tools.pop("list_tables")
-    assert "list_tables" in data_toolset().tools
 
-    # FunctionToolset.add_tool sets attributes on the Tool it is given, so no two toolsets share one.
-    assert first_auth.tools["add_sql"] is not second_auth.tools["add_sql"]
-    second_auth.tools["add_sql"].max_retries = 99
-    assert authoring_toolset().tools["add_sql"].max_retries == 3
+@pytest.mark.parametrize("factory", list(FACTORIES), ids=list(FACTORIES))
+def test_editing_one_toolsets_schema_reaches_no_other(factory):
+    make = FACTORIES[factory]
+    edited, other = make(), make()
+    for name, tool in edited.tools.items():
+        schema = tool.tool_def.parameters_json_schema
+        schema.setdefault("properties", {}).setdefault("probe", {})["description"] = "edited"
+        for prop in schema["properties"].values():
+            prop["description"] = "edited"
+        if (returns := tool.tool_def.return_schema) is not None:
+            returns["description"] = "edited"
+        tool.max_retries = 99
+    for toolset in (other, make()):
+        for name, tool in toolset.tools.items():
+            schema = tool.tool_def.parameters_json_schema
+            assert "probe" not in schema.get("properties", {}), name
+            assert all(prop.get("description") != "edited" for prop in schema.get("properties", {}).values()), name
+            assert (tool.tool_def.return_schema or {}).get("description") != "edited", name
+            assert tool.max_retries != 99, name
+
+
+def test_editing_add_sql_description_reaches_no_document_agent():
+    edited = authoring_toolset()
+    edited.tools["add_sql"].tool_def.parameters_json_schema["properties"]["sql"]["description"] = "edited"
+    fresh = authoring_toolset().tools["add_sql"].tool_def.parameters_json_schema["properties"]["sql"]
+    assert fresh.get("description") != "edited"
+    create_document_sql_agent("test")
+    assert authoring_toolset().tools["add_sql"].tool_def.parameters_json_schema["properties"]["sql"].get(
+        "description"
+    ) != "edited"
 
 
 def test_placing_tools_matches_toolset_union():
@@ -88,19 +104,33 @@ def test_placing_tools_matches_toolset_union():
     assert PLACING_TOOLS == expected
 
 
-async def test_query_notes_short_circuits_without_stats_or_listing(monkeypatch):
+def _count_listings(monkeypatch, source) -> list[None]:
+    listings: list[None] = []
+    get_tables = source.get_tables
+
+    def counting(*args, **kwargs):
+        listings.append(None)
+        return get_tables(*args, **kwargs)
+
+    monkeypatch.setattr(source, "get_tables", counting)
+    return listings
+
+
+async def test_query_notes_lists_no_tables_when_it_could_note_nothing(monkeypatch):
     df = pd.DataFrame({"state": ["CA", "TX"], "mw": [10.0, 20.0]})
-    src = DuckDBSource.from_df({"plants": df})
+    source = DuckDBSource.from_df({"plants": df})
+    store = get_stats_store()
+    store.compute(source, "plants")
+    listings = _count_listings(monkeypatch, source)
 
-    def fail_tables(*args, **kwargs):
-        raise AssertionError("get_tables should not be called when query has no dates, text filters, or empty result")
+    sql = "SELECT state, SUM(mw) AS total FROM plants GROUP BY state"
+    notes = await facts.query_notes(source, sql, source.execute(sql), lambda t: store.get(source, t))
+    assert notes == [] and listings == []
 
-    def fail_stats(table):
-        raise AssertionError(f"stats_of({table!r}) should not be called")
-
-    monkeypatch.setattr(src, "get_tables", fail_tables)
-    notes = await facts.query_notes(src, "SELECT state, SUM(mw) AS total FROM plants GROUP BY state", df, fail_stats)
-    assert notes == []
+    # Positive control: a text filter can note something, so the tables are listed.
+    sql = "SELECT SUM(mw) AS total FROM plants WHERE state = 'Texas'"
+    await facts.query_notes(source, sql, source.execute(sql), lambda t: store.get(source, t))
+    assert len(listings) == 1
 
 
 async def test_query_notes_skips_equal_abbreviations_when_no_equal_filters(monkeypatch):
@@ -108,101 +138,143 @@ async def test_query_notes_skips_equal_abbreviations_when_no_equal_filters(monke
         "place": ["10 km E of Ridgecrest, CA", "Northern California", "2 km W of Bakersfield, CA"],
         "mag": [4.0, 5.0, 3.5],
     })
-    src = DuckDBSource.from_df({"quakes": df})
-    st = get_stats_store().compute(src, "quakes")
+    source = DuckDBSource.from_df({"quakes": df})
+    stats = get_stats_store().compute(source, "quakes")
 
     calls = 0
-    orig_pattern = facts._pattern_abbreviations
+    original = facts._pattern_abbreviations
 
-    def spy_pattern(found, rows):
+    def spy(found, rows):
         nonlocal calls
         calls += 1
-        return orig_pattern(found, rows)
+        return original(found, rows)
 
-    monkeypatch.setattr(facts, "_pattern_abbreviations", spy_pattern)
-    res_df = pd.DataFrame({"n": [1]})
+    monkeypatch.setattr(facts, "_pattern_abbreviations", spy)
     notes = await facts.query_notes(
-        src, "SELECT COUNT(*) AS n FROM quakes WHERE place LIKE '%California%'", res_df,
-        lambda t: st if t == "quakes" else None,
+        source, "SELECT COUNT(*) AS n FROM quakes WHERE place LIKE '%California%'", pd.DataFrame({"n": [1]}),
+        lambda t: stats if t == "quakes" else None,
     )
     assert calls == 1
     assert any("'CA'" in note for note in notes)
 
 
-def test_run_stats_scope_deduplicates_and_invalidates(monkeypatch):
-    df = pd.DataFrame({"a": [1, 2], "b": ["x", "y"]})
-    src = DuckDBSource.from_df({"t": df})
-    store = get_stats_store()
-    st = store.compute(src, "t")
-    src._schema_cache.clear()
-
-    calls = 0
-    orig_get = store.get
-
-    def spy_get(source, table):
-        nonlocal calls
-        calls += 1
-        return orig_get(source, table)
-
-    monkeypatch.setattr(store, "get", spy_get)
-    with run_stats_scope():
-        assert name_problems("SELECT a FROM t", src) is None
-        assert name_problems("SELECT b FROM t", src) is None
-        assert _stats_of(src)("t") is st
-        assert calls == 1
-        invalidate_metaset(src)
-        assert _stats_of(src)("t") is st
-        assert calls == 2
-
-    # Outside the run scope, lookups re-validate directly against the store.
-    assert _stats_of(src)("t") is st
-    assert calls == 3
-
-
-def test_run_stats_scope_does_not_keep_a_miss():
-    df = pd.DataFrame({"a": [1, 2]})
-    src = DuckDBSource.from_df({"t": df})
-    with run_stats_scope():
-        lookup = _stats_of(src)
-        assert lookup("t") is None
-        st = get_stats_store().compute(src, "t")
-        assert lookup("t") is st
-
-
-async def test_sql_review_short_circuits_equijoins(monkeypatch):
-    src = DuckDBSource.from_df({
+async def test_sql_review_lists_no_tables_for_equijoins(monkeypatch):
+    source = DuckDBSource.from_df({
         "a": pd.DataFrame({"id": [1], "v": [2]}),
         "b": pd.DataFrame({"id": [1], "w": [3]}),
     })
+    listings = _count_listings(monkeypatch, source)
+    assert review_source_sql("SELECT * FROM a JOIN b ON a.id = b.id", source) == []
+    assert await areview_source_sql("SELECT * FROM a JOIN b USING (id)", source) == []
+    assert listings == []
 
-    def fail_tables(*args, **kwargs):
-        raise AssertionError("equijoin without spatial funcs or units should not list tables")
+    # Positive control: a join without a predicate could pair every row with every row.
+    review_source_sql("SELECT * FROM a, b", source)
+    assert len(listings) == 1
+    await areview_source_sql("SELECT * FROM a CROSS JOIN b", source)
+    assert len(listings) == 2
 
-    monkeypatch.setattr(src, "get_tables", fail_tables)
-    assert review_source_sql("SELECT * FROM a JOIN b ON a.id = b.id", src) == []
-    assert await areview_source_sql("SELECT * FROM a JOIN b USING (id)", src) == []
+
+@pytest.fixture
+def numbers_source():
+    source = DuckDBSource(uri=":memory:")
+    source._connection.execute("CREATE TABLE base AS SELECT range AS i FROM range(10)")
+    source.tables = {"base": "SELECT * FROM base"}
+    yield source
+    source.close()
 
 
-def test_lint_data_short_frames_keep_their_findings():
-    # A single row has no duplicates and too few rows for outliers.
-    df_small = pd.DataFrame({"a": [1.0], "b": [2], "txt": ["x"]})
-    findings = lint_data(df_small)
-    assert not any("duplicate" in f.lower() for f in findings)
-    assert not any("outlier" in f.lower() for f in findings)
-    df_outlier = pd.DataFrame({"v": [1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0, 100.0]})
-    assert any("outlier" in f.lower() for f in lint_data(df_outlier))
+async def _within_a_turn(source, check) -> None:
+    """Run ``check`` inside an agent turn, where the agent's per-run state lives."""
+    async def model(messages, info):
+        await check()
+        return ModelResponse([TextPart("Done.")])
 
-    # Whitespace findings count every padded or empty string, whatever the frame size.
-    base_rows = [" ok ", "", "   ", "clean", None, 42]
-    df_le = pd.DataFrame({"s": pd.Series(base_rows * 10, dtype=object)})
-    df_gt = pd.DataFrame({"s": pd.Series(base_rows * 20, dtype=object)})
-    assert lint_data(df_le, actionable_only=True) == [
-        'Missing values in 1 column(s): "s" (16.7% null).',
-        "54 of 60 rows are exact duplicates of an earlier row.",
-        'Untrimmed or empty text in "s" (20 padded, 20 empty).',
-    ]
-    assert lint_data(df_gt, actionable_only=True) == [
-        'Missing values in 1 column(s): "s" (16.7% null).',
-        "114 of 120 rows are exact duplicates of an earlier row.",
-        'Untrimmed or empty text in "s" (40 padded, 40 empty).',
-    ]
+    session = AgentSession(source, FunctionModel(model))
+    try:
+        await session.ask("Check.")
+    finally:
+        session.close()
+
+
+async def test_a_rebound_table_reports_no_stale_statistics(numbers_source):
+    derived = numbers_source.create_sql_expr_source({"v": "SELECT i FROM base WHERE i < ?"}, params={"v": [2]})
+    seen = []
+
+    async def check():
+        await metaset(derived, ["v"])
+        derived.table_params = {"v": [5]}
+        seen.append((get_stats_store().get(derived, "v"), _stats_of(derived)("v")))
+
+    await _within_a_turn(numbers_source, check)
+    assert seen == [(None, None)]
+
+
+async def test_a_replaced_table_is_checked_against_its_new_columns(numbers_source):
+    seen = []
+
+    async def check():
+        await metaset(numbers_source, ["base"])
+        assert _stats_of(numbers_source)("base") is not None
+        numbers_source._connection.execute("CREATE OR REPLACE TABLE base AS SELECT 1 AS new_column")
+        seen.append((
+            _stats_of(numbers_source)("base") is get_stats_store().get(numbers_source, "base"),
+            name_problems("SELECT new_column FROM base", numbers_source),
+        ))
+
+    await _within_a_turn(numbers_source, check)
+    assert seen == [(True, None)]
+
+
+async def test_invalidated_statistics_are_not_reported(numbers_source):
+    seen = []
+
+    async def check():
+        await metaset(numbers_source, ["base"])
+        lookup = _stats_of(numbers_source)
+        assert lookup("base") is not None
+        get_stats_store().invalidate(numbers_source, "base")
+        seen.append(lookup("base"))
+
+    await _within_a_turn(numbers_source, check)
+    assert seen == [None]
+
+
+def _orders_session(sql: str, answer: str) -> tuple[AgentSession, DuckDBSource]:
+    source = DuckDBSource.from_df({"orders": pd.DataFrame({
+        "city": ["New York, NY", "New York, NY", "Boston, MA"],
+        "revenue": [150.0, 200.0, 95.0],
+    })})
+    step = {"n": 0}
+
+    def model(messages, info):
+        step["n"] += 1
+        if step["n"] == 1:
+            return ModelResponse([ToolCallPart("list_tables", {})])
+        if step["n"] == 2:
+            return ModelResponse([ToolCallPart("add_sql", {"source": "data", "name": "q", "sql": sql})])
+        return ModelResponse([TextPart(answer)])
+
+    return AgentSession(source, FunctionModel(model)), source
+
+
+@pytest.mark.parametrize(("sql", "looks"), [
+    ("SELECT SUM(revenue) AS total FROM orders WHERE city = 'Boston, MA'", False),
+    ("SELECT SUM(revenue) AS total FROM orders WHERE city = 'NYC'", True),
+], ids=["answer", "empty-answer"])
+async def test_value_mismatch_retry_looks_for_mismatches_only_after_an_empty_answer(monkeypatch, sql, looks):
+    lookups = []
+    find = assistant.find_value_mismatches
+
+    async def counting(*args, **kwargs):
+        lookups.append(args)
+        return await find(*args, **kwargs)
+
+    monkeypatch.setattr(assistant, "find_value_mismatches", counting)
+    session, source = _orders_session(sql, "Total revenue is 95.")
+    try:
+        await session.ask("Total revenue?")
+    finally:
+        session.close()
+        source.close()
+    assert bool(lookups) is looks

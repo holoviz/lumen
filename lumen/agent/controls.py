@@ -4,7 +4,6 @@ node's rows.
 """
 from __future__ import annotations
 
-import copy
 import functools
 import math
 import re
@@ -34,6 +33,7 @@ from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
 from ._graph import _Placed
+from ._tools import clone_tools
 from .authoring import _upstream_port
 from .data import columns_clause, lineage_refusal, node_disclosure
 
@@ -768,7 +768,7 @@ def _kpi_tools() -> tuple[Tool[FlowDashDeps], ...]:
 
 
 def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
-    return FunctionToolset[FlowDashDeps](list(map(copy.copy, _kpi_tools())), max_retries=3, sequential=True)
+    return FunctionToolset[FlowDashDeps](clone_tools(_kpi_tools()), max_retries=3, sequential=True)
 
 
 @functools.lru_cache(maxsize=1)
@@ -779,4 +779,4 @@ def _controls_tools() -> tuple[Tool[FlowDashDeps], ...]:
 
 
 def controls_toolset() -> FunctionToolset[FlowDashDeps]:
-    return FunctionToolset[FlowDashDeps](list(map(copy.copy, _controls_tools())), max_retries=3, sequential=True)
+    return FunctionToolset[FlowDashDeps](clone_tools(_controls_tools()), max_retries=3, sequential=True)

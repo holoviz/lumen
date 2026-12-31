@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import dataclasses
 import functools
 import json
@@ -52,6 +51,7 @@ from . import _graph
 from ._graph import (
     DIVIDER_ID, EMBED_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS, _Placed,
 )
+from ._tools import clone_tools
 from .data import (
     _sources_by_name, lineage_refusal, looked_at, metric_shown, name_problems,
     node_disclosure, node_shown, prepare_metric, prepare_node, prepare_shown,
@@ -1446,7 +1446,7 @@ def authoring_toolset() -> FunctionToolset[FlowDashDeps]:
     shows, and two add_sql calls do not place a source node at once. The data
     tools, which only read, still run in parallel.
     """
-    return FunctionToolset[FlowDashDeps](list(map(copy.copy, _authoring_tools())), max_retries=3, sequential=True)
+    return FunctionToolset[FlowDashDeps](clone_tools(_authoring_tools()), max_retries=3, sequential=True)
 
 
 def _refused(result: Any) -> bool:

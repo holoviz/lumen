@@ -620,20 +620,34 @@ def text_filters(tree: exp.Expression, lineage: Lineage, dialect: str | None) ->
         for value in values:
             found.append(TextFilter(resolved[0], resolved[1], op, value, caseless, padded))
 
-    for scope, node in lineage.find_all(exp.EQ, exp.In, exp.Like, exp.ILike):
-        if isinstance(node.parent, exp.Not):
-            continue
-        if isinstance(node, exp.EQ):
-            for side, other in ((node.this, node.expression), (node.expression, node.this)):
-                if (value := _string(other)) is not None:
-                    add(scope, side, "=", [value])
-        elif isinstance(node, exp.In):
-            values = [_string(v) for v in node.expressions]
-            if values and None not in values:
-                add(scope, node.this, "=", values)
-        elif (pattern := _string(node.expression)) is not None:
-            add(scope, node.this, "ILIKE" if isinstance(node, exp.ILike) else "LIKE", [pattern])
+    for scope, node in lineage.find_all(*_TEXT_COMPARISONS):
+        for side, op, values in _text_comparisons(node):
+            add(scope, side, op, values)
     return found
+
+
+_TEXT_COMPARISONS = (exp.EQ, exp.In, exp.Like, exp.ILike)
+
+
+def _text_comparisons(node: exp.Expression) -> list[tuple[exp.Expression, str, list[str]]]:
+    """
+    The (column side, operator, text values) ``node`` compares, when it is a
+    non-negated =, IN, LIKE or ILIKE with a text literal; the column side
+    is not checked to be a column.
+    """
+    if isinstance(node.parent, exp.Not):
+        return []
+    if isinstance(node, exp.EQ):
+        return [
+            (side, "=", [value]) for side, other in ((node.this, node.expression), (node.expression, node.this))
+            if (value := _string(other)) is not None
+        ]
+    if isinstance(node, exp.In):
+        values = [_string(v) for v in node.expressions]
+        return [(node.this, "=", values)] if values and None not in values else []
+    if isinstance(node, (exp.Like, exp.ILike)) and (pattern := _string(node.expression)) is not None:
+        return [(node.this, "ILIKE" if isinstance(node, exp.ILike) else "LIKE", [pattern])]
+    return []
 
 
 def _like_regex(pattern: str, caseless: bool) -> re.Pattern:
@@ -1116,19 +1130,8 @@ async def find_value_mismatches(
 
 
 def _has_text_filter_candidate(tree: exp.Expression) -> bool:
-    """Whether ``tree`` has any non-negated =, IN, LIKE or ILIKE comparing against a string literal."""
-    for node in tree.find_all(exp.EQ, exp.In, exp.Like, exp.ILike):
-        if isinstance(node.parent, exp.Not):
-            continue
-        if isinstance(node, exp.EQ):
-            if _string(node.this) is not None or _string(node.expression) is not None:
-                return True
-        elif isinstance(node, exp.In):
-            if node.expressions and all(_string(v) is not None for v in node.expressions):
-                return True
-        elif _string(node.expression) is not None:
-            return True
-    return False
+    """Whether ``tree`` has any comparison :func:`text_filters` could report."""
+    return any(_text_comparisons(node) for node in tree.find_all(*_TEXT_COMPARISONS))
 
 
 async def query_notes(source: Source, sql: str, frame: Any,

@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import contextvars
 import copy
 import functools
 import hashlib
@@ -11,7 +9,7 @@ import json
 import re
 import weakref
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import takewhile
 from typing import Any, Literal
@@ -80,6 +78,7 @@ from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
+from ._tools import clone_tools
 from .edits import STATE_HEADER, escape
 from .facts import answer_notes, query_notes, table_notes
 from .notices import refused
@@ -123,29 +122,11 @@ REQUIRE_LOOKING = True
 # by the source would never drop the entry and keep every source and its connection alive.
 _METASET = "_agent_metaset"
 _RESULT_SAMPLES: weakref.WeakKeyDictionary[Pipeline, Samples] = weakref.WeakKeyDictionary()
-# Per-run cache of stats.get(source, table) lookups so name_problems, query_notes and
-# value_mismatch_retry do not re-run DuckDB's modification-token query repeatedly within
-# one read-only chat turn. Cleared automatically when the run ends or metaset invalidates.
-_RUN_STATS: contextvars.ContextVar[weakref.WeakKeyDictionary[Source, dict[str, Any]] | None] = (
-    contextvars.ContextVar("lumen_agent_run_stats", default=None)
-)
-
-
-@contextlib.contextmanager
-def run_stats_scope() -> Iterator[None]:
-    """Scope per-source TableStats lookups to one agent run."""
-    token = _RUN_STATS.set(weakref.WeakKeyDictionary())
-    try:
-        yield
-    finally:
-        _RUN_STATS.reset(token)
 
 
 def invalidate_metaset(source: Source) -> None:
     """Drop the cached Metaset for ``source`` so the assistant reads fresh metadata and stats."""
     vars(source).pop(_METASET, None)
-    if (run_cache := _RUN_STATS.get()) is not None:
-        run_cache.pop(source, None)
 
 
 # The form of ``_graph.host_aliases``: a name of it that no source has is refused rather than
@@ -402,12 +383,6 @@ async def metaset(source: Source, tables: list[str] | None = None) -> Metaset:
             tables_key, revision, await get_metaset([source], slugs, prev=prev, stats_timeout=STATS_TIMEOUT),
         )
         setattr(source, _METASET, cached)
-        if (run_cache := _RUN_STATS.get()) is not None:
-            per_source = run_cache.setdefault(source, {})
-            meta = cached[2]
-            for table, slug in zip(tables_key, slugs, strict=True):
-                if (table_stats := meta.get_stats(slug)) is not None:
-                    per_source[table] = table_stats
     return cached[2]
 
 
@@ -479,9 +454,7 @@ def name_problems(sql: str, source: BaseSQLSource, seen: set[str] | None = None)
     failure of the check itself refuses nothing: the query runs as before.
     """
     try:
-        problems = check_names(
-            sql, source_schema(source, sql, stats_of=_stats_of(source)), source.dialect, seen=seen, check_tables=False,
-        )
+        problems = check_names(sql, source_schema(source, sql), source.dialect, seen=seen, check_tables=False)
     except Exception as exc:
         log_debug(f"SQL name check failed, running the query unchecked: {exc!r}")
         return None
@@ -511,18 +484,7 @@ def _reads_withheld(sql: str, source: BaseSQLSource) -> bool:
 
 def _stats_of(source: Source):
     store = get_stats_store()
-    run_cache = _RUN_STATS.get()
-    if run_cache is None:
-        return lambda table: store.get(source, table)
-    per_source = run_cache.setdefault(source, {})
-
-    def lookup(table: str):
-        # A miss is not kept: statistics computed later in the run are used once they exist.
-        if (found := per_source.get(table)) is None and (found := store.get(source, table)) is not None:
-            per_source[table] = found
-        return found
-
-    return lookup
+    return lambda table: store.get(source, table)
 
 
 def _expanded(source: BaseSQLSource, sql: str) -> tuple[BaseSQLSource, str]:
@@ -2158,4 +2120,4 @@ def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:
     whose findings add_sql already reports.
     """
     tools = (*_base_data_tools(), _check_data_tool()) if check else _base_data_tools()
-    return FunctionToolset[FlowDashDeps](list(map(copy.copy, tools)), max_retries=2)
+    return FunctionToolset[FlowDashDeps](clone_tools(tools), max_retries=2)
