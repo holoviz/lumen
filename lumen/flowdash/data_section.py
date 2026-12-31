@@ -243,8 +243,8 @@ class DataPage(Viewer):
         if self.documents is not None and (self.page != "documents" or self.documents.session is not self._session):
             self.documents.stop()
             self.documents = None
-        self._access_dialog = None
-        self._access_dialog_slot = None
+        self._access_dialog_built = None
+        self._access_slot = pn.ui.Column(margin=0)
         section = self._read_catalog()
         if self.page == "documents" and self._session is not None:
             from .documents_ui import DocumentsView
@@ -538,6 +538,10 @@ class DataPage(Viewer):
     # ------------------------------------------------------------------
     # Tables
 
+    @property
+    def _access_dialog(self):
+        return self._access_dialog_built if self.admin and self.page == "tables" else None
+
     def _tables_page(
         self, query: dict[str, str], section: dict[str, t.Any] | None = None, *, keep_catalog: bool = False,
     ) -> pn.ui.Column:
@@ -550,8 +554,6 @@ class DataPage(Viewer):
                 on_select=self._on_table, on_open=self.navigate, on_change=lambda: self._changed(f"/{ROUTE}"),
                 on_listed=self._listed,
             )
-        self._access_dialog = None
-        self._access_dialog_slot = pn.ui.Column(margin=0) if self.admin else None
         add = pn.ui.Button(
             label="Add data", icon="add", variant="contained", margin=0, visible=self.catalog.may_add(),
             css_classes=["lumen-data-add"],
@@ -586,7 +588,7 @@ class DataPage(Viewer):
         self._cards_box = self._cards(section)
         return self._content(
             heading, self._cards_box, self.catalog,
-            *([self._access_dialog_slot] if self._access_dialog_slot is not None else []),
+            *([self._access_slot] if self.admin else []),
         )
 
     def _content(self, *objects: t.Any) -> pn.ui.Column:
@@ -742,8 +744,11 @@ class DataPage(Viewer):
         from .access_editor import build_access_dialog, open_access_dialog
         from .catalog import raw_section, set_source_access
 
-        if not self.admin or self.page != "tables" or self._access_dialog_slot is None:
+        if not self.admin or self.page != "tables":
             return False
+        if self._access_dialog_built is None:
+            self._access_dialog_built = build_access_dialog(app=self.app, project=self.project)
+            self._access_slot[:] = [self._access_dialog_built]
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)
         except ProjectError:
@@ -762,13 +767,9 @@ class DataPage(Viewer):
                     self.app.notify("success", f"Saved access rules for {ref}.")
             return problems
 
-        with pn.io.hold():
-            if self._access_dialog is None:
-                self._access_dialog = build_access_dialog(app=self.app, project=self.project)
-                self._access_dialog_slot[:] = [self._access_dialog]
-            open_access_dialog(
-                self._access_dialog, f"Access rules: {ref}", effective, on_save, app=self.app, project=self.project
-            )
+        open_access_dialog(
+            self._access_dialog_built, f"Access rules: {ref}", effective, on_save, app=self.app, project=self.project,
+        )
         return True
 
     def refresh_source(self, ref: str) -> None:

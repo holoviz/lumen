@@ -108,17 +108,26 @@ _OVERLINE_SX = {
     "lineHeight": 2,
 }
 
-_DETAILS_CSS = """
+_DL_CSS = """
 .k dl { display: grid; grid-template-columns: 120px 1fr; gap: 12px 16px; margin: 0; }
 .k dt { color: var(--mui-palette-text-secondary); font-size: 0.8125rem; letter-spacing: 0.25px; }
 .k dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+"""
+
+_TABLE_CSS = """
 .k .scroll { overflow-x: auto; border: 1px solid var(--mui-palette-divider); border-radius: var(--fd-radius-sm, 4px); }
 .k table { border-collapse: collapse; width: 100%; font-size: 0.8125rem; }
 .k th { text-align: left; font-weight: 500; color: var(--mui-palette-text-secondary); white-space: nowrap; }
 .k th, .k td { padding: 8px 12px; border-bottom: 1px solid var(--mui-palette-divider); vertical-align: top; }
 .k tr:last-child td { border-bottom: none; }
 .k td.n { text-align: right; font-variant-numeric: tabular-nums; }
+"""
+
+_SAMPLE_CSS = _TABLE_CSS + """
 .k .sample td { white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+"""
+
+_COLUMNS_CSS = _TABLE_CSS + """
 .k .col { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 0.75rem; white-space: nowrap; }
 .k .badge { display: inline-block; margin-left: 4px; padding: 0 4px; border-radius: var(--fd-radius-sm, 4px); font-size: 0.6875rem;
   font-weight: 500; background: rgba(var(--mui-palette-primary-mainChannel) / 0.12);
@@ -338,16 +347,16 @@ class CatalogSettings(Viewer):
         self._table.on_action(self._on_row_action)
         # Search runs in the browser; ``query`` follows it, and setting ``query`` searches the table.
         self._table.param.watch(lambda event: setattr(self, "query", event.new or ""), "search")
-        # The drawer and delete dialog stay unbuilt until opened (or accessed directly),
-        # keeping the initial /data page render free of hidden dialog models.
-        self._drawer_obj: pn.ui.Drawer | None = None
-        self._confirm_dialog_obj: t.Any = None
-        self._detail: TableDetail | None = None
+        self._drawer_built: pn.ui.Drawer | None = None
+        self._drawer_slot = pn.ui.Column(margin=0)
+        self._confirm_built: t.Any = None
+        self._confirm_slot = pn.ui.Column(margin=0)
+        self._access_editor_built: t.Any = None
+        self._enrich_built: pn.ui.Paper | None = None
         self._enrich_origin = "manual"
         self._enrich_running = False
         self._enrich_col_inputs: dict[str, pn.ui.TextInput] = {}
-        self._drawer_slot = pn.ui.Column(margin=0)
-        self._confirm_slot = pn.ui.Column(margin=0)
+        self._detail: TableDetail | None = None
         self._layout = pn.ui.Column(
             self._alert,
             self._table,
@@ -361,9 +370,8 @@ class CatalogSettings(Viewer):
         # Drawn from what the sources listed and read before; the rest is read in the background.
         self._watch_editor_context()
         self._list_sources()
-        section = self.section()
-        self._read_infos(self.rows(section))
-        self.refresh(section=section)
+        self._read_infos()
+        self.refresh()
 
     # ------------------------------------------------------------------
     # Data
@@ -645,7 +653,7 @@ class CatalogSettings(Viewer):
         if self._row(ref, table) is None or not can_access_table(source, table, self._context(), app=self._app):
             return
         self._infos[(ref, table)] = TableInfo(loading=True)
-        is_open = self.selected == (ref, table) and self._drawer_obj is not None
+        is_open = self.selected == (ref, table)
         if is_open:
             # Supersedes the opening, whose detail and statistics predate the refresh.
             self._opened += 1
@@ -659,7 +667,7 @@ class CatalogSettings(Viewer):
 
         def done():
             if not result:
-                if self.selected == (ref, table) and self._drawer_obj is not None:
+                if self.selected == (ref, table):
                     self._loading.visible = False
                 return
             detail = result[0]
@@ -723,12 +731,11 @@ class CatalogSettings(Viewer):
         self._table.search = self.query
 
     @param.depends("filter", watch=True)
-    def refresh(self, *, section: dict[str, t.Any] | None = None):
+    def refresh(self):
         """Draw the chips and the table from the sources and the project file."""
-        if section is None:
-            self._alert.visible = False
-            self._list_sources()
-            section = self.section()
+        self._alert.visible = False
+        self._list_sources()
+        section = self.section()
         rows = self.rows(section)
         refs = list(dict.fromkeys([*(row["ref"] for row in rows), *self._unlisted]))
         counts = {"all": len(rows), "off": sum(not row["assistant"] for row in rows)}
@@ -908,7 +915,7 @@ class CatalogSettings(Viewer):
 
     def run(self, action: str | None, ref: str, table: str) -> None:
         """Carry out the ⋮ menu's ``action`` on ``table`` of the source ``ref``."""
-        shown = self.selected == (ref, table) and self._drawer_obj is not None and self._drawer_obj.open
+        shown = self.selected == (ref, table) and self._drawer_built is not None and self._drawer_built.open
         if action == "refresh":
             info = self._infos.get((ref, table))
             if info is None or not info.loading:
@@ -945,26 +952,59 @@ class CatalogSettings(Viewer):
 
     @property
     def _drawer(self) -> pn.ui.Drawer:
-        if self._drawer_obj is None:
-            self._build_drawer()
-            self._drawer_slot[:] = [self._drawer_obj]
-        return self._drawer_obj
+        return self._ensure_drawer()
 
     @property
     def _confirm_dialog(self) -> t.Any:
-        if self._confirm_dialog_obj is None:
+        return self._ensure_confirm()
+
+    @property
+    def _access_editor(self) -> t.Any:
+        return self._ensure_access_editor()
+
+    @property
+    def _enrich_panel(self) -> pn.ui.Paper:
+        return self._ensure_enrich_panel()
+
+    def _ensure_drawer(self) -> pn.ui.Drawer:
+        if self._drawer_built is None:
+            self._build_drawer()
+            self._drawer_slot[:] = [self._drawer_built]
+        return self._drawer_built
+
+    def _ensure_confirm(self) -> t.Any:
+        if self._confirm_built is None:
             self._build_confirm()
-            self._confirm_slot[:] = [self._confirm_dialog_obj]
-        return self._confirm_dialog_obj
+            self._confirm_slot[:] = [self._confirm_built]
+        return self._confirm_built
+
+    def _ensure_access_editor(self) -> t.Any:
+        if not self.editable:
+            return None
+        self._ensure_drawer()
+        if self._access_editor_built is None:
+            self._access_editor_built = build_access_editor(
+                title="Table access rules", framed=True, app=self._app, project=self.project,
+                on_save=self._save_table_access, on_cancel=self.close_access_editor,
+            )
+            self._access_panel[:] = [self._access_editor_built]
+        return self._access_editor_built
+
+    def _ensure_enrich_panel(self) -> pn.ui.Paper:
+        self._ensure_drawer()
+        if self._enrich_built is None:
+            self._build_enrich_panel()
+            self._enrich_slot[:] = [self._enrich_built]
+        return self._enrich_built
 
     def _build_drawer(self):
         self._drawer_title = pn.ui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
         self._drawer_subtitle = caption("")
         close = pn.ui.IconButton(icon="close", description="Close", size="small", margin=0)
         close.on_click(lambda _event: self.close_table())
-        self._details = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
-        self._columns = cell("", stylesheets=[_DETAILS_CSS, COLUMN_ICON_CSS], styles=_GROW)
-        self._sample = cell("", stylesheets=[_DETAILS_CSS], styles=_GROW)
+        self._details = cell("", stylesheets=[_DL_CSS], styles=_GROW)
+        self._columns = cell("", stylesheets=[_COLUMNS_CSS, COLUMN_ICON_CSS], styles=_GROW)
+        self._sample = cell("", stylesheets=[_SAMPLE_CSS], styles=_GROW)
         self._drawer_switch = pn.ui.Switch(value=True, margin=0, css_classes=["flowdash-catalog-drawer-assistant"])
         self._drawer_switch.param.watch(self._on_drawer_switch, "value")
         self._switch_text = pn.ui.Typography("", variant="body2", margin=0)
@@ -994,14 +1034,6 @@ class CatalogSettings(Viewer):
             visible=self.editable, css_classes=["flowdash-catalog-edit-descriptions"],
         )
         self._edit_desc_btn.on_click(lambda _event: self.open_descriptions_editor())
-        self._access_editor = (
-            build_access_editor(
-                title="Table access rules", framed=True, app=self._app, project=self.project,
-                on_save=self._save_table_access, on_cancel=self.close_access_editor,
-            )
-            if self.editable
-            else None
-        )
         self._access_btn = pn.ui.Button(
             label="Access", icon="lock_open", variant="outlined", size="small", margin=0,
             visible=self.editable, css_classes=["flowdash-catalog-access"],
@@ -1020,7 +1052,7 @@ class CatalogSettings(Viewer):
             sx={"gap": "8px", "flexWrap": "wrap", "alignItems": "center"},
             css_classes=["flowdash-catalog-drawer-actions"],
         )
-        self._build_enrich_panel()
+        self._enrich_slot = pn.ui.Column(margin=0, sizing_mode="stretch_width", styles=_GROW)
         self._access_summary = cell("", stylesheets=[ACCESS_CSS], css_classes=["flowdash-catalog-access-text"])
         self._access_row = pn.ui.Row(
             pn.ui.Typography("Access", variant="body2", margin=(2, 0, 0, 0), sx={"color": "text.secondary"},
@@ -1031,7 +1063,6 @@ class CatalogSettings(Viewer):
             css_classes=["flowdash-catalog-access-summary"],
         )
         self._access_panel = pn.ui.Column(
-            *([self._access_editor] if self._access_editor is not None else []),
             margin=0, sizing_mode="stretch_width", visible=False, styles=_GROW,
             css_classes=["flowdash-catalog-access-editor"],
         )
@@ -1065,7 +1096,7 @@ class CatalogSettings(Viewer):
         )
         fields = pn.ui.Column(
             self._drawer_actions,
-            self._enrich_panel,
+            self._enrich_slot,
             self._access_panel,
             self._switch_row,
             self._access_row,
@@ -1099,10 +1130,10 @@ class CatalogSettings(Viewer):
             styles={"height": "100vh", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-catalog-drawer"],
         )
-        self._drawer_obj = pn.ui.Drawer(
+        self._drawer_built = pn.ui.Drawer(
             body, anchor="right", variant="temporary", size=680, open=False, sx={"maxWidth": "100vw"},
         )
-        self._drawer_obj.param.watch(self._on_drawer_open, "open")
+        self._drawer_built.param.watch(self._on_drawer_open, "open")
 
     def _build_enrich_panel(self):
         self._enrich_origin = "manual"
@@ -1154,7 +1185,7 @@ class CatalogSettings(Viewer):
             ),
             margin=0, sizing_mode="stretch_width", sx={"gap": "4px"},
         )
-        self._enrich_panel = pn.ui.Paper(
+        self._enrich_built = pn.ui.Paper(
             pn.ui.Column(
                 self._enrich_title,
                 self._enrich_caption,
@@ -1174,7 +1205,7 @@ class CatalogSettings(Viewer):
         """Open the inline review and edit panel for the selected table's descriptions (admins only)."""
         if not self.editable or self.selected is None:
             return False
-        _ = self._drawer
+        self._ensure_enrich_panel()
         if not _is_admin(self._app):
             self._enrich_alert.param.update(object=NOT_ADMIN_ENRICH, visible=True)
             self._enrich_panel.visible = True
@@ -1234,7 +1265,7 @@ class CatalogSettings(Viewer):
         """Generate table and column descriptions with the assistant's model for review before saving."""
         if not self.editable or self.selected is None:
             return False
-        _ = self._drawer
+        self._ensure_enrich_panel()
         if not _is_admin(self._app):
             self._enrich_alert.param.update(object=NOT_ADMIN_ENRICH, visible=True)
             self._enrich_panel.visible = True
@@ -1296,10 +1327,7 @@ class CatalogSettings(Viewer):
     def save_descriptions(self) -> bool:
         """Persist the reviewed table and column descriptions and update the source and assistant."""
         # Only from an open editor, whose inputs hold every loaded column's description.
-        if (
-            not self.editable or self.selected is None or self._detail is None
-            or self._drawer_obj is None or not self._enrich_form.visible
-        ):
+        if not self.editable or self.selected is None or self._detail is None or self._enrich_built is None or not self._enrich_form.visible:
             return False
         ref, table = self.selected
         row = self._row(ref, table)
@@ -1338,12 +1366,12 @@ class CatalogSettings(Viewer):
     def cancel_enrich(self) -> None:
         """Close the inline descriptions editor without saving."""
         self._enrich_running = False
-        if self._drawer_obj is None:
+        if self._enrich_built is None:
             return
         with pn.io.hold():
             self._enrich_alert.visible = False
             self._enrich_spinner.visible = False
-            self._enrich_panel.visible = False
+            self._enrich_built.visible = False
 
     def open_access_editor(self) -> bool:
         """Open the inline access rules editor for the selected table (admins only)."""
@@ -1353,21 +1381,21 @@ class CatalogSettings(Viewer):
         row = self._row(ref, table)
         if row is None:
             return False
-        _ = self._drawer
+        editor = self._ensure_access_editor()
         effective = effective_table_access(ref, row["source"], table, self._context(), section=self.section())
         load_access_editor(
-            self._access_editor, effective, title=f"Access rules for {table}", app=self._app, project=self.project,
+            editor, effective, title=f"Access rules for {table}", app=self._app, project=self.project,
         )
         self._access_panel.visible = True
         return True
 
     def close_access_editor(self) -> None:
         """Close the inline access rules editor without saving."""
-        if self._drawer_obj is None:
+        if self._drawer_built is None:
             return
         self._access_panel.visible = False
-        if self._access_editor is not None:
-            self._access_editor.show_problems([])
+        if self._access_editor_built is not None:
+            self._access_editor_built.show_problems([])
 
     def _save_table_access(self, perm: t.Any) -> list[Problem]:
         if not self.editable or self.selected is None:
@@ -1386,10 +1414,10 @@ class CatalogSettings(Viewer):
     def _build_confirm(self):
         self._confirm_text = cell("")
         cancel = cancel_button()
-        cancel.on_click(lambda _event: setattr(self._confirm_dialog, "open", False))
+        cancel.on_click(lambda _event: setattr(self._confirm_built, "open", False))
         confirm = primary_button("Delete upload", destructive=True, css_classes=["flowdash-catalog-confirm-delete"])
         confirm.on_click(lambda _event: self.delete_upload())
-        self._confirm_dialog_obj = make_dialog(
+        self._confirm_built = make_dialog(
             self._confirm_text, title="Delete upload?", size="small", primary=confirm, cancel=cancel,
         )
 
@@ -1411,7 +1439,7 @@ class CatalogSettings(Viewer):
         self._deleting = ref
         tables = ", ".join(f"<code>{esc(t)}</code>" for t in upload.tables)
         with pn.io.hold():
-            dialog = self._confirm_dialog
+            dialog = self._ensure_confirm()
             self._confirm_text.object = (
                 f'<div class="k">{esc(upload.filename)} and its tables {tables} are deleted for everyone. '
                 "Dashboards that read them stop working.</div>"
@@ -1425,8 +1453,8 @@ class CatalogSettings(Viewer):
         if self.uploads is None or ref is None:
             return False
         problems = self.uploads.delete(ref, app=self._app)
-        if self._confirm_dialog_obj is not None:
-            self._confirm_dialog_obj.open = False
+        if self._confirm_built is not None:
+            self._confirm_built.open = False
         if problems:
             self._show_problems(problems)
             return False
@@ -1480,7 +1508,7 @@ class CatalogSettings(Viewer):
         self._opened += 1
         opened = self._opened
         with pn.io.hold():
-            drawer = self._drawer
+            drawer = self._ensure_drawer()
             self._render_head(section, rows)
             self._loading.visible = True
             self._detail_body.visible = False
@@ -1571,7 +1599,7 @@ class CatalogSettings(Viewer):
             result.append(table_detail(source, table, visible=visible, ref=ref, stats=supplied, include_sample=False))
 
         def done():
-            if result and current() and not self._enrich_panel.visible:
+            if result and current() and not (self._enrich_built is not None and self._enrich_built.visible):
                 self._detail = replace(
                     result[0], sample=self._detail.sample, sample_error=self._detail.sample_error,
                 )
@@ -1614,6 +1642,7 @@ class CatalogSettings(Viewer):
 
         if self.selected is None:
             return
+        self._ensure_drawer()
         ref, table = self.selected
         section = self.section() if section is None else section
         row = self._row(ref, table, self.rows(section) if rows is None else rows)
@@ -1622,7 +1651,6 @@ class CatalogSettings(Viewer):
         source, detail = row["source"], self._detail
         is_doc = document_read(source) is not None
         info = row["info"]
-        _ = self._drawer
         self._drawer_title.object = escape_markdown(table)
         if is_doc:
             self._drawer_subtitle.object = escape_markdown(f"Document table of {ref}")
@@ -1723,6 +1751,7 @@ class CatalogSettings(Viewer):
         detail = self._detail
         if detail is None:
             return
+        self._ensure_drawer()
         with pn.io.hold():
             self._render_head()
             self._columns.object = f'<div class="k">{_columns_html(detail.columns)}</div>'
@@ -1748,8 +1777,8 @@ class CatalogSettings(Viewer):
         self.close_access_editor()
         self._quiet_close = not notify
         try:
-            if self._drawer_obj is not None and self._drawer_obj.open:
-                self._drawer_obj.open = False
+            if self._drawer_built is not None and self._drawer_built.open:
+                self._drawer_built.open = False
         finally:
             self._quiet_close = False
         self.selected = None

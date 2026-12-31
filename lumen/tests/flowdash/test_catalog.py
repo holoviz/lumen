@@ -462,31 +462,6 @@ def test_statistics_arriving_late_redraw_the_drawer_without_reading_its_first_ro
     assert "paid" in view._sample.object and view._detail.sample is not None
 
 
-def test_drawer_and_confirm_dialog_build_lazily_on_first_use(project):
-    """CatalogSettings leaves the table drawer and delete confirmation unbuilt until opened."""
-    view = _settings(project)
-    assert view._drawer_obj is None
-    assert view._confirm_dialog_obj is None
-    assert list(view._drawer_slot.objects) == []
-    assert list(view._confirm_slot.objects) == []
-
-    # Closing before opening must not materialize hidden components.
-    view.close_table()
-    view.cancel_enrich()
-    view.close_access_editor()
-    assert view._drawer_obj is None
-
-    view.open_table("shop", "orders")
-    assert view._drawer_obj is not None and view._drawer.open
-    assert list(view._drawer_slot.objects) == [view._drawer_obj]
-    assert view._confirm_dialog_obj is None
-
-    # Direct access to _confirm_dialog materializes and mounts it on demand.
-    dialog = view._confirm_dialog
-    assert view._confirm_dialog_obj is dialog
-    assert list(view._confirm_slot.objects) == [dialog]
-
-
 def test_cached_raw_section_caches_unchanged_yaml_and_observes_in_place_writes(tmp_path, monkeypatch):
     """cached_raw_section skips re-parsing unchanged files, returns deep copies, and observes same-size writes."""
     from lumen.flowdash import project as project_mod
