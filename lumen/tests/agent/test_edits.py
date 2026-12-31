@@ -371,6 +371,19 @@ async def test_update_chart_checks_the_merged_spec_and_leaves_the_chart_on_a_mis
     assert _graph.config_of(session.ops, "quakes_chart")["spec"] == BAR
 
 
+async def test_update_chart_names_the_column_an_expression_reads_by_the_wrong_case(ctx, session, monkeypatch):
+    await add_sql(ctx, "data", "monthly_quakes", MONTHLY)
+    add_chart(ctx, "monthly_quakes", "quakes_chart", BAR)
+    steps = [{"filter": "datum.Quakes > 1"}, {"calculate": "datum.quakes * 2", "as": "double"}]
+    changes = {"transform": steps, "encoding": {"y": {"field": "double"}}}
+    with pytest.raises(ModelRetry, match="'Quakes' should be 'quakes'"):
+        update_chart(ctx, "quakes_chart", changes)
+    assert _graph.config_of(session.ops, "quakes_chart")["spec"] == BAR
+    monkeypatch.setattr("lumen.agent.authoring.node_disclosure", lambda *args: SimpleNamespace(labels=False))
+    with pytest.raises(ModelRetry, match=r"cannot be listed\. It has no field 'Quakes'\."):
+        update_chart(ctx, "quakes_chart", changes)
+
+
 async def test_update_chart_merges_table_options(ctx, session):
     await add_sql(ctx, "data", "monthly_quakes", MONTHLY)
     add_table(ctx, "monthly_quakes", "quakes_table", {"page_size": 5, "titles": {"quakes": "Quakes"}})
@@ -566,6 +579,8 @@ async def test_update_chart_checks_the_spec_of_a_view_without_data(ctx, session)
     text = update_chart(ctx, "loose_chart", {"usermeta": {"embedOptions": {"actions": True}}, "title": "Loose"})
     assert text.startswith("Changed chart 'loose_chart' of None")
     assert "usermeta" not in _graph.config_of(session.ops, "loose_chart")["spec"]
+    # Without data no column is known to be of another case.
+    assert update_chart(ctx, "loose_chart", {"transform": [{"filter": "datum.Quakes > 1"}]}).startswith("Changed chart")
 
 
 async def test_add_sql_upsert_reports_the_views_it_breaks(ctx, session):
