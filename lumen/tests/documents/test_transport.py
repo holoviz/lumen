@@ -226,6 +226,14 @@ async def test_throttle_shared_across_clients_and_hops(wire, monkeypatch):
         await fetch(policy.transport(ORIGIN))
     assert err.value.retry_after == 60
     assert wire.connect.await_count == 2
+    clock.monotonic.return_value += 15
+    with pytest.raises(TransientError) as err:
+        await fetch(policy.transport(ORIGIN))
+    assert err.value.retry_after == pytest.approx(45)
+    clock.monotonic.return_value += 45
+    wire.reply()
+    await fetch(policy.transport(ORIGIN))
+    assert wire.connect.await_count == 3
 
 
 def test_sdk_needs_a_trusted_egress_factory_and_explicit_credentials(wire):
