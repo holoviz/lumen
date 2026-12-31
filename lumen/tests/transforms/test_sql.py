@@ -441,8 +441,9 @@ def test_sql_filter_bool_without_boolean_literals(value, where):
     assert result == f"SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE {where}"
 
 
-def test_sql_filter_skips_booleans_mixed_with_other_values():
-    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", [True, "x"])])
+@pytest.mark.parametrize("value", [True, np.bool_(True)])
+def test_sql_filter_skips_booleans_mixed_with_other_values(value):
+    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", [value, "x"])])
     assert result == "SELECT * FROM TABLE"
 
 

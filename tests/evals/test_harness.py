@@ -34,7 +34,7 @@ from lumen.evals.subjects import (
     DEFAULT_SUBJECT, SUBJECTS, Subject, register_subject, resolve_subject,
     subject_spec,
 )
-from lumen.usage import Usage as Request
+from lumen.usage import ToolCall, Usage as Request
 
 from .bird_runner import simulated_bird_case_process
 from .cases import (
@@ -330,6 +330,10 @@ async def test_numeric_answer_contains_in_sales_cases(name, answer, matches):
     (-35, "30-35", False),
     (35, "35USD", True),
     (35, "35k", False),
+    (35, "35%", False),
+    (35, "35 %", False),
+    (35, "35\u00a0%", False),
+    (35, "35\u202f%", False),
     (-1234.5, "Balance: -1,234.50", True),
     (1234.5, "Balance: -1,234.50", False),
     (3, "As of 2024-03-15.", False),
@@ -345,6 +349,23 @@ async def test_answer_contains(expected, answer, matches):
     turn = Turn("total", "success", answer, [], [], None, None, None, None, [])
     report = await dataset.evaluate(lambda inputs: Output([turn]))
     assert report.cases[0].assertions["answer"].value is matches
+
+
+@pytest.mark.parametrize(("arguments", "matches"), [
+    ({}, False),
+    ({"limit": None}, True),
+    ({"limit": None, "offset": 5}, True),
+    ({"limit": 10}, False),
+])
+@pytest.mark.asyncio
+async def test_tool_arguments_require_explicit_none(arguments, matches):
+    expected = Expected(tool_arguments={"search": {"limit": None}})
+    case = Case(name="search", inputs=Inputs(["search"]), metadata=expected)
+    dataset = Dataset(name="tools", cases=[case], evaluators=[CheckResult(scoring="all")])
+    call = ToolCall("search", arguments, "ok")
+    turn = Turn("search", "success", "ok", [], [], None, None, None, None, [], tool_calls=[call])
+    report = await dataset.evaluate(lambda inputs: Output([turn]))
+    assert report.cases[0].assertions["tool_arguments"].value is matches
 
 
 @pytest.mark.asyncio
