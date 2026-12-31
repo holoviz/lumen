@@ -746,9 +746,6 @@ class DataPage(Viewer):
 
         if not self.admin or self.page != "tables":
             return False
-        if self._access_dialog_built is None:
-            self._access_dialog_built = build_access_dialog(app=self.app, project=self.project)
-            self._access_slot[:] = [self._access_dialog_built]
         try:
             section: dict[str, t.Any] | None = raw_section(self.project)
         except ProjectError:
@@ -767,9 +764,13 @@ class DataPage(Viewer):
                     self.app.notify("success", f"Saved access rules for {ref}.")
             return problems
 
-        open_access_dialog(
-            self._access_dialog_built, f"Access rules: {ref}", effective, on_save, app=self.app, project=self.project,
-        )
+        with pn.io.hold():
+            if self._access_dialog_built is None:
+                self._access_dialog_built = build_access_dialog(app=self.app, project=self.project)
+                self._access_slot[:] = [self._access_dialog_built]
+            open_access_dialog(
+                self._access_dialog_built, f"Access rules: {ref}", effective, on_save, app=self.app, project=self.project,
+            )
         return True
 
     def refresh_source(self, ref: str) -> None:

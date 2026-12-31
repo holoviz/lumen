@@ -21,7 +21,6 @@ from sqlglot.expressions import (
     ReadCSV, Select, Semicolon, Star, Subquery, Table, TableAlias, TableSample,
     and_, func, or_, replace_placeholders, select, to_identifier,
 )
-from sqlglot.optimizer import optimize
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..util import detect_file_encoding
@@ -29,8 +28,13 @@ from .base import (
     Range, Transform, _is_range, parse_conditions, spec_conditions,
 )
 
-Dialect.classes['postgresql'] = Dialect.get('postgres')
-Dialect.classes['mssql'] = Dialect.get('tsql')
+# Register into _classes when available so accessing Dialect.classes does not
+# eagerly import every sqlglot dialect (and sqlglot.optimizer.annotate_types).
+_dialect_classes = getattr(Dialect, '_classes', None)
+if _dialect_classes is None:
+    _dialect_classes = Dialect.classes
+_dialect_classes['postgresql'] = Dialect.get('postgres')
+_dialect_classes['mssql'] = Dialect.get('tsql')
 
 #: Dialects known to support aggregating distinct values into an array, i.e.
 #: `ARRAY_AGG(DISTINCT col)`, which `SQLSchemaStats` depends on.
@@ -239,6 +243,8 @@ class SQLTransform(Transform):
             SQL string representation
         """
         if self.optimize:
+            from sqlglot.optimizer import optimize
+
             # No schema is available here, and sqlglot >= 30.22 raises on any
             # column it cannot resolve without one.
             expression = optimize(

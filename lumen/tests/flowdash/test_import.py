@@ -171,3 +171,45 @@ def test_component_discovery_registers_sections():
             getattr(fd, name)
     """)
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_flowdash_app_import_defers_sqlglot_optimizer_and_documents():
+    """Importing lumen.flowdash.app should not eagerly load sqlglot.optimizer, unused dialects, documents or agent."""
+    pytest.importorskip("duckdb")
+    code = textwrap.dedent("""
+        import sys
+        import lumen.flowdash.app
+
+        forbidden = (
+            'sqlglot.optimizer.annotate_types',
+            'sqlglot.dialects.hive',
+            'sqlglot.dialects.athena',
+            'sqlglot.dialects.bigquery',
+            'sqlglot.dialects.snowflake',
+            'lumen.documents',
+            'pyarrow.parquet',
+            'lumen.agent',
+            'lumen.flowdash.table_cards',
+        )
+        loaded = [m for m in forbidden if m in sys.modules]
+        assert not loaded, f"Unexpectedly imported: {loaded}"
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_dialect_aliases_work_without_loading_all_sqlglot_dialects():
+    """Registering postgresql/mssql aliases in lumen.transforms.sql must not trigger Dialect.classes eager loading."""
+    code = textwrap.dedent("""
+        import sys
+        from sqlglot.dialects.dialect import Dialect
+        from lumen.transforms.sql import SQLLimit
+
+        assert 'sqlglot.dialects.hive' not in sys.modules
+        assert 'sqlglot.optimizer.annotate_types' not in sys.modules
+        assert Dialect.get_or_raise('postgresql').__class__.__name__ == 'Postgres'
+        assert Dialect.get_or_raise('mssql').__class__.__name__ == 'TSQL'
+        # SQLTransform(optimize=True) still loads sqlglot.optimizer on demand.
+        out = SQLLimit(limit=5, optimize=True).apply("SELECT 1 AS a")
+        assert "LIMIT 5" in out
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

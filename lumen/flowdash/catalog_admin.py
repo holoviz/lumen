@@ -370,8 +370,9 @@ class CatalogSettings(Viewer):
         # Drawn from what the sources listed and read before; the rest is read in the background.
         self._watch_editor_context()
         self._list_sources()
-        self._read_infos()
-        self.refresh()
+        section = self.section()
+        self._read_infos(self.rows(section))
+        self.refresh(section=section)
 
     # ------------------------------------------------------------------
     # Data
@@ -653,7 +654,7 @@ class CatalogSettings(Viewer):
         if self._row(ref, table) is None or not can_access_table(source, table, self._context(), app=self._app):
             return
         self._infos[(ref, table)] = TableInfo(loading=True)
-        is_open = self.selected == (ref, table)
+        is_open = self.selected == (ref, table) and self._drawer_built is not None
         if is_open:
             # Supersedes the opening, whose detail and statistics predate the refresh.
             self._opened += 1
@@ -667,7 +668,7 @@ class CatalogSettings(Viewer):
 
         def done():
             if not result:
-                if self.selected == (ref, table):
+                if self.selected == (ref, table) and self._drawer_built is not None:
                     self._loading.visible = False
                 return
             detail = result[0]
@@ -731,11 +732,12 @@ class CatalogSettings(Viewer):
         self._table.search = self.query
 
     @param.depends("filter", watch=True)
-    def refresh(self):
+    def refresh(self, *, section: dict[str, t.Any] | None = None):
         """Draw the chips and the table from the sources and the project file."""
-        self._alert.visible = False
-        self._list_sources()
-        section = self.section()
+        if section is None:
+            self._alert.visible = False
+            self._list_sources()
+            section = self.section()
         rows = self.rows(section)
         refs = list(dict.fromkeys([*(row["ref"] for row in rows), *self._unlisted]))
         counts = {"all": len(rows), "off": sum(not row["assistant"] for row in rows)}
