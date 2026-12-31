@@ -52,7 +52,7 @@ dependencies = [
     # LazyQueryable protocol, all new in rc39.
     "panel-flowdash[agent] >=0.1.0rc39",
     "panel-graphic-walker[kernel] >=0.6.4",
-    "param >=2.5.0",
+    "param >=2.7.0a0",
     "pillow >=13.0.0",
     "platformdirs",
     "pyarrow >=14",
