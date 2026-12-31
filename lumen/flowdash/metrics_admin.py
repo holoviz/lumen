@@ -702,9 +702,13 @@ class MetricDrawer(Viewer):
         )
         # Focused once the drawer of a new metric closes.
         self._new = new_button
-        self._editor = MetricEditor(project, editable=editable, app=self._app)
-        self._build_drawer()
-        self._build_dialog()
+        self._editor_built: MetricEditor | None = None
+        self._drawer_built: pn.ui.Drawer | None = None
+        self._dialog_built: t.Any = None
+        # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
+        self._pending: tuple[str, str, t.Any] | None = None
+        self._drawer_slot = pn.ui.Column(margin=0)
+        self._dialog_slot = pn.ui.Column(margin=0)
         self._focus_guard = _focus_guard()
 
     # ------------------------------------------------------------------
@@ -755,6 +759,36 @@ class MetricDrawer(Viewer):
     # ------------------------------------------------------------------
     # The drawer
 
+    @property
+    def _editor(self) -> MetricEditor:
+        return self._ensure_editor()
+
+    @property
+    def _drawer(self) -> pn.ui.Drawer:
+        return self._ensure_drawer()
+
+    @property
+    def _dialog(self) -> t.Any:
+        return self._ensure_dialog()
+
+    def _ensure_editor(self) -> MetricEditor:
+        if self._editor_built is None:
+            self._editor_built = MetricEditor(self.project, editable=self.editable, app=self._app)
+        return self._editor_built
+
+    def _ensure_drawer(self) -> pn.ui.Drawer:
+        if self._drawer_built is None:
+            self._ensure_editor()
+            self._build_drawer()
+            self._drawer_slot[:] = [self._drawer_built]
+        return self._drawer_built
+
+    def _ensure_dialog(self) -> t.Any:
+        if self._dialog_built is None:
+            self._build_dialog()
+            self._dialog_slot[:] = [self._dialog_built]
+        return self._dialog_built
+
     def _build_drawer(self):
         self._drawer_title = pn.ui.Typography("", variant="h6", margin=0, sx={"fontWeight": 400})
         self._drawer_subtitle = caption(HELP)
@@ -785,7 +819,7 @@ class MetricDrawer(Viewer):
         )
         fields = pn.ui.Column(
             self._drawer_alert,
-            self._editor,
+            self._editor_built,
             margin=0,
             sizing_mode="stretch_width",
             sx={"gap": "12px"},
@@ -813,11 +847,11 @@ class MetricDrawer(Viewer):
             styles={"height": "100vh", "box-sizing": "border-box"},
             css_classes=["flowdash-admin-metric-drawer"],
         )
-        self._drawer = pn.ui.Drawer(
+        self._drawer_built = pn.ui.Drawer(
             body, anchor="right", variant="temporary", size=600, open=False,
             sx={"maxWidth": "100vw"},
         )
-        self._drawer.param.watch(self._on_drawer_open, "open")
+        self._drawer_built.param.watch(self._on_drawer_open, "open")
 
     def _on_drawer_open(self, event):
         if event.new:
@@ -825,7 +859,7 @@ class MetricDrawer(Viewer):
         # Closed with Escape, the backdrop or a button: focus goes back to what opened it.
         self.selected = None
         self._base = UNSET
-        if not self._dialog.open:
+        if self._dialog_built is None or not self._dialog_built.open:
             self._restore_focus()
 
     def _opener(self) -> t.Any:
@@ -856,25 +890,26 @@ class MetricDrawer(Viewer):
         self._return_to = name
         self._base = copy.deepcopy(section[name]) if name is not None and readonly_status is None else UNSET
         with pn.io.hold():
+            drawer = self._ensure_drawer()
             self._drawer_alert.visible = False
             if readonly_status is not None:
                 self._drawer_title.object = escape_markdown(title or f"{name} (from {readonly_status.origin})")
                 self._drawer_subtitle.object = escape_markdown(f"Inherited from {readonly_status.origin} (read-only).")
                 self._set_editor_readonly(True)
-                self._editor.load(name or "", readonly_status.spec)
+                self._editor_built.load(name or "", readonly_status.spec)
             else:
                 self._drawer_title.object = escape_markdown(title or (
                     "New metric" if name is None else f"Edit {name}" if self.editable else name
                 ))
                 self._drawer_subtitle.object = HELP
                 self._set_editor_readonly(False)
-                self._editor.load(name or "", section[name] if name is not None else spec)
-            self._drawer.open = True
+                self._editor_built.load(name or "", section[name] if name is not None else spec)
+            drawer.open = True
 
     def close_metric(self):
         """Close the editor without saving."""
-        if self._drawer.open:
-            self._drawer.open = False
+        if self._drawer_built is not None and self._drawer_built.open:
+            self._drawer_built.open = False
         self.selected = None
         self._base = UNSET
 
@@ -887,6 +922,7 @@ class MetricDrawer(Viewer):
         """
         from .nodes import in_background
 
+        self._ensure_drawer()
         spec, problems = self._editor.spec()
         name = self._editor.metric_name
         original = self.selected
@@ -953,8 +989,6 @@ class MetricDrawer(Viewer):
     # Deleting
 
     def _build_dialog(self):
-        # What the dialog asks about: ("delete", name, its definition) or ("rename", name, new name).
-        self._pending: tuple[str, str, t.Any] | None = None
         self._dialog_text = cell("", stylesheets=[_DIALOG_CSS])
         self._dialog_alert = pn.ui.Alert(
             object="", severity="error", visible=False, sizing_mode="stretch_width", margin=0
@@ -964,18 +998,18 @@ class MetricDrawer(Viewer):
         # Renaming breaks the dashboards that read the metric as deleting does, so both are red.
         self._confirm = primary_button("Delete metric", destructive=True)
         self._confirm.on_click(lambda _event: self.confirm())
-        self._dialog = make_dialog(
+        self._dialog_built = make_dialog(
             self._dialog_alert, self._dialog_text, title="", size="small", primary=self._confirm, cancel=cancel,
             gap=12, css_classes=["flowdash-admin-confirm"],
         )
-        self._dialog.param.watch(self._on_dialog_open, "open")
+        self._dialog_built.param.watch(self._on_dialog_open, "open")
 
     def _on_dialog_open(self, event):
         if event.new:
             return
         self._pending = None
-        if self._drawer.open:
-            _focus_after_close(self._editor, self._focus_guard)
+        if self._drawer_built is not None and self._drawer_built.open:
+            _focus_after_close(self._editor_built, self._focus_guard)
         else:
             self._restore_focus()
 
@@ -998,10 +1032,11 @@ class MetricDrawer(Viewer):
             f"Their metric tiles will show an error until a metric named {esc(original)} is defined again.",
         )
         with pn.io.hold():
+            dialog = self._ensure_dialog()
             self._dialog_alert.visible = False
             self._dialog_text.object = f'<div class="k">{text}<p>Rename it to <b>{esc(name)}</b> anyway?</p></div>'
             self._confirm.label = "Rename metric"
-            self._dialog.param.update(title=f"Rename metric {original}?", open=True)
+            dialog.param.update(title=f"Rename metric {original}?", open=True)
 
     def ask_delete(self, name: str):
         """Ask before deleting ``name``, listing the dashboards that use it."""
@@ -1018,21 +1053,24 @@ class MetricDrawer(Viewer):
         else:
             text = f"<p>No dashboard uses <b>{esc(name)}</b>. The assistant stops offering it.</p>"
         with pn.io.hold():
+            dialog = self._ensure_dialog()
             self._dialog_alert.visible = False
             self._dialog_text.object = f'<div class="k">{text}<p>This can\'t be undone.</p></div>'
             self._confirm.label = "Delete metric"
-            self._dialog.param.update(title=f"Delete metric {name}?", open=True)
+            dialog.param.update(title=f"Delete metric {name}?", open=True)
 
     def cancel_delete(self):
         """Close the dialog without deleting or renaming."""
-        self._dialog.open = False
+        if self._dialog_built is not None:
+            self._dialog_built.open = False
 
     def confirm(self) -> bool:
         """Carry out what the dialog asks about."""
         if self._pending is None:
             return False
         if self._pending[0] == "rename":
-            self._dialog.open = False
+            if self._dialog_built is not None:
+                self._dialog_built.open = False
             return self.save(confirmed=True)
         return self.confirm_delete()
 
@@ -1043,6 +1081,7 @@ class MetricDrawer(Viewer):
         _, name, base = self._pending
         problems = delete_metric(self.project, name, app=self._app if self.editable else None, base=base)
         if problems:
+            self._ensure_dialog()
             self._dialog_alert.param.update(
                 object="\n\n".join(escape_markdown(p.message) for p in problems), visible=True,
             )
@@ -1050,14 +1089,15 @@ class MetricDrawer(Viewer):
         if self.selected == name:
             self.close_metric()
         self.refresh()
-        self._dialog.open = False
+        if self._dialog_built is not None:
+            self._dialog_built.open = False
         self._notify(f"Metric {name} deleted.")
         if self._on_change is not None:
             self._on_change(None)
         return True
 
     def __panel__(self):
-        return pn.ui.Column(self._drawer, self._dialog, self._focus_guard, margin=0)
+        return pn.ui.Column(self._drawer_slot, self._dialog_slot, self._focus_guard, margin=0)
 
 
 class MetricsSettings(MetricDrawer):
@@ -1153,8 +1193,8 @@ class MetricsSettings(MetricDrawer):
             self._alert,
             self._banner,
             self._table,
-            self._drawer,
-            self._dialog,
+            self._drawer_slot,
+            self._dialog_slot,
             self._focus_guard,
             self._row_focus.widget,
             margin=0,
