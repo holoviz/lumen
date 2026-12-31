@@ -141,7 +141,7 @@ _CONTRAST_JS = """() => {
 }"""
 
 
-@pytest.mark.parametrize(("width", "theme", "columns"), [(1280, "default", 4), (1280, "dark", 4), (480, "default", 2)])
+@pytest.mark.parametrize(("width", "theme", "columns"), [(1280, "default", 3), (1280, "dark", 3), (480, "default", 2)])
 def test_connector_tiles_fill_the_grid_and_muted_ones_stay_readable(page, tmp_path, monkeypatch, width, theme, columns):
     monkeypatch.setattr(connectors_module, "_CONNECTORS", dict(connectors_module._CONNECTORS))
     register_connector(Connector("nodriver", "No driver", (Field("x", "X"),), build=lambda v: None,

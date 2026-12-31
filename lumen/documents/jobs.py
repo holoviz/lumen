@@ -182,7 +182,7 @@ class PDFTables:
         with asyncio.Runner() as runner:
             if self.launcher is not None:
                 runner.run(self.launcher.check(tables=True))
-            for batch in batched(pages, worker.MAX_BATCH):
+            for batch in batched(pages, worker.TABLE_BATCH):
                 detected = runner.run(self._detect(batch, data, limits))
                 if self.ml_extractor is not None:
                     assert self.ml_registry is not None and isinstance(self.ml_pages, frozenset)

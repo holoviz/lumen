@@ -16,10 +16,11 @@ pointer changes. Schedule ``cleanup`` periodically as well as on startup.
 import hashlib
 import json
 import sqlite3
+import threading
 import time
 
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,6 +141,112 @@ class Target:
     generation: int
 
 
+class _TransactionConnection:
+    """Transaction-scoped proxy that rejects operations after the transaction exits."""
+
+    __slots__ = ('_conn', '_functions')
+
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+        self._functions: list[tuple[str, int]] = []
+
+    def _live(self) -> sqlite3.Connection:
+        conn = self._conn
+        if conn is None:
+            raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+        return conn
+
+    def _invalidate(self) -> None:
+        self._conn = None
+
+    def execute(self, sql: str, parameters=()):
+        return self._live().execute(sql, parameters)
+
+    def executemany(self, sql: str, seq_of_parameters):
+        return self._live().executemany(sql, seq_of_parameters)
+
+    def executescript(self, sql_script: str):
+        return self._live().executescript(sql_script)
+
+    def create_function(self, name: str, num_params: int, func, *args, **kwargs):
+        self._functions.append((name, num_params))
+        return self._live().create_function(name, num_params, func, *args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._live(), name)
+
+
+class _ConnectionPool:
+    """Thread-safe pool of configured SQLite connections shared across session clones."""
+
+    def __init__(self, database: Path, *, max_idle: int = 8):
+        self._database = database
+        self._max_idle = max_idle
+        self._lock = threading.Lock()
+        self._idle: list[sqlite3.Connection] = []
+
+    def acquire(self) -> sqlite3.Connection:
+        with self._lock:
+            if self._idle:
+                return self._idle.pop()
+        db = sqlite3.connect(self._database, isolation_level=None, check_same_thread=False)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA foreign_keys = ON')
+            # Overwrite deleted text and evidence rather than leaving it in free pages.
+            db.execute('PRAGMA secure_delete = ON')
+            db.execute('PRAGMA synchronous = FULL')
+            db.execute('PRAGMA temp_store = MEMORY')
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def release(
+        self, db: sqlite3.Connection, *, broken: bool = False,
+        functions: list[tuple[str, int]] = (),
+    ) -> None:
+        if broken:
+            with suppress(sqlite3.Error):
+                db.close()
+            return
+        try:
+            if db.in_transaction:
+                db.rollback()
+            # Check the temp schema itself rather than guessing from SQL text: any
+            # statement or cursor may have created temp objects.
+            rows = db.execute(
+                "SELECT type, name FROM sqlite_temp_master WHERE type IN ('view', 'trigger', 'table') "
+                "ORDER BY type = 'table'"
+            ).fetchall()
+            for kind, name in rows:
+                quoted = name.replace('"', '""')
+                db.execute(f'DROP {kind.upper()} IF EXISTS temp."{quoted}"')
+            for name, num_params in functions:
+                db.create_function(name, num_params, None)
+        except sqlite3.Error:
+            with suppress(sqlite3.Error):
+                db.close()
+            return
+        with self._lock:
+            if len(self._idle) < self._max_idle:
+                self._idle.append(db)
+                return
+        with suppress(sqlite3.Error):
+            db.close()
+
+    def close(self) -> None:
+        with self._lock:
+            conns = self._idle[:]
+            self._idle.clear()
+        for db in conns:
+            with suppress(sqlite3.Error):
+                db.close()
+
+    def __del__(self):
+        self.close()
+
+
 class SQLiteStore:
     """Synchronous repository. Use DocumentLibrary for async assistant reads."""
 
@@ -157,6 +264,7 @@ class SQLiteStore:
         directory = blobs.project_directory(Path(root), project, static_roots)
         self._directory = directory / 'blobs'
         self._database = directory / 'documents.sqlite3'
+        self._pool = _ConnectionPool(self._database)
         with self.transaction() as db:
             initialized = (
                 db.execute('PRAGMA user_version').fetchone()[0] == 1 and
@@ -164,9 +272,15 @@ class SQLiteStore:
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and
                 {'content_digest', 'validator'} <= {r['name'] for r in db.execute('PRAGMA table_info(sync_exclusions)')}
             )
+        created_fresh = False
         if not initialized:
-            self._initialize(directory)
-        self.cleanup()
+            created_fresh = self._initialize(directory)
+        if not (created_fresh and not any(self._directory.iterdir())):
+            self.cleanup()
+
+    def close(self) -> None:
+        """Close idle pooled SQLite connections."""
+        self._pool.close()
 
     def with_access(self, access: Authorize) -> 'SQLiteStore':
         """Bind a live session callback without reopening or sweeping the project."""
@@ -174,9 +288,10 @@ class SQLiteStore:
         session._access = access
         return session
 
-    def _initialize(self, directory: Path) -> None:
+    def _initialize(self, directory: Path) -> bool:
         with blobs.initializing(directory), self.transaction(write=True, initialize=True) as db:
             version = db.execute('PRAGMA user_version').fetchone()[0]
+            created_fresh = version == 0
             if version == 0:
                 for statement in _SCHEMA:
                     db.execute(statement)
@@ -210,26 +325,49 @@ class SQLiteStore:
                 columns = {r['name'] for r in db.execute('PRAGMA table_info(sync_manifest)')}
                 if columns and 'content_digest' not in columns:
                     db.execute('ALTER TABLE sync_manifest ADD COLUMN content_digest TEXT')
+            return created_fresh
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self._database, isolation_level=None)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute('PRAGMA foreign_keys = ON')
-            # Overwrite deleted text and evidence rather than leaving it in free pages.
-            db.execute('PRAGMA secure_delete = ON')
-            db.execute('PRAGMA synchronous = FULL')
-            yield db
+        db = self._pool.acquire()
+        proxy = _TransactionConnection(db)
+        broken = False
+        try:
+            yield proxy
+        except sqlite3.Error:
+            broken = True
+            raise
+        finally:
+            functions = proxy._functions
+            proxy._invalidate()
+            self._pool.release(db, broken=broken, functions=functions)
 
     @contextmanager
     def transaction(self, *, write: bool = False, initialize: bool = False) -> Iterator[sqlite3.Connection]:
         """Internal transaction for trusted workers and indexes, never a client API."""
-        with self._connection() as db:
+        db = self._pool.acquire()
+        proxy = _TransactionConnection(db)
+        broken = False
+        try:
             if initialize and db.execute('PRAGMA journal_mode = WAL').fetchone()[0] != 'wal':
                 raise DocumentError('storage', 'Document storage requires SQLite WAL.')
-            with db:
-                db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
-                yield db
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            try:
+                yield proxy
+            except BaseException:
+                if db.in_transaction:
+                    db.rollback()
+                raise
+            else:
+                if db.in_transaction:
+                    db.commit()
+        except sqlite3.Error:
+            broken = True
+            raise
+        finally:
+            functions = proxy._functions
+            proxy._invalidate()
+            self._pool.release(db, broken=broken, functions=functions)
 
     def create_collection(self, policy: Policy | None = None, *, delegated: bool = False) -> str:
         with self.transaction(write=True) as db:
@@ -666,16 +804,17 @@ class SQLiteStore:
             expired = db.execute('DELETE FROM documents WHERE expires_at <= ?', (now,)).rowcount
             db.execute('DELETE FROM versions WHERE expires_at <= ?', (now,))
             cleanup_index(db, now)
-        with self._connection() as db:
-            live = {r[0] for r in db.execute(
-                'SELECT blob_key FROM versions UNION ALL SELECT blob_key FROM jobs WHERE blob_key IS NOT NULL'
-            )}
+        if any(self._directory.iterdir()):
+            with self._connection() as db:
+                live = {r[0] for r in db.execute(
+                    'SELECT blob_key FROM versions UNION ALL SELECT blob_key FROM jobs WHERE blob_key IS NOT NULL'
+                )}
 
-            def referenced(key):
-                return db.execute(
-                    'SELECT 1 FROM versions WHERE blob_key = ? UNION ALL SELECT 1 FROM jobs WHERE blob_key = ? LIMIT 1',
-                    (key, key),
-                ).fetchone() is not None
+                def referenced(key):
+                    return db.execute(
+                        'SELECT 1 FROM versions WHERE blob_key = ? UNION ALL SELECT 1 FROM jobs WHERE blob_key = ? LIMIT 1',
+                        (key, key),
+                    ).fetchone() is not None
 
-            blobs.sweep(self._directory, live, referenced)
+                blobs.sweep(self._directory, live, referenced)
         return expired
