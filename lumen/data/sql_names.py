@@ -19,12 +19,14 @@ import sqlglot
 
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
-from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from ..sources.base import BaseSQLSource
 from .sql import _binding
 from .stats import get_stats_store
 from .utils import closest_names
+
+if t.TYPE_CHECKING:
+    from sqlglot.optimizer.scope import Scope
 
 # Columns engines provide on every table without listing them in its schema.
 PSEUDO_COLUMNS = frozenset({
@@ -190,6 +192,8 @@ class _Resolver:
 
     def columns_of(self, source: exp.Expression | Scope) -> tuple[str | None, list[str] | None]:
         """The table a source of a scope reads, and its columns, or None where unknown."""
+        from sqlglot.optimizer.scope import Scope
+
         if isinstance(source, Scope):
             return None, _scope_columns(source)
         if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier) and not _system(source):
@@ -231,6 +235,8 @@ def _string_hint(column: exp.Column, dialect: str | None) -> str | None:
 def _column_problems(
     tree: exp.Expression, schema: Mapping[str, Collection[str] | None], names: _Names, dialect: str | None,
 ) -> list[NameProblem]:
+    from sqlglot.optimizer.scope import traverse_scope
+
     try:
         scopes = traverse_scope(tree)
     except Exception:

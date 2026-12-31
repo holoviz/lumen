@@ -21,9 +21,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .connectors.local import MAX_BYTES
-from .coords import PageGeometry, box, quad
+from .coords import PageGeometry, box
 from .extractors.base import parser_result
-from .extractors.pdf import MAX_BATCH, MAX_CHARS, MAX_LAYOUT
+from .extractors.pdf import (
+    MAX_BATCH, MAX_CHARS, MAX_LAYOUT, TABLE_BATCH,
+)
 from .jobs import JobQueue, Lease
 from .models import DocumentError, LayoutSpan, Page
 
@@ -83,7 +85,10 @@ async def _finish_cleanup(cleanup):
         raise asyncio.CancelledError
 
 
-def _rss(pid):
+_PAGE_SIZE = os.sysconf('SC_PAGE_SIZE') if sys.platform == 'linux' else 0
+
+
+def _rss_ps(pid):
     # The new session and process group both have the child's PID. ps reports KiB.
     try:
         ps = shutil.which('ps') or '/bin/ps'
@@ -95,6 +100,52 @@ def _rss(pid):
         return sum(map(int, result.stdout.split())) * 1024
     except (OSError, subprocess.SubprocessError, ValueError):
         raise DocumentError('parser_failed', 'Cannot monitor parser memory.') from None
+
+
+def _rss(pid):
+    if sys.platform != 'linux':
+        return _rss_ps(pid)
+    try:
+        seen = set()
+        stack = [pid]
+        total = 0
+        alive = False
+        while stack:
+            p = stack.pop()
+            if p in seen:
+                continue
+            seen.add(p)
+            try:
+                with open(f'/proc/{p}/statm', 'rb') as stream:
+                    total += int(stream.read().split()[1]) * _PAGE_SIZE
+                alive = True
+            except FileNotFoundError:
+                continue
+            try:
+                with os.scandir(f'/proc/{p}/task') as tasks:
+                    for entry in tasks:
+                        try:
+                            with open(f'{entry.path}/children', 'rb') as children:
+                                for tok in children.read().split():
+                                    stack.append(int(tok))
+                        except FileNotFoundError:
+                            if os.path.exists(f'{entry.path}/stat'):
+                                # The thread is alive but this kernel or mount hides children.
+                                return _rss_ps(pid)
+                            continue
+            except FileNotFoundError:
+                continue
+        if alive:
+            return total
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return 0
+        except OSError:
+            return _rss_ps(pid)
+        return _rss_ps(pid)
+    except (OSError, ValueError, IndexError):
+        return _rss_ps(pid)
 
 
 async def _reap(process):
@@ -251,9 +302,29 @@ def _decode(payload, document_id, version, extraction_id, number, limits=None):
         ):
             raise ValueError('Invalid glyph data.')
         text.encode('utf-8')  # Reject unpaired surrogates before caching or indexing.
+        isfinite = math.isfinite
+        quads = []
+        append = quads.append
+        for b in boxes:
+            if b is None:
+                append(None)
+                continue
+            if type(b) is not list or len(b) != 4:
+                raise ValueError('Invalid rectangle.')
+            l, bot, r, t = b
+            if (
+                (type(l) is not float and type(l) is not int) or
+                (type(bot) is not float and type(bot) is not int) or
+                (type(r) is not float and type(r) is not int) or
+                (type(t) is not float and type(t) is not int) or
+                not (isfinite(l) and isfinite(bot) and isfinite(r) and isfinite(t)) or
+                l > r or bot > t
+            ):
+                raise ValueError('Invalid rectangle.')
+            append(((l, t), (r, t), (r, bot), (l, bot)))
         return Page(
             document_id, version, extraction_id, number, count, geometry,
-            status, text, tuple(None if b is None else quad(_bounds(b)) for b in boxes),
+            status, text, tuple(quads),
             tuple(_layout(result.get('layout', []), text)), ocr_reason=reason,
         )
     except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
@@ -276,8 +347,40 @@ async def read_page(
     return await asyncio.to_thread(_decode, payload, document_id, version, extraction_id, number)
 
 
-async def read_pages(data, document_id, version, extraction_id, numbers):
+def _decode_batch(lines, document_id, version, extraction_id, numbers):
+    return [_decode(line, document_id, version, extraction_id, n) for n, line in zip(numbers, lines, strict=True)]
+
+
+async def _read_first_batch(data, document_id, version, extraction_id, limit):
+    limits = Limits(output=_MAX_OUTPUT, seconds=_TIMEOUT)
+    try:
+        payload = await _parse(
+            data, _HELPER, ('pages', 1, limit, limits.pages, limits.pixels, limits.rss), limits,
+        )
+    except DocumentError as exc:
+        if exc.code != 'output_limit' or limit == 1:
+            raise
+        return await _read_first_batch(data, document_id, version, extraction_id, max(1, limit // 2))
+    lines = payload.splitlines()
+    if not lines or len(lines) > limit:
+        raise DocumentError('corrupt', _ERRORS['corrupt'])
+    if len(lines) == 1:
+        page = await asyncio.to_thread(_decode, lines[0], document_id, version, extraction_id, 1)
+        if limit > 1 and page.page_count > 1:
+            raise DocumentError('corrupt', _ERRORS['corrupt'])
+        return [page]
+    numbers = list(range(1, len(lines) + 1))
+    pages = await asyncio.to_thread(_decode_batch, lines, document_id, version, extraction_id, numbers)
+    expected = min(pages[0].page_count, limit)
+    if len(pages) != expected:
+        raise DocumentError('corrupt', _ERRORS['corrupt'])
+    return pages
+
+
+async def read_pages(data, document_id, version, extraction_id, numbers=None):
     """Share an isolated open, but never increase a parser's output allowance."""
+    if numbers is None:
+        return await _read_first_batch(data, document_id, version, extraction_id, MAX_BATCH)
     if not 1 <= len(numbers) <= MAX_BATCH or any(type(n) is not int or n < 1 for n in numbers):
         raise ValueError('Invalid PDF page batch.')
     try:
@@ -285,19 +388,24 @@ async def read_pages(data, document_id, version, extraction_id, numbers):
     except DocumentError as exc:
         if exc.code != 'output_limit' or len(numbers) == 1:
             raise
-        return [await read_page(data, document_id, version, extraction_id, n) for n in numbers]
+        pages = []
+        for half in (numbers[:len(numbers) // 2], numbers[len(numbers) // 2:]):
+            if len(half) == 1:
+                pages.append(await read_page(data, document_id, version, extraction_id, half[0]))
+            else:
+                pages.extend(await read_pages(data, document_id, version, extraction_id, half))
+        return pages
     lines = payload.splitlines()
     if len(lines) == 1 and len(numbers) > 1:
         # A document-level refusal precedes the individual page responses.
         await asyncio.to_thread(_decode, lines[0], document_id, version, extraction_id, numbers[0])
     if len(lines) != len(numbers):
         raise DocumentError('corrupt', _ERRORS['corrupt'])
-    return [await asyncio.to_thread(_decode, line, document_id, version, extraction_id, n)
-            for n, line in zip(numbers, lines, strict=True)]
+    return await asyncio.to_thread(_decode_batch, lines, document_id, version, extraction_id, numbers)
 
 
 def _table_args(numbers, limits):
-    if not 1 <= len(numbers) <= MAX_BATCH or any(type(n) is not int or not 1 <= n <= limits.pages for n in numbers):
+    if not 1 <= len(numbers) <= TABLE_BATCH or any(type(n) is not int or not 1 <= n <= limits.pages for n in numbers):
         raise DocumentError('invalid_page', _ERRORS['invalid_page'])
     return 'tables', json.dumps(numbers), limits.rss
 

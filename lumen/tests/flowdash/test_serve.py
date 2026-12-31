@@ -1879,3 +1879,29 @@ def test_lazy_report_context_loads_on_first_call(csv):
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
     assert app.agent_report_context is _report_context
     assert _report_context(DashboardOps(app.editor)) == report_context(DashboardOps(app.editor))
+
+
+def test_build_routes_with_descriptions_does_not_import_agent_or_table_cards(tmp_path):
+    """Restoring persisted descriptions at startup must not import lumen.agent or table_cards."""
+    import json
+    import subprocess
+
+    csv = tmp_path / "sales.csv"
+    csv.write_text("category,amount\nA,10\nB,20\n")
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "descriptions.json").write_text(json.dumps({
+        "version": 1,
+        "sources": {"sales": {"sales": {"description": "Sales rows", "columns": {"amount": "USD"}}}},
+    }))
+    code = f"""
+import sys
+from lumen.flowdash.app import build_project_routes
+
+_routes, project = build_project_routes([{str(csv)!r}], db_path={str(tmp_path / 'dash.db')!r}, project_dir={str(tmp_path)!r})
+source = project.context["lumen.sources"]["sales"]
+assert source.get_metadata("sales")["description"] == "Sales rows"
+loaded = [m for m in ("lumen.agent", "lumen.agent.data", "lumen.flowdash.table_cards", "pydantic_ai") if m in sys.modules]
+assert not loaded, f"Unexpectedly imported: {{loaded}}"
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

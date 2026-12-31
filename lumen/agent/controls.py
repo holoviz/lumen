@@ -4,6 +4,7 @@ node's rows.
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 
@@ -16,7 +17,9 @@ import sqlglot
 
 from panel_flowdash.agent import FlowDashDeps, OperationError, offered_in
 from pydantic import AliasChoices, Field
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai import (
+    FunctionToolset, ModelRetry, RunContext, Tool,
+)
 
 from ..data.sharing import sharing
 from ..data.utils import model_error
@@ -30,6 +33,7 @@ from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
 from ._graph import _Placed
+from ._tools import clone_tools
 from .authoring import _upstream_port
 from .data import columns_clause, lineage_refusal, node_disclosure
 
@@ -746,7 +750,12 @@ def _link_chart(ops, chart: str, data: str, column: str, name: str, control: str
             "selection highlighted; nothing is filtered until the user selects.")
 
 
-def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
+KPI_TOOL_NAMES = frozenset({add_kpi.__name__})
+CONTROLS_TOOL_NAMES = frozenset({add_filter_control.__name__})
+
+
+@functools.lru_cache(maxsize=1)
+def _kpi_tools() -> tuple[Tool[FlowDashDeps], ...]:
     async def describe(ctx, tool):
         if ctx.deps.profile == "dashboard_edit":
             return tool
@@ -755,10 +764,19 @@ def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
 
     kpis = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
     kpis.add_function(add_kpi, prepare=describe)
-    return kpis
+    return tuple(kpis.tools.values())
+
+
+def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
+    return FunctionToolset[FlowDashDeps](clone_tools(_kpi_tools()), max_retries=3, sequential=True)
+
+
+@functools.lru_cache(maxsize=1)
+def _controls_tools() -> tuple[Tool[FlowDashDeps], ...]:
+    controls = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
+    controls.add_function(add_filter_control, prepare=offered_in("dashboard_edit"))
+    return tuple(controls.tools.values())
 
 
 def controls_toolset() -> FunctionToolset[FlowDashDeps]:
-    controls = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
-    controls.add_function(add_filter_control, prepare=offered_in("dashboard_edit"))
-    return controls
+    return FunctionToolset[FlowDashDeps](clone_tools(_controls_tools()), max_retries=3, sequential=True)

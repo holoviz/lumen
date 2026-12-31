@@ -3,6 +3,8 @@ Model-free helpers for running model-written SQL against Lumen sources:
 read-only validation, bounded exploration queries, distinct-value listings
 and the compact text previews a language model reads back.
 """
+from __future__ import annotations
+
 import asyncio
 import math
 import re
@@ -16,10 +18,10 @@ import sqlglot
 
 from sqlglot import exp
 from sqlglot.dialects.tsql import TSQL
-from sqlglot.lineage import Node, lineage
-from sqlglot.optimizer import qualify
-from sqlglot.optimizer.scope import build_scope
 from sqlglot.schema import ensure_schema
+
+if t.TYPE_CHECKING:
+    from sqlglot.lineage import Node
 
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..sources.base import BaseSQLSource
@@ -57,20 +59,30 @@ SCHEMA_MAX_TOKENS = 3000
 PROMPT_OTHER_TABLES = 25
 
 
-def validate_read_only_sql(sql_query: str, dialect: str) -> None:
+_WRITE_KINDS = (
+    sqlglot.exp.Insert, sqlglot.exp.Update, sqlglot.exp.Delete,
+    sqlglot.exp.Create, sqlglot.exp.Drop, sqlglot.exp.Command, sqlglot.exp.Into,
+)
+
+
+def _parse_read_only_sql(sql_query: str, dialect: str) -> sqlglot.exp.Expression:
     # A comment after the final ";" parses as an empty Semicolon statement.
     statements = [
         statement for statement in sqlglot.parse(sql_query, read=None if dialect == "any" else dialect)
         if statement is not None and not isinstance(statement, sqlglot.exp.Semicolon)
     ]
     # DuckDB's top-level PIVOT/UNPIVOT parses as a Pivot rather than a Query.
-    if len(statements) != 1 or not isinstance(statements[0], (sqlglot.exp.Query, sqlglot.exp.Pivot)) or any(
-        statements[0].find(kind) for kind in (
-            sqlglot.exp.Insert, sqlglot.exp.Update, sqlglot.exp.Delete,
-            sqlglot.exp.Create, sqlglot.exp.Drop, sqlglot.exp.Command, sqlglot.exp.Into,
-        )
+    if (
+        len(statements) != 1
+        or not isinstance(statements[0], (sqlglot.exp.Query, sqlglot.exp.Pivot))
+        or statements[0].find(*_WRITE_KINDS) is not None
     ):
         raise ValueError("Only one read-only SELECT query is allowed.")
+    return statements[0]
+
+
+def validate_read_only_sql(sql_query: str, dialect: str) -> None:
+    _parse_read_only_sql(sql_query, dialect)
 
 
 def _table_refs(tree: sqlglot.exp.Expression) -> list[tuple[sqlglot.exp.Table, sqlglot.exp.CTE | None]]:
@@ -90,6 +102,17 @@ def _rename_ref(table: sqlglot.exp.Table, name: sqlglot.exp.Identifier) -> None:
     table.set("this", name.copy())
 
 
+def is_sql_server(dialect: str | None) -> bool:
+    """Whether ``dialect`` is T-SQL or one derived from it."""
+    if dialect is None:
+        return False
+    # SQL Server sources may name the dialect 'mssql', an alias Lumen registers for T-SQL.
+    try:
+        return isinstance(sqlglot.Dialect.get_or_raise(dialect), TSQL)
+    except ValueError:
+        return False
+
+
 def _legal_order(query: sqlglot.exp.Expression, dialect: str | None) -> None:
     """
     Make the ORDER BY of a query that will be a CTE legal on SQL Server,
@@ -97,14 +120,7 @@ def _legal_order(query: sqlglot.exp.Expression, dialect: str | None) -> None:
     adding ``OFFSET 0 ROWS``. The ORDER BY itself is kept everywhere, since
     DISTINCT ON, QUALIFY and order-sensitive aggregates can depend on it.
     """
-    if dialect is None or not query.args.get("order"):
-        return
-    # SQL Server sources may name the dialect 'mssql', an alias Lumen registers for T-SQL.
-    try:
-        sql_server = isinstance(sqlglot.Dialect.get_or_raise(dialect), TSQL)
-    except ValueError:
-        sql_server = False
-    if not sql_server:
+    if not query.args.get("order") or not is_sql_server(dialect):
         return
     if not any(query.args.get(key) for key in ("limit", "offset", "fetch")):
         query.set("offset", sqlglot.exp.Offset(expression=sqlglot.exp.Literal.number(0)))
@@ -546,6 +562,10 @@ def _personal_outputs(
             schema[table.name] = dict.fromkeys(samples[key], "TEXT")
         elif (found := _held_columns(source, table.name)) is not None:
             schema[table.name] = found
+    from sqlglot.lineage import lineage
+    from sqlglot.optimizer import qualify
+    from sqlglot.optimizer.scope import build_scope
+
     leaf = _source_leaf(samples, strict, dialect)
     read = _read(dialect)
     try:
@@ -693,7 +713,7 @@ def withheld_note(shown: Disclosure | None = None) -> str | None:
 
 
 def format_exploration_result(
-    df: "IntoFrame | Frame", *, capped: bool = False, shown: Disclosure | None = None,
+    df: IntoFrame | Frame, *, capped: bool = False, shown: Disclosure | None = None,
 ) -> str:
     """
     Render an exploration query result as a compact preview for the LLM.
@@ -801,7 +821,7 @@ async def fetch_exploration_result(
     *,
     sources: dict[tuple[str, str], BaseSQLSource],
     timeout: float | None = None,
-) -> "tuple[Frame, bool]":
+) -> tuple[Frame, bool]:
     """
     Run a read-only SQL statement as :func:`execute_exploration_sql` does
     and return its first ``EXPLORATION_MAX_ROWS`` rows and whether it has
