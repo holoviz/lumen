@@ -3,6 +3,8 @@ import json
 import os
 import pathlib
 
+from unittest.mock import patch
+
 import numpy as np
 import pandas as pd
 import param  # type: ignore
@@ -223,3 +225,60 @@ def test_filter_list_mixing_a_range_and_a_tuple_round_trips_through_a_spec():
 def test_filter_list_mixing_ranges_with_values_is_not_applied():
     df = pd.DataFrame({'A': [0, 1, 2, 3]})
     assert Filter.apply_to(df, conditions=[('A', [Range(0, 1), 3])])['A'].tolist() == [0, 1, 2, 3]
+
+
+def _day_frames():
+    df = pd.DataFrame({
+        "ts": pd.to_datetime(["2024-01-01 00:00", "2024-01-01 10:00", "2024-01-01 23:59:59.5",
+                              "2024-01-02 00:00"], format="ISO8601"),
+        "i": [0, 1, 2, 3],
+    })
+    yield "pandas", lambda: df.copy()
+    yield "polars", lambda: pytest.importorskip("polars").from_pandas(df)
+
+
+_DAY = dt.date(2024, 1, 1)
+
+
+@pytest.mark.parametrize("make", [m for _, m in _day_frames()], ids=[n for n, _ in _day_frames()])
+@pytest.mark.parametrize("value, expected", [
+    (_DAY, [0, 1, 2]),
+    ((_DAY, _DAY), [0, 1, 2]),
+    (slice(_DAY, _DAY), [0, 1, 2]),
+    ([_DAY], [0, 1, 2]),
+    (Range(_DAY, _DAY), [0, 1, 2]),
+    ((_DAY, None), [0, 1, 2, 3]),
+    ((None, _DAY), [0, 1, 2]),
+    ((_DAY, dt.datetime(2024, 1, 1, 12)), [0, 1]),          # a datetime bound is kept as it is
+    ([_DAY, dt.datetime(2024, 1, 2)], [0, 1, 2, 3]),          # a datetime in the list matches exactly
+    ([dt.date(2023, 12, 31), dt.date(2024, 1, 2)], [3]),
+], ids=["date", "tuple", "slice", "list", "Range", "open-end", "open-start", "datetime-end",
+        "list-with-datetime", "list-of-days"])
+def test_filter_date_on_a_datetime_column_stands_for_its_whole_day(make, value, expected):
+    out = Filter.apply_to(make(), conditions=[("ts", value)])
+    assert list(out["i"]) == expected
+
+
+def test_filter_date_whole_day_without_narwhals():
+    df = next(_day_frames())[1]()
+    with patch.object(Filter, "_apply_narwhals", side_effect=TypeError):
+        for value in (_DAY, (_DAY, _DAY), slice(_DAY, _DAY), [_DAY]):
+            assert list(Filter.apply_to(df, conditions=[("ts", value)])["i"]) == [0, 1, 2], value
+
+
+def test_filter_date_whole_day_keeps_the_column_timezone():
+    df = pd.DataFrame({"ts": pd.date_range("2024-01-01 22:00", periods=4, freq="h", tz="Asia/Kolkata")})
+    out = Filter.apply_to(df, conditions=[("ts", _DAY)])
+    assert out["ts"].dt.hour.tolist() == [22, 23]
+
+
+def test_filter_date_on_a_date_column_is_unchanged():
+    pl = pytest.importorskip("polars")
+    df = pl.DataFrame({"d": [dt.date(2024, 1, 1), dt.date(2024, 1, 2)], "i": [0, 1]})
+    for value in (_DAY, (_DAY, _DAY), [_DAY]):
+        assert list(Filter.apply_to(df, conditions=[("d", value)])["i"]) == [0], value
+
+
+def test_filter_slice_on_a_number_column_is_a_range():
+    df = pd.DataFrame({"A": [0, 1, 2, 3, 4]})
+    assert Filter.apply_to(df, conditions=[("A", slice(1, 3))])["A"].tolist() == [1, 2, 3]

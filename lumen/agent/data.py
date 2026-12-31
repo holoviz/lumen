@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import re
@@ -18,7 +19,9 @@ import yaml
 
 from panel_flowdash.agent import FlowDashDeps, OperationError
 from panel_flowdash.agent.yaml_format import dashboard_from_dict
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai import (
+    FunctionToolset, ModelRetry, RunContext, Tool,
+)
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelRequest, ToolReturnPart, UserPromptPart
 
@@ -75,6 +78,7 @@ from ..pipeline import Pipeline
 from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
+from ._tools import clone_tools
 from .edits import STATE_HEADER, escape
 from .facts import answer_notes, query_notes, table_notes
 from .notices import refused
@@ -740,7 +744,9 @@ async def result_notes(
         root, statement = expand(sql, source)
     except (ValueError, sqlglot.errors.SqlglotError):
         return notes
-    return notes + await query_notes(root, statement, frame, _stats_of(root), shown, context=context)
+    return notes + await query_notes(
+        root, statement, frame, _stats_of(root), shown, context=context, _answer_empty=bool(notes),
+    )
 
 
 _REVIEWED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -1138,14 +1144,17 @@ def _result_line(ops, name: str) -> str | None:
         return None
     if pipeline is None or frame is None:
         return None
-    if not node_shown(ops, name, frame).labels:
-        return f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({_rows(len(frame))}); {WITHHELD_COLUMNS}"
     limit = _graph.config_of(ops, name).get("limit")
     ceiling = effective_limit(ops.editor, limit if isinstance(limit, int) else None)
-    rows = f"{len(frame)} rows shown, the tile's limit; a query reads every row" if len(frame) >= ceiling else f"{len(frame)} row{'s' * (len(frame) != 1)}"
+    rows = _rows(len(frame))
+    if len(frame) >= ceiling:
+        rows += " shown, the tile's limit; a query reads every row"
+    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); "
+    if not node_shown(ops, name, frame).labels:
+        return line + WITHHELD_COLUMNS
     types = {column: spec.get("type", "") for column, spec in (pipeline.schema or {}).items() if isinstance(spec, dict)}
     columns = ", ".join(f"{column} {types.get(str(column), '')}".strip() for column in frame.columns)
-    line = f"- {name}: table {result_table(pipeline) or pipeline.table!r} ({rows}); columns: {columns}"
+    line += f"columns: {columns}"
     if _graph.shadowed(ops, name):
         line += (
             f"; its name is also the app's source {_graph.host_aliases(ops)[name]!r}, so query a node reading it instead"
@@ -2048,7 +2057,10 @@ async def run_sql(ctx: RunContext[FlowDashDeps], sql: str, source: str | None = 
     if not shown.labels:
         return text
     notes = [] if capped else answer_notes(frame, shown)
-    notes += await query_notes(root, statement, frame, _stats_of(root), shown, context=context)
+    notes += await query_notes(
+        root, statement, frame, _stats_of(root), shown, context=context,
+        _answer_empty=None if capped else bool(notes),
+    )
     return text + "".join(f"\nNote: {note}" for note in notes)
 
 
@@ -2086,16 +2098,29 @@ def check_data(ctx: RunContext[FlowDashDeps], node: str) -> str:
     return lint(frame, node_shown(ctx.deps.ops, node, frame))
 
 
+@functools.lru_cache(maxsize=1)
+def _base_data_tools() -> tuple[Tool[FlowDashDeps], ...]:
+    return tuple(
+        FunctionToolset[FlowDashDeps](
+            [
+                list_tables, find_tables, suggest_joins, describe_table,
+                distinct_values, match_values, run_sql,
+            ],
+            max_retries=2,
+        ).tools.values()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _check_data_tool() -> Tool[FlowDashDeps]:
+    return FunctionToolset[FlowDashDeps]([check_data], max_retries=2).tools["check_data"]
+
+
 def data_toolset(check: bool = False) -> FunctionToolset[FlowDashDeps]:
     """
     The data tools: list_tables, find_tables, suggest_joins, describe_table,
     distinct_values, match_values and run_sql, and with ``check`` check_data,
     whose findings add_sql already reports.
     """
-    return FunctionToolset[FlowDashDeps](
-        [
-            list_tables, find_tables, suggest_joins, describe_table, distinct_values,
-            match_values, run_sql, *([check_data] if check else []),
-        ],
-        max_retries=2,
-    )
+    tools = (*_base_data_tools(), _check_data_tool()) if check else _base_data_tools()
+    return FunctionToolset[FlowDashDeps](clone_tools(tools), max_retries=2)

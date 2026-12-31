@@ -29,14 +29,6 @@ from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
 from panel_flowdash.ui.text import code_block, text_typography
 
-from ..documents import DocumentError
-from ..documents.index import PassageIndex
-from ..documents.models import Page
-from ..documents.text import TextEvidence
-from .doc_viewer_pane import (
-    SourcePreview, _chip_text, ocr_layer_words, plain_text, selected_anchor,
-)
-
 logger = logging.getLogger(__name__)
 
 # A description reads as a column's label when it is a short phrase, e.g. "Capacity (kW)".
@@ -168,6 +160,8 @@ def _size_actions(header, actions, size: str, *, gap: str, reserve: bool) -> Non
 
 def _inspector_meta(citation, document) -> str:
     """One short provenance line with no hashes or internal IDs."""
+    from ..documents.text import TextEvidence
+
     parts = [document.title]
     if alias := (document.alias or "").strip():
         parts.append(alias)
@@ -193,6 +187,8 @@ def _inspector_meta(citation, document) -> str:
 
 def _inspector_tooltip(citation, document) -> str:
     """Full filename, collection and internal identifiers for the hover tooltip."""
+    from ..documents.text import TextEvidence
+
     lines = [document.title]
     alias = (document.alias or "").strip()
     collection = document.collection
@@ -592,6 +588,8 @@ class CitationAnswer:
     """One verified private turn. No file handles or browser-provided locators."""
 
     def __init__(self, selection, citations):
+        from .doc_viewer_pane import SourcePreview
+
         self.selection = selection
         self.citations = tuple(citations)
         self.feed = selection.chat.app.editor.explore_feed
@@ -634,6 +632,8 @@ class CitationAnswer:
             ))
 
     def render(self, output, escape, comparison=None):
+        from ..documents.text import TextEvidence
+
         if comparison:
             self.view.append(ComparisonTable(
                 headings=comparison.topics,
@@ -671,6 +671,8 @@ class CitationAnswer:
         ))
 
     def _authorize(self, number, deferred=False):
+        from ..documents import DocumentError
+
         selection = self.selection
         if self.closed or not selection.active():
             return None
@@ -701,10 +703,18 @@ class CitationAnswer:
             self.unavailable()
 
     def _page_changed(self, page):
+        from .doc_viewer_pane import plain_text
+
         if self.choice.visible:
             self.choice[:] = [plain_text('Select a passage on this page.')]
 
     async def _ocr_requested(self, number, reader, page_num, generation):
+        from ..documents import DocumentError
+        from ..documents.index import PassageIndex
+        from ..documents.models import Page
+        from ..documents.text import TextEvidence
+        from .doc_viewer_pane import ocr_layer_words
+
         source = self._authorize(number, deferred=True)
         if not source:
             return None
@@ -744,6 +754,11 @@ class CitationAnswer:
 
     def _selected(self, number, reader, detail):
         from ..agent.citations import Citation
+        from ..documents import DocumentError
+        from ..documents.index import PassageIndex
+        from ..documents.models import Page
+        from ..documents.text import TextEvidence
+        from .doc_viewer_pane import _chip_text, plain_text, selected_anchor
 
         if not (source := self._authorize(number)):
             return
@@ -838,6 +853,9 @@ class CitationAnswer:
 
     @pn.io.hold()
     def open(self, number, event):
+        from ..documents import DocumentError
+        from ..documents.text import TextEvidence
+
         if not (source := self._authorize(number)):
             return
         citation, doc = source
@@ -997,6 +1015,8 @@ class CitationAnswer:
         self.view.clear()
 
     def unavailable(self):
+        from .doc_viewer_pane import plain_text
+
         if self.selection.restored:
             self.selection.chat.hide_history()
             return

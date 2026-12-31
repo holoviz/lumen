@@ -16,21 +16,31 @@ from .coords import box, quad
 from .extractors.pdf import _rotate
 from .models import Page, TableCandidate, TableCell
 
+_AMBIGUOUS_DATE = re.compile(r'\d{1,2}[-./]\d{1,2}[-./]\d{2,4}')
+_ISO_DATE = re.compile(r'\d{4}([-./])\d\d\1\d\d')
+_PLAIN_NUMBER = re.compile(r'[-+]?(?:0|[1-9]\d*)(?:\.\d+)?')
+_THOUSANDS_DOT = re.compile(r'[-+]?\d{1,3}\.\d{3}')
+_AMBIGUOUS_NUMBER = re.compile(r'[-+()\d.,%\s]+')
+_NUMERIC_START = frozenset('0123456789+-().%,')
+
 
 def _suggest(raw):
     value = raw.strip()
-    compact = ''.join(value.split())
-    if re.fullmatch(r'\d{1,2}[-./]\d{1,2}[-./]\d{2,4}', compact):
+    if not value or (value[0].isascii() and value[0] not in _NUMERIC_START):
+        return 'text', None, ()
+    # Printable ASCII without spaces has nothing str.split() would remove.
+    compact = value if value.isascii() and value.isprintable() and ' ' not in value else ''.join(value.split())
+    if _AMBIGUOUS_DATE.fullmatch(compact):
         return 'text', None, ('spaced_date', 'ambiguous_date') if compact != value else ('ambiguous_date',)
-    if re.fullmatch(r'\d{4}([-./])\d\d\1\d\d', compact):
+    if _ISO_DATE.fullmatch(compact):
         try:
             day = date.fromisoformat(compact.replace('/', '-').replace('.', '-'))
         except ValueError:
             return 'text', None, ('invalid_date',)
         return 'date', day.isoformat(), ('spaced_date',) if compact != value else ()
-    if re.fullmatch(r'[-+]?(?:0|[1-9]\d*)(?:\.\d+)?', value) and not re.fullmatch(r'[-+]?\d{1,3}\.\d{3}', value):
+    if _PLAIN_NUMBER.fullmatch(value) and not _THOUSANDS_DOT.fullmatch(value):
         return ('decimal' if '.' in value else 'integer'), value, ()
-    if re.fullmatch(r'[-+()\d.,%\s]+', value) and any(c.isdigit() for c in value):
+    if _AMBIGUOUS_NUMBER.fullmatch(value) and any(c.isdigit() for c in value):
         return 'text', None, ('ambiguous_number',)
     return 'text', None, ()
 

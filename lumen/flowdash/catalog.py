@@ -249,9 +249,9 @@ class ProjectCatalog:
 
 def raw_section(project: Project) -> dict[str, Any]:
     """The ``catalog:`` section as plain YAML data, as the project file has it now."""
-    from panel_flowdash.project import current_raw_section
+    from .project import cached_raw_section
 
-    value = current_raw_section(project, SECTION)
+    value = cached_raw_section(project, SECTION)
     return value if isinstance(value, dict) else {}
 
 
