@@ -603,6 +603,13 @@ def _coerce_scalar_for_type(
     return value
 
 
+def _split_conjunction(predicate: SQLPredicate) -> list[SQLPredicate]:
+    """Return the predicates a top-level ``And`` joins, nested ones included, or *predicate* on its own."""
+    if isinstance(predicate, And):
+        return [member for part in predicate.predicates for member in _split_conjunction(part)]
+    return [predicate]
+
+
 def coerce_predicate(
     predicate: SQLPredicate,
     column_type: ColumnType | None,
