@@ -19,7 +19,7 @@ from sqlglot.expressions import (
     LT, Alias, ArrayAgg, Boolean, Column, Count, Distinct, Expression, Func,
     Identifier, Limit, Literal as SQLLiteral, Max, Min, Null, Ordered, Pivot,
     ReadCSV, Select, Semicolon, Star, Subquery, Table, TableAlias, TableSample,
-    and_, func, or_, replace_placeholders, select, to_identifier,
+    Var, and_, func, or_, replace_placeholders, select, to_identifier,
 )
 from sqlglot.optimizer import optimize
 
@@ -562,7 +562,7 @@ class SQLLimit(SQLTransform):
                     # if existing limit is less than the new limit
                     # do not modify the original query
                     return sql_in
-            elif not (isinstance(limit_expr, Column) and limit_expr.name.upper() == "ALL"):
+            elif not (isinstance(limit_expr, (Column, Var)) and limit_expr.name.upper() == "ALL"):
                 # Non-literal dynamic limits (e.g. LIMIT ?, LIMIT 5 + 5) may be
                 # smaller at runtime than self.limit; wrap so the smaller cap holds.
                 subquery = self._to_subquery(parsed_expression)

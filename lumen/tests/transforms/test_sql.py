@@ -244,6 +244,12 @@ def test_sql_limit_mssql_aliases_derived_table():
     assert result == expected
 
 
+@pytest.mark.parametrize("dialect", [None, "duckdb", "postgres"])
+def test_sql_limit_replaces_limit_all_in_place(dialect):
+    result = SQLLimit.apply_to("SELECT * FROM t LIMIT ALL OFFSET 5", limit=10, read=dialect, write=dialect)
+    assert result == "SELECT * FROM t LIMIT 10 OFFSET 5"
+
+
 def test_sql_limit_handles_non_literal_limits():
     assert SQLLimit.apply_to("SELECT * FROM TABLE LIMIT ALL", limit=10) == "SELECT * FROM TABLE LIMIT 10"
     assert (
