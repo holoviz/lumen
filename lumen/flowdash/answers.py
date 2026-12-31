@@ -9,13 +9,14 @@ Copy SQL only (``ExploreFeed.open_sql`` stays unset).
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
 import time
 import typing as t
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 
@@ -26,14 +27,7 @@ import param
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
-
-from ..documents import DocumentError
-from ..documents.index import PassageIndex
-from ..documents.models import Page
-from ..documents.text import TextEvidence
-from .doc_viewer_pane import (
-    SourcePreview, _chip_text, plain_text, selected_anchor,
-)
+from panel_flowdash.ui.text import code_block, text_typography
 
 logger = logging.getLogger(__name__)
 
@@ -51,17 +45,304 @@ _SENTENCE_END = re.compile(r"(?<=[^\s.])\.(\s|$)")
 _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 
 
-def _passage(citation, document):
+_ACTION_SIZE = "28px"
+_ACTION_ICON_SIZE = "18px"
+_ACTION_GAP = "4px"
+# The target of the close button in FlowDash's ChatInspector header, which
+# Lumen's actions share a row with in Explore.
+_HOST_ACTION_SIZE = "44px"
+
+# The size, icon size and colour of FlowDash's own panel header buttons.
+_ACTION_ICON_SX = {
+    "color": "text.secondary",
+    "width": _ACTION_SIZE,
+    "height": _ACTION_SIZE,
+    "p": 0,
+    "flexShrink": 0,
+}
+
+# pmui's Dialog wraps its content inside a direct div child of MuiDialogContent-root
+# that does not flex by default; stretching it lets the PDF viewer fill the 85vh paper.
+_DIALOG_PDF_SX = {
+    "& .MuiDialog-paper": {"height": "85vh"},
+    "& .MuiDialogContent-root": {
+        "display": "flex",
+        "flexDirection": "column",
+        "overflow": "hidden",
+        "p": 2,
+    },
+    "& .MuiDialogContent-root > div": {
+        "display": "flex",
+        "flexDirection": "column",
+        "flex": "1 1 auto",
+        "minHeight": 0,
+    },
+}
+
+_DIALOG_TEXT_SX = {
+    "& .MuiDialogContent-root": {
+        "display": "flex",
+        "flexDirection": "column",
+        "p": 2,
+    },
+}
+
+
+_INSPECTOR_CLASS = "lumen-citation-inspector"
+_BODY_CLASS = "lumen-citation-body"
+
+# FlowDash's ChatInspector header only takes a plain-text title. While a citation
+# is shown, the host header floats over the citation's own header row as a unit,
+# keeping its native close button, and the title is kept only for screen readers.
+_INSPECTOR_CSS = f"""
+:host(.{_INSPECTOR_CLASS}) header {{
+  position: absolute;
+  top: 8px;
+  right: 16px;
+  z-index: 1;
+  padding: 0;
+  border-bottom: none;
+}}
+:host(.{_INSPECTOR_CLASS}) h2 {{
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}}
+:host(.{_INSPECTOR_CLASS}) .body {{ padding-top: 8px; }}
+"""
+
+
+def track_citation_inspector(inspector) -> None:
+    """Restyle the shared inspector only while its body is a citation.
+
+    Other controls replace or close the host's content without telling the
+    answer that opened it, so the class follows the body instead.
+    """
+    def sync(*_):
+        cited = any(_BODY_CLASS in getattr(obj, "css_classes", ()) for obj in inspector.body.objects)
+        classes = [c for c in inspector.css_classes if c != _INSPECTOR_CLASS]
+        if cited:
+            classes.append(_INSPECTOR_CLASS)
+        if classes != inspector.css_classes:
+            inspector.css_classes = classes
+
+    inspector.stylesheets = list(dict.fromkeys([*inspector.stylesheets, _INSPECTOR_CSS]))
+    inspector.body.param.watch(sync, "objects")
+    sync()
+
+
+def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
+    return pn.ui.IconButton(
+        icon=icon,
+        description=label,
+        aria_label=label,
+        size="small",
+        icon_size=_ACTION_ICON_SIZE,
+        margin=0,
+        sx=_ACTION_ICON_SX,
+        **kwargs,
+    )
+
+
+def _size_actions(header, actions, size: str, *, gap: str, reserve: bool) -> None:
+    for action in actions:
+        if isinstance(action, pn.ui.IconButton):
+            action.sx = {**action.sx, "width": size, "height": size}
+    styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
+    styles["min-height"] = size
+    if reserve:
+        styles["padding-right"] = f"calc({size} + {gap})"
+    header.styles = styles
+    header.sx = {**header.sx, "gap": gap}
+
+
+def _inspector_meta(citation, document) -> str:
+    """One short provenance line with no hashes or internal IDs."""
+    from ..documents.text import TextEvidence
+
+    parts = [document.title]
+    if alias := (document.alias or "").strip():
+        parts.append(alias)
     if isinstance(citation, TextEvidence):
-        return f"{document.title}\n{document.collection_label} · {citation.location}"
-    method = "PDF text"
-    if citation.ocr_confidence is not None:
-        method = f"OCR · lowest word confidence {citation.ocr_confidence:.0f}/100. Check the original."
-    elif citation.cell:
-        method = "Table cell"
-    elif citation.figure:
-        method = "Figure"
-    return f"{document.title}\n{document.collection_label} · Page {citation.page} · {method}"
+        if citation.headings:
+            parts.append(" / ".join(citation.headings))
+        elif citation.position and ":" in citation.locator:
+            parts.append(f"section {citation.position}")
+        elif citation.locator:
+            parts.append(f"section {citation.locator}")
+        if citation.cell:
+            parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
+    else:
+        parts.append(f"p. {citation.page}")
+        if citation.cell:
+            parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
+        elif citation.figure:
+            parts.append("figure")
+        if citation.ocr_confidence is not None:
+            parts.append("OCR, check the original")
+    return " · ".join(parts)
+
+
+def _inspector_tooltip(citation, document) -> str:
+    """Full filename, collection and internal identifiers for the hover tooltip."""
+    from ..documents.text import TextEvidence
+
+    lines = [document.title]
+    alias = (document.alias or "").strip()
+    collection = document.collection
+    if alias and collection:
+        lines.append(f"Collection: {alias} ({collection})")
+    elif collection:
+        lines.append(f"Collection: {collection}")
+    if isinstance(citation, TextEvidence):
+        lines.append(citation.location)
+    else:
+        lines.append(f"Page {citation.page} · {citation.source_method}")
+    if citation.cell:
+        cell_ref = f"r{citation.cell.row + 1}:c{citation.cell.column + 1}"
+        if citation.candidate_id:
+            cell_ref = f"{citation.candidate_id}:{cell_ref}"
+        lines.append(f"Cell: {cell_ref}")
+    if document.document_id and document.version:
+        lines.append(f"Document: {document.document_id} · Version: {document.version}")
+    return "\n".join(lines)
+
+
+def review_needed_view(
+    targets: Sequence[t.Any], *, on_review: t.Callable[[t.Any], t.Any] | None = None,
+) -> pn.ui.Column | None:
+    """Render a review-needed notice. Only offers ``Review in Data`` to users with ``target.can_review``."""
+    if not targets:
+        return None
+    items: list[t.Any] = []
+    seen: set[tuple[str, str | None]] = set()
+    for target in targets:
+        key = (target.document_id, getattr(target, "candidate_id", None))
+        if key in seen:
+            continue
+        seen.add(key)
+        caption = f" ({target.caption})" if getattr(target, "caption", "") else ""
+        can_review = bool(getattr(target, "can_review", False)) and callable(on_review)
+        note = (
+            f"Table in {target.title}{caption} has not been reviewed and published to Data yet, "
+            "so totals and aggregates cannot be computed from it."
+        )
+        guidance = (
+            "Open Data > Documents to review headers, types and cell coordinates, then publish."
+            if can_review else
+            "Ask a document manager to review and publish this table in Data before computing totals."
+        )
+        controls: list[t.Any] = [
+            pn.ui.Typography("Table review required", variant="subtitle2", margin=0),
+            text_typography(note, variant="body2", margin=0),
+            text_typography(guidance, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        ]
+        if can_review:
+            btn = pn.ui.Button(
+                label="Review in Data", icon="rate_review", size="small", variant="contained", color="primary",
+                margin=(4, 0, 0, 0), css_classes=["lumen-review-in-data-btn"],
+            )
+            btn.on_click(lambda _e, item=target: on_review(item))
+            controls.append(btn)
+        items.append(pn.ui.Paper(
+            *controls, variant="outlined", sizing_mode="stretch_width", margin=0,
+            sx={"p": 1.5, "gap": 0.5, "borderColor": "info.main"},
+            css_classes=["lumen-review-needed-notice"],
+        ))
+    return pn.ui.Column(*items, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
+
+
+def sql_provenance_lines(prov: t.Any) -> list[str]:
+    """Human-readable provenance lines tying a SQL result to its node and contributing tables/versions."""
+    lines = [f"SQL node: {prov.node}"]
+    sources = getattr(prov, "sources", ()) or ()
+    for src in sources:
+        if isinstance(src, Mapping):
+            ref, table = src.get("ref", ""), src.get("table", "")
+            doc_id, title, version = src.get("document_id"), src.get("title"), src.get("version")
+        else:
+            ref, table = src.ref, src.table
+            doc_id, title, version = src.document_id, src.title, src.version
+        if doc_id:
+            who = title or doc_id[:8]
+            ver = f" · v{version[:8]}" if version else ""
+            lines.append(f"Source table: {table} (published from {who}{ver}, ref {ref})")
+        else:
+            lines.append(f"Source table: {ref}.{table}" if ref else f"Source table: {table}")
+    return lines
+
+
+def sql_result_view(
+    sql_results: Sequence[t.Any],
+    *,
+    ops: t.Any = None,
+    placed_views: Sequence[str] = (),
+    on_open_table: t.Callable[[str, str], t.Any] | None = None,
+) -> pn.ui.Column | None:
+    """Render placed SQL-backed views (charts/tables/KPIs) and explicit SQL provenance cards."""
+    if not sql_results:
+        return None
+    cards: list[t.Any] = []
+    # Always show a provenance card distinguishing computed SQL from quoted document cells.
+    for prov in sql_results:
+        lines = sql_provenance_lines(prov)
+        header_items: list[t.Any] = [
+            pn.ui.Chip(label="Computed by SQL", size="small", color="primary", variant="outlined", margin=0),
+            text_typography(f"Node: {prov.node}", variant="subtitle2", margin=0),
+            pn.ui.HSpacer(),
+        ]
+        if callable(on_open_table):
+            for src in getattr(prov, "sources", ()) or ():
+                ref = src["ref"] if isinstance(src, Mapping) else src.ref
+                table = src["table"] if isinstance(src, Mapping) else src.table
+                if ref and table:
+                    btn = pn.ui.Button(
+                        label=f"Open {table} in Data", icon="table_view", size="small", variant="text", margin=0,
+                    )
+                    btn.on_click(lambda _e, r=ref, tbl=table: on_open_table(r, tbl))
+                    header_items.append(btn)
+        header = pn.ui.FlexBox(*header_items, sizing_mode="stretch_width", margin=0, sx={"alignItems": "center", "gap": 1})
+        body: list[t.Any] = [
+            header,
+            *(text_typography(line, variant="caption", margin=0, sx={"color": "text.secondary"}) for line in lines[1:]),
+        ]
+        if ops is not None and not placed_views:
+            try:
+                from ..agent import _graph
+
+                frame = _graph.output(ops, prov.node, "data")
+            except Exception:
+                frame = None
+            if frame is not None and len(frame) > 0:
+                body.append(pn.ui.DataFrame(frame.head(20), sizing_mode="stretch_width", max_height=180, margin=(4, 0, 0, 0)))
+        if prov.sql:
+            sql_block = pn.ui.Typography(code_block(prov.sql), variant="body2", margin=0, sizing_mode="stretch_width")
+            body.append(pn.ui.Accordion(
+                ("SQL query", sql_block), active=[], title_variant="caption", elevation=0,
+                sizing_mode="stretch_width", margin=0,
+            ))
+        cards.append(pn.ui.Paper(
+            *body, variant="outlined", sizing_mode="stretch_width", margin=0,
+            sx={"p": 1, "gap": 0.5}, css_classes=["lumen-sql-provenance-card"],
+        ))
+    # Render any placed views (chart, table, KPI) from the session-local ops canvas.
+    if ops is not None:
+        for view_name in placed_views:
+            try:
+                iid = ops.instance_id(view_name)
+                comp = ops.editor.node_component(iid)
+                rendered = comp.view() if hasattr(comp, "view") else comp.__panel__()
+            except Exception:
+                continue
+            if rendered is not None:
+                cards.append(pn.ui.Paper(
+                    pn.ui.Column(rendered, sizing_mode="stretch_width", min_height=280, height=280, margin=0),
+                    variant="outlined", sizing_mode="stretch_width", margin=0,
+                    sx={"p": 1}, css_classes=["lumen-sql-result-view"],
+                ))
+    return pn.ui.Column(*cards, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
 
 
 def _label_from(entry: t.Any) -> str | None:
@@ -307,15 +588,26 @@ class CitationAnswer:
     """One verified private turn. No file handles or browser-provided locators."""
 
     def __init__(self, selection, citations):
+        from .doc_viewer_pane import SourcePreview
+
         self.selection = selection
         self.citations = tuple(citations)
         self.feed = selection.chat.app.editor.explore_feed
         chat = self.feed.chat if selection.run.surface == "explore" else selection.chat.app.agent_session.drawer.chat
         self.composer = chat.feed.active_widget
-        self.choice = pn.ui.Column(sizing_mode='stretch_width', visible=False)
+        self.choice = pn.ui.Column(sizing_mode='stretch_width', min_width=0, margin=0, visible=False)
         choose = self._selected if selection.run.surface == 'explore' and selection.chat.attachments else None
-        self.preview = SourcePreview(self._pdf_failed, self._page_changed, text_selected=choose)
-        self.body = pn.ui.Column(sizing_mode="stretch_width", min_width=0, sx={"gap": 1})
+        self.preview = SourcePreview(
+            self._pdf_failed,
+            self._page_changed,
+            text_selected=choose,
+            ocr_requested=self._ocr_requested,
+            fill_height=True,
+            hide_quote_with_pdf=True,
+        )
+        self.body = pn.ui.Column(
+            sizing_mode="stretch_width", min_width=0, min_height=0, margin=0, sx={"gap": 1}, css_classes=[_BODY_CLASS],
+        )
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
         self.closed = False
@@ -340,6 +632,8 @@ class CitationAnswer:
             ))
 
     def render(self, output, escape, comparison=None):
+        from ..documents.text import TextEvidence
+
         if comparison:
             self.view.append(ComparisonTable(
                 headings=comparison.topics,
@@ -360,8 +654,9 @@ class CitationAnswer:
         sources = pn.ui.Column(sizing_mode="stretch_width")
         for number, citation in enumerate(self.citations, 1):
             location = citation.location if isinstance(citation, TextEvidence) else f"page {citation.page}"
+            cell_tag = f" · {citation.cell_id}" if getattr(citation, "cell_id", None) else ""
             button = pn.ui.Button(
-                label=f"[{number}] {citation.title}, {location}", variant="text", margin=0,
+                label=f"[{number}] {citation.title}, {location}{cell_tag}", variant="text", margin=0,
                 sx={"justifyContent": "flex-start", "overflowWrap": "anywhere", "textTransform": "none"},
             )
             button.on_click(partial(self.open, number))
@@ -375,7 +670,9 @@ class CitationAnswer:
             ("Sources", sources), active=[], title_variant="subtitle2", elevation=0, sizing_mode="stretch_width",
         ))
 
-    def _authorize(self, number):
+    def _authorize(self, number, deferred=False):
+        from ..documents import DocumentError
+
         selection = self.selection
         if self.closed or not selection.active():
             return None
@@ -390,45 +687,130 @@ class CitationAnswer:
             except (DocumentError, sqlite3.Error):
                 break
             return citation, doc
-        self.unavailable()
+        self._fail_closed(deferred)
         return None
 
+    def _fail_closed(self, deferred):
+        if deferred:
+            # The OCR request coroutine runs without the document lock, so tear the
+            # inspector down in a locked, scheduled update rather than from there.
+            def apply():
+                if not self.closed:
+                    self.unavailable()
+
+            pn.state.execute(apply, schedule=True)
+        else:
+            self.unavailable()
+
     def _page_changed(self, page):
+        from .doc_viewer_pane import plain_text
+
         if self.choice.visible:
             self.choice[:] = [plain_text('Select a passage on this page.')]
 
+    async def _ocr_requested(self, number, reader, page_num, generation):
+        from ..documents import DocumentError
+        from ..documents.index import PassageIndex
+        from ..documents.models import Page
+        from ..documents.text import TextEvidence
+        from .doc_viewer_pane import ocr_layer_words
+
+        source = self._authorize(number, deferred=True)
+        if not source:
+            return None
+        citation, doc = source
+        if isinstance(citation, TextEvidence) or not doc.indexed:
+            return []
+        store = self.selection.chat.session._store
+
+        def read():
+            return PassageIndex(store).read(doc.document_id, page_num)
+
+        try:
+            page = await asyncio.to_thread(read)
+        except (DocumentError, sqlite3.Error) as exc:
+            if self.preview._reader is not reader or reader.document_generation != generation:
+                return None
+            if isinstance(exc, DocumentError) and exc.code == 'invalid_page':
+                return []
+            self._authorize(number, deferred=True)
+            return None
+        if (self.preview._reader is not reader or
+                reader.document_generation != generation or
+                reader.page != page_num):
+            return None
+        current = self._authorize(number, deferred=True)
+        if not current:
+            return None
+        cur_citation, cur_doc = current
+        if (not isinstance(page, Page) or
+                page.document_id != cur_doc.document_id or
+                page.version != cur_doc.version or
+                page.extraction_id != cur_citation.extraction_id or
+                page.page != page_num):
+            self._fail_closed(True)
+            return None
+        return ocr_layer_words(page)
+
     def _selected(self, number, reader, detail):
         from ..agent.citations import Citation
+        from ..documents import DocumentError
+        from ..documents.index import PassageIndex
+        from ..documents.models import Page
+        from ..documents.text import TextEvidence
+        from .doc_viewer_pane import _chip_text, plain_text, selected_anchor
 
         if not (source := self._authorize(number)):
             return
+        retry = 'Select a short, distinct line again on the current page.'
         self.choice.visible = True
-        self.choice[:] = [plain_text('Select a short, distinct line again on the current page.')]
-        if (not isinstance(detail, dict) or detail.get('page') != reader.page or
-                not 1 <= reader.page <= 2**31 - 1):
-            return
         citation, doc = source
-        try:
-            page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
-        except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
-            return
-        if (not isinstance(page, Page) or page.version != doc.version or page.extraction_id != citation.extraction_id
-                or not (anchor := selected_anchor(page, detail))):
+        page = anchor = None
+        if (isinstance(detail, dict) and detail.get('page') == reader.page and
+                1 <= reader.page <= 2**31 - 1 and not isinstance(citation, TextEvidence)):
+            try:
+                page = PassageIndex(self.selection.chat.session._store).read(doc.document_id, reader.page)
+            except (DocumentError, sqlite3.Error):  # cleanup: ignore[silent-except] Keep the request for a new selection.
+                page = None
+            if (isinstance(page, Page) and page.version == doc.version and
+                    page.extraction_id == citation.extraction_id):
+                anchor = selected_anchor(page, detail)
+        if anchor is None:
+            self.choice[:] = [plain_text(retry)]
             return
         selected = Citation.from_anchor(anchor, doc.title)
+        generation = getattr(reader, 'document_generation', None)
         ask = pn.ui.Button(label='Ask about selection', icon='format_quote', size='small', variant='outlined')
-        self.choice[:] = [plain_text(f'Page {page.page} · “{selected.quote}”'), ask]
+        summary = [plain_text(f'Page {page.page} · “{selected.quote}”')]
+        if selected.ocr_confidence is not None:
+            summary.append(plain_text(selected.source_method))
+        self.choice[:] = [*summary, ask]
 
         def confirm(event):
             if (ask not in self.choice.objects or self.preview._reader is not reader or
-                    reader.page != selected.page or not self._authorize(number)):
+                    reader.page != selected.page or
+                    getattr(reader, 'document_generation', None) != generation or
+                    not (current := self._authorize(number))):
                 return
-            short = _chip_text(selected.quote, 32)
-            chip = pn.ui.Chip(label=f'p. {selected.page} · {short}', description='Remove selected passage',
+            cur_citation, cur_doc = current
+            try:
+                live_page = PassageIndex(self.selection.chat.session._store).read(cur_doc.document_id, selected.page)
+            except (DocumentError, sqlite3.Error):
+                if self._authorize(number):
+                    self.choice[:] = [plain_text(retry)]
+                return
+            if (not isinstance(live_page, Page) or
+                    live_page.version != cur_doc.version or
+                    live_page.extraction_id != cur_citation.extraction_id or
+                    (resolved := selected.resolve_on(live_page)) is None):
+                self.choice[:] = [plain_text(retry)]
+                return
+            short = _chip_text(resolved.quote, 32)
+            chip = pn.ui.Chip(label=f'p. {resolved.page} · {short}', description='Remove selected passage',
                               icon='close', size='small', margin=0, color='primary')
             viewport = dict(zoom=reader.zoom, rotation=reader.rotation)
             run = self.selection.run
-            mention = PassageMention(run.chat_id, run.model_id, doc.revision, selected, viewport, chip)
+            mention = PassageMention(run.chat_id, run.model_id, cur_doc.revision, resolved, viewport, chip)
             if self.selection.chat.attachments.confirm(self.selection, mention):
                 self.choice[:] = [plain_text('Passage added. Type your question in the chat.')]
             else:
@@ -443,13 +825,37 @@ class CitationAnswer:
             self.unavailable()
         else:
             self.preview.fallback()
+            self.body.sizing_mode = "stretch_width"
+            if self.dialog is not None and self.dialog.open:
+                self.dialog.sx = _DIALOG_TEXT_SX
 
     def _preview(self, number, badge, event):
         request = event.data.get("detail")
         if type(request) is int and (source := self._authorize(number)):
-            badge._send_msg({"request": request, "text": f"{_passage(*source)}\n\n{source[0].quote}"})
+            badge._send_msg({"request": request, "text": f"{_inspector_meta(*source)}\n\n{source[0].quote}"})
 
+    def _action_buttons(self, number):
+        buttons = []
+        if len(self.citations) > 1:
+            for delta, icon, label in (
+                (-1, "chevron_left", "Previous source"),
+                (1, "chevron_right", "Next source"),
+            ):
+                enabled = 1 <= number + delta <= len(self.citations)
+                button = _icon_button(icon, label, disabled=not enabled)
+                if enabled:
+                    button.on_click(partial(self.open, number + delta))
+                buttons.append(button)
+        data = _icon_button("open_in_new", "Open in Data")
+        data.on_click(partial(self._data, number))
+        buttons.append(data)
+        return buttons
+
+    @pn.io.hold()
     def open(self, number, event):
+        from ..documents import DocumentError
+        from ..documents.text import TextEvidence
+
         if not (source := self._authorize(number)):
             return
         citation, doc = source
@@ -461,38 +867,117 @@ class CitationAnswer:
                 page = citation.page
         except (DocumentError, sqlite3.Error):
             return self.unavailable()
-        actions = pn.ui.FlexBox(sizing_mode="stretch_width", sx={"alignItems": "center"})
-        if len(self.citations) > 1:
-            for delta, label in ((-1, "Previous source"), (1, "Next source")):
-                enabled = 1 <= number + delta <= len(self.citations)
-                button = pn.ui.Button(label=label, size="small", disabled=not enabled)
-                if enabled:
-                    button.on_click(partial(self.open, number + delta))
-                actions.append(button)
-        data = pn.ui.Button(label="Open in Data", size="small", variant="outlined")
-        data.on_click(partial(self._data, number))
-        actions.append(data)
         self.choice.clear()
         self.choice.visible = False
         mention = self.selection.mention
         viewport = mention.viewport if mention and mention.citation == citation else None
-        self.preview.show(citation.quote, pdf, page, citation, number, viewport)
-        choice = [self.choice] if pdf and self.preview._text_selected else []
-        self.body[:] = [plain_text(_passage(citation, doc)), actions, *choice, self.preview.layout]
-        title = f"Source {number} of {len(self.citations)}"
-        if self.selection.run.surface == "explore" and self.feed.inspector is not None and self.feed.shown:
-            self.feed.open_inspector(self.body, title=title)
-            if self.body in self.feed.inspector.body.objects:
+        self.preview.show(
+            citation.quote, pdf, page, citation, number, viewport,
+            extraction_id=None if isinstance(citation, TextEvidence) else citation.extraction_id,
+        )
+        showing_pdf = self.preview.showing_pdf
+        self.body.sizing_mode = "stretch_both" if showing_pdf else "stretch_width"
+        choice = [self.choice] if showing_pdf and self.preview._text_selected else []
+        meta_line = text_typography(
+            _inspector_meta(citation, doc),
+            variant="body2",
+            color="text.secondary",
+            margin=0,
+            min_width=0,
+            sizing_mode="stretch_width",
+            css_classes=["lumen-citation-meta-line"],
+            styles={"flex": "1 1 0%", "min-width": "0", "width": "100%", "overflow": "hidden"},
+            sx={
+                "display": "block",
+                "whiteSpace": "nowrap",
+                "overflow": "hidden",
+                "textOverflow": "ellipsis",
+                "minWidth": 0,
+                "width": "100%",
+                # Key differs from "& p" because pmui's Typography appends its own "& p" after sx.
+                "& > p": {
+                    "m": 0,
+                    "whiteSpace": "nowrap",
+                    "overflow": "hidden",
+                    "textOverflow": "ellipsis",
+                },
+            },
+        )
+        meta = pn.ui.Tooltip(
+            meta_line,
+            title=_inspector_tooltip(citation, doc),
+            placement="bottom-start",
+            sizing_mode="stretch_width",
+            min_width=0,
+            margin=0,
+            align="center",
+            css_classes=["lumen-citation-meta"],
+            stylesheets=[":host { min-width: 0; overflow: hidden; } .MuiBox-root { min-width: 0; overflow: hidden; }"],
+            sx={"& .MuiTooltip-tooltip": {"whiteSpace": "pre-line"}},
+            styles={"flex": "1 1 0%", "min-width": "0", "overflow": "hidden"},
+        )
+        label = _inspector_meta(citation, doc)
+        actions = self._action_buttons(number)
+        if len(self.citations) > 1:
+            actions.insert(0, text_typography(
+                f"{number} of {len(self.citations)}",
+                variant="body2",
+                color="text.secondary",
+                margin=(0, 4),
+                align="center",
+                css_classes=["lumen-citation-position"],
+                styles={"flex": "0 0 auto", "white-space": "nowrap"},
+            ))
+        header = pn.ui.Row(
+            meta,
+            *actions,
+            sizing_mode="stretch_width",
+            min_width=0,
+            margin=0,
+            css_classes=["lumen-citation-header"],
+            sx={"alignItems": "center", "gap": _ACTION_GAP, "flexWrap": "nowrap"},
+            styles={"min-height": _ACTION_SIZE},
+        )
+        inspector = self.feed.inspector
+        if self.selection.run.surface == "explore" and inspector is not None and self.feed.shown:
+            # The host's plain-text title would add a row of its own, so its native
+            # close button floats into this header row instead and the title stays
+            # as the inspector's accessible name. The actions take the close
+            # button's target size so all of the row's icons share one pitch.
+            _size_actions(header, actions, _HOST_ACTION_SIZE, gap="0px", reserve=True)
+            self.body[:] = [header, *choice, self.preview.layout]
+            self.feed.open_inspector(self.body, title=label)
+            if self.body in inspector.body.objects:
                 return
+            _size_actions(header, actions, _ACTION_SIZE, gap=_ACTION_GAP, reserve=False)
         # The host split belongs to Explore, not the dashboard's drawer.
+        close = _icon_button("close", "Close")
+        close.on_click(lambda _: self.close())
+        header.append(close)
+        self.body[:] = [header, *choice, self.preview.layout]
         if self.dialog is None:
-            self.dialog = pn.ui.Dialog(self.body, show_close_button=True, close_on_escape=True, width_option="md")
+            self.dialog = pn.ui.Dialog(
+                self.body,
+                show_close_button=False,
+                close_on_escape=True,
+                initial_focus="paper",
+                width_option="md",
+                sizing_mode="stretch_both",
+                margin=0,
+            )
             self.dialog.param.watch(self._dialog_changed, "open")
             self.view.append(self.dialog)
-        self.dialog.param.update(title=title, open=True)
+        self.dialog.param.update(
+            title="",
+            label=label,
+            sx=_DIALOG_PDF_SX if showing_pdf else _DIALOG_TEXT_SX,
+            open=True,
+        )
 
     def _dialog_changed(self, event):
         if not event.new:
+            self.choice.clear()
+            self.choice.visible = False
             self.preview.clear()
             self.body.clear()
 
@@ -506,6 +991,7 @@ class CitationAnswer:
 
     def close(self):
         self.choice.clear()
+        self.choice.visible = False
         self.preview.clear()
         self.body.clear()
         if self.dialog is not None:
@@ -517,13 +1003,20 @@ class CitationAnswer:
         if self.closed:
             return
         self.closed = True
-        if clear_draft and self.selection.chat.session is not None:
-            with edit_readonly(self.composer):
-                self.composer.value_input = ""
+        if clear_draft:
+            attachments = self.selection.chat.attachments
+            if (attachments is not None and attachments.mention is not None and
+                    attachments.mention.chat_id == self.selection.run.chat_id):
+                attachments._discard(attachments.mention)
+            if self.selection.chat.session is not None:
+                with edit_readonly(self.composer):
+                    self.composer.value_input = ""
         self.close()
         self.view.clear()
 
     def unavailable(self):
+        from .doc_viewer_pane import plain_text
+
         if self.selection.restored:
             self.selection.chat.hide_history()
             return

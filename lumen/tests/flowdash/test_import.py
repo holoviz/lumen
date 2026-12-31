@@ -32,6 +32,14 @@ def test_panel_flowdash_with_its_agent_extra_is_a_core_dependency():
     assert flowdash[0].extras == {"agent"}
 
 
+def test_core_dependencies_keep_lxml_and_require_pure_ruamel_yaml():
+    requirements = {Requirement(r).name.lower(): Requirement(r) for r in _requirements()}
+    assert "lxml" in requirements
+    assert "ruamel.yaml" in requirements
+    assert "0.18.10" not in requirements["ruamel.yaml"].specifier
+    assert "0.19.0" in requirements["ruamel.yaml"].specifier
+
+
 def _extra_requirements(extra: str) -> list[Requirement]:
     """The requirements of one of Lumen's extras: the checkout's pyproject.toml, else the installed metadata."""
     pyproject = Path(lumen.__file__).resolve().parents[1] / "pyproject.toml"
@@ -145,7 +153,7 @@ def test_project_loaders_register_sections_on_first_access():
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
-def test_component_discovery_registers_sections_and_former_views():
+def test_component_discovery_registers_sections():
     pytest.importorskip("duckdb")
     code = textwrap.dedent("""
         from panel_flowdash.component_library import library_components
@@ -157,9 +165,51 @@ def test_component_discovery_registers_sections_and_former_views():
         assert vars(fd)['__flowdash_components__'] is fd.COMPONENTS
         assert set(entries) == set(fd.COMPONENTS)
         assert {fd.ANALYSIS_ID, fd.DERIVE_ID, fd.SOURCE_ID} <= entries.keys()
-        for former, current in fd.FORMER_VIEW_IDS.items():
-            assert former in fd.VIEW_KINDS[current].cls.__panel_app_metadata__.aliases
+        for kind in fd.VIEW_KINDS.values():
+            assert not kind.cls.__panel_app_metadata__.aliases
         for name in fd.__all__:
             getattr(fd, name)
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_flowdash_app_import_defers_sqlglot_optimizer_and_documents():
+    """Importing lumen.flowdash.app should not eagerly load sqlglot.optimizer, unused dialects, documents or agent."""
+    pytest.importorskip("duckdb")
+    code = textwrap.dedent("""
+        import sys
+        import lumen.flowdash.app
+
+        forbidden = (
+            'sqlglot.optimizer.annotate_types',
+            'sqlglot.dialects.hive',
+            'sqlglot.dialects.athena',
+            'sqlglot.dialects.bigquery',
+            'sqlglot.dialects.snowflake',
+            'lumen.documents',
+            'pyarrow.parquet',
+            'lumen.agent',
+            'lumen.flowdash.table_cards',
+        )
+        loaded = [m for m in forbidden if m in sys.modules]
+        assert not loaded, f"Unexpectedly imported: {loaded}"
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_dialect_aliases_work_without_loading_all_sqlglot_dialects():
+    """Registering postgresql/mssql aliases in lumen.transforms.sql must not trigger Dialect.classes eager loading."""
+    code = textwrap.dedent("""
+        import sys
+        from sqlglot.dialects.dialect import Dialect
+        from lumen.transforms.sql import SQLLimit
+
+        assert 'sqlglot.dialects.hive' not in sys.modules
+        assert 'sqlglot.optimizer.annotate_types' not in sys.modules
+        assert Dialect.get_or_raise('postgresql').__class__.__name__ == 'Postgres'
+        assert Dialect.get_or_raise('mssql').__class__.__name__ == 'TSQL'
+        # SQLTransform(optimize=True) still loads sqlglot.optimizer on demand.
+        out = SQLLimit(limit=5, optimize=True).apply("SELECT 1 AS a")
+        assert "LIMIT 5" in out
     """)
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

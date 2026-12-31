@@ -193,8 +193,7 @@ def extract(data, kind):
 if __name__ == '__main__':
     import resource
 
-    # pdf.py only imports the standard library until a PDF is opened.
-    pdf = runpy.run_path(str(Path(__file__).with_name('pdf.py')))
-    pdf['limit_resources'](resource, int(sys.argv[3]), int(sys.argv[4]))
+    limits = runpy.run_path(str(Path(__file__).with_name('limits.py')))
+    limits['limit_resources'](resource, int(sys.argv[3]), int(sys.argv[4]))
     result = extract(sys.stdin.buffer.read(MAX_BYTES + 1), sys.argv[2])
     sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode())

@@ -784,12 +784,47 @@ async def test_local_document_chat_sends_no_request_on_a_closed_library():
 
 def test_document_steps_remain_distinct_when_provider_reuses_ids():
     state = documents._DocumentState()
-    state.start(SimpleNamespace(run_id="run", outcomes={}), "Question")
+    state.start(SimpleNamespace(run_id="run", outcomes={}, outcome_reasons={}), "Question")
     for tool in ("list_documents", "read_passage", "quote_passage"):
         state.apply(ev.ToolCallStart(run_id="run", tool_call_id="call_0", tool_name=tool))
         state.apply(ev.ToolCallResult(run_id="run", tool_call_id="call_0"))
     assert len(state.tool_calls) == 3
     assert "call_0" not in state.tool_calls
+
+
+def test_failed_document_step_shows_readable_reason_never_none():
+    from panel_flowdash.agent.steps import mark_refusals
+    from panel_flowdash.ui.chat_steps import step_data
+
+    state = documents._DocumentState()
+    mark_refusals(state)
+    turn = SimpleNamespace(
+        run_id="run",
+        outcomes={"c1": "error", "c2": "ok", "c3": "error"},
+        outcome_reasons={"c1": "The quote was outside the passage that was read."},
+    )
+    state.start(turn, "Question")
+
+    # Failed quote check with a known fixed reason, then a successful retry.
+    state.apply(ev.ToolCallStart(run_id="run", tool_call_id="c1", tool_name="quote_passage"))
+    state.apply(ev.ToolCallResult(run_id="run", tool_call_id="c1", content={"secret": "CANARY"}))
+    state.apply(ev.ToolCallStart(run_id="run", tool_call_id="c2", tool_name="quote_passage"))
+    state.apply(ev.ToolCallResult(run_id="run", tool_call_id="c2"))
+
+    # Failed quote check from an exception / unknown error (no allowlisted reason).
+    state.apply(ev.ToolCallStart(run_id="run", tool_call_id="c3", tool_name="quote_passage"))
+    state.apply(ev.ToolCallResult(run_id="run", tool_call_id="c3", content="CANARY raw error", is_error=True))
+
+    first, second, third = state.tool_calls.values()
+    assert first.status == "failed"
+    assert "The quote was outside the passage that was read." in first.error
+    assert "Retried in a later step, which succeeded." in first.error
+    assert "None" not in first.error and "CANARY" not in first.error
+    assert second.status == "success"
+    assert third.status == "failed"
+    assert third.error == ""
+    assert "error" not in step_data(third)
+    assert "None" not in repr(step_data(third)) and "CANARY" not in repr(step_data(third))
 
 
 def test_served_app_offers_lumen_nodes_over_the_data(csv):
@@ -1393,6 +1428,8 @@ def test_a_sensitive_lumen_component_holds_back_the_tool_placing_it(csv, sensiti
     (["Views/VegaLite"], "add_chart", {}),
     (["Views/Table"], "add_table", {}),
     (["Views/DeckGL"], "add_map", {}),
+    (["Data/EmbedAndProject"], "add_row_map", {}),
+    (["Views/DeckGL"], "add_row_map", {}),
     (["Text/Markdown"], "add_text", {"kind": "markdown"}),
     (["Text/Markdown"], "add_text", {}),
     (["Widgets/KPI"], "add_kpi", {}),
@@ -1419,12 +1456,12 @@ def test_a_text_tool_is_held_back_only_for_the_kind_it_places(csv):
 
 def test_the_component_ids_held_back_are_those_the_agent_places():
     pytest.importorskip("pydantic_ai")
-    from lumen.agent import _graph, controls
+    from lumen.agent import _graph, authoring, controls
     from lumen.flowdash.app import (
-        CONTROL_IDS, DATA_ID, KPI_ID, TEXT_IDS,
+        CONTROL_IDS, DATA_ID, EMBED_ID, KPI_ID, TEXT_IDS,
     )
 
-    assert (KPI_ID, DATA_ID) == (controls.KPI_ID, controls.DATA_ID)
+    assert (KPI_ID, DATA_ID, EMBED_ID) == (controls.KPI_ID, controls.DATA_ID, authoring.EMBED_ID)
     assert set(CONTROL_IDS) == set(controls.CONTROLS.values())
     assert set(TEXT_IDS.values()) == {_graph.HEADING_ID, _graph.MARKDOWN_ID, _graph.DIVIDER_ID}
 
@@ -1842,3 +1879,29 @@ def test_lazy_report_context_loads_on_first_call(csv):
     app = build_routes([str(csv)], db_path=csv.parent / "dash.db")["/"]()
     assert app.agent_report_context is _report_context
     assert _report_context(DashboardOps(app.editor)) == report_context(DashboardOps(app.editor))
+
+
+def test_build_routes_with_descriptions_does_not_import_agent_or_table_cards(tmp_path):
+    """Restoring persisted descriptions at startup must not import lumen.agent or table_cards."""
+    import json
+    import subprocess
+
+    csv = tmp_path / "sales.csv"
+    csv.write_text("category,amount\nA,10\nB,20\n")
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    (uploads / "descriptions.json").write_text(json.dumps({
+        "version": 1,
+        "sources": {"sales": {"sales": {"description": "Sales rows", "columns": {"amount": "USD"}}}},
+    }))
+    code = f"""
+import sys
+from lumen.flowdash.app import build_project_routes
+
+_routes, project = build_project_routes([{str(csv)!r}], db_path={str(tmp_path / 'dash.db')!r}, project_dir={str(tmp_path)!r})
+source = project.context["lumen.sources"]["sales"]
+assert source.get_metadata("sales")["description"] == "Sales rows"
+loaded = [m for m in ("lumen.agent", "lumen.agent.data", "lumen.flowdash.table_cards", "pydantic_ai") if m in sys.modules]
+assert not loaded, f"Unexpectedly imported: {{loaded}}"
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

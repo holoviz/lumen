@@ -9,9 +9,12 @@ re-exports that loader.
 """
 from __future__ import annotations
 
+import copy
+import hashlib
 import os
 import re
 import stat
+import threading
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -20,8 +23,9 @@ from typing import TYPE_CHECKING, Any
 
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import (
-    KEY, PROJECT_FILE, Problem, Project, ProjectError, ProjectSection, Section,
-    SectionError, register_section,
+    FILE_LOCK, KEY, PROJECT_FILE, Problem, Project, ProjectError,
+    ProjectSection, Section, SectionError, parse_project_data,
+    register_section,
 )
 
 if TYPE_CHECKING:
@@ -33,6 +37,9 @@ if TYPE_CHECKING:
 DOCUMENT_SECTIONS = frozenset({"documents", "general", "permissions", "theme", "users"})
 DOCUMENT_SERVICE = "lumen.document_service"
 DOCUMENT_SESSION = "lumen.document_session"
+_RAW_YAML_CACHE: dict[str, tuple[bytes, dict[str, Any]]] = {}
+_RAW_YAML_LOCK = threading.Lock()
+_RAW_YAML_LIMIT = 64
 
 
 def register_sections() -> None:
@@ -258,9 +265,51 @@ def reject_classic_data(spec: Any, path: str | os.PathLike | None) -> None:
         )
 
 
+def cached_raw_section(project: Project, name: str, default: Any = None) -> Any:
+    """
+    ``panel_flowdash.project.current_raw_section``, without parsing the file again while its text is unchanged.
+
+    The file is still read under ``FILE_LOCK`` on every call, so every write counts at once;
+    only the ruamel.yaml parse is cached, by the text's digest. Drop it once
+    ``panel_flowdash.project`` caches the parse itself.
+    """
+    from panel_flowdash import project as fd_project
+
+    retry_sharing = getattr(fd_project, "_retry_sharing", lambda read: read())
+    path = Path(project.path).resolve() if project.path else None
+    if path is not None and path.is_file():
+        with FILE_LOCK:
+            try:
+                text = retry_sharing(lambda: path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                raise ProjectError(
+                    [Problem(f"Cannot read the project file: {exc.strerror or exc}", str(path))]
+                ) from None
+            except UnicodeDecodeError as exc:
+                raise ProjectError(
+                    [Problem(f"The project file is not UTF-8 text: {exc.reason}", str(path))]
+                ) from None
+        key = str(path)
+        digest = hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+        with _RAW_YAML_LOCK:
+            cached = _RAW_YAML_CACHE.get(key)
+        if cached is not None and cached[0] == digest:
+            data = cached[1]
+        else:
+            data, _ = parse_project_data(text, project.path)
+            with _RAW_YAML_LOCK:
+                if len(_RAW_YAML_CACHE) >= _RAW_YAML_LIMIT and key not in _RAW_YAML_CACHE:
+                    _RAW_YAML_CACHE.pop(next(iter(_RAW_YAML_CACHE)))
+                _RAW_YAML_CACHE[key] = (digest, data)
+    else:
+        data = project.data
+    return copy.deepcopy(data[name]) if name in data else default
+
+
 __all__ = [
     "DOCUMENT_SECTIONS", "DOCUMENT_SERVICE", "DOCUMENT_SESSION", "KEY", "PROJECT_FILE",
     "DocumentSettings", "Problem", "Project", "ProjectError", "ProjectSection", "Section",
-    "SectionError", "existing_project_file", "load_document_project", "load_project", "parse_project",
-    "project_beside", "register_section", "reject_classic_data", "reject_classic_spec", "sections",
+    "SectionError", "cached_raw_section", "existing_project_file", "load_document_project",
+    "load_project", "parse_project", "project_beside", "register_section", "reject_classic_data",
+    "reject_classic_spec", "sections",
 ]

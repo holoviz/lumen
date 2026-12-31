@@ -765,7 +765,7 @@ def test_a_global_range_filter_on_a_truncated_time_dimension_offers_the_span_of_
     spec = {"mark": "bar", "encoding": {"x": {"field": "online", "type": "temporal"},
                                         "y": {"field": "turbines", "type": "quantitative"}}}
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("by_week.pipeline", "chart.pipeline")
+    ops.connect("by_week.pipeline", "chart.data")
     chart = instance(ops, "chart")
     everything = chart._last_frame.to_pandas().values.tolist()
     editor = ops.editor
@@ -897,7 +897,7 @@ def test_a_view_of_a_metric_cut_at_its_own_limit_says_so(dashboard):
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "p_name", "type": "nominal"}, "y": {"field": "capacity_kw", "type": "quantitative"}}}},
         name="chart")
-    ops.connect("top.pipeline", "chart.pipeline")
+    ops.connect("top.pipeline", "chart.data")
     assert len(output(ops, "top", "data")) == 2
     provenance, _ = ops.editor.node_provenance(ops.instance_id("chart"))
     assert (provenance.label, provenance.icon) == ("Metric: top_projects, first 2 rows", "warning")
@@ -942,7 +942,7 @@ def test_metric_node_in_a_dashboard(dashboard):
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "online", "type": "temporal"}, "y": {"field": "capacity_mw", "type": "quantitative"}}}},
         name="chart")
-    ops.connect("by_state.filtered", "chart.pipeline")
+    ops.connect("by_state.filtered", "chart.data")
 
     frame = output(ops, "rows", "data")
     assert [(s, str(o)[:4], v) for s, o, v in frame.values.tolist()] == [("TX", "2001", 1.5), ("TX", "2010", 4.5)]
@@ -1044,7 +1044,7 @@ def test_a_global_filter_on_a_dimension_reaches_a_view_of_an_aggregated_metric(d
     ops = dashboard
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"]}, name="total")
     ops.add_node(VIEW_ID, {"spec": KPI_SPEC}, name="kpi")
-    ops.connect("total.pipeline", "kpi.pipeline")
+    ops.connect("total.pipeline", "kpi.data")
     kpi = instance(ops, "kpi")
     assert list(kpi.__flowdash_columns__()) == ["capacity_mw", "state", "year", "online"]
     # The values the metric aggregates: Alta came online before the default `since`.
@@ -1074,7 +1074,7 @@ def test_a_global_filter_on_a_dimension_the_metric_groups_by_filters_before_it_a
     ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                              "order_by": ["state"]}, name="by_state")
     ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
-    ops.connect("by_state.pipeline", "chart.pipeline")
+    ops.connect("by_state.pipeline", "chart.data")
     chart = instance(ops, "chart")
     assert list(chart.__flowdash_columns__()) == ["state", "capacity_mw", "year", "online"]
     chart.__flowdash_apply_filters__({"state": Predicate("state", "in", ("IA",)),
@@ -1105,7 +1105,7 @@ def test_a_global_filter_on_a_dimension_filters_its_own_column_though_another_di
         ops.add_node(METRIC_ID, {"metric": "capacity", "measures": ["capacity_mw"], "dimensions": ["state"],
                                  "order_by": ["state"]}, name="by_state")
         ops.add_node(VIEW_ID, {"spec": STATE_SPEC}, name="chart")
-        ops.connect("by_state.pipeline", "chart.pipeline")
+        ops.connect("by_state.pipeline", "chart.data")
         chart = instance(ops, "chart")
         assert chart.__flowdash_column_values__("region") == ["north", "south"]
         assert not chart.__flowdash_apply_filters__({"region": Predicate("region", "in", ("south",))})
@@ -1628,3 +1628,57 @@ def test_edge_steps_read_the_rows_a_node_limits_itself_to(duck, node, steps, que
     if not isinstance(out, type(expected)):
         out = out.to_frame().to_pandas()
     assert out.reset_index(drop=True).to_dict("list") == expected.to_dict("list")
+
+
+def test_metric_schema_cache_reuses_limit0_and_invalidates(duck, monkeypatch):
+    from lumen.flowdash import nodes as flowdash_nodes
+
+    metric = metrics_for(duck)["capacity"]
+    calls = []
+    real_execute = flowdash_nodes.execute
+
+    def counting_execute(source, sql, timeout=flowdash_nodes.QUERY_TIMEOUT):
+        calls.append(sql)
+        return real_execute(source, sql, timeout)
+
+    monkeypatch.setattr(flowdash_nodes, "execute", counting_execute)
+
+    p1 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    p2 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 1
+    assert p1.schema == p2.schema
+
+    # Mutating one pipeline's schema must not corrupt the cached entry.
+    p1.schema["turbines"]["extra"] = True
+    p3 = metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 1
+    assert "extra" not in p3.schema["turbines"]
+
+    # clear_cache invalidates the cached metric schema.
+    duck.clear_cache()
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 2
+
+    # _forget_source_caches also invalidates it.
+    flowdash_nodes._forget_source_caches(duck)
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 3
+
+    # Sources with cache_data=False never reuse cached metric schemas.
+    duck.cache_data = False
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    metric_pipeline(metric, duck, Query(measures=["turbines"], dimensions=["state"]))
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize("dialect, offset", [
+    ("tsql", True), ("mssql", True), ("fabric", True), ("duckdb", False), ("postgres", False), ("any", False),
+])
+def test_derived_table_adds_offset_on_every_sql_server_dialect(dialect, offset):
+    from lumen.flowdash.nodes import _derived_table
+
+    sql = "SELECT a FROM t ORDER BY a"
+    out = _derived_table(sql, dialect)
+    assert ("OFFSET" in out.upper()) is offset
+    if not offset:
+        assert out == sql

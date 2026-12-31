@@ -34,7 +34,7 @@ nodes:
     config: {metric: carrier_ranking}
     position: [600, 0]
   ranking_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     group: ranking
     config:
       spec:
@@ -74,7 +74,7 @@ nodes:
         HAVING COUNT(*) >= 100
     position: [300, 600]
   heatmap:
-    component: Lumen/view
+    component: Views/VegaLite
     group: seasons
     config:
       spec:
@@ -90,7 +90,7 @@ nodes:
     config: {metric: fleet_age}
     position: [300, 900]
   fleet_chart:
-    component: Lumen/view
+    component: Views/VegaLite
     config:
       spec:
         title: Mean departure delay by decade the aircraft was built
@@ -100,16 +100,16 @@ nodes:
           y: {field: avg_dep_delay, type: quantitative, title: Mean delay (min)}
     position: [600, 900]
 edges:
-  - {from: fleet.result, to: fleet_chart.pipeline}
+  - {from: fleet.result, to: fleet_chart.data}
   - {from: min_flights.selected, to: min_flights_param.value}
   - {from: min_flights_param.parameters, to: ranking.parameters}
-  - {from: ranking.result, to: ranking_chart.pipeline}
+  - {from: ranking.result, to: ranking_chart.data}
   - {from: ranking.result, to: ranking_table.pipeline}
   - from: ranking.result
     to: best_kpi.value
     transform: [{op: column, column: on_time_rate}, {op: aggregate, how: max}]
   - {from: source.source, to: monthly_by_carrier.source}
-  - {from: monthly_by_carrier.result, to: heatmap.pipeline}
+  - {from: monthly_by_carrier.result, to: heatmap.data}
 filters:
   - {column: airline, label: Airline, widget: select}
 layout:

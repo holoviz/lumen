@@ -27,6 +27,7 @@ PRICING_PER_MILLION = {
     "xiaomi/mimo-v2.6-flash": {"input": 0.14, "cached": 0.0028, "output": 0.28},
     "z-ai/glm-5.3-flash": {"input": 0.15, "cached": 0.03, "output": 0.50},
     "anthropic/claude-sonnet-5": {"input": 2.00, "cached": 0.20, "output": 10.00, "cache_write": 2.50},
+    "anthropic/claude-sonnet-5.6": {"input": 2.00, "cached": 0.10, "output": 10.00, "cache_write": 2.50},
     "anthropic/claude-haiku-4.5": {"input": 1.00, "cached": 0.10, "output": 5.00, "cache_write": 1.25},
     "anthropic/claude-haiku-5.5": {"input": 0.10, "cached": 0.01, "output": 0.50, "cache_write": 0.125},
     "ibm-granite/granite-4.2-8b": {"input": 0.06, "cached": 0.015, "output": 0.15},

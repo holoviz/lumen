@@ -38,6 +38,8 @@ dependencies = [
     "jinja2 >3.0",
     "jsonschema",
     "markdown-it-py",
+    # linkify-it-py 3.0 removed LinkifyIt.pretest, which markdown-it-py's linkify rule calls.
+    "linkify-it-py <3",
     "narwhals >=2",
     "nbformat",
     "numpy",
@@ -57,6 +59,7 @@ dependencies = [
     "pydantic >=2.8.0",
     "pyyaml",
     "requests",
+    "ruamel.yaml >=0.19",
     "sqlglot[c] >=26.26.0",
     "tabulate",
     "tiktoken",
@@ -72,7 +75,10 @@ HoloViz = "https://holoviz.org/"
 
 [project.optional-dependencies]
 docs = ['panel-pdf>=0.1.0', 'pypdfium2>=5', 'pypdf>=6.8']
+docs-cloud = ['lumen[docs]', 'obstore>=0.8']
+docs-office = ['lumen[docs]', 'python-docx>=1.1', 'python-pptx>=1.0', 'openpyxl>=3.1']
 docs-tables = ['lumen[docs]', 'pdfplumber>=0.11.7,<0.12']
+docs-ml = ['lumen[docs-tables]', 'docling-slim[convert-core,format-pdf-pypdfium2,models-local]>=2.150,<3']
 docs-embed = ['lumen[docs]', 'model2vec>=0.7,<0.8', 'tokenizers>=0.20,<1']
 docs-onnx = ['lumen[docs]', 'onnxruntime>=1.20', 'tokenizers>=0.20,<1']
 tests = ['pytest', 'pytest-rerunfailures', 'pytest-asyncio', 'pytest-xdist', 'lxml', 'polars']
@@ -120,7 +126,7 @@ include = ["lumen"]
 
 [tool.hatch.build.targets.sdist]
 include = ["lumen", "scripts", "examples"]
-exclude = ["examples/**/data"]
+exclude = ["examples/**/data", "examples/documents/*.pdf"]
 
 [tool.hatch.build.hooks.vcs]
 version-file = "lumen/_version.py"

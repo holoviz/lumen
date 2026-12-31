@@ -95,7 +95,7 @@ async def test_table_profile_allows_direct_reads_and_reuses_the_index(indexed, m
         tier, reader = await library.prepare_search(index, pages=2, tokens=100, remaining=10_000)
         assert tier == Tier.DIRECT and await reader.read(version.document_id) == page
 
-        monkeypatch.setattr(index, '_write', lambda *_: pytest.fail('must not replace indexed cells'))
+        monkeypatch.setattr('lumen.documents.index._rows', lambda *_: pytest.fail('must not replace indexed cells'))
         tier, reader = await library.prepare_search(index, pages=2, tokens=50_000, remaining=100_000)
         assert tier == Tier.INDEX
         with reader:
@@ -316,7 +316,7 @@ def test_batching_preserves_page_numbers_across_empty_and_over_budget_pages(monk
     assert pages[2].table_error == 'limit' and 'Readable prose' in pages[2].text
     assert [p.tables[0].data_rows[0][0].raw for p in pages[3:]] == [row[0] for row in ROWS[2:]]
     operations = [call.args[2][0] for call in parse.await_args_list]
-    assert operations.count('page') == 3
+    assert operations.count('page') == 1 + -(-(len(pages) - 1) // worker.MAX_BATCH)
     assert operations.count('tables') == 2
 
 
@@ -403,3 +403,11 @@ def test_hosted_detector_never_falls_back_to_local(monkeypatch):
     launcher.check.assert_awaited_once_with(tables=True)
     launcher.detect_tables.assert_awaited_once_with(data, [1])
     local.assert_not_called()
+
+
+@pytest.mark.parametrize('space', [chr(c) for c in range(0x110000) if chr(c).isspace()])
+def test_any_whitespace_inside_a_date_is_a_spaced_date(space):
+    from lumen.documents.tables import _suggest
+    assert _suggest(f'2024{space}-01-02') == ('date', '2024-01-02', ('spaced_date',))
+    assert _suggest(f'01{space}/02/2024') == ('text', None, ('spaced_date', 'ambiguous_date'))
+    assert _suggest('2024-01-02') == ('date', '2024-01-02', ())

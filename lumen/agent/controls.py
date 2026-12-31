@@ -4,6 +4,7 @@ node's rows.
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 
@@ -15,8 +16,10 @@ import pandas as pd
 import sqlglot
 
 from panel_flowdash.agent import FlowDashDeps, OperationError, offered_in
-from pydantic import Field
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic import AliasChoices, Field
+from pydantic_ai import (
+    FunctionToolset, ModelRetry, RunContext, Tool,
+)
 
 from ..data.sharing import sharing
 from ..data.utils import model_error
@@ -29,6 +32,8 @@ from ..flowdash.save_metric import adhoc_caption
 from ..flowdash.transforms import AGGREGATE_ID, COUNT_COLUMN
 from ..pipeline import Pipeline
 from . import _graph
+from ._graph import _Placed
+from ._tools import clone_tools
 from .authoring import _upstream_port
 from .data import columns_clause, lineage_refusal, node_disclosure
 
@@ -60,40 +65,15 @@ Decimals = Annotated[int, Field(ge=0, le=MAX_DECIMALS)]
 KPI_FILTERS = "KPI cards do not follow the global filter bar's filters; tell the user if the dashboard has one."
 
 
-class _Placed:
-    """The nodes and edges a tool placed so far, undone in reverse order when a later step fails."""
-
-    def __init__(self, ops):
-        self.ops = ops
-        self.undo: list[Any] = []
-
-    def node(self, component: str, config: dict[str, Any], name: str) -> str:
-        self.ops.add_node(component, config, name=name)
-        self.undo.append(lambda: self.ops.remove_node(name))
-        return name
-
-    def connect(self, source: str, target: str, transform: list[dict[str, Any]] | None = None) -> None:
-        self.ops.connect(source, target, transform)
-        self.undo.append(lambda: self.ops.disconnect(source, target))
-
-    def rewire(self, source: str, target: str, new: str) -> None:
-        self.ops.disconnect(source, target)
-        self.undo.append(lambda: self.ops.connect(source, target))
-        self.connect(new, target)
-
-    def rollback(self) -> None:
-        for step in reversed(self.undo):
-            try:
-                step()
-            except (OperationError, KeyError, ValueError):
-                pass
-        self.undo.clear()
-
-
-def _free(ops, *names: str) -> None:
-    taken = [name for name in names if name in _graph.nodes(ops)]
-    if taken:
-        raise ModelRetry(f"{', '.join(map(repr, taken))} is taken; pick another name.")
+def _free(ops, *names: str, kpi: str | None = None) -> None:
+    existing = set(_graph.nodes(ops))
+    taken = [name for name in names if name in existing]
+    if not taken:
+        return
+    if kpi is not None:
+        free = _graph.free_name(ops, kpi, *(name.removeprefix(kpi) for name in names))
+        raise ModelRetry(f"{taken[0]!r} is taken; use node_id={free!r}. Each add_kpi call needs a unique node ID.")
+    raise ModelRetry(f"{', '.join(map(repr, taken))} is taken; pick another name.")
 
 
 def _pipeline(ops, data: str, port: str) -> Pipeline:
@@ -173,9 +153,9 @@ def _scalar(frame: Any, column: str) -> Any:
 
 
 def add_kpi(
-    ctx: RunContext[FlowDashDeps], data: str, name: str, column: str | None = None,
-    aggregate: Aggregate | None = None, label: str = "", unit: str = "", decimals: Decimals | None = None,
-    format: str = "", distinct_by: str | list[str] | None = None,
+    ctx: RunContext[FlowDashDeps], data: str, name: Annotated[str, Field(validation_alias=AliasChoices("node_id", "name"))],
+    column: str | None = None, aggregate: Aggregate | None = None, label: str = "", unit: str = "",
+    decimals: Decimals | None = None, format: str = "", distinct_by: str | list[str] | None = None,
 ) -> str:
     """Show a headline number as a KPI card in the dashboard's top bar.
 
@@ -190,8 +170,8 @@ def add_kpi(
 
     Args:
         data: Name of the SQL, metric, table or filter node holding the number (a node name, not a source table).
-        name: Descriptive snake_case node name; with one KPI per column, or a name of the node read,
-            each is named <name>_<column>.
+        name: Unique snake_case node ID, not the label. Use a different ID for each call.
+            For several KPIs from one row, call once without column or label for <node_id>_<column> IDs.
         column: The numeric column to show; leave out for every numeric column of a one-row node, or to count rows.
         aggregate: How to reduce the column over the node's rows; leave out when the node has one row.
             For a median or a count of distinct values, aggregate in a SQL node and show its number.
@@ -273,7 +253,7 @@ def add_kpi(
         helpers = [*([f"{name}_per_key"] if keys else []), f"{name}_agg", f"{name}_value"]
     else:
         helpers = [] if component in (SQL_ID, METRIC_ID) or "data" in _outputs(ops, data) else [f"{name}_rows"]
-    _free(ops, *names, *helpers)
+    _free(ops, *names, *helpers, kpi=name)
 
     placed = _Placed(ops)
     try:
@@ -591,13 +571,29 @@ def add_filter_control(
                 # Refused whether or not it is a value, which would confirm what sharing withholds
                 raise ModelRetry(f"data sharing withholds the values of {column!r}, so a starting value cannot be "
                                  "checked; leave value out and let the user pick one.")
+            matched_from: str | None = None
             if value not in options:
-                shown = ", ".join(map(repr, options[:20]))
-                raise ModelRetry(f"{value!r} is not a value of {column!r}; its values include {shown}.")
+                if isinstance(value, str):
+                    from ..documents.value_index import match_value_candidates
+
+                    str_options = [o for o in options if isinstance(o, str)]
+                    res = match_value_candidates(value, str_options, limit=6) if str_options else None
+                    if res is not None and res.best is not None:
+                        matched_from = value
+                        value = res.best.value
+                    elif res is not None and res.matches:
+                        near = ", ".join(repr(m.value) for m in res.matches[:6])
+                        raise ModelRetry(
+                            f"{value!r} is not an exact value of {column!r}; closest stored values: {near}."
+                        )
+                if value not in options:
+                    shown = ", ".join(map(repr, options[:20]))
+                    raise ModelRetry(f"{value!r} is not a value of {column!r}; its values include {shown}.")
             # A select always holds an option and starts on its first, so the default goes first.
             config["default_options"] = [value, *(o for o in options if o != value)]
             config["searchable"] = len(options) > 10
-            start = f"starting on {value!r}, so it filters from the start"
+            matched_note = f" (matched from {matched_from!r})" if matched_from is not None else ""
+            start = f"starting on {value!r}{matched_note}, so it filters from the start"
         else:
             if control == "select":
                 # A select always holds one of its options, so an unfiltered start takes a
@@ -754,7 +750,12 @@ def _link_chart(ops, chart: str, data: str, column: str, name: str, control: str
             "selection highlighted; nothing is filtered until the user selects.")
 
 
-def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
+KPI_TOOL_NAMES = frozenset({add_kpi.__name__})
+CONTROLS_TOOL_NAMES = frozenset({add_filter_control.__name__})
+
+
+@functools.lru_cache(maxsize=1)
+def _kpi_tools() -> tuple[Tool[FlowDashDeps], ...]:
     async def describe(ctx, tool):
         if ctx.deps.profile == "dashboard_edit":
             return tool
@@ -763,10 +764,19 @@ def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
 
     kpis = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
     kpis.add_function(add_kpi, prepare=describe)
-    return kpis
+    return tuple(kpis.tools.values())
+
+
+def kpi_toolset() -> FunctionToolset[FlowDashDeps]:
+    return FunctionToolset[FlowDashDeps](clone_tools(_kpi_tools()), max_retries=3, sequential=True)
+
+
+@functools.lru_cache(maxsize=1)
+def _controls_tools() -> tuple[Tool[FlowDashDeps], ...]:
+    controls = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
+    controls.add_function(add_filter_control, prepare=offered_in("dashboard_edit"))
+    return tuple(controls.tools.values())
 
 
 def controls_toolset() -> FunctionToolset[FlowDashDeps]:
-    controls = FunctionToolset[FlowDashDeps](max_retries=3, sequential=True)
-    controls.add_function(add_filter_control, prepare=offered_in("dashboard_edit"))
-    return controls
+    return FunctionToolset[FlowDashDeps](clone_tools(_controls_tools()), max_retries=3, sequential=True)

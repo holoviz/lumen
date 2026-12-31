@@ -9,13 +9,14 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import sqlite3
 import time
 
 from contextlib import aclosing, contextmanager
 from dataclasses import asdict, replace
 from functools import partial
-from importlib.metadata import version as package_version
+from importlib.metadata import PackageNotFoundError, version as package_version
 from io import BytesIO
 from threading import Lock
 from uuid import uuid4
@@ -27,12 +28,15 @@ from .connectors.base import (
 from .connectors.local import LocalConnector
 from .extractors import ocr
 from .extractors.base import (
-    mime_type, profile_for, sections, text_reader,
+    OFFICE_MIMES, OFFICE_PACKAGES, READERS, mime_type, office_reader,
+    profile_for, sections, text_reader,
 )
 from .index import PassageIndex, _read, ocr_count
 from .isolation import PodmanLauncher
 from .jobs import HOSTED_PROFILE, JobQueue, TransientError
-from .library import DocumentLibrary, compatible_profile, pdf_pages
+from .library import (
+    DocumentLibrary, compatible_profile, first_error, pdf_pages,
+)
 from .models import DocumentError, Version
 from .policy import unavailable
 from .progress import Failure, SyncProgress
@@ -70,16 +74,57 @@ def prioritize(db, collection, external_id):
                (collection, external_id))
 
 
+async def _recognize_batch(parser, batch, data, language, launcher, recognized):
+    slots = asyncio.Semaphore(min(4, os.cpu_count() or 1))
+
+    async def one(page):
+        async with slots:
+            result = await parser.call(ocr.recognize, data, page, language, launcher)
+        recognized()
+        return result
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(one(page)) for page in batch]
+    except* BaseException as errors:
+        raise first_error(errors) from None
+    return [task.result() for task in tasks]
+
+
 def _recognize(parser, pages, data, language, launcher, progress=None):
+    """Recognize scanned pages a few at a time while yielding every page in order."""
     done = 0
+    window = max(1, min(4, os.cpu_count() or 1))
     with asyncio.Runner() as runner:
+        pending, scans = [], []
+
+        def recognized():
+            nonlocal done
+            done += 1
+            if progress:
+                progress(done)
+
+        def flush():
+            if scans:
+                batch = [pending[i] for i in scans]
+                results = runner.run(_recognize_batch(parser, batch, data, language, launcher, recognized))
+                for i, page in zip(scans, results, strict=True):
+                    pending[i] = page
+            yield from pending
+            pending.clear()
+            scans.clear()
+
         for page in pages:
-            if page.status == 'needs_ocr' and done < ocr.MAX_PAGES:
-                page = runner.run(parser.call(ocr.recognize, data, page, language, launcher))
-                done += 1
-                if progress:
-                    progress(done)
-            yield page
+            if page.status == 'needs_ocr' and done + len(scans) < ocr.MAX_PAGES:
+                scans.append(len(pending))
+            elif not scans:
+                yield page
+                continue
+            pending.append(page)
+            # Bound the pages held back behind a scan that waits for more scans to share its window.
+            if len(scans) >= window or len(pending) >= 4 * window:
+                yield from flush()
+        yield from flush()
 
 
 def _reindex(parser, index, document_id, version, base, language, launcher, progress):
@@ -151,22 +196,30 @@ class _Parser:
     def __init__(self):
         self._lock = Lock()
         self._cancelled = False
-        self._task = None
+        self._tasks: set[asyncio.Task] = set()
 
     async def call(self, operation, *args):
+        task = asyncio.current_task()
         with self._lock:
             if self._cancelled:
                 raise asyncio.CancelledError
-            self._task = asyncio.current_task()
+            if task is not None:
+                self._tasks.add(task)
         try:
             return await operation(*args)
         finally:
             with self._lock:
-                self._task = None
+                if task is not None:
+                    self._tasks.discard(task)
 
     def text(self, launcher, data, candidate):
         read = launcher.read_text if launcher is not None else worker.read_text
         payload = asyncio.run(self.call(read, data, text_reader(candidate.parser_profile)))
+        return sections(payload, candidate)
+
+    def office(self, launcher, data, candidate):
+        read = launcher.read_office if launcher is not None else worker.read_office
+        payload = asyncio.run(self.call(read, data, office_reader(candidate.parser_profile)))
         return sections(payload, candidate)
 
     async def publish(self, func, *args):
@@ -186,8 +239,8 @@ class _Parser:
     def cancel(self):
         with self._lock:
             self._cancelled = True
-            if self._task is not None:
-                self._task.get_loop().call_soon_threadsafe(self._task.cancel)
+            for task in list(self._tasks):
+                task.get_loop().call_soon_threadsafe(task.cancel)
 
 
 class SyncJob:
@@ -412,13 +465,27 @@ class SyncJob:
                 AND m.publication=documents.current_version)
         ''', (self.collection, item.external_id)).rowcount
 
+    def _office_base(self, reader):
+        if self.launcher is not None:
+            return self.launcher.profile
+        package = OFFICE_PACKAGES[reader]
+        try:
+            return f'local:{package}-{package_version(package)}'
+        except PackageNotFoundError:
+            # The extractor reports missing_extra per file rather than failing the whole folder.
+            return 'local:no-office'
+
     def _profile(self, item):
         mime = mime_type(item.label, item.mime)
-        return profile_for(self.profile if mime == 'application/pdf' else self._text_base, mime)
+        if mime == 'application/pdf':
+            return profile_for(self.profile, mime)
+        if mime in OFFICE_MIMES:
+            return profile_for(self._office_base(READERS[mime]), mime)
+        return profile_for(self._text_base, mime)
 
     def _prepare(self, token, item, exclusion, content_digest):
-        with self._write(token) as db:
-            if exclusion:
+        if exclusion:
+            with self._write(token) as db:
                 previous = exclusion['content_digest']
                 local = isinstance(self.connector, LocalConnector)
                 if content_digest and (previous is None or (local and previous == content_digest)):
@@ -433,12 +500,18 @@ class SyncJob:
                 db.execute('DELETE FROM sync_work WHERE collection_id=? AND external_id=?',
                            (self.collection, item.external_id))
                 return None
-            row = db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
-                                JOIN versions v ON v.version=d.current_version
-                                LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
-                                LEFT JOIN passage_builds b USING (extraction_id)
-                                WHERE d.collection_id=? AND d.external_id=?''',
-                             (self.collection, item.external_id)).fetchone()
+
+        # Avoid taking a write lock on the common path where no metadata needs updating.
+        with self.store.transaction() as db:
+            self._job(db, token)
+            row = self._current(db, item)
+            if row is None or row['deleted_at'] is None:
+                target = self.store._prepare(db, self.collection, item.external_id)
+                if not self._unchanged(row, target, item):
+                    return target, row['digest'] if row else None
+
+        with self._write(token) as db:
+            row = self._current(db, item)
             if row and row['deleted_at'] is not None:
                 # Probe the normal write checks without making a suspended version visible.
                 db.execute('SAVEPOINT probe')
@@ -448,15 +521,26 @@ class SyncJob:
                 db.execute('RELEASE probe')
                 return target, row['digest']
             target = self.store._prepare(db, self.collection, item.external_id)
-            if row and row['build'] and compatible_profile(target.expected.parser_profile, self._profile(item)) and (
-                row['validator'], row['provider_version'], row['size'], row['content_digest']
-            ) == (item.validator, item.version, item.size, item.fingerprint):
+            if self._unchanged(row, target, item):
                 if row['title'] != item.label:
                     db.execute('UPDATE documents SET title=?, generation=generation+1 WHERE document_id=?',
                                (item.label, row['document_id']))
                 self._mark(db, item, 'unchanged', target.expected)
                 return None
             return target, row['digest'] if row else None
+
+    def _current(self, db, item):
+        return db.execute('''SELECT d.*, v.digest, v.size, m.*, b.build FROM documents d
+                             JOIN versions v ON v.version=d.current_version
+                             LEFT JOIN sync_manifest m ON m.document_id=d.document_id AND m.publication=v.version
+                             LEFT JOIN passage_builds b USING (extraction_id)
+                             WHERE d.collection_id=? AND d.external_id=?''',
+                          (self.collection, item.external_id)).fetchone()
+
+    def _unchanged(self, row, target, item):
+        return bool(row and row['build'] and compatible_profile(target.expected.parser_profile, self._profile(item)) and (
+            row['validator'], row['provider_version'], row['size'], row['content_digest']
+        ) == (item.validator, item.version, item.size, item.fingerprint))
 
     def _publish(self, parser, token, item, data, target, digest):
         def check(db):
@@ -482,18 +566,17 @@ class SyncJob:
                 rebuilt = True
                 if text_reader(profile):
                     return parser.text(self.launcher, data, candidate)
+                if office_reader(profile):
+                    return parser.office(self.launcher, data, candidate)
                 if self.launcher is not None:
                     count = asyncio.run(parser.call(self.launcher.validate, data))
                     reader = self.launcher.read_page
+                    pages = pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, None,
+                                      count=count)
                 else:
-                    limits = worker.Limits()
-                    args = ('validate', limits.pages, limits.pixels, limits.rss)
-                    payload = asyncio.run(parser.call(worker._parse, data, worker._VALIDATOR, args, limits))
-                    count = worker._page_count(payload, limits)
-                    reader = worker.read_page
-                batch_reader = None if self.launcher is not None else partial(parser.call, worker.read_pages)
-                pages = pdf_pages(candidate, lambda: data, partial(parser.call, reader), {}, active, batch_reader,
-                                  count=count)
+                    batch_reader = partial(parser.call, worker.read_pages)
+                    pages = pdf_pages(candidate, lambda: data, partial(parser.call, worker.read_page), {}, active,
+                                      batch_reader, validate=True)
                 if self.ocr_language:
                     return _recognize(parser, pages, data, self.ocr_language, self.launcher)
                 return pages

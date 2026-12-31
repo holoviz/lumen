@@ -49,7 +49,7 @@ def brushed_dashboard(source, spec=BRUSH):
     ops.add_node(TABLE_ID, {"table": "sales"}, name="sales")
     ops.connect("data.source", "sales.source")
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("sales.pipeline", "chart.pipeline")
+    ops.connect("sales.pipeline", "chart.data")
     ops.add_node(FILTER_ID, {}, name="brushed")
     ops.connect("sales.pipeline", "brushed.pipeline")
     ops.connect("chart.selection", "brushed.selection")
@@ -161,7 +161,7 @@ def test_chart_cannot_read_the_filter_its_selection_drives(source):
     ops.add_node(VIEW_ID, {"spec": BRUSH}, name="loop")
     ops.add_node(FILTER_ID, {}, name="loop_filter")
     ops.connect("sales.pipeline", "loop_filter.pipeline")
-    ops.connect("loop_filter.filtered", "loop.pipeline")
+    ops.connect("loop_filter.filtered", "loop.data")
     with pytest.raises(Exception, match="cycle"):
         ops.connect("loop.selection", "loop_filter.selection")
 

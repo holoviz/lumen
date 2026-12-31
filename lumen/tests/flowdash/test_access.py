@@ -670,3 +670,13 @@ def test_a_saved_sql_node_reading_a_metric_node_s_result_opens_again():
             assert "no metric `payroll`" in nodes[blocked]["message"]
     finally:
         editor.dispose()
+
+
+@pytest.mark.parametrize("dialect", ["snowflake", "instance", "class"], ids=str)
+def test_file_reads_parses_with_the_source_dialect_whatever_its_type(dialect):
+    from types import SimpleNamespace
+
+    from sqlglot.dialects.snowflake import Snowflake
+
+    value = {"snowflake": "snowflake", "instance": Snowflake(), "class": Snowflake}[dialect]
+    assert file_reads("SELECT * FROM @stage", SimpleNamespace(dialect=value)) == ["@stage"]
