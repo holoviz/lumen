@@ -16,6 +16,7 @@ import typing as t
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import sqlglot
 
@@ -95,13 +96,18 @@ def _dialect(ref: str, context: Mapping[str, t.Any]) -> str | None:
     return None if dialect in (None, "any") else dialect
 
 
-def sql_tables(sql: str, dialect: str | None = None) -> list[str]:
-    """The tables ``sql`` reads by name, without the ones its own CTEs define; none if it does not parse."""
+@lru_cache(maxsize=512)
+def _sql_tables(sql: str, dialect: str | None) -> tuple[str, ...]:
     try:
         parsed = sqlglot.parse_one(sql, read=dialect)
     except (sqlglot.errors.SqlglotError, ValueError):
-        return []
-    return parsed_tables(parsed)
+        return ()
+    return tuple(parsed_tables(parsed))
+
+
+def sql_tables(sql: str, dialect: str | None = None) -> list[str]:
+    """The tables ``sql`` reads by name, without the ones its own CTEs define; none if it does not parse."""
+    return list(_sql_tables(sql, dialect))
 
 
 def parsed_tables(parsed: exp.Expression | None) -> list[str]:

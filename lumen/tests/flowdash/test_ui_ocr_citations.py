@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import weakref
 
 from io import BytesIO
 from pathlib import Path
@@ -40,13 +41,14 @@ from lumen.documents.isolation import PodmanLauncher
 from lumen.documents.policy import Policy
 from lumen.documents.worker import _decode
 from lumen.flowdash.app import build_project_routes
+from lumen.flowdash.doc_viewer_pane import SourcePreview
 from lumen.flowdash.documents import ProjectDocuments
 from lumen.flowdash.documents_routes import document_patterns
 from lumen.flowdash.project import DOCUMENT_SERVICE
 from lumen.tests.documents.pdfs import (
     _serialize, line, make_pdf, pypdf,
 )
-from lumen.tests.flowdash._documents import _login, app
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT, _login, app
 
 pytestmark = [
     pytest.mark.skipif(os.name != 'posix', reason='Local document storage requires POSIX'),
@@ -307,7 +309,7 @@ def ocr_chat(tmp_path, monkeypatch):
         composer = page.locator('.flowdash-home-ask textarea').first
         composer.fill(question)
         composer.press('Enter')
-        page.get_by_role('button', name='Allow this question').click(timeout=15000)
+        page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
         expect(page.get_by_role('button', name='Inspect source 1')).to_be_visible(timeout=15000)
         return page.get_by_placeholder('Ask a follow-up…')
 
@@ -317,6 +319,22 @@ def ocr_chat(tmp_path, monkeypatch):
         if service._loop and service._loop.is_running():
             asyncio.run_coroutine_threadsafe(service.close(), service._loop).result(10)
         pn.state.kill_all_servers()
+
+
+def _record_ocr_writes(monkeypatch):
+    """Record for each OCR word delivery whether it held the document lock."""
+    writes, readers = [], weakref.WeakSet()
+    show = SourcePreview.show
+
+    def spy(self, *args, **kwargs):
+        show(self, *args, **kwargs)
+        reader = self._reader
+        if reader is not None and 'ocr_text_layers' in reader.param and reader not in readers:
+            readers.add(reader)
+            reader.param.watch(lambda event: event.new and writes.append(pn.state._document_lock_held), 'ocr_text_layers')
+
+    monkeypatch.setattr(SourcePreview, 'show', spy)
+    return writes
 
 
 def _select_ocr_words(page, first_text, last_text):
@@ -351,10 +369,12 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
         return await original(self, number, reader, page_num, generation)
 
     monkeypatch.setattr(CitationAnswer, '_ocr_requested', spy)
+    writes = _record_ocr_writes(monkeypatch)
     draft = serve(page, 'Check the summary.')
     badge = page.get_by_role('button', name='Inspect source 1')
     badge.focus()
-    expect(page.get_by_role('tooltip')).to_contain_text('Page 1 · PDF text')
+    expect(page.get_by_role('tooltip')).to_contain_text('p. 1')
+    expect(page.get_by_role('tooltip')).not_to_contain_text('Collection ')
     badge.press('Enter')
 
     reader = page.locator('.pdf-reader')
@@ -404,7 +424,7 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
     # Focus on the OCR citation badge reports method and uncertainty.
     followup_badge.focus()
     tip = page.get_by_role('tooltip').filter(has_text='Glacier 28.4')
-    expect(tip).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
+    expect(tip).to_contain_text('p. 2 · OCR, check the original')
 
     page.get_by_role('button', name='Return to selected passage').click()
     highlight = reader.get_by_role('button', name='Citation 1')
@@ -432,6 +452,10 @@ def test_rotated_ocr_selection_zoom_and_highlighted_followup(page, ocr_chat, mon
     expect(reader.locator('.pdf-ocr').get_by_text('Glacier', exact=True)).to_be_visible(timeout=15000)
     reader.get_by_role('button', name='Next page').click()
     expect(reader.locator('.pdf-ocr').get_by_text('South', exact=True)).to_be_visible(timeout=15000)
+
+    # The words are written under the document lock, since an unlocked write can race
+    # a locked callback and be lost, and the browser asks for each page only once.
+    assert len(writes) >= 5 and all(writes)
 
 
 def test_switch_source_during_ocr_fetch_cancels_stale_response(page, ocr_chat, monkeypatch):
@@ -592,13 +616,17 @@ def test_older_or_absent_viewer_still_shows_authorized_ocr_excerpt(page, ocr_cha
     serve(page, 'Read the scanned page.')
     badge = page.get_by_role('button', name='Inspect source 1')
     badge.focus()
-    expect(page.get_by_role('tooltip')).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
+    expect(page.get_by_role('tooltip')).to_contain_text('p. 2 · OCR, check the original')
     badge.press('Enter')
 
-    expect(page.get_by_text('Glacier 28.4', exact=True)).to_be_visible(timeout=15000)
-    expect(page.get_by_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.', exact=False)).to_be_visible()
+    meta = page.locator('.lumen-citation-meta-line').first
+    expect(meta).to_contain_text('p. 2 · OCR, check the original', timeout=15000)
+    meta.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text('Page 2 · OCR · lowest word confidence 63/100. Check the original.')
     if mode == 'older':
         expect(page.locator('.older-pdf-viewer')).to_be_visible()
+        expect(page.get_by_text('Glacier 28.4', exact=True)).to_have_count(0)
     else:
+        expect(page.get_by_text('Glacier 28.4', exact=True)).to_be_visible()
         expect(page.locator('.pdf-reader')).to_have_count(0)
     assert requested == []

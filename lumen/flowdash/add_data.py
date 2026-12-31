@@ -26,6 +26,9 @@ from pathlib import Path, PureWindowsPath
 import panel as pn
 
 from panel.viewable import Viewer
+from panel_flowdash.ui.dialogs import (
+    cancel_button, make_dialog, primary_button, submit_on_enter,
+)
 from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from .access import is_admin
@@ -39,6 +42,10 @@ from .uploads import (
 )
 
 ALL_SHEETS = "All sheets, a table each"
+
+# The dialog's tabs, in order, by the ``mode`` ``AddDataDialog.open`` takes.
+MODES = {"upload": "Upload a file", "connect": "Connect a source"}
+CONNECT = list(MODES).index("connect")
 
 _PREVIEW_CSS = """
 .k { font-size: 0.875rem; color: var(--mui-palette-text-primary); }
@@ -236,13 +243,17 @@ class AddDataDialog(Viewer):
         self._run = 0
         # Counts the files picked, so a sheet listing finished after a newer pick is dropped.
         self._picked = 0
+        # The preview run, file and table name an Enter in the table name was pressed for while
+        # that preview was read: the add runs once exactly that preview succeeds.
+        self._pending_enter: tuple[int, int, str] | None = None
+        # Set while an add runs, so a second Enter or click cannot add the same thing twice.
+        self._submitting = False
         self._limits = pn.ui.Typography("", variant="body2", margin=(0, 0, 4, 0), sx={"color": "text.secondary"})
-        self._mode = pn.ui.RadioButtonGroup(
-            options={"Upload a file": "upload", "Connect a source": "connect"}, value="upload",
-            sizing_mode="stretch_width", margin=0, css_classes=["flowdash-add-data-mode"],
-            sx={"& .MuiButton-root, & .MuiToggleButton-root": {"textTransform": "none"}},
+        self._mode = pn.ui.TabMenu(
+            items=list(MODES.values()), active=0, sizing_mode="stretch_width", margin=0,
+            css_classes=["flowdash-add-data-mode"],
         )
-        self._mode.param.watch(lambda _event: self._show_mode(), "value")
+        self._mode.param.watch(lambda _event: self._show_mode(), "active")
         # Upload a file
         self._file = pn.ui.FileInput(
             label="Choose a file", icon="upload_file", variant="outlined", margin=0,
@@ -255,6 +266,7 @@ class AddDataDialog(Viewer):
             css_classes=["flowdash-upload-name"],
         )
         self._name.param.watch(lambda _event: self._refresh_preview(), "value")
+        self._name.param.watch(self._on_name_typed, "value_input")
         self._sheet = pn.ui.Select(
             label="Sheet", options={ALL_SHEETS: ""}, value="", visible=False,
             sizing_mode="stretch_width", margin=0, css_classes=["flowdash-upload-sheet"],
@@ -316,10 +328,9 @@ class AddDataDialog(Viewer):
             ),
             margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, visible=False,
         )
-        # As wide as the forms make the dialog, so picking a tile does not resize it.
         self._connect_pane = pn.ui.Column(
             self._tiles_pane, self._form_pane, margin=0, sizing_mode="stretch_width", visible=False,
-            sx={"minWidth": "min(880px, 80vw)"}, css_classes=["flowdash-connect"],
+            css_classes=["flowdash-connect"],
         )
         self._previewing = pn.ui.LinearProgress(variant="indeterminate", visible=False, margin=0, sizing_mode="stretch_width")
         self._preview_pane = pn.ui.HTML("", margin=0, sizing_mode="stretch_width", stylesheets=[_PREVIEW_CSS],
@@ -337,33 +348,25 @@ class AddDataDialog(Viewer):
             margin=0, sizing_mode="stretch_width", sx={"alignItems": "center", "gap": "12px"},
         )
         self._note = pn.ui.Typography("", variant="caption", margin=0, sx={"color": "text.secondary"},
-                                     styles={"flex": "1 1 auto", "min-width": "0"})
-        self._cancel = pn.ui.Button(label="Cancel", variant="outlined", color="primary", margin=0)
+                                     css_classes=["flowdash-add-data-note"])
+        self._cancel = cancel_button()
         self._cancel.on_click(lambda _event: self.close())
-        self._submit = pn.ui.Button(
-            label="Add", icon="add", variant="contained", margin=0, disabled=True,
-            css_classes=["flowdash-upload-submit"],
-        )
+        self._submit = primary_button("Add table", disabled=True, css_classes=["flowdash-upload-submit"])
         self._submit.on_click(self._on_submit)
-        self._dialog = pn.ui.Dialog(
+        self._dialog = make_dialog(
+            # One Material UI column, so the panes shown and hidden reflow with CSS.
             pn.ui.Column(
-                self._limits,
-                self._mode,
-                self._upload_pane,
-                self._connect_pane,
-                self._previewing,
-                self._preview_pane,
-                self._alert,
-                assistant,
-                pn.ui.Row(self._note, self._cancel, self._submit, margin=0, sizing_mode="stretch_width",
-                          sx={"gap": "8px", "alignItems": "center"}),
-                margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, styles={"min-width": "min(560px, 80vw)"},
-                css_classes=["flowdash-upload-dialog"],
+                self._mode, self._limits, self._upload_pane, self._connect_pane, self._previewing,
+                self._preview_pane, self._alert, assistant, self._note,
+                margin=0, sizing_mode="stretch_width", sx={"gap": "12px"}, css_classes=["flowdash-upload-dialog"],
             ),
-            title="Add data", open=False, show_close_button=True, close_on_click=False, width_option="md",
+            # Enter is wired below: in the table name it waits for the preview a changed name starts.
+            title="Add data", size="medium", primary=self._submit, cancel=self._cancel, submit=False,
             # Its content stretches, which would otherwise stretch the dashboard bar item holding it.
-            sizing_mode="fixed", width=0, height=0, margin=0,
+            sizing_mode=None, margin=0,
         )
+        self._name.param.watch(self._on_name_enter, "enter_pressed")
+        submit_on_enter(self._submit, self._ref, self._location)
         # Closed from the browser too, with its close button or Escape.
         self._dialog.param.watch(lambda event: None if event.new else self._forget(), "open")
         self._show_connector()
@@ -373,7 +376,7 @@ class AddDataDialog(Viewer):
 
     @property
     def connecting(self) -> bool:
-        return self._mode.value == "connect"
+        return self._mode.active == CONNECT
 
     @property
     def connector(self) -> Connector:
@@ -392,11 +395,14 @@ class AddDataDialog(Viewer):
     def _tile(self, connector: Connector) -> t.Any:
         slug = re.sub(r"\W+", "-", connector.name).strip("-")
         missing = bool(connector.missing())
+        # Stretched in width only and filling its grid cell's height with CSS: stretching in
+        # height would make every layout up to the dialog's content stretch, and collapse it.
         tile = pn.ui.Clickable(
-            pn.ui.HTML(tile_html(connector), margin=0, sizing_mode="stretch_both", stylesheets=[_TILE_CSS]),
-            margin=0, sizing_mode="stretch_both",
+            pn.ui.HTML(tile_html(connector), margin=0, sizing_mode="stretch_width", stylesheets=[_TILE_CSS]),
+            margin=0, sizing_mode="stretch_width", styles={"height": "100%"},
             css_classes=["flowdash-connector-tile", f"flowdash-connector-tile-{slug}"],
             sx={
+                "height": "100%",
                 # A connector whose driver is missing reads as not installed: dashed, its logo grey.
                 "border": "1px dashed" if missing else "1px solid", "borderColor": "divider",
                 "borderRadius": "var(--fd-radius-md, 8px)",
@@ -421,7 +427,7 @@ class AddDataDialog(Viewer):
                 pn.ui.Row(
                     *(self._tiles[c.name] for c in members), margin=0, sizing_mode="stretch_width",
                     sx={
-                        # Four columns at the dialog's usual width, two at 480px.
+                        # As many 176px columns as fit, one on a phone.
                         "display": "grid", "gridTemplateColumns": "repeat(auto-fill, minmax(min(100%, 176px), 1fr))",
                         "gridAutoRows": "minmax(68px, auto)", "gap": "8px",
                     },
@@ -486,6 +492,7 @@ class AddDataDialog(Viewer):
         for field in connector.fields:
             if field.name not in widgets:
                 widgets[field.name] = self._widget(field)
+                submit_on_enter(self._submit, widgets[field.name])
             elif field.sources:
                 sources = self.uploads.sql_sources()
                 widget = widgets[field.name]
@@ -547,6 +554,7 @@ class AddDataDialog(Viewer):
         )
 
     def _show_mode(self):
+        self._pending_enter = None
         with pn.io.hold():
             self._upload_pane.visible = not self.connecting
             self._connect_pane.visible = self.connecting
@@ -563,7 +571,7 @@ class AddDataDialog(Viewer):
 
     def _sync_submit(self):
         preview = self._preview
-        self._submit.disabled = preview is None
+        self._submit.param.update(disabled=preview is None or self._submitting, label=self._submit_label())
         if preview is None:
             self._note.object = "Everyone who can open the app can read what you add in dashboards."
         elif isinstance(preview, Configured):
@@ -573,6 +581,15 @@ class AddDataDialog(Viewer):
                 f"Added as the source {escape_markdown(preview.ref)}. Everyone who can open the app can read it "
                 "in dashboards."
             )
+
+    def _submit_label(self) -> str:
+        """The primary action, named for what it adds."""
+        if not self.connecting:
+            several = self._sheet.visible and not self._sheet.value
+            return "Add tables" if several else "Add table"
+        if not self.picking and self.connector.configure is not None:
+            return f"Connect {self.connector.label}"
+        return "Connect source"
 
     def open(
         self, mode: str = "upload", location: str = "", name: str = "", connector: str = "",
@@ -617,7 +634,7 @@ class AddDataDialog(Viewer):
             self._assistant.value = True
             self._submit.loading = False
             self._mode.visible = admin
-            self._mode.value = mode if admin and mode == "connect" else "upload"
+            self._mode.active = CONNECT if admin and mode == "connect" else 0
             self._show_mode()
             self._dialog.open = True
 
@@ -629,6 +646,7 @@ class AddDataDialog(Viewer):
         """Drop the file, the source read and every secret typed, including a location's password."""
         self._picked += 1
         self._run += 1
+        self._pending_enter = None
         self._previewing.visible = False
         self._content = None
         self._source = None
@@ -701,6 +719,18 @@ class AddDataDialog(Viewer):
         self._file.clear()
         self._picked += 1
         picked = self._picked
+        # The file shown is being replaced: nothing may add it, by click or by an Enter
+        # pressed before or after, while the new one's sheets are listed.
+        self._run += 1
+        self._pending_enter = None
+        with pn.io.hold():
+            self._content, self._filename, self._preview, self._source = None, "", None, None
+            self._preview_pane.object = ""
+            self._previewing.visible = False
+            self._chosen.object = escape_markdown(f"Reading {filename}")
+            self._file.label = "Choose a file"
+            self._sheet.param.update(options={ALL_SHEETS: ""}, value="", visible=False)
+            self._sync_submit()
         sheets = None
         if extension_of(filename) == "xlsx" and self.uploads.refusal(filename, len(content), self._app) is None:
             sheets = await asyncio.to_thread(excel_sheets, content)
@@ -761,6 +791,8 @@ class AddDataDialog(Viewer):
         def done():
             if run != self._run or not result:
                 return
+            pending = self._pending_enter == (run, self._picked, self._name.value) and not self.connecting
+            self._pending_enter = None
             with pn.io.hold():
                 self._previewing.visible = False
                 if isinstance(result[0], UploadError):
@@ -770,6 +802,8 @@ class AddDataDialog(Viewer):
                     self._preview, self._source = result[0]
                     self._preview_pane.object = preview_html(self._preview)
                 self._sync_submit()
+            if pending and self._dialog.open:
+                self._press_submit()
 
         self._previewing.visible = True
         in_background(read, done)
@@ -809,7 +843,7 @@ class AddDataDialog(Viewer):
 
     def submit(self) -> Upload | Connection | Configured | None:
         """Add the chosen file or source; show why if it is refused. Reads it, so prefer ``_on_submit`` on a server."""
-        if self._preview is None or (self.connecting and self.picking):
+        if self._submitting or self._preview is None or (self.connecting and self.picking):
             return None
         try:
             added = self._add()
@@ -820,9 +854,10 @@ class AddDataDialog(Viewer):
         return added
 
     async def _on_submit(self, _event=None):
-        if self._preview is None or (self.connecting and self.picking):
+        if self._submitting or self._preview is None or (self.connecting and self.picking):
             return
-        self._submit.loading = True
+        self._submitting = True
+        self._submit.param.update(loading=True, disabled=True)
         self._alert.visible = False
         try:
             added = await asyncio.to_thread(self._add)
@@ -830,8 +865,31 @@ class AddDataDialog(Viewer):
             self._fail(str(exc))
             return
         finally:
+            self._submitting = False
             self._submit.loading = False
+            self._sync_submit()
         self._added(added)
+
+    def _press_submit(self):
+        if self._submit.visible and not self._submit.disabled:
+            self._submit.clicks += 1
+
+    def _on_name_enter(self, _event):
+        """Add on Enter in the table name, or once the preview the typed name starts succeeds."""
+        # The browser sends Enter before it commits the typed text, and committing a
+        # new table name starts a new preview that the add has to wait for.
+        typed = self._name.value_input
+        if typed is not None and self._name.value != typed:
+            self._name.value = typed
+        if not self._submit.disabled:
+            self._press_submit()
+        elif self._previewing.visible and not self._submitting and self._content is not None:
+            self._pending_enter = (self._run, self._picked, self._name.value)
+
+    def _on_name_typed(self, event):
+        # Typing after Enter, even before the text is committed, withdraws it.
+        if self._pending_enter is not None and event.new != self._pending_enter[2]:
+            self._pending_enter = None
 
     def _added(self, added: Upload | Connection | Configured):
         label = self.connector.label

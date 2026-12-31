@@ -780,7 +780,8 @@ def test_most_recorded_replays_run():
 
 
 # Replays that send the model something other than the recording, by scenario, each with why.
-ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {}
+ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
+}
 
 # Divergences that only some platforms see, by scenario, each with why. An entry leaves out the
 # request number, which moves whenever the scenario is recorded again.

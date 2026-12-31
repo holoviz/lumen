@@ -582,6 +582,26 @@ def test_the_dialog_previews_saves_and_points_the_node(ops, project_file):
     assert output(ops, "total_capacity", "value") == CAPACITY
 
 
+def test_enter_twice_during_one_save_writes_the_metric_once(ops, project_file, monkeypatch):
+    from lumen.flowdash import nodes, save_metric as save_metric_module
+
+    dialog = SaveMetricDialog(ctx_of(ops, ad_hoc_kpi(ops)), derive_draft(ctx_of(ops, "total_capacity")))
+    assert not dialog._save.disabled
+    queued, writes = [], []
+    monkeypatch.setattr(nodes, "in_background", lambda work, done, pool=None: queued.append((work, done)))
+    real = save_metric_module.save_metric
+    monkeypatch.setattr(save_metric_module, "save_metric", lambda *args: writes.append(args) or real(*args))
+    clicks = dialog._save.clicks
+    dialog._name.param.trigger("enter_pressed")
+    assert dialog._save.clicks == clicks + 1 and dialog._save.disabled and len(queued) == 1
+    dialog._name.param.trigger("enter_pressed")
+    assert dialog.save() is None and dialog._save.clicks == clicks + 1 and len(queued) == 1
+    work, done = queued.pop()
+    work()
+    done()
+    assert len(writes) == 1 and dialog.saved == dialog.metric_name
+
+
 def test_the_dialog_previews_only_tables_the_session_may_read(ops, monkeypatch):
     from lumen.flowdash import access
 

@@ -37,7 +37,30 @@ def _check_encoding(page):
         raise DocumentError('unmappable', 'Page needs OCR. Sync with local OCR enabled.')
 
 
-def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=None):
+def first_error(group: BaseExceptionGroup) -> BaseException:
+    """The first leaf of a TaskGroup failure, so callers see the original error."""
+    exc: BaseException = group
+    while isinstance(exc, BaseExceptionGroup):
+        exc = exc.exceptions[0]
+    return exc
+
+
+async def _read_batches_concurrent(batch_reader, args, batches):
+    slots = asyncio.Semaphore(min(4, os.cpu_count() or 1))
+
+    async def one(numbers):
+        async with slots:
+            return numbers, await batch_reader(*args, numbers)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(one(numbers)) for numbers in batches]
+    except* BaseException as errors:
+        raise first_error(errors) from None
+    return [task.result() for task in tasks]
+
+
+def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=None, validate=False):
     """Feed the synchronous index one page at a time on a worker thread."""
     data = None
     batch = {}
@@ -50,10 +73,20 @@ def pdf_pages(version, load, reader, cached, check, batch_reader=None, *, count=
                 if data is None:
                     data = load()
                 args = data, version.document_id, version.version, version.extraction_id
-                if batch_reader and count and number < count:
-                    numbers = [n for n in range(number, min(number + worker.MAX_BATCH, count + 1))
-                               if (version.extraction_id, n) not in cached]
-                    batch.update(zip(numbers, runner.run(batch_reader(*args, numbers)), strict=True))
+                if batch_reader and validate and count is None and number == 1:
+                    pages = runner.run(batch_reader(*args, None))
+                    for item in pages:
+                        batch[item.page] = item
+                    page = batch.pop(number)
+                elif batch_reader and count and number < count:
+                    # Fetch up to 4 batches concurrently while preserving page order.
+                    remaining = [n for n in range(number, count + 1) if (version.extraction_id, n) not in cached]
+                    chunks = [remaining[i:i + worker.MAX_BATCH] for i in range(0, min(len(remaining), 4 * worker.MAX_BATCH), worker.MAX_BATCH)]
+                    if len(chunks) == 1:
+                        batch.update(zip(chunks[0], runner.run(batch_reader(*args, chunks[0])), strict=True))
+                    else:
+                        for nums, pages in runner.run(_read_batches_concurrent(batch_reader, args, chunks)):
+                            batch.update(zip(nums, pages, strict=True))
                     page = batch.pop(number)
                 else:
                     page = runner.run(reader(*args, number))

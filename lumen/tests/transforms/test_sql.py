@@ -441,8 +441,9 @@ def test_sql_filter_bool_without_boolean_literals(value, where):
     assert result == f"SELECT * FROM (SELECT * FROM TABLE) AS subquery WHERE {where}"
 
 
-def test_sql_filter_skips_booleans_mixed_with_other_values():
-    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", [True, "x"])])
+@pytest.mark.parametrize("value", [True, np.bool_(True)])
+def test_sql_filter_skips_booleans_mixed_with_other_values(value):
+    result = SQLFilter.apply_to("SELECT * FROM TABLE", conditions=[("A", [value, "x"])])
     assert result == "SELECT * FROM TABLE"
 
 
@@ -1780,3 +1781,49 @@ def test_sql_prefilter_keeps_the_schema_and_alias_of_the_table():
         'SELECT "S".id FROM west.sales AS "S"', conditions=[("sales", [("kind", "a")])]
     )
     assert result == 'SELECT "S".id FROM (SELECT * FROM west.sales WHERE "kind" = \'a\') AS "S"'
+
+
+def test_add_encoding_to_read_csv_skips_copy_for_non_read_csv():
+    transform = SQLLimit(limit=5, read="duckdb")
+    parsed = transform.parse_sql("SELECT a, b FROM t")
+    assert transform._add_encoding_to_read_csv(parsed) is parsed
+
+
+def test_metric_aggregate_memoizes_and_distinguishes_inputs():
+    from lumen.transforms.sql import MetricAggregate
+
+    agg1 = MetricAggregate(
+        dimensions=[["origin", "origin"]],
+        measures=[["flights", "COUNT(*)"]],
+        where=["month = 1"],
+        order_by=[["flights", True]],
+        limit=10,
+        read="duckdb",
+    )
+    agg2 = MetricAggregate(
+        dimensions=[["origin", "origin"]],
+        measures=[["flights", "COUNT(*)"]],
+        where=["month = 2"],
+        order_by=[["flights", True]],
+        limit=10,
+        read="duckdb",
+    )
+    sql1 = agg1.apply('SELECT * FROM "flights"')
+    assert agg1.apply('SELECT * FROM "flights"') == sql1
+    sql2 = agg2.apply('SELECT * FROM "flights"')
+    assert sql1 != sql2
+    assert "month = 1" in sql1 and "month = 2" in sql2
+
+
+def test_metric_aggregate_key_skips_subclasses_and_unhashable_inputs():
+    from lumen.transforms.sql import MetricAggregate, _metric_aggregate_key
+
+    class Custom(MetricAggregate):
+        pass
+
+    kwargs = dict(dimensions=[["origin", "origin"]], measures=[["n", "COUNT(*)"]], read="duckdb")
+    assert _metric_aggregate_key(MetricAggregate(**kwargs), "SELECT 1") is not None
+    assert _metric_aggregate_key(Custom(**kwargs), "SELECT 1") is None
+    unhashable = MetricAggregate(**kwargs)
+    unhashable.where = [["month = 1"]]
+    assert _metric_aggregate_key(unhashable, "SELECT 1") is None

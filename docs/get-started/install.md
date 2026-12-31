@@ -40,6 +40,13 @@ Lumen requires Python 3.12 or newer on Linux, macOS or Windows.
     pixi run -e test-314 install
     ```
 
+!!! note "Free-threaded Python"
+    Free-threaded Python deployments (such as Python 3.14t) require `lxml >= 7.0.0b1` (currently a beta, which declares free-threading support; earlier 6.x releases re-enable the GIL) and `ruamel.yaml >= 0.19` without `ruamel.yaml.clib`. PyPI `ruamel.yaml` 0.19+ omits `ruamel.yaml.clib` by default, while conda-forge's `ruamel.yaml` package still pulls it:
+
+    ```bash
+    pip install --pre 'lxml>=7.0.0b1' 'ruamel.yaml>=0.19'
+    ```
+
 Add optional extras for extra databases, document chat, spatial formats or model SDKs:
 
 | Extra | Adds |
@@ -103,7 +110,7 @@ Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and uses `
     export GOOGLE_API_KEY="..."
     ```
 
-    Model string: `google-gla:gemini-3.8-flash`
+    Model string: `google:gemini-3.8-flash`
 
 === "Local (Ollama)"
 
@@ -112,7 +119,7 @@ Lumen's assistant runs through [pydantic-ai](https://ai.pydantic.dev) and uses `
     ollama pull gpt-oss:20b
     ```
 
-    Model string: `ollama:gpt-oss:20b` (no API key needed; see [Run on local models](../configuration/local_models.md))
+    Model string: `ollama:gpt-oss:20b` (no API key needed; see [Run on local models](../how-to/models/local-models.md))
 
 Repeat `--agent-model` to show a model picker under the chat input, using `id=label` to give each entry a short name (the first one is the default). Leave `--agent-model` out to serve dashboards and the Data views without an assistant.
 
@@ -174,7 +181,7 @@ lumen serve postgresql://user:pass@localhost:5432/mydb --agent-model openai:gpt-
 - [Set up a project for your team](project-setup.md): define shared metrics, catalog access rules and personas in `flowdash.yaml`.
 - [Ask questions in a notebook](notebook.md): query data and inspect answers directly in Jupyter or Python.
 - [Chat with a folder of PDFs](documents.md): ask questions about local PDFs with verified citations.
-- [Choose models and providers](../configuration/llm_providers.md): configure multiple models, provider options and local servers.
+- [Choose models and providers](../how-to/models/providers.md): configure multiple models, provider options and local servers.
 
 !!! flowdash "In FlowDash's docs"
     Lumen runs on FlowDash for its app shell, editor and server options. See [Quickstart](https://panel-extensions.github.io/panel-flowdash/quickstart/) and [Serve a Project](https://panel-extensions.github.io/panel-flowdash/how-to/serve-project/).

@@ -23,6 +23,7 @@ from lumen.documents.index import PassageIndex
 from lumen.documents.isolation import PodmanLauncher
 from lumen.tests.documents.test_office import _minimal_ooxml, make_xlsx
 from lumen.tests.flowdash import test_ui_document_scope
+from lumen.tests.flowdash._documents import FIRST_QUESTION_TIMEOUT
 from lumen.tests.flowdash.test_documents import app
 from lumen.tests.flowdash.test_ui_document_scope import _shot
 
@@ -67,7 +68,7 @@ def test_pptx_slide_citation_opens_in_chat_and_data_inspector(page, reports_chat
     composer = page.locator('.flowdash-home-ask textarea').first
     composer.fill('How did revenue change?')
     composer.press('Enter')
-    page.get_by_role('button', name='Allow this question').click(timeout=15000)
+    page.get_by_role('button', name='Allow this question').click(timeout=FIRST_QUESTION_TIMEOUT)
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Revenue increased by 8%', timeout=15000)
     assert calls
@@ -75,9 +76,12 @@ def test_pptx_slide_citation_opens_in_chat_and_data_inspector(page, reports_chat
     answer.get_by_role('button', name='Inspect source 1').click()
     quote = page.get_by_text('Final revenue increased by 8%.', exact=True)
     expect(quote).to_be_visible()
-    expect(page.get_by_text('pptx:slide-2/shape-2', exact=False).filter(visible=True).first).to_be_visible()
-    expect(page.get_by_text('Slide 2: Annual Review', exact=False).filter(visible=True).first).to_be_visible()
+    meta = page.locator('.lumen-citation-meta-line').first
+    expect(meta).to_contain_text('Review.pptx · Slide 2: Annual Review')
+    expect(meta).not_to_contain_text('pptx:slide-2/shape-2')
     _shot(page, 'office-slide-citation')
+    meta.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text('pptx:slide-2/shape-2')
 
     page.get_by_role('button', name='Open in Data').click()
     expect(page).to_have_url(re.compile('/data/documents/[a-f0-9]{32}/[a-f0-9]{32}$'))

@@ -60,6 +60,8 @@ def _lint_nulls(df: pd.DataFrame) -> list[str]:
 
 
 def _lint_duplicates(df: pd.DataFrame) -> list[str]:
+    if len(df) < 2:
+        return []
     duplicates = int(df.duplicated().sum())
     if not duplicates:
         return []
@@ -134,6 +136,8 @@ def _lint_constant(df: pd.DataFrame) -> list[str]:
 
 
 def _lint_outliers(df: pd.DataFrame) -> list[str]:
+    if len(df) < LINT_MIN_QUANTILE_ROWS:
+        return []
     numeric = df.select_dtypes(include="number")
     if numeric.empty:
         return []
@@ -141,7 +145,8 @@ def _lint_outliers(df: pd.DataFrame) -> list[str]:
     if numeric.empty:
         return []
 
-    q1, q3 = numeric.quantile(0.25), numeric.quantile(0.75)
+    quantiles = numeric.quantile([0.25, 0.75])
+    q1, q3 = quantiles.loc[0.25], quantiles.loc[0.75]
     # A zero IQR means the middle half of a column is a single value, so Tukey
     # fences collapse onto it and flag every other value. That is the normal
     # shape of a coded or flag column, where "outlier" is meaningless, so drop
