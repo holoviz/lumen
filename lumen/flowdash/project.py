@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any
 from panel_flowdash.auth import Permission
 from panel_flowdash.project import (
     FILE_LOCK, KEY, PROJECT_FILE, Problem, Project, ProjectError,
-    ProjectSection, Section, SectionError, _retry_sharing, parse_project_data,
+    ProjectSection, Section, SectionError, parse_project_data,
     register_section,
 )
 
@@ -270,13 +270,17 @@ def cached_raw_section(project: Project, name: str, default: Any = None) -> Any:
     ``panel_flowdash.project.current_raw_section``, without parsing the file again while its text is unchanged.
 
     The file is still read under ``FILE_LOCK`` on every call, so every write counts at once;
-    only the ruamel.yaml parse is cached, by the text's digest.
+    only the ruamel.yaml parse is cached, by the text's digest. Drop it once
+    ``panel_flowdash.project`` caches the parse itself.
     """
+    from panel_flowdash import project as fd_project
+
+    retry_sharing = getattr(fd_project, "_retry_sharing", lambda read: read())
     path = Path(project.path).resolve() if project.path else None
     if path is not None and path.is_file():
         with FILE_LOCK:
             try:
-                text = _retry_sharing(lambda: path.read_text(encoding="utf-8"))
+                text = retry_sharing(lambda: path.read_text(encoding="utf-8"))
             except OSError as exc:
                 raise ProjectError(
                     [Problem(f"Cannot read the project file: {exc.strerror or exc}", str(path))]

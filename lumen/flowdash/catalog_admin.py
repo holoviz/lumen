@@ -725,8 +725,8 @@ class CatalogSettings(Viewer):
     @param.depends("filter", watch=True)
     def refresh(self, *, section: dict[str, t.Any] | None = None):
         """Draw the chips and the table from the sources and the project file."""
-        self._alert.visible = False
         if section is None:
+            self._alert.visible = False
             self._list_sources()
             section = self.section()
         rows = self.rows(section)
@@ -1409,13 +1409,14 @@ class CatalogSettings(Viewer):
         if upload is None:
             return
         self._deleting = ref
-        dialog = self._confirm_dialog
         tables = ", ".join(f"<code>{esc(t)}</code>" for t in upload.tables)
-        self._confirm_text.object = (
-            f'<div class="k">{esc(upload.filename)} and its tables {tables} are deleted for everyone. '
-            "Dashboards that read them stop working.</div>"
-        )
-        dialog.open = True
+        with pn.io.hold():
+            dialog = self._confirm_dialog
+            self._confirm_text.object = (
+                f'<div class="k">{esc(upload.filename)} and its tables {tables} are deleted for everyone. '
+                "Dashboards that read them stop working.</div>"
+            )
+            dialog.open = True
 
     def delete_upload(self) -> bool:
         """Delete the upload asked about, or the one whose table the drawer shows, for everyone."""
@@ -1478,8 +1479,8 @@ class CatalogSettings(Viewer):
         self._model_known = None
         self._opened += 1
         opened = self._opened
-        drawer = self._drawer
         with pn.io.hold():
+            drawer = self._drawer
             self._render_head(section, rows)
             self._loading.visible = True
             self._detail_body.visible = False

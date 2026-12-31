@@ -1094,8 +1094,7 @@ def lateral_function(lateral: t.Any) -> str | None:
     return ".".join(parts).lower() or type(call).__name__.lower()
 
 
-@lru_cache(maxsize=512)
-def _file_reads(sql: str, dialect: str | None) -> tuple[str, ...]:
+def _parse_file_reads(sql: str, dialect: t.Any) -> tuple[str, ...]:
     import sqlglot
 
     from sqlglot import exp
@@ -1125,6 +1124,11 @@ def _file_reads(sql: str, dialect: str | None) -> tuple[str, ...]:
     return tuple(found)
 
 
+@lru_cache(maxsize=512)
+def _file_reads(sql: str, dialect: str | None) -> tuple[str, ...]:
+    return _parse_file_reads(sql, dialect)
+
+
 def file_reads(sql: str, source: Source) -> list[str]:
     """
     The file-reading table functions (``read_parquet``, ``glob``, ...), other
@@ -1133,8 +1137,9 @@ def file_reads(sql: str, source: Source) -> list[str]:
     uses.
     """
     dialect = getattr(source, "dialect", None)
-    key = dialect if isinstance(dialect, str) else None
-    return list(_file_reads(sql, key))
+    if dialect is not None and not isinstance(dialect, str):
+        return list(_parse_file_reads(sql, dialect))
+    return list(_file_reads(sql, dialect))
 
 
 def access_denied_file_reads(reads: Sequence[str]) -> str:

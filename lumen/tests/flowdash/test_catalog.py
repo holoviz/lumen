@@ -1,4 +1,6 @@
 """The project file's ``catalog:`` section and the admin view's Catalog section, without a browser."""
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
@@ -518,3 +520,14 @@ def test_cached_raw_section_caches_unchanged_yaml_and_observes_in_place_writes(t
     third = cached_raw_section(proj, "catalog")
     assert third["shop"]["tables"]["orders"]["assistant"] == 0
     assert len(parses) == 2
+
+    # Broken YAML fails closed instead of returning the cached section.
+    path.write_text("catalog:\n  shop: [\n")
+    with pytest.raises(ProjectError):
+        cached_raw_section(proj, "catalog")
+
+
+def test_catalog_settings_keeps_the_alert_for_a_broken_project_file(project):
+    Path(project.path).write_text("catalog:\n  shop: [\n")
+    view = _settings(project)
+    assert view._alert.visible

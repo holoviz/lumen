@@ -175,6 +175,7 @@ def test_component_discovery_registers_sections():
 
 def test_flowdash_app_import_defers_sqlglot_optimizer_and_documents():
     """Importing lumen.flowdash.app should not eagerly load sqlglot.optimizer, unused dialects, documents or agent."""
+    pytest.importorskip("duckdb")
     code = textwrap.dedent("""
         import sys
         import lumen.flowdash.app
