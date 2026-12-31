@@ -18,6 +18,8 @@ WORD = re.compile(r'[^\W_]+')
 
 def fold(text: str) -> str:
     """Use the same expansion for the FTS text, literal boosts and hit offsets."""
+    if text.isascii():
+        return text.lower()
     return ''.join(c for c in unicodedata.normalize('NFKD', text.casefold()) if not unicodedata.combining(c))
 
 

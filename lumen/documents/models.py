@@ -26,6 +26,8 @@ _STRIP = dict.fromkeys(HIDDEN)
 
 def strip_hidden(text: str) -> str:
     """Remove characters that can reorder or hide text from a reader but not from a model."""
+    if text.isascii():
+        return text
     return text.translate(_STRIP)
 
 
@@ -236,7 +238,10 @@ class Page:
         if start < 0 or not self.text.startswith(quote, start):
             raise ValueError('No exact match for quote.')
         end = start + len(quote)
-        quads = tuple(q for q in self.quads[start:end] if q is not None)
+        if hasattr(self.quads, 'non_none'):
+            quads = self.quads.non_none(start, end)
+        else:
+            quads = tuple(q for q in self.quads[start:end] if q is not None)
         if not quads:
             raise ValueError('Quote has no glyphs.')
         figure = next((

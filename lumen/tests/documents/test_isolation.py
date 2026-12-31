@@ -66,7 +66,7 @@ def test_layout_span_must_cover_one_complete_line(text, start, end):
 
 @pytest.mark.parametrize(('missing', 'expected'), [
     ('pdfplumber', b'missing_extra'), ('pdf_tables.py', b'missing_extra'),
-    ('text.py', b'missing_text'), ('markdown_it', b'missing_text'), ('lxml', b'missing_text'),
+    ('text.py', b'missing_text'), ('limits.py', b'missing_text'), ('markdown_it', b'missing_text'), ('lxml', b'missing_text'),
     (None, b'lumen-podman-v1:text'),
 ])
 def test_probe_checks_helpers_and_dependencies(monkeypatch, missing, expected):
@@ -200,7 +200,9 @@ def test_inside_checks_effective_profile(tmp_path, monkeypatch, fault):
     if fault is None:
         monkeypatch.setattr(isolation, 'runpy', Mock())
         isolation._inside()
-        isolation.runpy.run_path.assert_called_once_with('/opt/parser/text.py')
+        assert [c.args for c in isolation.runpy.run_path.call_args_list] == [
+            ('/opt/parser/limits.py',), ('/opt/parser/text.py',),
+        ]
         assert stdout.buffer.getvalue() == b'lumen-podman-v1:text'
     else:
         with pytest.raises(SystemExit) as error:

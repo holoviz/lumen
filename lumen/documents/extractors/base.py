@@ -130,7 +130,9 @@ def parser_result(payload):
 
 
 def _normalize(raw):
-    return strip_hidden(raw.replace('\r\n', '\n').replace('\r', '\n'))
+    if '\r' in raw:
+        raw = raw.replace('\r\n', '\n').replace('\r', '\n')
+    return raw if raw.isascii() else strip_hidden(raw)
 
 
 def _table(version, method, locator, rows, header_count, caption):
@@ -138,35 +140,48 @@ def _table(version, method, locator, rows, header_count, caption):
         raise ValueError('Invalid table rows.')
     if sum(map(len, rows)) > 4096:
         raise ValueError('Invalid table size.')
-    parts, cells, occupied, warnings = [], [], set(), set()
+    parts, cells, warnings = [], [], set()
+    occupied_rows: dict[int, set[int]] = {}
+    filled = 0
     offset = width = 0
+    n_rows = len(rows)
     for i, row in enumerate(rows):
         column = 0
         physical = []
+        row_occ = occupied_rows.pop(i, None)
         for entry in row:
-            if not isinstance(entry, list) or len(entry) not in (3, 4):
+            if type(entry) is not list or len(entry) not in (3, 4):
                 raise ValueError('Invalid table cell.')
-            raw, height, span = entry[:3]
+            raw, height, span = entry[0], entry[1], entry[2]
             extra_flags = ()
             if len(entry) == 4:
-                if (not isinstance(entry[3], list) or
-                        any(not isinstance(flag, str) or flag not in _ALLOWED_CELL_FLAGS for flag in entry[3])):
+                flags = entry[3]
+                if (not isinstance(flags, list) or
+                        any(not isinstance(flag, str) or flag not in _ALLOWED_CELL_FLAGS for flag in flags)):
                     raise ValueError('Invalid cell flags.')
-                extra_flags = tuple(dict.fromkeys(entry[3]))
-            while (i, column) in occupied:
-                column += 1
-            if (type(height) is not int or type(span) is not int or not 1 <= height <= len(rows) - i or
-                    not 1 <= span <= 256 - column or len(occupied) + height * span > 4096):
+                extra_flags = tuple(dict.fromkeys(flags))
+            if row_occ is not None:
+                while column in row_occ:
+                    column += 1
+            if (type(height) is not int or type(span) is not int or not 1 <= height <= n_rows - i or
+                    not 1 <= span <= 256 - column or filled + height * span > 4096):
                 raise ValueError('Invalid cell span.')
-            for r in range(i, i + height):
+            if row_occ is not None:
                 for c in range(column, column + span):
-                    if (r, c) in occupied:
+                    if c in row_occ:
                         raise ValueError('Overlapping cells.')
-                    occupied.add((r, c))
+            if height > 1:
+                for r in range(i + 1, i + height):
+                    occ = occupied_rows.setdefault(r, set())
+                    for c in range(column, column + span):
+                        if c in occ:
+                            raise ValueError('Overlapping cells.')
+                        occ.add(c)
+            filled += height * span
             if height > 1 or span > 1:
                 warnings.add('merged_cells')
             # A trailing CR would combine with the cell separator and shift later offsets.
-            if not isinstance(raw, str) or raw.endswith('\r'):
+            if type(raw) is not str or raw.endswith('\r'):
                 raise ValueError('Invalid cell text.')
             value = _normalize(raw)
             end = offset + len(value)
@@ -176,7 +191,8 @@ def _table(version, method, locator, rows, header_count, caption):
             kind, suggestion, issues = _suggest(value) if i >= header_count else ('text', None, ())
             if extra_flags:
                 issues = tuple(dict.fromkeys((*issues, *extra_flags)))
-            warnings.update(issues)
+            if issues:
+                warnings.update(issues)
             physical.append(TableCell(i, column, value, ranges, locator=locator, rowspan=height, colspan=span,
                                       suggested_type=kind, suggested_value=suggestion, warnings=issues))
             parts.append(raw)
@@ -188,7 +204,7 @@ def _table(version, method, locator, rows, header_count, caption):
                                if c.column <= j < c.column + c.colspan) for j in range(width))
     if not header_count or not all(headers) or len(set(headers)) != width:
         warnings.add('uncertain_header')
-    if len(occupied) != width * len(rows):
+    if filled != width * n_rows:
         warnings.add('incomplete_grid')
     key = uuid5(NAMESPACE_URL, f'{version.extraction_id}:{locator}').hex
     candidate = TableCandidate(
