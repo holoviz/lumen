@@ -35,6 +35,22 @@ def stop_servers(request):
         pn.state.kill_all_servers()
 
 
+@pytest.fixture(autouse=True)
+def flowdash_key_file(tmp_path_factory, monkeypatch):
+    """Give every test its own ready-made FlowDash key file.
+
+    Otherwise tests share ~/.config/flowdash/secret.key, and two threads or workers creating it at
+    the same moment fail with FileExistsError (fixed in panel-flowdash#726, not yet released).
+    """
+    from panel_flowdash import secret_store
+
+    path = tmp_path_factory.mktemp("flowdash-key") / "secret.key"
+    if secret_store.encryption_available():
+        path.write_text(secret_store.fernet_key())
+        path.chmod(0o600)
+    monkeypatch.setenv(secret_store.KEY_FILE_ENV, str(path))
+
+
 @pytest.fixture
 def secret_key(monkeypatch):
     from panel_flowdash.secret_store import (
