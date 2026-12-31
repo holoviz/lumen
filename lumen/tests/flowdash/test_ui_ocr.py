@@ -63,7 +63,7 @@ def test_ocr_progress_and_provenance(page, reports, monkeypatch):
             if len(attempts) == 1:
                 raise DocumentError('ocr_missing', 'Untrusted diagnostic')
         if number == 2:
-            if len(attempts) == 2:
+            if len(attempts) < 3:
                 await asyncio.Event().wait()
             assert await asyncio.to_thread(gate.wait, 30)
         return _TSV

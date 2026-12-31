@@ -81,7 +81,8 @@ def test_stage_hidden_and_cancelled_final_transaction_keeps_old_hits(passages, s
     old = publish(passages, collection, 'old')
 
     def cancel(db):
-        if db.execute('SELECT count(*) FROM passage_chunks').fetchone()[0] == 34:
+        # The first 32 chunks are staged before the final transaction checks the lease.
+        if db.execute('SELECT count(*) FROM passage_chunks').fetchone()[0] > 1:
             raise asyncio.CancelledError
 
     def extract(stream, version):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import json
 import math
 import re
@@ -18,7 +19,9 @@ from panel_flowdash.views.chart_design import derived_title, has_title
 from panel_flowdash.views.deckgl import (
     fit_view_state, layer_type, map_summary, position_columns,
 )
-from pydantic_ai import FunctionToolset, ModelRetry, RunContext
+from pydantic_ai import (
+    FunctionToolset, ModelRetry, RunContext, Tool,
+)
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturn
 
@@ -48,6 +51,7 @@ from . import _graph
 from ._graph import (
     DIVIDER_ID, EMBED_ID, HEADING_ID, MARKDOWN_ID, TEXT_FIELDS, _Placed,
 )
+from ._tools import clone_tools
 from .data import (
     _sources_by_name, lineage_refusal, looked_at, metric_shown, name_problems,
     node_disclosure, node_shown, prepare_metric, prepare_node, prepare_shown,
@@ -236,7 +240,7 @@ async def _add_follower(ops, upstreams: list[str], src: Any, name: str, sql: str
     return (
         f"Placed SQL node {name!r} on the result{'s' * (len(upstreams) > 1)} of {read}{capped}.{notes} "
         f"{preview(frame, shown)}"
-    ) + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown)
+    ) + _notes(await result_notes(src, sql, frame, shown, context=ops.editor.context)) + _sql_notes(ops, name, shown)
 
 
 def _view_columns(ops, data: str | None, pipeline) -> list[str] | None:
@@ -360,7 +364,7 @@ async def add_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], name: 
     samples = await prepare_shown(ops, src, sql)
     shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     return (f"Placed SQL node {name!r}{capped}: {preview(frame, shown)}"
-            + _notes(await result_notes(src, sql, frame, shown)) + _sql_notes(ops, name, shown))
+            + _notes(await result_notes(src, sql, frame, shown, context=ops.editor.context)) + _sql_notes(ops, name, shown))
 
 
 def _sql_notes(ops, name: str, shown: Disclosure) -> str:
@@ -444,7 +448,8 @@ async def _change_sql(ctx: RunContext[FlowDashDeps], source: str | list[str], na
     shown = shown_of(src, sql, frame, samples, pipeline=pipeline)
     problems = "".join(f"\n\n{problem}" for problem in await _follower_problems(ops, target, shown))
     return (f"Changed SQL node {target!r}{capped}: {preview(frame, shown)}"
-            f"{problems}{_copy_note(ops, name, target)}" + _notes(await result_notes(src, sql, frame, shown))
+            f"{problems}{_copy_note(ops, name, target)}"
+            + _notes(await result_notes(src, sql, frame, shown, context=ops.editor.context))
             + _sql_notes(ops, target, shown))
 
 
@@ -1416,6 +1421,22 @@ async def _offer_row_map(ctx: RunContext[FlowDashDeps], tool_def):
     return tool_def if has_row_map(ctx.deps.ops) else None
 
 
+_AUTHORING_TOOL_FUNCS = (
+    add_sql, add_metric, add_analysis, add_chart, add_table, add_map, add_text, update_chart,
+)
+AUTHORING_TOOL_NAMES = frozenset({*(fn.__name__ for fn in _AUTHORING_TOOL_FUNCS), add_row_map.__name__})
+
+
+@functools.lru_cache(maxsize=1)
+def _authoring_tools() -> tuple[Tool[FlowDashDeps], ...]:
+    tools = FunctionToolset[FlowDashDeps](
+        list(_AUTHORING_TOOL_FUNCS),
+        max_retries=3, sequential=True,
+    )
+    tools.add_function(add_row_map, prepare=_offer_row_map)
+    return tuple(tools.tools.values())
+
+
 def authoring_toolset() -> FunctionToolset[FlowDashDeps]:
     """
     The authoring tools: add_sql, add_metric, add_analysis, add_chart, add_table,
@@ -1425,12 +1446,7 @@ def authoring_toolset() -> FunctionToolset[FlowDashDeps]:
     shows, and two add_sql calls do not place a source node at once. The data
     tools, which only read, still run in parallel.
     """
-    tools = FunctionToolset[FlowDashDeps](
-        [add_sql, add_metric, add_analysis, add_chart, add_table, add_map, add_text, update_chart],
-        max_retries=3, sequential=True,
-    )
-    tools.add_function(add_row_map, prepare=_offer_row_map)
-    return tools
+    return FunctionToolset[FlowDashDeps](clone_tools(_authoring_tools()), max_retries=3, sequential=True)
 
 
 def _refused(result: Any) -> bool:

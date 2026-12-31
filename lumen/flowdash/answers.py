@@ -16,7 +16,7 @@ import sqlite3
 import time
 import typing as t
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 
@@ -27,15 +27,7 @@ import param
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
 from panel_agents.security import untrusted_markdown
-from panel_flowdash.ui.text import text_typography
-
-from ..documents import DocumentError
-from ..documents.index import PassageIndex
-from ..documents.models import Page
-from ..documents.text import TextEvidence
-from .doc_viewer_pane import (
-    SourcePreview, _chip_text, ocr_layer_words, plain_text, selected_anchor,
-)
+from panel_flowdash.ui.text import code_block, text_typography
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +48,9 @@ _NUMBERED = re.compile(r"([^\[\]]+)\[([1-9][0-9]*)\]([.!?]?)")
 _ACTION_SIZE = "28px"
 _ACTION_ICON_SIZE = "18px"
 _ACTION_GAP = "4px"
+# The target of the close button in FlowDash's ChatInspector header, which
+# Lumen's actions share a row with in Explore.
+_HOST_ACTION_SIZE = "44px"
 
 # The size, icon size and colour of FlowDash's own panel header buttons.
 _ACTION_ICON_SX = {
@@ -97,9 +92,8 @@ _INSPECTOR_CLASS = "lumen-citation-inspector"
 _BODY_CLASS = "lumen-citation-body"
 
 # FlowDash's ChatInspector header only takes a plain-text title. While a citation
-# is shown, its close button floats into the citation's own header row and the
-# title is kept only for screen readers. The host draws its close glyph as text, so the
-# button takes the Material close icon and the size of the row's IconButtons.
+# is shown, the host header floats over the citation's own header row as a unit,
+# keeping its native close button, and the title is kept only for screen readers.
 _INSPECTOR_CSS = f"""
 :host(.{_INSPECTOR_CLASS}) header {{
   position: absolute;
@@ -115,33 +109,6 @@ _INSPECTOR_CSS = f"""
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
-}}
-:host(.{_INSPECTOR_CLASS}) header button {{
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 {_ACTION_SIZE};
-  width: {_ACTION_SIZE};
-  height: {_ACTION_SIZE};
-  padding: 0;
-  font-size: 0;
-  color: var(--mui-palette-text-secondary);
-}}
-:host(.{_INSPECTOR_CLASS}) header button:focus-visible {{
-  outline: none;
-  background: var(--mui-palette-action-focus);
-}}
-:host(.{_INSPECTOR_CLASS}) header button::after {{
-  content: "close";
-  font-family: "Material Icons";
-  font-size: {_ACTION_ICON_SIZE};
-  font-weight: normal;
-  line-height: 1;
-  letter-spacing: normal;
-  text-transform: none;
-  white-space: nowrap;
-  font-feature-settings: "liga";
-  -webkit-font-smoothing: antialiased;
 }}
 :host(.{_INSPECTOR_CLASS}) .body {{ padding-top: 8px; }}
 """
@@ -179,8 +146,22 @@ def _icon_button(icon: str, label: str, **kwargs) -> pn.ui.IconButton:
     )
 
 
+def _size_actions(header, actions, size: str, *, gap: str, reserve: bool) -> None:
+    for action in actions:
+        if isinstance(action, pn.ui.IconButton):
+            action.sx = {**action.sx, "width": size, "height": size}
+    styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
+    styles["min-height"] = size
+    if reserve:
+        styles["padding-right"] = f"calc({size} + {gap})"
+    header.styles = styles
+    header.sx = {**header.sx, "gap": gap}
+
+
 def _inspector_meta(citation, document) -> str:
     """One short provenance line with no hashes or internal IDs."""
+    from ..documents.text import TextEvidence
+
     parts = [document.title]
     if alias := (document.alias or "").strip():
         parts.append(alias)
@@ -206,6 +187,8 @@ def _inspector_meta(citation, document) -> str:
 
 def _inspector_tooltip(citation, document) -> str:
     """Full filename, collection and internal identifiers for the hover tooltip."""
+    from ..documents.text import TextEvidence
+
     lines = [document.title]
     alias = (document.alias or "").strip()
     collection = document.collection
@@ -225,6 +208,141 @@ def _inspector_tooltip(citation, document) -> str:
     if document.document_id and document.version:
         lines.append(f"Document: {document.document_id} · Version: {document.version}")
     return "\n".join(lines)
+
+
+def review_needed_view(
+    targets: Sequence[t.Any], *, on_review: t.Callable[[t.Any], t.Any] | None = None,
+) -> pn.ui.Column | None:
+    """Render a review-needed notice. Only offers ``Review in Data`` to users with ``target.can_review``."""
+    if not targets:
+        return None
+    items: list[t.Any] = []
+    seen: set[tuple[str, str | None]] = set()
+    for target in targets:
+        key = (target.document_id, getattr(target, "candidate_id", None))
+        if key in seen:
+            continue
+        seen.add(key)
+        caption = f" ({target.caption})" if getattr(target, "caption", "") else ""
+        can_review = bool(getattr(target, "can_review", False)) and callable(on_review)
+        note = (
+            f"Table in {target.title}{caption} has not been reviewed and published to Data yet, "
+            "so totals and aggregates cannot be computed from it."
+        )
+        guidance = (
+            "Open Data > Documents to review headers, types and cell coordinates, then publish."
+            if can_review else
+            "Ask a document manager to review and publish this table in Data before computing totals."
+        )
+        controls: list[t.Any] = [
+            pn.ui.Typography("Table review required", variant="subtitle2", margin=0),
+            text_typography(note, variant="body2", margin=0),
+            text_typography(guidance, variant="caption", margin=0, sx={"color": "text.secondary"}),
+        ]
+        if can_review:
+            btn = pn.ui.Button(
+                label="Review in Data", icon="rate_review", size="small", variant="contained", color="primary",
+                margin=(4, 0, 0, 0), css_classes=["lumen-review-in-data-btn"],
+            )
+            btn.on_click(lambda _e, item=target: on_review(item))
+            controls.append(btn)
+        items.append(pn.ui.Paper(
+            *controls, variant="outlined", sizing_mode="stretch_width", margin=0,
+            sx={"p": 1.5, "gap": 0.5, "borderColor": "info.main"},
+            css_classes=["lumen-review-needed-notice"],
+        ))
+    return pn.ui.Column(*items, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
+
+
+def sql_provenance_lines(prov: t.Any) -> list[str]:
+    """Human-readable provenance lines tying a SQL result to its node and contributing tables/versions."""
+    lines = [f"SQL node: {prov.node}"]
+    sources = getattr(prov, "sources", ()) or ()
+    for src in sources:
+        if isinstance(src, Mapping):
+            ref, table = src.get("ref", ""), src.get("table", "")
+            doc_id, title, version = src.get("document_id"), src.get("title"), src.get("version")
+        else:
+            ref, table = src.ref, src.table
+            doc_id, title, version = src.document_id, src.title, src.version
+        if doc_id:
+            who = title or doc_id[:8]
+            ver = f" · v{version[:8]}" if version else ""
+            lines.append(f"Source table: {table} (published from {who}{ver}, ref {ref})")
+        else:
+            lines.append(f"Source table: {ref}.{table}" if ref else f"Source table: {table}")
+    return lines
+
+
+def sql_result_view(
+    sql_results: Sequence[t.Any],
+    *,
+    ops: t.Any = None,
+    placed_views: Sequence[str] = (),
+    on_open_table: t.Callable[[str, str], t.Any] | None = None,
+) -> pn.ui.Column | None:
+    """Render placed SQL-backed views (charts/tables/KPIs) and explicit SQL provenance cards."""
+    if not sql_results:
+        return None
+    cards: list[t.Any] = []
+    # Always show a provenance card distinguishing computed SQL from quoted document cells.
+    for prov in sql_results:
+        lines = sql_provenance_lines(prov)
+        header_items: list[t.Any] = [
+            pn.ui.Chip(label="Computed by SQL", size="small", color="primary", variant="outlined", margin=0),
+            text_typography(f"Node: {prov.node}", variant="subtitle2", margin=0),
+            pn.ui.HSpacer(),
+        ]
+        if callable(on_open_table):
+            for src in getattr(prov, "sources", ()) or ():
+                ref = src["ref"] if isinstance(src, Mapping) else src.ref
+                table = src["table"] if isinstance(src, Mapping) else src.table
+                if ref and table:
+                    btn = pn.ui.Button(
+                        label=f"Open {table} in Data", icon="table_view", size="small", variant="text", margin=0,
+                    )
+                    btn.on_click(lambda _e, r=ref, tbl=table: on_open_table(r, tbl))
+                    header_items.append(btn)
+        header = pn.ui.FlexBox(*header_items, sizing_mode="stretch_width", margin=0, sx={"alignItems": "center", "gap": 1})
+        body: list[t.Any] = [
+            header,
+            *(text_typography(line, variant="caption", margin=0, sx={"color": "text.secondary"}) for line in lines[1:]),
+        ]
+        if ops is not None and not placed_views:
+            try:
+                from ..agent import _graph
+
+                frame = _graph.output(ops, prov.node, "data")
+            except Exception:
+                frame = None
+            if frame is not None and len(frame) > 0:
+                body.append(pn.ui.DataFrame(frame.head(20), sizing_mode="stretch_width", max_height=180, margin=(4, 0, 0, 0)))
+        if prov.sql:
+            sql_block = pn.ui.Typography(code_block(prov.sql), variant="body2", margin=0, sizing_mode="stretch_width")
+            body.append(pn.ui.Accordion(
+                ("SQL query", sql_block), active=[], title_variant="caption", elevation=0,
+                sizing_mode="stretch_width", margin=0,
+            ))
+        cards.append(pn.ui.Paper(
+            *body, variant="outlined", sizing_mode="stretch_width", margin=0,
+            sx={"p": 1, "gap": 0.5}, css_classes=["lumen-sql-provenance-card"],
+        ))
+    # Render any placed views (chart, table, KPI) from the session-local ops canvas.
+    if ops is not None:
+        for view_name in placed_views:
+            try:
+                iid = ops.instance_id(view_name)
+                comp = ops.editor.node_component(iid)
+                rendered = comp.view() if hasattr(comp, "view") else comp.__panel__()
+            except Exception:
+                continue
+            if rendered is not None:
+                cards.append(pn.ui.Paper(
+                    pn.ui.Column(rendered, sizing_mode="stretch_width", min_height=280, height=280, margin=0),
+                    variant="outlined", sizing_mode="stretch_width", margin=0,
+                    sx={"p": 1}, css_classes=["lumen-sql-result-view"],
+                ))
+    return pn.ui.Column(*cards, sizing_mode="stretch_width", margin=0, sx={"gap": 1})
 
 
 def _label_from(entry: t.Any) -> str | None:
@@ -470,6 +588,8 @@ class CitationAnswer:
     """One verified private turn. No file handles or browser-provided locators."""
 
     def __init__(self, selection, citations):
+        from .doc_viewer_pane import SourcePreview
+
         self.selection = selection
         self.citations = tuple(citations)
         self.feed = selection.chat.app.editor.explore_feed
@@ -512,6 +632,8 @@ class CitationAnswer:
             ))
 
     def render(self, output, escape, comparison=None):
+        from ..documents.text import TextEvidence
+
         if comparison:
             self.view.append(ComparisonTable(
                 headings=comparison.topics,
@@ -532,8 +654,9 @@ class CitationAnswer:
         sources = pn.ui.Column(sizing_mode="stretch_width")
         for number, citation in enumerate(self.citations, 1):
             location = citation.location if isinstance(citation, TextEvidence) else f"page {citation.page}"
+            cell_tag = f" · {citation.cell_id}" if getattr(citation, "cell_id", None) else ""
             button = pn.ui.Button(
-                label=f"[{number}] {citation.title}, {location}", variant="text", margin=0,
+                label=f"[{number}] {citation.title}, {location}{cell_tag}", variant="text", margin=0,
                 sx={"justifyContent": "flex-start", "overflowWrap": "anywhere", "textTransform": "none"},
             )
             button.on_click(partial(self.open, number))
@@ -547,7 +670,9 @@ class CitationAnswer:
             ("Sources", sources), active=[], title_variant="subtitle2", elevation=0, sizing_mode="stretch_width",
         ))
 
-    def _authorize(self, number):
+    def _authorize(self, number, deferred=False):
+        from ..documents import DocumentError
+
         selection = self.selection
         if self.closed or not selection.active():
             return None
@@ -562,15 +687,35 @@ class CitationAnswer:
             except (DocumentError, sqlite3.Error):
                 break
             return citation, doc
-        self.unavailable()
+        self._fail_closed(deferred)
         return None
 
+    def _fail_closed(self, deferred):
+        if deferred:
+            # The OCR request coroutine runs without the document lock, so tear the
+            # inspector down in a locked, scheduled update rather than from there.
+            def apply():
+                if not self.closed:
+                    self.unavailable()
+
+            pn.state.execute(apply, schedule=True)
+        else:
+            self.unavailable()
+
     def _page_changed(self, page):
+        from .doc_viewer_pane import plain_text
+
         if self.choice.visible:
             self.choice[:] = [plain_text('Select a passage on this page.')]
 
     async def _ocr_requested(self, number, reader, page_num, generation):
-        source = self._authorize(number)
+        from ..documents import DocumentError
+        from ..documents.index import PassageIndex
+        from ..documents.models import Page
+        from ..documents.text import TextEvidence
+        from .doc_viewer_pane import ocr_layer_words
+
+        source = self._authorize(number, deferred=True)
         if not source:
             return None
         citation, doc = source
@@ -588,13 +733,13 @@ class CitationAnswer:
                 return None
             if isinstance(exc, DocumentError) and exc.code == 'invalid_page':
                 return []
-            self._authorize(number)
+            self._authorize(number, deferred=True)
             return None
         if (self.preview._reader is not reader or
                 reader.document_generation != generation or
                 reader.page != page_num):
             return None
-        current = self._authorize(number)
+        current = self._authorize(number, deferred=True)
         if not current:
             return None
         cur_citation, cur_doc = current
@@ -603,12 +748,17 @@ class CitationAnswer:
                 page.version != cur_doc.version or
                 page.extraction_id != cur_citation.extraction_id or
                 page.page != page_num):
-            self.unavailable()
+            self._fail_closed(True)
             return None
         return ocr_layer_words(page)
 
     def _selected(self, number, reader, detail):
         from ..agent.citations import Citation
+        from ..documents import DocumentError
+        from ..documents.index import PassageIndex
+        from ..documents.models import Page
+        from ..documents.text import TextEvidence
+        from .doc_viewer_pane import _chip_text, plain_text, selected_anchor
 
         if not (source := self._authorize(number)):
             return
@@ -703,6 +853,9 @@ class CitationAnswer:
 
     @pn.io.hold()
     def open(self, number, event):
+        from ..documents import DocumentError
+        from ..documents.text import TextEvidence
+
         if not (source := self._authorize(number)):
             return
         citation, doc = source
@@ -787,15 +940,16 @@ class CitationAnswer:
         )
         inspector = self.feed.inspector
         if self.selection.run.surface == "explore" and inspector is not None and self.feed.shown:
-            # The host's plain-text title would add a row of its own, so its close
-            # button joins this header row instead and the title stays as the
-            # inspector's accessible name.
-            header.styles = {**header.styles, "padding-right": f"calc({_ACTION_SIZE} + {_ACTION_GAP})"}
+            # The host's plain-text title would add a row of its own, so its native
+            # close button floats into this header row instead and the title stays
+            # as the inspector's accessible name. The actions take the close
+            # button's target size so all of the row's icons share one pitch.
+            _size_actions(header, actions, _HOST_ACTION_SIZE, gap="0px", reserve=True)
             self.body[:] = [header, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=label)
             if self.body in inspector.body.objects:
                 return
-            header.styles = {k: v for k, v in header.styles.items() if k != "padding-right"}
+            _size_actions(header, actions, _ACTION_SIZE, gap=_ACTION_GAP, reserve=False)
         # The host split belongs to Explore, not the dashboard's drawer.
         close = _icon_button("close", "Close")
         close.on_click(lambda _: self.close())
@@ -861,6 +1015,8 @@ class CitationAnswer:
         self.view.clear()
 
     def unavailable(self):
+        from .doc_viewer_pane import plain_text
+
         if self.selection.restored:
             self.selection.chat.hide_history()
             return
