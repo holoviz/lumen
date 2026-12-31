@@ -1,6 +1,8 @@
 """Caches and short-circuits in the agent loop keep their results."""
 from __future__ import annotations
 
+import copy
+
 import pandas as pd
 import pytest
 
@@ -12,6 +14,7 @@ from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, assistant, facts
+from lumen.agent._tools import clone_tool
 from lumen.agent.assistant import (
     PLACING_TOOLS, create_document_agent, create_document_sql_agent,
 )
@@ -68,7 +71,7 @@ def test_toolset_factories_reuse_cached_tool_schemas(monkeypatch):
 def test_editing_one_toolsets_schema_reaches_no_other(factory):
     make = FACTORIES[factory]
     edited, other = make(), make()
-    for name, tool in edited.tools.items():
+    for tool in edited.tools.values():
         schema = tool.tool_def.parameters_json_schema
         schema.setdefault("properties", {}).setdefault("probe", {})["description"] = "edited"
         for prop in schema["properties"].values():
@@ -85,15 +88,36 @@ def test_editing_one_toolsets_schema_reaches_no_other(factory):
             assert tool.max_retries != 99, name
 
 
+def _add_sql_tool(agent):
+    return next(ts.tools["add_sql"] for ts in agent.toolsets if "add_sql" in getattr(ts, "tools", {}))
+
+
 def test_editing_add_sql_description_reaches_no_document_agent():
     edited = authoring_toolset()
     edited.tools["add_sql"].tool_def.parameters_json_schema["properties"]["sql"]["description"] = "edited"
     fresh = authoring_toolset().tools["add_sql"].tool_def.parameters_json_schema["properties"]["sql"]
     assert fresh.get("description") != "edited"
-    create_document_sql_agent("test")
+    agent = create_document_sql_agent("test")
+    sql = _add_sql_tool(agent).tool_def.parameters_json_schema["properties"]["sql"]
+    assert sql.get("description") != "edited"
+    sql["description"] = "edited by agent"
+    other = _add_sql_tool(create_document_sql_agent("test")).tool_def.parameters_json_schema["properties"]["sql"]
+    assert other.get("description") != "edited by agent"
     assert authoring_toolset().tools["add_sql"].tool_def.parameters_json_schema["properties"]["sql"].get(
         "description"
-    ) != "edited"
+    ) != "edited by agent"
+
+
+def test_clone_tool_handles_tools_without_annotations():
+    tool = authoring_toolset().tools["add_sql"]
+    legacy = copy.copy(tool)
+    legacy.__dict__.pop("annotations", None)
+    assert not hasattr(legacy, "annotations")
+    clone = clone_tool(legacy)
+    assert not hasattr(clone, "annotations")
+    assert clone.name == tool.name
+    assert clone.function_schema.json_schema == tool.function_schema.json_schema
+    assert clone.function_schema.json_schema is not tool.function_schema.json_schema
 
 
 def test_placing_tools_matches_toolset_union():

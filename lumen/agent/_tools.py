@@ -20,8 +20,10 @@ def clone_tool(tool: Tool[Any]) -> Tool[Any]:
     schema.json_schema = copy.deepcopy(schema.json_schema)
     schema.return_schema = copy.deepcopy(schema.return_schema)
     clone.function_schema = schema
-    clone.metadata = copy.deepcopy(tool.metadata)
-    clone.annotations = copy.deepcopy(tool.annotations)
+    # ``annotations`` only exists on newer Pydantic AI releases.
+    for attr in ("metadata", "annotations"):
+        if hasattr(tool, attr):
+            setattr(clone, attr, copy.deepcopy(getattr(tool, attr)))
     return clone
 
 
