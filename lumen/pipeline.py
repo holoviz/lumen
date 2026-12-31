@@ -1045,7 +1045,7 @@ class Pipeline(Viewer, Component):
                     unapplied.append(UnappliedFilter(sorted(raw_pred.columns)[0], str(exc)))
                     continue
                 # Each member of an And filters where it would on its own, before or after an aggregation.
-                applied.extend(P.split_conjunction(coerced))
+                applied.extend(P._split_conjunction(coerced))
                 continue
 
             col = raw_pred.column if is_sql_pred else raw_pred.field

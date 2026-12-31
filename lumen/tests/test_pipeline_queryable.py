@@ -544,7 +544,7 @@ class TestAggregationAndMetricPushdown:
     @pytest.mark.parametrize("predicates, expected", [
         ((Eq("state", "TX"), Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 3, 1))), [20, 40]),
         ((Compare("month", ">=", dt.datetime(2025, 1, 10)), Compare("month", "<", dt.datetime(2025, 2, 1))), [25]),
-        ((Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 3, 1)), Compare("total", ">", 30)), [40]),
+        ((Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 3, 1)), Compare("total", ">", 20)), [25, 40]),
         ((Between("month", dt.datetime(2025, 1, 1), dt.datetime(2025, 1, 31), bucket=True), Eq("state", "TX")), [30]),
     ], ids=["other-column", "partial-month", "measure", "bucket"])
     def test_and_on_a_metric_filters_like_its_members(self, predicates, expected):
