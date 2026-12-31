@@ -1831,6 +1831,7 @@ def test_metric_aggregate_key_skips_subclasses_and_unhashable_inputs():
 @pytest.mark.parametrize("value, where", [
     (np.nan, '"A" IS NULL'),
     (float("nan"), '"A" IS NULL'),
+    (np.float32("nan"), '"A" IS NULL'),
     ([np.nan], '"A" IS NULL'),
     (["a", np.nan], '"A" IS NULL OR "A" IN (\'a\')'),
     (["a", None, np.nan], '"A" IS NULL OR "A" IN (\'a\')'),

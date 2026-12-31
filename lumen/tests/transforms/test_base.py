@@ -228,8 +228,9 @@ def test_filter_list_mixing_ranges_with_values_is_not_applied():
 def _missing_frames():
     df = pd.DataFrame({"g": pd.Series(["a", None, "nan", "b"], dtype=object),
                        "x": [1.0, np.nan, 2.0, 3.0], "n": [0, 1, 2, 3]})
+    df["b"] = pd.Series([True, None, False, False], dtype="boolean")
     yield "pandas", lambda: df.copy()
-    yield "pandas-str", lambda: df.astype({"g": "str"})
+    yield "pandas-nullable", lambda: df.astype({"g": "string", "x": "Float64"})
     yield "polars", lambda: pytest.importorskip("polars").from_pandas(df)
 
 
@@ -240,14 +241,26 @@ def _missing_frames():
     ("g", ["a", np.nan], [0, 1]),
     ("g", ["a", None], [0, 1]),
     ("x", np.nan, [1]),
+    ("x", np.float32("nan"), [1]),
+    ("x", [np.nan], [1]),
+    ("x", [np.float32("nan")], [1]),
+    ("x", [None], [1]),
+    ("x", [1.0, np.nan], [0, 1]),
+    ("x", [1.0, None], [0, 1]),
     ("x", [1.0, 2.0], [0, 2]),
-], ids=["str-nan", "str-[nan]", "str-[a,nan]", "str-[a,None]", "num-nan", "num-list"])
+    ("b", [None], [1]),
+    ("b", [True, np.nan], [0, 1]),
+], ids=[
+    "str-nan", "str-[nan]", "str-[a,nan]", "str-[a,None]", "num-nan", "num-nan32", "num-[nan]",
+    "num-[nan32]", "num-[None]", "num-[1,nan]", "num-[1,None]", "num-list", "bool-[None]", "bool-[True,nan]",
+])
 def test_filter_nan_is_a_missing_value(make, column, value, expected):
     out = Filter.apply_to(make(), conditions=[(column, value)])
     assert list(out["n"]) == expected
 
 
-def test_filter_nan_on_a_polars_float_column_matches_nan_and_null():
+@pytest.mark.parametrize("value", [np.nan, [np.nan], [None]], ids=["nan", "[nan]", "[None]"])
+def test_filter_nan_on_a_polars_float_column_matches_nan_and_null(value):
     pl = pytest.importorskip("polars")
     df = pl.DataFrame({"x": [1.0, float("nan"), None], "n": [0, 1, 2]})
-    assert Filter.apply_to(df, conditions=[("x", np.nan)])["n"].to_list() == [1, 2]
+    assert Filter.apply_to(df, conditions=[("x", value)])["n"].to_list() == [1, 2]
