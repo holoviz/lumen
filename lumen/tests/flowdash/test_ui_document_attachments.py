@@ -447,8 +447,7 @@ def test_uncited_selection_is_listed_in_sources(page, chat):
     draft.fill('Describe only the baseline.')
     draft.press('Enter')
     page.get_by_role('button', name='Allow this question').click()
-    page.get_by_text('Sources', exact=True).click(timeout=15000)
-    page.get_by_role('button', name='[2] Field notes.pdf, page 1').click(timeout=5000)
+    page.get_by_role('button', name='Open source 2: Field notes.pdf · p. 1').click(timeout=15000)
     expect(page.locator('.lumen-citation-position')).to_have_text('2 of 2')
     expect(page.locator('.lumen-citation-meta-line').first).to_have_text('Field notes.pdf · p. 1')
 

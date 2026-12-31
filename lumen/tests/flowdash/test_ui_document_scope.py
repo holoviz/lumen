@@ -106,8 +106,7 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     page.get_by_role('button', name='Allow this question').click()
     answer = page.locator('.fd-private-answer:visible')
     expect(answer).to_contain_text('Sources', timeout=15000)
-    answer.get_by_role('button', name='Sources').click()
-    expect(answer).to_contain_text('Annual report.pdf, page 1')
+    expect(answer.get_by_role('button', name='Open source 1: Annual report.pdf · p. 1')).to_be_visible()
     expect(answer).to_contain_text('1 of 2 PDFs indexed')
     expect(answer).to_contain_text('Partial coverage')
     _shot(page, 'partial')
@@ -136,8 +135,7 @@ def test_index_completion_updates_coverage_without_removing_the_answer(page, rep
     version = owner._store.resolve(forecast.document_id)
     PassageIndex(owner._store).add(version, [indexed_page(version, 'Forecast')])
     expect(answer).to_contain_text('2 of 2 PDFs indexed', timeout=10000)
-    answer.get_by_role('button', name='Sources').click()
-    expect(answer).to_contain_text('Annual report.pdf, page 1')
+    expect(answer.get_by_role('button', name='Open source 1: Annual report.pdf · p. 1')).to_be_visible()
 
 
 def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path):
