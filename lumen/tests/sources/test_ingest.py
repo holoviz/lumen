@@ -26,6 +26,30 @@ def test_read_json_non_utf8_encoding():
     assert df["county"].iloc[0] == "Do\xf1a Ana"
 
 
+
+def test_detect_file_encoding_ignores_a_weak_guess(monkeypatch):
+    """A low-confidence chardet guess falls back to Windows-1252."""
+    import sys
+    import types
+
+    from lumen.util import detect_file_encoding
+
+    fake = types.SimpleNamespace(detect=lambda data: {"encoding": "ISO-8859-4", "confidence": 0.02})
+    monkeypatch.setitem(sys.modules, "chardet", fake)
+    assert detect_file_encoding("Do\xf1a Ana \u20ac".encode("cp1252")) == "cp1252"
+    assert detect_file_encoding(b"Do\xf1a \x81") == "latin-1"
+
+
+def test_detect_file_encoding_keeps_a_confident_guess(monkeypatch):
+    import sys
+    import types
+
+    from lumen.util import detect_file_encoding
+
+    fake = types.SimpleNamespace(detect=lambda data: {"encoding": "KOI8-R", "confidence": 0.9})
+    monkeypatch.setitem(sys.modules, "chardet", fake)
+    assert detect_file_encoding("Привет".encode("koi8-r")) == "koi8-r"
+
 class TestJSONParsing:
     """Tests for read_json_to_dataframe utility."""
 

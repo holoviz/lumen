@@ -1196,14 +1196,28 @@ def detect_file_encoding(file_obj: Path | str | io.BytesIO | io.StringIO | bytes
     try:
         import chardet
         result = chardet.detect(data)
-        encoding = result.get('encoding', 'latin-1')
-        # Clean up common names
-        if encoding and encoding.lower() in ['iso-8859-1', 'ascii']:
-            return 'utf-8' if encoding.lower() == 'ascii' else 'latin-1'
-        return encoding.lower() if encoding else 'latin-1'
     except ImportError:
-        # Simple fallback without chardet
-        return 'latin-1'  # Can decode any byte sequence
+        return _western_encoding(data)
+    encoding = result.get('encoding')
+    # A short sample with a few accented bytes fits many single-byte code pages equally
+    # badly; chardet then picks one almost at random, so a weak guess falls back to the
+    # Western default instead.
+    if not encoding or (result.get('confidence') or 0) < 0.5:
+        return _western_encoding(data)
+    if encoding.lower() == 'ascii':
+        return 'utf-8'
+    if encoding.lower() == 'iso-8859-1':
+        return 'latin-1'
+    return encoding.lower()
+
+
+def _western_encoding(data: bytes) -> str:
+    """Windows-1252 where it can decode *data*, else latin-1, which decodes any bytes."""
+    try:
+        data.decode('cp1252')
+    except UnicodeDecodeError:
+        return 'latin-1'
+    return 'cp1252'
 
 def _set_backend_opts(element, cur_opts, compat_opts):
     """Utility to make it possible to serialize hvPlot generated plots"""
