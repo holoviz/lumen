@@ -1681,7 +1681,8 @@ class Answer(CardMixin, ChartMixin, DataMixin, param.Parameterized):
             content = about(question, self._selected(rows) if supplied is None else supplied)
             if self._conversation is not None:
                 return await self._conversation._aask(
-                    question, content=content, backend=backend, identity=identity, context=self._context,
+                    question, content=content, backend=backend, identity=identity,
+                    context=None if self.status == "error" else self._context,
                 )
             messages = []
             if carries:

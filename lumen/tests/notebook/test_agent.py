@@ -1592,6 +1592,17 @@ async def test_ask_about_starts_from_the_refined_chat_answer(source, switch_back
     assert "Original question?" not in request and "Original reply." not in request
     assert ("Explain the current table" in request) == (not switch_back)
     assert ("Refined reply." in request) == (not switch_back)
+    assert (follow_up._context.conversation is refined._context.conversation) == (not switch_back)
+
+
+async def test_ask_about_on_a_failed_chat_answer_starts_from_the_last_good_turn(source):
+    model = Scripted(*total_turn("Original reply.", "a"), RuntimeError("provider down"), [TextPart("East.")])
+    conversation = chat(source, llm=model.model)
+    await conversation.aask("Original question?")
+    failed = await conversation.aask("Failing question?")
+    assert failed.status == "error"
+    await failed.aask_about("Which area?", rows={"region": "east"})
+    assert not any("Failing question?" in m["content"] for m in conversation._messages)
 
 
 @pytest.mark.parametrize("chained", [False, True])
