@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 
+from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import replace
 from uuid import uuid4
@@ -14,6 +15,9 @@ import param
 from panel.custom import JSComponent
 from panel.util import edit_readonly
 from panel_flowdash.home import DataChip
+from panel_flowdash.ui.dialogs import (
+    cancel_button, make_dialog, primary_button, submit_on_enter,
+)
 from panel_flowdash.ui.text import escape_markdown, text_typography
 
 from ..documents import DocumentError
@@ -28,8 +32,9 @@ from .document_connections import PROVIDERS, SCHEDULE, RemoteSetup
 from .home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 
 _ERRORS = {
-    'format': 'Choose a PDF, Markdown, HTML or text file.',
+    'format': 'Choose a PDF, Markdown, HTML, text or Office (.docx, .pptx, .xlsx) file.',
     'encoding': 'Save the file as UTF-8 and retry.',
+    'missing_extra': 'Install lumen[docs-office] to read Office documents.',
     'output_limit': 'Split the document into smaller sections.',
     'empty': 'Choose a file with readable text.',
     'limit': 'File or batch too large. Try a smaller upload.',
@@ -52,7 +57,17 @@ class AddRemote:
         self.providers = {}
         self.button = pn.ui.Button(label='Connect remote', icon='cloud_download', size='small', margin=0, visible=False)
         self.button.on_click(lambda _: self.open())
-        self.dialog = pn.ui.Dialog(title='Connect remote documents', width_option='sm', show_close_button=True)
+        self.body = pn.ui.Column(sizing_mode='stretch_width', margin=0, sx={'gap': 1})
+        self.test = pn.ui.Button(label='Test connection', variant='outlined', margin=0)
+        self.submit = primary_button('Save and sync', disabled=True)
+        cancel = cancel_button()
+        self.test.on_click(self._estimate)
+        self.submit.on_click(self._save)
+        cancel.on_click(lambda _: setattr(self.dialog, 'open', False))
+        self.dialog = make_dialog(
+            self.body, title='Connect remote documents', size='medium', primary=self.submit, cancel=cancel,
+            extra=[self.test], submit=False,
+        )
         self.dialog.param.watch(self._toggle, 'open')
         self._scan = self._draft = None
 
@@ -62,7 +77,15 @@ class AddRemote:
         return not scan.running and not scan.state.startswith('held_')
 
     def update(self, snapshot):
-        self.providers = {key: PROVIDERS[key] for key in snapshot.providers}
+        if isinstance(snapshot.providers, Mapping):
+            self.providers = dict(snapshot.providers)
+        else:
+            self.providers = {
+                key: PROVIDERS[key] for key in snapshot.providers
+                if key in PROVIDERS and (
+                    key == 'http' or any(f.name == 'endpoint' and f.options for f in PROVIDERS[key].fields)
+                )
+            }
         self.button.visible = bool(self.providers)
         if self.dialog.open and (not self.providers or (self._scan and not any(
             s.collection == self._scan.collection and s.remote == self._scan.remote and self.editable(s)
@@ -71,12 +94,12 @@ class AddRemote:
             self.dialog.open = False
 
     def _toggle(self, event):
-        if not event.new and self.dialog.objects:
+        if not event.new and self.body.objects:
             with pn.io.hold():
                 for widget in self._fields.values():
-                    if isinstance(widget, pn.ui.PasswordInput):
+                    if isinstance(widget, (pn.ui.PasswordInput, pn.ui.TextInput)):
                         AddDataDialog._set(widget, '')
-                self.fields.objects = self.dialog.objects = []
+                self.body.objects = []
             self._draft = self._scan = None
             self._fields = {}
 
@@ -87,36 +110,26 @@ class AddRemote:
         self.provider = pn.ui.Select(
             label='Provider', options={spec.label: key for key, spec in self.providers.items()},
             value=scan.remote.kind if scan else next(iter(self.providers)), disabled=bool(scan) or len(self.providers) == 1,
-            sizing_mode='stretch_width', margin=0,
+            sizing_mode='stretch_width', size='small', margin=0,
         )
-        self.fields = pn.ui.Column(sizing_mode='stretch_width', sx={'gap': 2})
         self.schedule = pn.ui.Select(label='Sync schedule', options=SCHEDULE, value=scan.remote.seconds if scan else 0,
-                                     sizing_mode='stretch_width', margin=0)
+                                     sizing_mode='stretch_width', size='small', margin=0)
         self.assistant = pn.ui.Switch(label='Allow assistant access', visible=not scan, margin=0)
-        policy = ('Leave credentials blank to keep them. To change the URL or size limit, create a new connection. '
+        policy = ('Leave credentials blank to keep them. To change the destination or limits, create a new connection. '
                   'Manage access on the collection.' if scan else
                   'Private to you. You can invite readers in collection access after sync.')
         self.notice = pn.ui.Typography('', variant='body2', margin=0)
-        self.test = pn.ui.Button(label='Test connection', variant='outlined', margin=0)
-        self.submit = pn.ui.Button(label='Save and sync', variant='contained', color='primary', margin=0, disabled=True)
-        self.test.on_click(self._estimate)
-        self.submit.on_click(self._save)
+        self._footer = [self.schedule, text_typography(policy, variant='body2', margin=0), self.assistant, self.notice]
         self.provider.param.watch(self._build, 'value')
-        self._build()
         with pn.io.hold():
             self.dialog.title = f'Edit connection · {scan.collection[:8]}' if scan else 'Connect remote documents'
-            self.dialog.objects = [pn.ui.Column(
-                self.provider, self.fields, self.schedule, text_typography(policy, variant='body2', margin=0),
-                self.assistant, self.notice,
-                pn.ui.FlexBox(self.test, self.submit, sx={'gap': 1}, sizing_mode='stretch_width'),
-                sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1},
-            )]
+            self._build()
             self.dialog.open = True
 
     def _build(self, event=None):
         self._fields = {}
         for field in self.providers[self.provider.value].fields:
-            options = dict(label=field.label, sizing_mode='stretch_width', margin=0)
+            options = dict(label=field.label, sizing_mode='stretch_width', size='small', margin=0)
             if field.options:
                 if self._scan:
                     continue
@@ -124,13 +137,19 @@ class AddRemote:
                 widget.param.watch(self._reset, 'value')
             else:
                 fixed = bool(self._scan and not field.secret)
-                widget = _keep_out_of_log(pn.ui.PasswordInput(
+                control = pn.ui.PasswordInput if field.secret or field.name == 'endpoint' else pn.ui.TextInput
+                widget = _keep_out_of_log(control(
                     **options, disabled=fixed, placeholder='Saved destination' if fixed else field.placeholder,
-                    max_length=8192,
+                    max_length=16384 if field.secret else 8192,
                 ))
                 widget.param.watch(self._reset, 'value_input')
             self._fields[field.name] = widget
-        self.fields.objects = list(self._fields.values())
+        # The fields are direct children of the body, rendered in the same pass as the
+        # Selects around them: in a nested column they could render after the Sync
+        # schedule Select, so the dialog focused that instead of the first field.
+        fields = list(self._fields.values())
+        self.body.objects = [self.provider, *fields, *self._footer]
+        submit_on_enter(self.submit, *fields)
         self._reset()
 
     def _reset(self, event=None):
@@ -158,17 +177,34 @@ class AddRemote:
         except TransientError:
             message = 'Server busy or unreachable. Try again later.'
         except DocumentError as exc:
-            message = {
-                'limit': 'File too large. Check the size limit.',
-                'missing': 'Document not found. Check the URL.',
-            }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
+            if self.provider.value == 'azure':
+                message = {
+                    'limit': 'Object too large. Check the size limit.',
+                    'missing': 'Container or directory not found. Check the account, container and directory.',
+                    'missing_extra': 'Install lumen[docs-cloud] to connect S3 and cloud object stores.',
+                }.get(exc.code, 'Check the account, container, directory, filters and credentials.')
+            elif self.provider.value in ('s3', 'gcs'):
+                message = {
+                    'limit': 'Object too large. Check the size limit.',
+                    'missing': 'Bucket or prefix not found. Check the bucket and prefix.',
+                    'missing_extra': 'Install lumen[docs-cloud] to connect S3 and cloud object stores.',
+                }.get(exc.code, 'Check the bucket, prefix, filters and credentials.')
+            else:
+                message = {
+                    'limit': 'File too large. Check the size limit.',
+                    'missing': 'Document not found. Check the URL.',
+                }.get(exc.code, 'Check the URL and that the server returns an uncompressed application/pdf.')
         else:
             if self._draft is draft:
                 amount = 'size unknown' if size is None else f'{size:,} bytes'
-                files = '1 PDF' if count == 1 else f'{count:,} PDFs'
+                if self.provider.value == 'http':
+                    files = '1 PDF' if count == 1 else f'{count:,} PDFs'
+                else:
+                    files = '1 file' if count == 1 else f'{count:,} files'
+                suffix = ' or more. Sync will pause for confirmation.' if draft.over else '.'
                 with pn.io.hold():
                     self.notice.param.update(
-                        object=escape_markdown(f'Estimated transfer: {files} · {amount}. No model calls.'),
+                        object=escape_markdown(f'Estimated transfer: {files} · {amount}{suffix} No model calls.'),
                         color='success',
                     )
                     self.submit.disabled = self.test.disabled = False
@@ -297,10 +333,12 @@ class AddDocuments:
         self.hint = pn.ui.Typography('', variant='body2', margin=0)
         self.target = plain_text()
         self.body = pn.ui.Column(sizing_mode='stretch_width', margin=0, sx={'gap': 1})
-        self.dialog = pn.ui.Dialog(
-            pn.ui.Column(self.destination, self.notice, self.target, self.hint, self.body,
-                         sizing_mode='stretch_width', sx={'gap': 2, 'pt': 1, 'px': 1}),
-            width_option='sm', title='Upload documents', show_close_button=True,
+        # Dropping files uploads them, so the footer only closes the dialog.
+        close = cancel_button('Done')
+        close.on_click(lambda _: setattr(self.dialog, 'open', False))
+        self.dialog = make_dialog(
+            self.destination, self.notice, self.target, self.hint, self.body,
+            title='Upload documents', size='medium', cancel=close, gap=16,
         )
         self.destination.param.watch(self._choose, 'value')
         self.dialog.param.watch(self._toggle, 'open')
@@ -349,7 +387,7 @@ class AddDocuments:
                                    height=92, sizing_mode='stretch_width')
         with pn.io.hold():
             self.notice.object = escape_markdown(f'{access} {assistant} Sending text to a model requires separate consent.')
-            self.hint.object = escape_markdown('PDF, Markdown, HTML or plain text. ' + hint)
+            self.hint.object = escape_markdown('PDF, Markdown, HTML, plain text or Office (.docx, .pptx, .xlsx). ' + hint)
             self.body.objects = [self._input]
 
     async def _submit(self, source, files):

@@ -116,7 +116,7 @@ def configure(
     share sets what of the data prompts contain: "sample" (values, as
     before), "schema" (structure, no values) or "none" (names and row counts only).
     mask_pii withholds the values of columns that look like personal
-    data. Both apply to the chat UI too; see lumen.ai.sharing.
+    data. Both apply to the chat UI too; see lumen.data.sharing.
 
     cache keeps answers in memory, so asking the same question of the same
     data with the same model again returns the answer without LLM calls.

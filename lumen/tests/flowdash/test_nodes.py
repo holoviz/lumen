@@ -460,7 +460,7 @@ def test_view_node_checks_spec_on_every_path(source, spec, error):
     assert error in view_error(ops, "chart")
 
     ops.add_node(VIEW_ID, {"spec": spec}, name="other_chart")
-    ops.connect("by_category.pipeline", "other_chart.pipeline")
+    ops.connect("by_category.pipeline", "other_chart.data")
     assert error in view_error(ops, "other_chart")
 
 
@@ -800,7 +800,7 @@ def chart_editor():
     ops.connect("data.source", "pts.source")
     spec = {"mark": "line", "encoding": {"x": {"field": "x", "type": "quantitative"}, "y": {"field": "y", "type": "quantitative"}}}
     ops.add_node(VIEW_ID, {"spec": spec}, name="chart")
-    ops.connect("pts.pipeline", "chart.pipeline")
+    ops.connect("pts.pipeline", "chart.data")
     return ops
 
 
@@ -966,7 +966,7 @@ def test_a_table_node_switches_tables_after_the_source_drops_the_old_one():
     ops.add_node(TABLE_ID, {"table": "t"}, name="table")
     ops.connect("data.source", "table.source")
     ops.add_node(VIEW_ID, {"spec": {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}}}}, name="chart")
-    ops.connect("table.pipeline", "chart.pipeline")
+    ops.connect("table.pipeline", "chart.data")
     assert len(flowdash_nodes.fetch(_instance(ops, "table")._object)) == 1
 
     del source.tables["t"]

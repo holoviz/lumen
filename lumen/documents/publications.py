@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 
 from dataclasses import asdict, dataclass
 from functools import cache
@@ -17,6 +18,9 @@ import sqlglot
 
 from sqlglot import exp
 
+from .extractors.base import (
+    READERS, TEXT_READERS, office_matches, profile_for,
+)
 from .index import _installed, _table, geometry_path
 from .jobs import PDFTables
 from .models import DocumentError, TableCandidate
@@ -123,8 +127,16 @@ class Publications:
                     (SELECT current_version FROM documents WHERE collection_id=OLD.collection_id);
             END''')
 
+    def _matches_profile(self, parser_profile: str) -> bool:
+        if PDFTables.matches(parser_profile, self.profile) or office_matches(parser_profile, self.profile):
+            return True
+        return any(
+            parser_profile == profile_for(self.profile, mime)
+            for mime, reader in READERS.items() if reader in TEXT_READERS
+        )
+
     def _build(self, db, parent):
-        if not PDFTables.matches(parent['parser_profile'], self.profile) or not _installed(db):
+        if not self._matches_profile(parent['parser_profile']) or not _installed(db):
             return None
         build = db.execute('SELECT build FROM passage_builds WHERE extraction_id=?',
                            (parent['extraction_id'],)).fetchone()
@@ -132,10 +144,43 @@ class Publications:
 
     @staticmethod
     def _candidates(db, build):
-        # Read only table annotations, not the glyphs and text of every page.
-        pages = db.execute("""SELECT json_extract(geometry, ?) FROM passage_sources
-                              WHERE build=? AND geometry IS NOT NULL ORDER BY locator""", (geometry_path('tables'), build))
-        return stitch(_table(t) for (tables,) in pages if tables for t in json.loads(tables))
+        # Read only table annotations, not the glyphs and text of every page or section.
+        rows = db.execute("""
+            SELECT CASE WHEN geometry IS NOT NULL THEN json_extract(geometry, ?)
+                        ELSE json_extract(glyphs, '$.tables') END
+            FROM passage_sources
+            WHERE build=?
+            ORDER BY CASE WHEN geometry IS NOT NULL THEN locator
+                          ELSE coalesce(json_extract(glyphs, '$.position'), rowid) END
+        """, (geometry_path('tables'), build))
+        return stitch(_table(t) for (tables,) in rows if tables for t in json.loads(tables))
+
+    def can_review(self, document_id: str) -> bool:
+        """Whether this session has management permission to review and publish tables for ``document_id``."""
+        try:
+            with self.store.transaction() as db:
+                parent = self.store._current(db, document_id)
+                self.store._manager(parent)
+                return self._build(db, parent) is not None
+        except (DocumentError, sqlite3.Error):
+            return False
+
+    def readable_candidates(self, document_id: str, *, assistant: bool = False) -> tuple[TableCandidate, ...]:
+        """Extracted table candidates readable by this session, checked at both transaction boundaries."""
+        with self.store.transaction() as db:
+            parent = self.store._current(db, document_id, assistant=assistant)
+            if not (build := self._build(db, parent)):
+                return ()
+            candidates = tuple(self._candidates(db, build))
+        if candidates:
+            with self.store.transaction() as db:
+                current = self.store._current(
+                    db, document_id, version=parent['version'],
+                    extraction_id=parent['extraction_id'], assistant=assistant,
+                )
+                if self._build(db, current) != build:
+                    raise unavailable()
+        return candidates
 
     def candidates(self, document_id: str) -> tuple[TableReview, ...]:
         with self.store.transaction() as db:
@@ -198,10 +243,28 @@ class Publications:
                 raise unavailable()
             return _fence(parent)
 
-    def available(self) -> tuple[Publication, ...]:
+    def assistant_revision(self, ref: str, version: str) -> str:
+        """Revision only while the publication's parent document and collection permit assistant access."""
         with self.store.transaction() as db:
+            parent, row = self._current(db, ref)
+            if parent['version'] != version:
+                raise unavailable()
+            checked = self.store._current(db, row['document_id'], version=version, assistant=True)
+            if _fence(checked) != _fence(parent):
+                raise unavailable()
+            return _fence(checked)
+
+    def available(self, document_id: str | None = None) -> tuple[Publication, ...]:
+        with self.store.transaction() as db:
+            if document_id is None:
+                refs = db.execute('SELECT ref FROM document_tables')
+            else:
+                refs = db.execute(
+                    'SELECT ref FROM document_tables JOIN versions USING (version) WHERE document_id=?',
+                    (document_id,),
+                )
             items = []
-            for (ref,) in db.execute('SELECT ref FROM document_tables'):
+            for (ref,) in refs:
                 try:
                     parent, row = self._current(db, ref)
                 except DocumentError:
@@ -218,11 +281,17 @@ class Publications:
             data, = db.execute('SELECT parquet FROM document_tables WHERE ref=?', (publication.ref,)).fetchone()
         return pq.ParquetFile(BytesIO(data)).read()
 
-    def lineage(self, ref: str) -> TableCandidate:
+    def provenance(self, ref: str) -> tuple[TableCandidate, int]:
         with self.store.transaction() as db:
-            self._current(db, ref)
+            parent, _ = self._current(db, ref)
             data, = db.execute('SELECT lineage FROM document_tables WHERE ref=?', (ref,)).fetchone()
-            return _table(json.loads(data))
+            candidate = _table(json.loads(data))
+            if parent['extraction_id'] != candidate.extraction_id:
+                raise unavailable()
+            return candidate, parent['policy_revision']
+
+    def lineage(self, ref: str) -> TableCandidate:
+        return self.provenance(ref)[0]
 
     def unpublish(self, ref: str):
         with self.store.transaction(write=True) as db:

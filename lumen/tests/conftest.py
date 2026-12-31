@@ -13,6 +13,7 @@ from bokeh.document import Document  # type: ignore
 from lumen.config import config
 from lumen.sources.base import FileSource
 from lumen.state import state
+from lumen.tests import free_threading
 from lumen.tests.project_dir import (  # noqa: F401
     cwd_outside_the_checkout, pytest_sessionfinish,
 )
@@ -25,7 +26,8 @@ def pytest_addoption(parser):
     parser.addoption("--ui", action="store_true", help="Include FlowDash browser tests")
 
 
-def pytest_configure():
+def pytest_configure(config):
+    free_threading.register(config)
     # Install the extensions once, before xdist starts its workers,
     # so they don't race to download them; on Windows the loser fails with
     # "Access is denied" moving the file into place.

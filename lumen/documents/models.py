@@ -26,6 +26,8 @@ _STRIP = dict.fromkeys(HIDDEN)
 
 def strip_hidden(text: str) -> str:
     """Remove characters that can reorder or hide text from a reader but not from a model."""
+    if text.isascii():
+        return text
     return text.translate(_STRIP)
 
 
@@ -171,7 +173,7 @@ class Page:
     def blocks(self) -> tuple[Block, ...]:
         return line_blocks(self.text, self.layout)
 
-    def _groups(self):
+    def groups(self):
         """Group related lines without joining adjacent, independently labelled captions."""
         group = None
         for span in self.layout:
@@ -209,7 +211,7 @@ class Page:
     def prose_ranges(self):
         """Keep running bands readable but out of search, and captions separate."""
         start = 0
-        for span in self._groups():
+        for span in self.groups():
             end = span.start
             if self.text.endswith('\r\n', start, end):
                 end -= 2
@@ -236,11 +238,14 @@ class Page:
         if start < 0 or not self.text.startswith(quote, start):
             raise ValueError('No exact match for quote.')
         end = start + len(quote)
-        quads = tuple(q for q in self.quads[start:end] if q is not None)
+        if hasattr(self.quads, 'non_none'):
+            quads = self.quads.non_none(start, end)
+        else:
+            quads = tuple(q for q in self.quads[start:end] if q is not None)
         if not quads:
             raise ValueError('Quote has no glyphs.')
         figure = next((
-            span for span in self._groups() if span.kind == 'caption' and span.start <= start and end <= span.end
+            span for span in self.groups() if span.kind == 'caption' and span.start <= start and end <= span.end
         ), None)
         confidence = min((w.confidence for w in self.ocr_words if w.start < end and start < w.end), default=None)
         identity, cell = next(((key, cell) for a, b, key, cell in self.cell_ranges() if a <= start and end <= b), (None, None))

@@ -529,9 +529,9 @@ def test_pointing_a_sql_node_at_the_metric_gives_the_metric_node_its_tile(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state"}, name="by_state")
     ops.connect("src.source", "by_state.source")
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("by_state.pipeline", "chart.pipeline")
+    ops.connect("by_state.pipeline", "chart.data")
     ops.place_tile("by_state", visible=True, index=0, width=50)
     draft = derive_draft(ctx_of(ops, ops.instance_id("by_state")))
     assert draft.structured and draft.dimensions == ["t_state"]
@@ -580,6 +580,26 @@ def test_the_dialog_previews_saves_and_points_the_node(ops, project_file):
     assert dialog._point.visible
     assert dialog.point() == "capacity_metric"
     assert output(ops, "total_capacity", "value") == CAPACITY
+
+
+def test_enter_twice_during_one_save_writes_the_metric_once(ops, project_file, monkeypatch):
+    from lumen.flowdash import nodes, save_metric as save_metric_module
+
+    dialog = SaveMetricDialog(ctx_of(ops, ad_hoc_kpi(ops)), derive_draft(ctx_of(ops, "total_capacity")))
+    assert not dialog._save.disabled
+    queued, writes = [], []
+    monkeypatch.setattr(nodes, "in_background", lambda work, done, pool=None: queued.append((work, done)))
+    real = save_metric_module.save_metric
+    monkeypatch.setattr(save_metric_module, "save_metric", lambda *args: writes.append(args) or real(*args))
+    clicks = dialog._save.clicks
+    dialog._name.param.trigger("enter_pressed")
+    assert dialog._save.clicks == clicks + 1 and dialog._save.disabled and len(queued) == 1
+    dialog._name.param.trigger("enter_pressed")
+    assert dialog.save() is None and dialog._save.clicks == clicks + 1 and len(queued) == 1
+    work, done = queued.pop()
+    work()
+    done()
+    assert len(writes) == 1 and dialog.saved == dialog.metric_name
 
 
 def test_the_dialog_previews_only_tables_the_session_may_read(ops, monkeypatch):
@@ -657,9 +677,9 @@ def test_rows_from_ad_hoc_queries_are_labelled_ad_hoc(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT t_state, SUM(t_cap) AS mw FROM turbines GROUP BY t_state"}, name="by_state")
     ops.connect("src.source", "by_state.source")
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("by_state.pipeline", "chart.pipeline")
+    ops.connect("by_state.pipeline", "chart.data")
     provenance, by = ops.editor.node_provenance(ops.instance_id("chart"))
     assert by == ops.instance_id("by_state") and provenance.kind == "ad hoc"
     assert f"{provenance.label}: {provenance.detail}" == (
@@ -681,8 +701,8 @@ def test_rows_a_query_only_picks_are_not_labelled(ops):
     ops.add_node("Lumen/source", {"ref": ops.ref}, name="src")
     ops.add_node(SQL_ID, {"sql": "SELECT p_name, t_state, t_cap FROM turbines"}, name="picked")
     ops.connect("src.source", "picked.source")
-    ops.add_node("Lumen/table_view", {}, name="table")
-    ops.connect("picked.pipeline", "table.pipeline")
+    ops.add_node("Views/Table", {}, name="table")
+    ops.connect("picked.pipeline", "table.data")
     assert ops.editor.node_provenance(ops.instance_id("table")) is None
     ops.add_node("Widgets/KPI", {"label": "Total"}, name="total")
     ops.connect("picked.data", "total.value", [{"op": "column", "column": "t_cap"}, {"op": "aggregate", "how": "sum"}])
@@ -706,9 +726,9 @@ def test_a_query_controlling_a_filter_does_not_label_what_it_passes_on(ops, port
     ops.connect(f"states.{port}", "pick.value")
     metric = state_mw_metric(ops)
     ops.connect(f"{metric}.pipeline", "pick.pipeline")
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("pick.filtered", "chart.pipeline")
+    ops.connect("pick.filtered", "chart.data")
     assert ops.editor.node_provenance(ops.instance_id("chart"))[0].label == "Metric: state_mw"
     ops.add_node(AGGREGATE_ID, {"columns": ["mw"], "method": "mean"}, name="mean_mw")
     ops.connect("pick.filtered", "mean_mw.pipeline")
@@ -903,9 +923,9 @@ def test_deleting_a_metric_relabels_the_open_dashboards_views(ops):
 
     editor = ops.editor
     state_mw_metric(ops)
-    ops.add_node("Lumen/view", {"spec": {"mark": "bar", "encoding": {
+    ops.add_node("Views/VegaLite", {"spec": {"mark": "bar", "encoding": {
         "x": {"field": "t_state", "type": "nominal"}, "y": {"field": "mw", "type": "quantitative"}}}}, name="chart")
-    ops.connect("state_mw_metric.pipeline", "chart.pipeline")
+    ops.connect("state_mw_metric.pipeline", "chart.data")
     editor.editable = True
     editor._rebuild_tile_grid()
 

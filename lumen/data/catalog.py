@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import warnings
 
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -9,14 +8,13 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from ..config import SOURCE_TABLE_SEPARATOR
-from .sharing import shares_values
 from .stats import (
     ESTIMATED, SAMPLED, TYPES_ONLY, ColumnStats, TableStats, get_stats_store,
     render_column, render_stats_header,
 )
 from .utils import (
     INDEXED_COLUMN_RE, closest_names, collapse_indexed_columns, count_tokens,
-    get_schema, log_debug, slug_to_table_name, truncate_string,
+    log_debug, slug_to_table_name, truncate_string,
 )
 
 if TYPE_CHECKING:
@@ -143,23 +141,17 @@ class Metaset:
 
     Contains:
     - catalog: Table discovery results (descriptions, columns, similarity)
-    - schemas: Optional SQL schema data (types, enums, row counts)
     - docs: Document chunks (already filtered by MetadataLookup based on visible_docs)
     - schema_tables: Tables to show full schemas for (if None, uses top n by similarity)
     """
 
     query: str | None
     catalog: dict[str, TableCatalogEntry]
-    schemas: dict[str, dict[str, Any]] | None = None
     docs: list[DocumentChunk] | None = None
     schema_tables: list[str] | None = None
     stats: dict[str, TableStats] = field(default_factory=dict)
     #: Lines a caller adds under a table's header, by table slug, e.g. what one row is.
     notes: dict[str, list[str]] = field(default_factory=dict)
-
-    @property
-    def has_schemas(self) -> bool:
-        return self.schemas is not None and len(self.schemas) > 0
 
     async def ensure_stats(
         self, table_slugs: list[str] | None = None, timeout: float | None = None
@@ -187,38 +179,10 @@ class Metaset:
                 self.stats[by_table[table]] = stats
         return self.stats
 
-    async def get_schema(self, table_slug: str) -> dict[str, Any] | None:
-        """Deprecated: the legacy schema dict for one table; use `get_stats`."""
-        warnings.warn(
-            "Metaset.get_schema is deprecated, use Metaset.ensure_stats and "
-            "Metaset.get_stats instead.", DeprecationWarning, stacklevel=2,
-        )
-        if self.schemas is None:
-            self.schemas = {}
-        if table_slug in self.schemas:
-            return self.schemas[table_slug]
-        entry = self.catalog.get(table_slug)
-        if not entry or not entry.source:
-            return None
-        schema = await get_schema(entry.source, slug_to_table_name(table_slug), include_count=True)
-        self.schemas[table_slug] = schema
-        return schema
-
-    async def ensure_schemas(self, table_slugs: list[str] | None = None) -> None:
-        """Deprecated: use `ensure_stats`."""
-        warnings.warn(
-            "Metaset.ensure_schemas is deprecated, use Metaset.ensure_stats instead.",
-            DeprecationWarning, stacklevel=2,
-        )
-        await self.ensure_stats(table_slugs)
-
     def get_stats(self, table_slug: str) -> TableStats | None:
-        """Statistics for a table, adapting a legacy schema dict if that is all there is."""
+        """Statistics for a table, profiled now or in the background since this metaset was built."""
         if table_slug in self.stats:
             return self.stats[table_slug]
-        schema = (self.schemas or {}).get(table_slug)
-        if isinstance(schema, dict) and schema:
-            return TableStats.from_json_schema(slug_to_table_name(table_slug), schema)
         entry = self.catalog.get(table_slug)
         if entry is not None and entry.source is not None:
             # Profiled in the background since this metaset was built.
@@ -803,49 +767,9 @@ async def get_metaset(
     metaset = Metaset(
         query=None,
         catalog=catalog_data,
-        schemas={
-            slug: schema for slug, schema in (prev.schemas or {}).items() if slug in catalog_data
-        } if prev and prev.schemas else None,
         docs=docs,
     )
     # Statistics are not carried over from `prev`: the store revalidates
     # them, so a table replaced since then is profiled again.
     await metaset.ensure_stats(list(catalog_data), timeout=stats_timeout)
     return metaset
-
-
-@dataclass
-class DbtslMetadata:
-    name: str
-    similarity: float
-    description: str | None = None
-    dimensions: dict[str, list] = field(default_factory=dict)
-    queryable_granularities: list[str] = field(default_factory=list)
-
-    def __str__(self) -> str:
-        dimensions_str = ""
-        for dimension, dimension_spec in self.dimensions.items():
-            dtype = dimension_spec["type"]
-            enums = dimension_spec.get("enum", [])
-            if enums and shares_values(dimension, enums):
-                dimensions_str += f"- {dimension} ({dtype}): {enums}\n"
-            else:
-                dimensions_str += f"- {dimension} ({dtype})\n"
-        return (
-            f"Metric: {self.name} (Similarity: {self.similarity:.3f})\n"
-            f"Info: {self.description}\n"
-            f"Dims:\n{dimensions_str}\n"
-            f"Granularities: {', '.join(self.queryable_granularities)}\n\n"
-        )
-
-
-@dataclass
-class DbtslMetaset:
-    query: str
-    metrics: dict[str, DbtslMetadata]
-
-    def __str__(self) -> str:
-        context = "Below are the relevant metrics to use with DbtslAgent:\n\n"
-        for metric in self.metrics.values():
-            context += str(metric)
-        return context

@@ -1,6 +1,7 @@
 """Lumen's Ask home: the data chips it offers, a chat's scope and the questions it suggests."""
 import inspect
 
+from contextlib import closing
 from html import escape
 
 import panel as pn
@@ -242,7 +243,7 @@ async def test_suggestions_sample_a_source_that_is_not_duckdb(context, tmp_path)
     from lumen.sources.sqlalchemy import SQLAlchemySource
 
     path = tmp_path / "plants.db"
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("CREATE TABLE plants (state TEXT, capacity_mw REAL)")
         conn.executemany("INSERT INTO plants VALUES (?, ?)", [("CA", 6.0), ("TX", 4.5), ("CA", 1.0)])
     context[SOURCES_KEY]["warehouse"] = SQLAlchemySource(url=f"sqlite:///{path}")
@@ -266,21 +267,33 @@ async def test_a_failing_or_slow_source_drops_only_its_own_suggestions(context, 
     chips = [{"id": "shop::sales"}, {"id": "energy::codes"}]
     assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
 
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     calls = []
 
     def slow(*args, **kwargs):
         calls.append(args)
-        release.wait(5)
+        entered.set()
+        release.wait(30)
         return {"amount": {"type": "integer"}, "__len__": 1}
 
     monkeypatch.setattr(shop, "get_schema", slow)
-    monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.2)
+    off_loop, read = home._off_loop, ("columns", id(shop), ("sales",))
+
+    async def impatient(what, ref, key, func, *args):
+        # Only give up early on the held read: a loaded runner can take longer
+        # than any short timeout to start the reads which should succeed.
+        # Swapping the global per call is safe because _off_loop reads
+        # SOURCE_TIMEOUT before its first await.
+        monkeypatch.setattr(home, "SOURCE_TIMEOUT", 0.1 if key == read and not release.is_set() else 30)
+        return await off_loop(what, ref, key, func, *args)
+
+    monkeypatch.setattr(home, "_off_loop", impatient)
     try:
         assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
         assert texts(await heuristic_questions(chips, context)) == ["Show codes"]
+        assert entered.wait(10)
         assert len(calls) == 1
-        parked = home._IN_FLIGHT[("columns", id(shop), ("sales",))]
+        parked = home._IN_FLIGHT[read]
     finally:
         release.set()
     parked.result(5)
@@ -383,12 +396,13 @@ async def test_your_data_never_holds_up_the_page(context, monkeypatch):
 
     from lumen.flowdash import catalog, home
 
-    release = threading.Event()
+    release, entered = threading.Event(), threading.Event()
     calls = []
 
     def slow(*args, **kwargs):
         calls.append(args)
-        release.wait(5)
+        entered.set()
+        release.wait(30)
         return [], {}
 
     monkeypatch.setattr(catalog, "catalog_tables", slow)
@@ -396,6 +410,7 @@ async def test_your_data_never_holds_up_the_page(context, monkeypatch):
     try:
         assert await data_overview(context, Identity("bob")) is None
         assert await data_overview(context, Identity("alice")) is None
+        assert entered.wait(10)
         assert len(calls) == 1
         parked = home._IN_FLIGHT[("overview", id(context))]
     finally:

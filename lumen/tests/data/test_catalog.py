@@ -8,6 +8,8 @@ from lumen.config import SOURCE_TABLE_SEPARATOR
 from lumen.data.catalog import (
     Column, DocumentChunk, Metaset, TableCatalogEntry, resolve_table_slug,
 )
+from lumen.data.stats import TableStats
+from lumen.data.utils import slug_to_table_name
 
 SEP = SOURCE_TABLE_SEPARATOR
 
@@ -30,10 +32,18 @@ def _entry(slug, *, derived_from=None, created_order=0, similarity=1.0,
     )
 
 
+def _stats(schemas):
+    """Statistics from Source.get_schema-style dicts, by table slug."""
+    return {
+        slug: TableStats.from_json_schema(slug_to_table_name(slug), schema)
+        for slug, schema in (schemas or {}).items()
+    }
+
+
 def _metaset(entries, schemas=None, docs=None, schema_tables=None):
     catalog = {e.table_slug: e for e in entries}
     return Metaset(
-        query=None, catalog=catalog, schemas=schemas,
+        query=None, catalog=catalog, stats=_stats(schemas),
         docs=docs, schema_tables=schema_tables,
     )
 
@@ -43,22 +53,10 @@ def _col(name, description=None):
 
 
 # ---------------------------------------------------------------
-# Properties: has_schemas, has_docs, get_docs
+# Properties: has_docs, get_docs
 # ---------------------------------------------------------------
 
 class TestMetasetProperties:
-
-    def test_has_schemas_false_when_none(self):
-        ms = _metaset([_entry(f"S{SEP}t")])
-        assert ms.has_schemas is False
-
-    def test_has_schemas_false_when_empty(self):
-        ms = _metaset([_entry(f"S{SEP}t")], schemas={})
-        assert ms.has_schemas is False
-
-    def test_has_schemas_true(self):
-        ms = _metaset([_entry(f"S{SEP}t")], schemas={f"S{SEP}t": {"col": {"type": "int"}}})
-        assert ms.has_schemas is True
 
     def test_has_docs_false_when_none(self):
         ms = _metaset([_entry(f"S{SEP}t")])
@@ -430,10 +428,10 @@ class TestLineageRendering:
 
     def test_compact_context_includes_lineage_by_default(self, metaset_with_lineage):
         ms = metaset_with_lineage
-        ms.schemas = {
+        ms.stats = _stats({
             f"Src{SEP}data_csv": {"__len__": 100},
             f"Src{SEP}avg_by_season": {"__len__": 12},
-        }
+        })
         output = ms.compact_context()
         assert "derived_from" in output
 

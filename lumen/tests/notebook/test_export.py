@@ -48,15 +48,18 @@ import numpy as np
 import pandas as pd
 import yaml
 
-if sys.argv[1] == "legacy":
-    import lumen.ai.llm  # noqa: F401, registers representers on yaml.Dumper
+if sys.argv[1] == "representers":
+    # Global representers another library may register, as Lumen 1.x's lumen.ai did
+    yaml.add_representer(tuple, lambda dumper, data: dumper.represent_sequence("tag:yaml.org,2002:seq", data))
+    yaml.add_multi_representer(np.generic, lambda dumper, data: dumper.represent_data(data.item()))
+    yaml.add_multi_representer(np.ndarray, lambda dumper, data: dumper.represent_list(data.tolist()))
 
 from lumen.notebook.answer import Answer
 from lumen.pipeline import Pipeline
 from lumen.sources.data import read
 from lumen.views.base import VegaLiteView, hvPlotView
 
-if sys.argv[1] != "legacy":
+if sys.argv[1] != "representers":
     assert yaml.dump((0, 5)).startswith("!!python/tuple")
 
 pipeline = Pipeline(source=read({"tiny": pd.DataFrame({"x": [1, 2], "y": [3.0, 4.0]})}), table="tiny")
@@ -72,9 +75,9 @@ for view in views:
 """
 
 
-@pytest.mark.parametrize("imports", ["notebook", "legacy"])
+@pytest.mark.parametrize("imports", ["notebook", "representers"])
 def test_exported_code_rebuilds_tuple_and_numpy_settings(imports):
-    """Spec values YAML cannot load safely as is, before and after a legacy import registers global representers."""
+    """Spec values YAML cannot load safely as is, with and without global representers registered on yaml.Dumper."""
     run = subprocess.run([sys.executable, "-c", _ROUND_TRIP, imports], capture_output=True, text=True, check=False, timeout=90)
     assert run.returncode == 0, run.stderr
     assert run.stdout.split("\n")[:2] == ["hvPlotView [0, 5] 2", "VegaLiteView 200 2"]
@@ -86,9 +89,13 @@ import sys
 import holoviews as hv
 import numpy as np
 import pandas as pd
+import yaml
 
-if sys.argv[1] == "legacy":
-    import lumen.ai.llm  # noqa: F401, registers representers on yaml.Dumper
+if sys.argv[1] == "representers":
+    # Global representers another library may register, as Lumen 1.x's lumen.ai did
+    yaml.add_representer(tuple, lambda dumper, data: dumper.represent_sequence("tag:yaml.org,2002:seq", data))
+    yaml.add_multi_representer(np.generic, lambda dumper, data: dumper.represent_data(data.item()))
+    yaml.add_multi_representer(np.ndarray, lambda dumper, data: dumper.represent_list(data.tolist()))
 
 from lumen.notebook.answer import Answer
 from lumen.pipeline import Pipeline
@@ -106,7 +113,7 @@ print(pd.Timestamp(x_range.start, unit="ms"), pd.Timestamp(x_range.end, unit="ms
 """
 
 
-@pytest.mark.parametrize("imports", ["notebook", "legacy"])
+@pytest.mark.parametrize("imports", ["notebook", "representers"])
 @pytest.mark.parametrize("limits", [
     ("2026-01-01", "2026-01-05"),
     ("2026-01-01T06:30:00", "2026-01-01T18:45:00"),

@@ -3,6 +3,7 @@ import importlib.metadata
 import os
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import tomllib
 
@@ -29,6 +30,14 @@ def test_panel_flowdash_with_its_agent_extra_is_a_core_dependency():
 
     assert len(flowdash) == 1
     assert flowdash[0].extras == {"agent"}
+
+
+def test_core_dependencies_keep_lxml_and_require_pure_ruamel_yaml():
+    requirements = {Requirement(r).name.lower(): Requirement(r) for r in _requirements()}
+    assert "lxml" in requirements
+    assert "ruamel.yaml" in requirements
+    assert "0.18.10" not in requirements["ruamel.yaml"].specifier
+    assert "0.19.0" in requirements["ruamel.yaml"].specifier
 
 
 def _extra_requirements(extra: str) -> list[Requirement]:
@@ -58,7 +67,24 @@ def test_the_pixi_flowdash_feature_installs_the_mcp_clients():
     assert "fastmcp" in feature["dependencies"]
 
 
+def test_the_pixi_flowdash_features_pin_the_same_panel_flowdash():
+    pixi = Path(__file__).parents[3] / "pixi.toml"
+    if not pixi.exists():
+        pytest.skip("Lumen is not run from a checkout.")
+    features = tomllib.loads(pixi.read_text())["feature"]
+    pins = [
+        {key: features[name]["pypi-dependencies"]["panel-flowdash"][key] for key in ("git", "rev")}
+        for name in ("flowdash", "flowdash-314t")
+    ]
+
+    assert pins[0] == pins[1]
+
+
 @pytest.mark.skipif("PIXI_ENVIRONMENT_NAME" not in os.environ, reason="Only pixi environments promise the MCP clients.")
+@pytest.mark.skipif(
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
+    reason="fastmcp's dependencies have no free-threaded build, so the 3.14t environment goes without the MCP clients.",
+)
 def test_the_mcp_clients_import_in_a_pixi_environment():
     import fastmcp  # noqa: F401
     import panel_flowdash.agent.mcp  # noqa: F401
@@ -67,11 +93,10 @@ def test_the_mcp_clients_import_in_a_pixi_environment():
 
 
 def test_lumen_does_not_import_flowdash_or_agent():
-    pytest.importorskip("lumen.ai")
     pytest.importorskip("pydantic_evals")
     code = (
-        "import sys, lumen, lumen.ai.decisions, lumen.ai.tool_trace, lumen.ai.usage, lumen.evals.runner, lumen.evals.bird; "
-        "from lumen.ai import Choice, Jev, Noul, OpenRouterDecisionModel; "
+        "import sys, lumen, lumen.ai.tool_trace, lumen.ai.usage, lumen.evals.runner, lumen.evals.bird; "
+        "from lumen.decision_models import Choice, Jev, Noul, OpenRouterDecisionModel; "
         "print(sorted(m for m in sys.modules if m.split('.')[:2] in (['lumen', 'flowdash'], ['lumen', 'agent']) "
         "or m.startswith('panel_flowdash')))"
     )
@@ -128,7 +153,7 @@ def test_project_loaders_register_sections_on_first_access():
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
-def test_component_discovery_registers_sections_and_former_views():
+def test_component_discovery_registers_sections():
     pytest.importorskip("duckdb")
     code = textwrap.dedent("""
         from panel_flowdash.component_library import library_components
@@ -140,9 +165,51 @@ def test_component_discovery_registers_sections_and_former_views():
         assert vars(fd)['__flowdash_components__'] is fd.COMPONENTS
         assert set(entries) == set(fd.COMPONENTS)
         assert {fd.ANALYSIS_ID, fd.DERIVE_ID, fd.SOURCE_ID} <= entries.keys()
-        for former, current in fd.FORMER_VIEW_IDS.items():
-            assert former in fd.VIEW_KINDS[current].cls.__panel_app_metadata__.aliases
+        for kind in fd.VIEW_KINDS.values():
+            assert not kind.cls.__panel_app_metadata__.aliases
         for name in fd.__all__:
             getattr(fd, name)
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_flowdash_app_import_defers_sqlglot_optimizer_and_documents():
+    """Importing lumen.flowdash.app should not eagerly load sqlglot.optimizer, unused dialects, documents or agent."""
+    pytest.importorskip("duckdb")
+    code = textwrap.dedent("""
+        import sys
+        import lumen.flowdash.app
+
+        forbidden = (
+            'sqlglot.optimizer.annotate_types',
+            'sqlglot.dialects.hive',
+            'sqlglot.dialects.athena',
+            'sqlglot.dialects.bigquery',
+            'sqlglot.dialects.snowflake',
+            'lumen.documents',
+            'pyarrow.parquet',
+            'lumen.agent',
+            'lumen.flowdash.table_cards',
+        )
+        loaded = [m for m in forbidden if m in sys.modules]
+        assert not loaded, f"Unexpectedly imported: {loaded}"
+    """)
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
+
+
+def test_dialect_aliases_work_without_loading_all_sqlglot_dialects():
+    """Registering postgresql/mssql aliases in lumen.transforms.sql must not trigger Dialect.classes eager loading."""
+    code = textwrap.dedent("""
+        import sys
+        from sqlglot.dialects.dialect import Dialect
+        from lumen.transforms.sql import SQLLimit
+
+        assert 'sqlglot.dialects.hive' not in sys.modules
+        assert 'sqlglot.optimizer.annotate_types' not in sys.modules
+        assert Dialect.get_or_raise('postgresql').__class__.__name__ == 'Postgres'
+        assert Dialect.get_or_raise('mssql').__class__.__name__ == 'TSQL'
+        # SQLTransform(optimize=True) still loads sqlglot.optimizer on demand.
+        out = SQLLimit(limit=5, optimize=True).apply("SELECT 1 AS a")
+        assert "LIMIT 5" in out
     """)
     subprocess.run([sys.executable, "-c", code], check=True, timeout=60)

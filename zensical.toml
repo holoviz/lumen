@@ -11,20 +11,30 @@ extra_css = ["assets/extra.css"]
 nav = [
   {"Home" = "index.md"},
   {"Get started" = [
-    {"Quick start" = "quick_start.md"},
-    {"Installation" = "installation.md"},
+    {"Install and run Lumen" = "get-started/install.md"},
     {"Your first answer and dashboard" = "get-started/first-dashboard.md"},
-    {"Ask questions in a notebook" = "getting_started/lumen_in_notebooks.md"}
+    {"Set up a project for your team" = "get-started/project-setup.md"},
+    {"Ask questions in a notebook" = "get-started/notebook.md"},
+    {"Chat with a folder of PDFs" = "get-started/documents.md"}
   ]},
   {"How-to guides" = [
     {"The FlowDash app" = "configuration/flowdash.md"},
     {"Connect data" = [
-      {"Data sources" = "configuration/sources.md"},
-      {"Choose what the assistant may read" = "how-to/data/catalog.md"}
+      {"Serve files and folders" = "how-to/data/files-and-folders.md"},
+      {"Connect a SQL database" = "how-to/data/sql-databases.md"},
+      {"Let admins connect sources in the app" = "how-to/data/admin-sources.md"},
+      {"Choose what the assistant may read" = "how-to/data/catalog.md"},
+      {"Define shared metrics" = "how-to/data/metrics.md"},
+      {"Use dbt Semantic Layer metrics" = "how-to/data/dbt-metrics.md"},
+      {"Let people upload tables" = "how-to/data/uploads.md"}
     ]},
     {"Chat with data and documents" = [
       {"Ask and check an answer" = "how-to/chat/check-an-answer.md"},
-      {"Decide over the rows of a table" = "configuration/decisions.md"}
+      {"Add PDFs to a project" = "how-to/chat/add-pdfs.md"},
+      {"Check a citation" = "how-to/chat/check-a-citation.md"},
+      {"Read tables from PDFs" = "how-to/chat/read-pdf-tables.md"},
+      {"Ask about documents from Python" = "how-to/chat/documents-in-python.md"},
+      {"Decide over the rows of a table" = "how-to/chat/decisions.md"}
     ]},
     {"Dashboards and reports" = [
       {"Plot hundreds of millions of points" = "how-to/dashboards/large-point-maps.md"},
@@ -32,15 +42,23 @@ nav = [
     ]},
     {"Share, permissions and deploy" = [
       {"Control who sees which data" = "how-to/share/access-rules.md"},
+      {"Sign in and share" = "how-to/share/sign-in.md"},
+      {"Enable documents for signed-in users" = "how-to/share/signed-in-documents.md"},
+      {"Run a hosted PDF queue" = "how-to/share/hosted-pdf-queue.md"},
       {"Deploy to a cloud host" = "how-to/share/deploy.md"}
     ]},
     {"Models" = [
-      {"Choose models and providers" = "configuration/llm_providers.md"},
-      {"Run on local models" = "configuration/local_models.md"}
+      {"Choose models and providers" = "how-to/models/providers.md"},
+      {"Run on local models" = "how-to/models/local-models.md"},
+      {"Evaluate the assistant" = "how-to/models/evaluate.md"}
     ]},
     {"Extend" = [
-      {"Write an analysis" = "configuration/analyses.md"},
-      {"Package your components" = "extending.md"}
+      {"Write an analysis" = "how-to/extend/analyses.md"},
+      {"Add a source type" = "how-to/extend/sources.md"},
+      {"Give the assistant tools" = "how-to/extend/tools.md"},
+      {"Customize the assistant" = "how-to/extend/assistant.md"},
+      {"Add your own components" = "how-to/extend/components.md"},
+      {"Embed Lumen in your app" = "how-to/extend/embed.md"}
     ]}
   ]},
   {"Concepts" = [
@@ -59,6 +77,7 @@ nav = [
       {"Transforms" = "reference/api/transforms.md"},
       {"Views" = "reference/api/views.md"}
     ]},
+    {"Notebook API" = "reference/notebook.md"},
     {"Lumen for LLMs" = "reference/lumen_for_llms.md"},
     {"FAQ" = "faq.md"},
     {"Releases" = "releases.md"},
