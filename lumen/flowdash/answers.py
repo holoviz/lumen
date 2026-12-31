@@ -157,6 +157,21 @@ def _size_actions(header, actions, size: str, *, gap: str, reserve: bool) -> Non
     header.sx = {**header.sx, "gap": gap}
 
 
+def _short_location(citation) -> str:
+    """Where a citation sits, without internal locators such as ``pptx:slide-2/shape-2``."""
+    from ..documents.text import TextEvidence
+
+    if not isinstance(citation, TextEvidence):
+        return f"p. {citation.page}"
+    if citation.headings:
+        return " / ".join(citation.headings)
+    if citation.position and ":" in citation.locator:
+        return f"section {citation.position}"
+    if citation.locator:
+        return f"section {citation.locator}"
+    return ""
+
+
 def _inspector_meta(citation, document) -> str:
     """One short provenance line with no hashes or internal IDs."""
     from ..documents.text import TextEvidence
@@ -164,17 +179,12 @@ def _inspector_meta(citation, document) -> str:
     parts = [document.title]
     if alias := (document.alias or "").strip():
         parts.append(alias)
+    if location := _short_location(citation):
+        parts.append(location)
     if isinstance(citation, TextEvidence):
-        if citation.headings:
-            parts.append(" / ".join(citation.headings))
-        elif citation.position and ":" in citation.locator:
-            parts.append(f"section {citation.position}")
-        elif citation.locator:
-            parts.append(f"section {citation.locator}")
         if citation.cell:
             parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
     else:
-        parts.append(f"p. {citation.page}")
         if citation.cell:
             parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
         elif citation.figure:
@@ -470,14 +480,14 @@ button {
 button:hover { border-color: var(--c); }
 button:focus-visible { outline: 2px solid var(--c); outline-offset: 1px; }
 button.active { background: var(--c); color: var(--on); }
-button.failed { --c: var(--mui-palette-error-main, #d32f2f); }
+button.failed { --c: var(--mui-palette-error-main, #d32f2f); --on: var(--mui-palette-error-contrastText, #fff); }
 button svg { width: 11px; height: 11px; flex: none; }
-button.pending::after {
+button:not(.pill).pending::after, button.pill.pending .n::after {
   content: ""; position: absolute; inset: -3px; border-radius: 999px;
   border: 2px solid var(--c); border-right-color: transparent; animation: spin .8s linear infinite;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { button.pending::after { animation: none; border-right-color: var(--c); } }
+@media (prefers-reduced-motion: reduce) { button:not(.pill).pending::after, button.pill.pending .n::after { animation: none; border-right-color: var(--c); } }
 @media (pointer: coarse) {
   button { min-width: 22px; height: 22px; font-size: 0.75rem; }
   button::before { content: ""; position: absolute; inset: -11px; }
@@ -489,12 +499,13 @@ button.pill {
 }
 button.pill:hover { border-color: var(--c); }
 button.pill .n {
-  display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px;
+  position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px;
   padding: 0 4px; box-sizing: border-box; border-radius: 999px; font-size: 0.6875rem; font-weight: 600;
   background: color-mix(in srgb, var(--c) 18%, transparent); color: var(--fg);
 }
 button.pill.active { background: color-mix(in srgb, var(--c) 10%, transparent); border-color: var(--c); color: inherit; }
 button.pill.active .n { background: var(--c); color: var(--on); }
+button.pill.failed { border-color: color-mix(in srgb, var(--c) 45%, transparent); }
 button.pill .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
 @media (pointer: coarse) { button.pill { height: 32px; } button.pill::before { inset: -6px 0; } }
 """
@@ -533,18 +544,18 @@ class CitationBadge(JSComponent):
       let pending = false
       function draw() {
         button.replaceChildren()
-        if (model.failed) button.insertAdjacentHTML('afterbegin', ICON)
         if (model.label) {
           const n = document.createElement('span')
           n.className = 'n'
           n.textContent = model.number
+          if (model.failed) n.insertAdjacentHTML('afterbegin', ICON)
           const t = document.createElement('span')
           t.className = 't'
           t.textContent = model.label
           button.append(n, t)
-          button.title = model.label
           button.ariaLabel = `Open source ${model.number}: ${model.label}`
         } else {
+          if (model.failed) button.insertAdjacentHTML('afterbegin', ICON)
           button.append(String(model.number))
           button.ariaLabel = `Inspect source ${model.number}`
         }
@@ -581,6 +592,7 @@ class CitationBadge(JSComponent):
         return div
       }
       model.on('msg:custom', data => {
+        if (data.settled) { settle(); return }
         if (data.request !== request || !button.isConnected) return
         const head = document.createElement('div')
         head.style.cssText = 'margin-bottom:8px'
@@ -612,7 +624,7 @@ class CitationBadge(JSComponent):
       button.onkeydown = e => { if (e.key === 'Escape') hide() }
       button.onclick = () => {
         hide()
-        if (!model.active) { pending = true; draw() }
+        if (!model.active || model.failed) { pending = true; draw() }
         model.send_event('inspect', new CustomEvent('inspect'))
       }
       const others = e => { if (e.detail !== tip) hide() }
@@ -756,7 +768,7 @@ class CitationAnswer:
     def _badge(self, number, label=""):
         badge = CitationBadge(number=number, label=label, margin=0)
         badge.on_event("preview", partial(self._preview, number, badge))
-        badge.on_event("inspect", partial(self.open, number))
+        badge.on_event("inspect", partial(self.open, number, badge=badge))
         self._chips.append(badge)
         return badge
 
@@ -779,8 +791,6 @@ class CitationAnswer:
         self.view.append(CitationText(lines=lines, chips=chips, sizing_mode="stretch_width", margin=(4, 8)))
 
     def render(self, output, comparison=None):
-        from ..documents.text import TextEvidence
-
         if comparison:
             self.view.append(ComparisonTable(
                 headings=comparison.topics,
@@ -800,8 +810,8 @@ class CitationAnswer:
             return
         pills = []
         for number, citation in enumerate(self.citations, 1):
-            location = citation.location if isinstance(citation, TextEvidence) else f"p. {citation.page}"
-            pills.append(self._badge(number, f"{citation.title} · {location}"))
+            label = " · ".join(filter(None, (citation.title, _short_location(citation))))
+            pills.append(self._badge(number, label))
         if mention:
             number = self.citations.index(mention.citation) + 1
             back = pn.ui.Button(label='Return to selected passage', icon='format_quote', size='small', variant='text')
@@ -1005,8 +1015,16 @@ class CitationAnswer:
         buttons.append(data)
         return buttons
 
+    def open(self, number, event, badge=None):
+        try:
+            self._open(number)
+        finally:
+            # Clicks that change nothing (a stale or unauthorized one) must still stop the spinner.
+            if badge is not None and not self.closed:
+                badge._send_msg({"settled": True})
+
     @pn.io.hold()
-    def open(self, number, event):
+    def _open(self, number):
         from ..documents import DocumentError
         from ..documents.text import TextEvidence
 
@@ -1023,6 +1041,9 @@ class CitationAnswer:
             return self.unavailable()
         self.choice.clear()
         self.choice.visible = False
+        if any(chip.failed for chip in self._chips if chip.number == number):
+            # fallback() keeps the failed key so library refreshes don't retry; a click should.
+            self.preview.clear()
         for chip in self._chips:
             if chip.number == number:
                 chip.failed = False
@@ -1135,8 +1156,12 @@ class CitationAnswer:
         )
 
     def _host_changed(self, event):
-        if self.body not in event.new:
+        if self.body in event.old and self.body not in event.new:
             self._mark()
+            self.choice.clear()
+            self.choice.visible = False
+            self.preview.clear()
+            self.body.clear()
 
     def _dialog_changed(self, event):
         if not event.new:
@@ -1178,7 +1203,7 @@ class CitationAnswer:
                 with edit_readonly(self.composer):
                     self.composer.value_input = ""
         self.close()
-        if self._host_watcher is not None:
+        if self._host_watcher is not None and self.feed.inspector is not None:
             self.feed.inspector.body.param.unwatch(self._host_watcher)
             self._host_watcher = None
         self.view.clear()

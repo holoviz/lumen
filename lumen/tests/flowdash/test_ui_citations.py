@@ -272,6 +272,26 @@ def test_aborted_range_preserves_the_passage_and_draft(page, reports_server):
     expect(page.get_by_text('Page 7 of 8', exact=False)).to_be_visible()
 
 
+def test_failed_chip_retries_the_page_on_click(page, reports_server):
+    pytest.importorskip('panel_pdf')
+    serve, _, _, _ = reports_server
+    badge = serve(page)
+    pill = page.get_by_role('button', name='Open source 1: Field notes.pdf · p. 8')
+    page.route('**/content', lambda route: route.abort())
+    badge.click()
+    expect(page.get_by_text("Couldn't display the PDF.", exact=True)).to_be_visible(timeout=15000)
+    expect(badge).to_have_class(re.compile(r'\bfailed\b'))
+    expect(pill).to_have_class(re.compile(r'\bfailed\b'))
+    badge.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text("Couldn't load the page. Click to try again.")
+    page.unroute('**/content')
+    badge.click()
+    expect(page.get_by_role('button', name='Citation 1')).to_be_visible(timeout=15000)
+    expect(page.get_by_text("Couldn't display the PDF.", exact=True)).to_have_count(0)
+    expect(badge).not_to_have_class(re.compile(r'\b(failed|pending)\b'))
+    expect(pill).not_to_have_class(re.compile(r'\bfailed\b'))
+
+
 def test_a_late_failure_cannot_clear_a_different_source(page, reports_server):
     pytest.importorskip('panel_pdf')
     serve, _, _, _ = reports_server
@@ -684,6 +704,9 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
 
         dialog = page.get_by_role('dialog', name='Field notes.pdf · p. 8')
         expect(dialog).to_be_visible(timeout=15000)
+        chip = answer.get_by_role('button', name='Inspect source 1')
+        expect(chip).to_have_attribute('aria-current', 'true')
+        expect(answer.get_by_role('button', name=re.compile('^Open source 1: '))).to_have_attribute('aria-current', 'true')
         reader = dialog.locator('.pdf-reader')
         expect(reader.get_by_role('button', name='Citation 1')).to_be_in_viewport(timeout=15000)
 
@@ -739,6 +762,7 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         # The modal dialog blocks the header's theme toggle, so reopen it in dark mode.
         dialog2.get_by_role('button', name='Close').click()
         expect(dialog2).to_be_hidden()
+        expect(answer.get_by_role('button', name='Inspect source 2')).not_to_have_attribute('aria-current', 'true')
         page.get_by_role('button', name='Toggle theme').click()
         page.mouse.move(0, 0)
         expect(page.locator('.mui-dark').first).to_be_visible(timeout=10000)
