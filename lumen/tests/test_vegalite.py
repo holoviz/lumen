@@ -2,7 +2,9 @@
 
 import pytest
 
-from lumen._vegalite import is_compound_vegalite, validate_vegalite_spec
+from lumen._vegalite import (
+    is_compound_vegalite, validate_vegalite_spec, vegalite_field_references,
+)
 from lumen.tests.utils import requires_vl_convert
 
 BAR = {
@@ -25,6 +27,14 @@ BAR = {
 ])
 def test_is_compound_vegalite(spec, compound):
     assert is_compound_vegalite(spec) is compound
+
+
+def test_field_references_ignore_inline_and_named_records():
+    spec = {
+        "datasets": {"other": [{"field": "literal"}]},
+        "layer": [{**BAR, "data": {"values": [{"field": "text", "A": "x", "B": 1}]}}],
+    }
+    assert vegalite_field_references(spec) == {"A", "B"}
 
 
 @requires_vl_convert

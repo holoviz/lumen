@@ -408,6 +408,7 @@ def quote_identifier(name: str, dialect: str | None) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+@functools.cache
 def _reserved_words() -> frozenset[str]:
     # sqlglot only lists reserved words for some dialects; their union is a
     # superset, and quoting a non-reserved name is harmless once case-folded.
@@ -420,9 +421,6 @@ def _reserved_words() -> frozenset[str]:
     return frozenset(words | {"order", "group", "user", "table", "select", "from", "where", "limit"})
 
 
-_RESERVED = _reserved_words()
-
-
 def _quote_part(part: str, dialect: str | None) -> str:
     """
     Quote one name part only when it needs it. Quoting makes a name
@@ -432,7 +430,7 @@ def _quote_part(part: str, dialect: str | None) -> str:
     """
     if part[0] in '"`[':
         return part
-    if _PLAIN_IDENT_RE.match(part) and part.lower() not in _RESERVED:
+    if _PLAIN_IDENT_RE.match(part) and part.lower() not in _reserved_words():
         return part
     if _PLAIN_IDENT_RE.match(part):
         if dialect in ("postgresql", "postgres", "redshift"):
@@ -680,6 +678,17 @@ def _percent(rows: int, total: int | None) -> float:
     return min(100.0, max(0.001, 100.0 * rows * 1.5 / total))
 
 
+@functools.lru_cache(maxsize=512)
+def _parse_duckdb_tables(definition: str) -> tuple[str, ...]:
+    try:
+        tree = sqlglot.parse_one(definition, read="duckdb")
+    except Exception:
+        return ()
+    ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
+    names = {t.name.lower() for t in tree.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
+    return tuple(sorted(names))
+
+
 class DuckDBStatsAdapter(StatsAdapter):
 
     local = True
@@ -721,13 +730,7 @@ class DuckDBStatsAdapter(StatsAdapter):
     def _referenced_tables(self, table: str) -> list[str]:
         if name := self.bare_name(table):
             return [name.split(".")[-1].strip('"`').lower()]
-        try:
-            tree = sqlglot.parse_one(self.definition(table), read="duckdb")
-        except Exception:
-            return []
-        ctes = {cte.alias_or_name.lower() for cte in tree.find_all(exp.CTE)}
-        names = {t.name.lower() for t in tree.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
-        return sorted(names)
+        return list(_parse_duckdb_tables(self.definition(table)))
 
     def execute(self, sql: str, params=None, timeout: float | None = None) -> pd.DataFrame:
         from ..sources.base import QueryTimeoutError

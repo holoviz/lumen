@@ -71,9 +71,13 @@ def indexing(setup, monkeypatch):
     async def read(data, doc, version, extraction, number):
         return page(Version(doc, version, extraction, 'test'), data.decode(), number)
 
+    async def read_pages(data, doc, version, extraction, numbers=None):
+        return [await read(data, doc, version, extraction, n) for n in (numbers or [1])]
+
     monkeypatch.setattr(library, '_profile', lambda: 'test')
     monkeypatch.setattr(worker, '_parse', AsyncMock(return_value=b'{"pages":1}'))
     monkeypatch.setattr(worker, 'read_page', read)
+    monkeypatch.setattr(worker, 'read_pages', AsyncMock(side_effect=read_pages))
 
 
 def test_save_requires_operator_key_and_allowed_references(setup, monkeypatch):

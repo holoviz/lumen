@@ -4,6 +4,7 @@ import asyncio
 import os
 
 from dataclasses import dataclass, replace
+from functools import partial
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -180,7 +181,7 @@ def test_transient_chips_are_hidden_in_another_chat_with_the_same_scope(uploadin
 
 def test_selection_on_a_different_page_is_rejected_before_reading(monkeypatch):
     read = Mock()
-    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex.read', read)
+    monkeypatch.setattr('lumen.documents.index.PassageIndex.read', read)
     answer = Mock(choice=pn.ui.Column())
     answer._authorize.return_value = (Mock(), Mock())
     CitationAnswer._selected(answer, 1, SimpleNamespace(page=1), {'page': 2})
@@ -270,7 +271,7 @@ async def test_attaching_after_a_saved_answer_keeps_the_follow_up_context():
     access.selection = selection
     access.permits = lambda m: access.selection.current()
     assert access.permits(model)
-    chat.previous = (access, ['passage'])
+    chat.previous = (access, ['passage'], ())
 
     wider = object()
     chat.turns.scope.return_value = wider
@@ -285,7 +286,7 @@ async def test_attaching_after_a_saved_answer_keeps_the_follow_up_context():
     follow_up = _Selection(chat, replace(run, question='Compare them.', scope=wider), (old, new), 1)
     request = _PrivateRequest(follow_up, previous, None)
     assert saved_turns.inputs(follow_up.documents) == saved_turns.inputs(previous[0].selection.documents)
-    assert await request._prior(Mock()) == ('your last question', ['passage'], None)
+    assert await request._prior(Mock()) == ('your last question', ['passage'], None, ())
 
 
 def _rotated_ocr_page(rotation=90):
@@ -435,12 +436,71 @@ async def test_source_preview_cancels_stale_ocr_and_handles_older_viewer():
     assert reader.ocr_text_layers == {}
 
 
+@pytest.mark.parametrize('invalidate', ['page', 'clear', 'generation', 'newer_request'])
+async def test_source_preview_defers_ocr_delivery_and_drops_stale_queued_words(monkeypatch, invalidate):
+    import param
+
+    class FakeViewer(param.Parameterized):
+        object = param.Parameter(default=None)
+        page = param.Integer(default=1)
+        highlights = param.List(default=[])
+        active_highlight = param.String(default=None, allow_None=True)
+        document_generation = param.Integer(default=0)
+        ocr_text_layers = param.Dict(default={})
+        height = param.Integer(default=480)
+        stylesheets = param.List(default=[])
+
+        def __init__(self, **params):
+            super().__init__(**params)
+            self.events = {}
+
+        def on_event(self, name, cb):
+            self.events[name] = cb
+
+        def on_load_error(self, cb):
+            pass
+
+    queued = []
+    monkeypatch.setattr(pn.state, 'execute', lambda fn, schedule=False: queued.append((fn, schedule)))
+
+    async def fetch(number, reader, page_num, generation):
+        return [dict(text='Glacier', quad=(10.0, 50.0, 40.0, 50.0, 40.0, 30.0, 10.0, 30.0), confidence=0.9)]
+
+    preview = SourcePreview(lambda *_: None, ocr_requested=fetch)
+    preview.show('Authorized OCR excerpt', ('/doc.pdf', FakeViewer, Mock()), 2, number=1, extraction_id='e1')
+    reader = preview._reader
+    request = SimpleNamespace(data={'detail': {'page': 2, 'generation': 0}})
+
+    await reader.events['ocr_request'](request)
+    assert [schedule for _, schedule in queued] == [True]
+    assert reader.ocr_text_layers == {}
+    queued.pop()[0]()
+    assert list(reader.ocr_text_layers) == [2]
+
+    reader.ocr_text_layers = {}
+    await reader.events['ocr_request'](request)
+    stale, _ = queued.pop()
+    if invalidate == 'page':
+        reader.page = 3
+    elif invalidate == 'clear':
+        preview.clear()
+    elif invalidate == 'generation':
+        reader.document_generation += 1
+    else:
+        await reader.events['ocr_request'](request)
+    stale()
+    assert reader.ocr_text_layers == {}
+    if invalidate == 'newer_request':
+        queued.pop()[0]()
+        assert list(reader.ocr_text_layers) == [2]
+
+
 def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
     scanned = _rotated_ocr_page(90)
     words = ocr_layer_words(scanned)
     detail = dict(page=2, text='Glacier 28.4', quads=[list(words[2]['quad']), list(words[3]['quad'])])
     reads = [scanned, replace(scanned, extraction_id='ext2')]
-    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=lambda doc_id, num: reads.pop(0)))
+    monkeypatch.setattr('lumen.documents.index.PassageIndex', lambda store: SimpleNamespace(read=lambda doc_id, num: reads.pop(0)))
 
     doc = SimpleNamespace(document_id='doc', title='Survey.pdf', version='v1', revision=1)
     citation = SimpleNamespace(document_id='doc', version='v1', extraction_id='ext1')
@@ -468,7 +528,7 @@ def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
         raise DocumentError('changed', 'Page changed')
 
     reads.append(scanned)
-    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=read_or_fail))
+    monkeypatch.setattr('lumen.documents.index.PassageIndex', lambda store: SimpleNamespace(read=read_or_fail))
     CitationAnswer._selected(answer, 1, reader, detail)
     ask = next(obj for obj in answer.choice if isinstance(obj, pn.ui.Button))
     ask.clicks += 1
@@ -516,6 +576,7 @@ async def test_documents_view_ocr_request_real_store_refresh_and_fail_closed(tmp
     reader = SimpleNamespace(page=2, document_generation=0)
     view = Mock(_active=True)
     view.session._store = store
+    view._unavailable_later = partial(DocumentsView._unavailable_later, view)
     view.detail = SimpleNamespace(
         item=make_item(),
         _extraction_id=published.extraction_id,

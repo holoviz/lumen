@@ -41,7 +41,7 @@ def _answer_contains(answer: str, expected: str | int | float) -> bool:
     # after the amount, but reject suffixes that scale it (35k, 35%).
     numbers = re.finditer(
         r"(?<![\w.+-])([+-]?)[$£€₹]?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
-        r"(?:USD)?(?!\w|[.,]\d|%)",
+        r"(?:USD)?(?!\w|[.,]\d|[^\S\r\n]*%)",
         answer,
     )
     target = Decimal(str(expected))

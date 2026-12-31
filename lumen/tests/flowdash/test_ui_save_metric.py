@@ -20,6 +20,7 @@ from lumen.flowdash import COMPONENTS, METRICS_KEY, bind_source
 from lumen.flowdash.metrics import ProjectMetrics
 from lumen.flowdash.project import load_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.flowdash._dialogs import assert_footer
 
 from ._examples import CAPACITY, ad_hoc_kpi, turbines_sql
 
@@ -75,6 +76,7 @@ def test_an_admin_saves_a_corrected_metric_and_points_the_kpi_at_it(page, tmp_pa
     dialog = page.locator(".lumen-save-metric")
     expect(dialog.get_by_text("They agree.")).to_be_visible(timeout=15000)
     expect(dialog.locator(".lumen-save-metric-now")).to_contain_text("14")
+    expect(dialog.get_by_label("Name", exact=True)).to_be_focused()
     dialog.locator(".lumen-save-metric-name input").fill("capacity")
     dialog.locator(".ace_editor").first.click()
     page.keyboard.press("ControlOrMeta+A")
@@ -84,6 +86,8 @@ def test_an_admin_saves_a_corrected_metric_and_points_the_kpi_at_it(page, tmp_pa
     expect(dialog.get_by_text("They differ", exact=False)).to_be_visible(timeout=15000)
     expect(dialog.locator(".lumen-save-metric-value")).to_contain_text("6")
 
+    # The Save dialog keeps its actions in its content: FlowDash's node action dialog takes no footer actions.
+    assert_footer(page.get_by_role("dialog").filter(has=dialog), "Save metric", extra="Preview")
     dialog.get_by_role("button", name="Save metric").click()
     expect(dialog.get_by_text("Saved the metric capacity")).to_be_visible(timeout=15000)
     assert yaml.safe_load(project_file.read_text())["metrics"]["capacity"]["source"] == "data"

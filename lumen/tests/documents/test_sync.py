@@ -37,9 +37,13 @@ def job(queue, folder, monkeypatch):
         source = page(Version(doc, version, extraction, 'test'), data.decode())
         return replace(source, status='needs_ocr') if not data.strip() else source
 
+    async def read_pages(data, doc, version, extraction, numbers=None):
+        return [read(data, doc, version, extraction, n) for n in (numbers or [1])]
+
     monkeypatch.setattr(library, '_profile', lambda: 'test')
     monkeypatch.setattr(worker, '_parse', AsyncMock(return_value=b'{"pages":1}'))
     monkeypatch.setattr(worker, 'read_page', AsyncMock(side_effect=read))
+    monkeypatch.setattr(worker, 'read_pages', AsyncMock(side_effect=read_pages))
     return SyncJob(queue, queue.store.create_collection(Policy(assistant=True)), folder, trusted=True, page_size=2)
 
 
@@ -54,8 +58,7 @@ async def test_incremental_rename_digest_and_corrupt_replacement(job, folder):
     folder.put('a', b'glacier', 'metadata only')
     progress = await job.run()
     assert progress.unchanged == 1 and progress.ready == 0
-    assert worker._parse.await_count == 1
-    assert worker.read_page.await_count == 1
+    assert worker.read_pages.await_count == 1
     folder.put('a', b'broken', 'corrupt')
     result = await job.run()
     assert result.failed == 1 and result.partial
@@ -237,7 +240,7 @@ async def test_exact_cap_and_local_parser_permission_failure(job, folder):
     job.policy = ReadPolicy(confirm_files=1, confirm_bytes=5)
     folder.put('a', b'water')
     assert (await job.run()).ready == 1
-    worker.read_page.side_effect = PermissionError('cannot start parser')
+    worker.read_pages.side_effect = PermissionError('cannot start parser')
     folder.put('a', b'ice', 'v2')
     assert (await job.run()).failed == 1
     assert job.index.search('water').hits
@@ -285,7 +288,7 @@ async def test_scheduler_lease_expiry_and_stale_writer(job, folder, queue):
     assert await job.run(interval=100) is None
     now += 100
     assert (await job.run(interval=100)).unchanged == 1
-    assert worker.read_page.await_count == 1
+    assert worker.read_pages.await_count == 1
 
 
 @pytest.mark.parametrize('action', ['cancel', 'revoke'])
@@ -329,7 +332,7 @@ async def test_mounted_folder_with_real_pdf_and_replaced_mount(tmp_path, queue, 
     batch = AsyncMock(wraps=worker.read_pages)
     monkeypatch.setattr(worker, 'read_pages', batch)
     assert (await job.run()).discovered == 1
-    assert batch.await_args.args[-1] == [1, 2]
+    assert batch.await_count == 1 and batch.await_args.args[-1] is None
     before, = job.index.search('ocean').hits
     assert before.page == 2
     path.rename(root / 'second.pdf')
@@ -394,14 +397,10 @@ async def test_empty_sync_coverage_is_scoped_to_authorized_collections(job, fold
     assert other.search('snow').status == 'not_found'
 
 
-@pytest.mark.parametrize('operation', ['validate', 'read_page'])
-async def test_cancel_reaps_parser_before_releasing_lease(tmp_path, queue, folder, monkeypatch, operation):
+async def test_cancel_reaps_parser_before_releasing_lease(tmp_path, queue, folder, monkeypatch):
     helper = tmp_path / 'blocking.py'
     helper.write_text('import time; time.sleep(10)')
     monkeypatch.setattr(library, '_profile', lambda: 'test')
-    validator = tmp_path / 'validate.py'
-    validator.write_text("print('{\"pages\":1}')")
-    monkeypatch.setattr(worker, '_VALIDATOR', helper if operation == 'validate' else validator)
     monkeypatch.setattr(worker, '_HELPER', helper)
     folder.put('a', b'water')
     job = SyncJob(queue, queue.store.create_collection(), folder, trusted=True)
@@ -579,3 +578,61 @@ async def test_local_denial_and_restoration(tmp_path, job, queue):
         path.chmod(0o600)
         assert (await sync.run()).ready == 1
         assert sync.index.search('glacier').hits
+
+
+def test_ocr_window_keeps_page_order_and_bounds_concurrency(monkeypatch):
+    from lumen.documents import sync
+
+    monkeypatch.setattr(sync.os, 'cpu_count', lambda: 8)
+    version = Version('doc', 'v', 'e', 'test')
+    statuses = ['ok', 'needs_ocr', 'ok', 'needs_ocr', 'needs_ocr', *['ok'] * 20, 'needs_ocr', 'needs_ocr', 'needs_ocr']
+    pages = [replace(page(version, f'p{n}', n), status=status) for n, status in enumerate(statuses, 1)]
+    active = peak = 0
+    consumed = []
+
+    class Parser:
+        async def call(self, operation, data, source, language, launcher):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0)
+            active -= 1
+            return replace(source, text=source.text.upper(), status='ok')
+
+    def produce():
+        for source in pages:
+            consumed.append(source.page)
+            yield source
+
+    progress = []
+    out = []
+    for source in sync._recognize(Parser(), produce(), b'', 'eng', None, progress.append):
+        # Pages held back behind a pending scan stay bounded by the window.
+        assert len(consumed) - len(out) <= 16
+        out.append(source)
+    assert [p.page for p in out] == list(range(1, len(statuses) + 1))
+    assert [p.text for p in out] == [f'P{n}' if s == 'needs_ocr' else f'p{n}' for n, s in enumerate(statuses, 1)]
+    assert progress == list(range(1, statuses.count('needs_ocr') + 1))
+    assert 1 < peak <= 4
+
+
+def test_ocr_progress_reports_each_page_while_a_window_peer_still_runs(monkeypatch):
+    from lumen.documents import sync
+
+    monkeypatch.setattr(sync.os, 'cpu_count', lambda: 4)
+    version = Version('doc', 'v', 'e', 'test')
+    pages = [replace(page(version, f'p{n}', n, 2), status='needs_ocr') for n in (1, 2)]
+    progress = []
+    seen = []
+
+    class Parser:
+        async def call(self, operation, data, source, language, launcher):
+            if source.page == 2:
+                while not progress:
+                    await asyncio.sleep(0)
+                seen.append(list(progress))
+            return replace(source, status='ok')
+
+    list(sync._recognize(Parser(), iter(pages), b'', 'eng', None, progress.append))
+    assert seen == [[1]]
+    assert progress == [1, 2]

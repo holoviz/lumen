@@ -6,6 +6,7 @@ import sqlite3
 import unicodedata
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
 from .chunking import (
@@ -56,9 +57,16 @@ def exact_extract(quote: str, value: str) -> bool:
     return any(_trim(cuts, *match.span()) == match.span() for match in re.finditer(re.escape(value), quote))
 
 
+def _has_quads(page: Page, start: int, end: int) -> bool:
+    quads = page.quads
+    if hasattr(quads, 'has_any'):
+        return quads.has_any(start, end)
+    return any(quads[start:end])
+
+
 def _visible(page: Page, start: int, end: int):
     quote = page.text[start:end]
-    if quote.strip() and any(page.quads[start:end]):
+    if quote.strip() and _has_quads(page, start, end):
         yield page.resolve(quote, start=start)
 
 
@@ -205,25 +213,52 @@ class SearchResult:
     not_indexed: bool = False
 
 
-def _ranges(text, start, phrase, terms, cuts):
-    literal = fold(text)
+@lru_cache(maxsize=256)
+def _compiled_phrase(phrase: str) -> re.Pattern:
     prefix = r'(?<![^\W_])' if phrase[0].isalnum() else ''
     suffix = r'(?![^\W_])' if phrase[-1].isalnum() else ''
-    matches = [m.span() for m in re.finditer(prefix + _phrase_pattern(phrase) + suffix, literal)]
+    return re.compile(prefix + _phrase_pattern(phrase) + suffix)
+
+
+@lru_cache(maxsize=4096)
+def _fold_len(char: str) -> int:
+    return len(fold(char))
+
+
+def _ranges(text, start, phrase, terms, cuts):
+    literal = fold(text)
+    matches = [m.span() for m in _compiled_phrase(phrase).finditer(literal)]
     if not matches:
         matches = [m.span() for m in WORD.finditer(literal) if m[0] in terms]
     return _original_ranges(text, start, matches, cuts)
 
 
 def _original_ranges(text, start, matches, cuts):
+    matches = list(matches)
+    if not matches:
+        return ()
     # One glyph can produce several searchable characters (e.g. the ffi ligature).
-    original = range(start, start + len(text)) if text.isascii() else [
-        start + i for i, char in enumerate(text) for _ in fold(char)
-    ]
+    if text.isascii():
+        original = range(start, start + len(text))
+    else:
+        original = []
+        append = original.append
+        extend = original.extend
+        for i, char in enumerate(text):
+            pos = start + i
+            if char.isascii():
+                append(pos)
+            else:
+                n = _fold_len(char)
+                if n == 1:
+                    append(pos)
+                elif n > 1:
+                    extend((pos,) * n)
     ranges = []
+    end_limit = start + len(text)
     for a, b in matches:
         left, right = original[a], original[b - 1] + 1
-        while right < start + len(text) and unicodedata.combining(text[right - start]):
+        while right < end_limit and unicodedata.combining(text[right - start]):
             right += 1
         if left in cuts:
             left = cuts[left][0]
@@ -331,7 +366,7 @@ def ranked_passages(rows, phrase, terms, budget, partial, read) -> SearchResult:
             partial = True
             continue
         quote = text[start:end]
-        if not quote.strip() or (isinstance(source, Page) and not any(source.quads[start:end])):
+        if not quote.strip() or (isinstance(source, Page) and not _has_quads(source, start, end)):
             continue
         for i in reversed(merged):
             _, lo, hi, _ = spans.pop(i)

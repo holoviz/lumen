@@ -5,7 +5,6 @@ import json
 import math
 import os
 import re
-import signal
 import sys
 import unicodedata
 
@@ -15,9 +14,24 @@ from io import BytesIO
 from itertools import pairwise
 from statistics import median
 
+if __package__:
+    from .limits import (
+        MAX_MEMORY, MAX_SECONDS, limit_resources, peak_memory,
+    )
+else:
+    import runpy
+
+    from pathlib import Path
+
+    _limits = runpy.run_path(str(Path(__file__).with_name('limits.py')))
+    MAX_MEMORY, MAX_SECONDS = _limits['MAX_MEMORY'], _limits['MAX_SECONDS']
+    limit_resources, peak_memory = _limits['limit_resources'], _limits['peak_memory']
+
 MAX_CHARS = 50_000
 MAX_LAYOUT = 256
-MAX_BATCH = 5
+MAX_BATCH = 16
+# Table detection keeps smaller batches: each one shares a single helper's time and memory limits.
+TABLE_BATCH = 5
 _MAX_DRAWING_OBJECTS = 8192
 _MAX_CAPTION_LINES = 3
 _PAGE_NUMBER = re.compile(r'(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?', re.I)
@@ -29,8 +43,6 @@ MAX_PIXELS = 40_000_000
 # Bump when page text changes for the same PDF, so syncs reprocess and readers refuse older extractions.
 LAYOUT = 3
 _LAYOUT_PROFILE = re.compile(r'layout-v(\d+):')
-MAX_MEMORY = 512 * 1024**2
-MAX_SECONDS = 60
 # Characters a reader never sees: bidirectional embeddings, overrides and isolates, and Unicode tags.
 # Keep in sync with lumen.documents.models.HIDDEN; this helper runs without the package.
 HIDDEN = frozenset([*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xE0000, 0xE0080)])
@@ -70,43 +82,6 @@ def outdated_profile(profile: str) -> bool:
     """An extraction, or an OCR or table derivative of one, made by an earlier page reader."""
     match = _LAYOUT_PROFILE.match(profile)
     return bool(match) and int(match[1]) < LAYOUT
-
-
-def _lower(resource, kind, value):
-    bounds = [b for b in resource.getrlimit(kind) if b != resource.RLIM_INFINITY]
-    limit = min([value, *bounds])
-    resource.setrlimit(kind, (limit, limit))
-
-
-def limit_resources(resource, memory=MAX_MEMORY, seconds=MAX_SECONDS, *, file_size=1024**2):
-    """Bound CPU time and file writes everywhere, and memory and new processes on Linux."""
-    _lower(resource, resource.RLIMIT_CPU, math.ceil(seconds))
-    # Fail writes with EFBIG rather than killing the helper, e.g. when caching bytecode.
-    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    _lower(resource, resource.RLIMIT_FSIZE, file_size)
-    if sys.platform == 'linux':
-        # Limit allocations without charging all of PDFium's mapped address space.
-        _lower(resource, resource.RLIMIT_DATA, memory)
-        _lower(resource, resource.RLIMIT_NPROC, 0)
-
-
-def peak_memory(resource):
-    """Peak resident memory of this process image in bytes.
-
-    Linux carries ru_maxrss across exec, so a helper started by a large server would
-    report the server's peak. VmHWM only covers the current address space. macOS
-    reports ru_maxrss in bytes and Linux in KiB.
-    """
-    if sys.platform == 'linux':
-        try:
-            with open('/proc/self/status', 'rb') as status:
-                for line in status:
-                    if line.startswith(b'VmHWM:'):
-                        return int(line.split()[1]) * 1024
-        except (OSError, ValueError, IndexError):
-            pass
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak * (1 if sys.platform == 'darwin' else 1024)
 
 
 def _rectangle(rect):
@@ -843,7 +818,7 @@ def _page(document, reader, number, raw, tables):
         page.close()
 
 
-def _extract(data, number, pixels=MAX_PIXELS, *, max_pages=500, tables=()):
+def _extract(data, number, pixels=MAX_PIXELS, *, max_pages=500, tables=(), validate_all=False, batch_limit=None):
     try:
         import pypdfium2 as pdfium
 
@@ -872,15 +847,25 @@ def _extract(data, number, pixels=MAX_PIXELS, *, max_pages=500, tables=()):
         with pdfium.PdfDocument(data) as document:
             if len(document) != count or len(reader.pages) != count:
                 return {'error': 'corrupt'}
-            if number is None:
+            if batch_limit is not None:
+                if type(number) is not int or type(batch_limit) is not int or not 1 <= batch_limit <= MAX_BATCH:
+                    return {'error': 'page_limit'}
+                if not 1 <= number <= count:
+                    return {'error': 'invalid_page'}
+                numbers = list(range(number, min(number + batch_limit, count + 1)))
+                check_pages = range(1, count + 1) if validate_all else numbers
+            elif number is None:
                 numbers = range(1, count + 1)
+                check_pages = numbers
             elif isinstance(number, list):
                 if not 1 <= len(number) <= MAX_BATCH:
                     return {'error': 'page_limit'}
                 numbers = number
+                check_pages = range(1, count + 1) if validate_all else numbers
             else:
                 numbers = [number]
-            for n in numbers:
+                check_pages = range(1, count + 1) if validate_all else numbers
+            for n in check_pages:
                 if type(n) is not int or not 1 <= n <= count:
                     return {'error': 'invalid_page'}
                 unit = float(reader.pages[n - 1].user_unit)
@@ -891,7 +876,7 @@ def _extract(data, number, pixels=MAX_PIXELS, *, max_pages=500, tables=()):
                     return {'error': 'pixel_limit'}
             if number is None:
                 return {'pages': count}
-            if isinstance(number, list):
+            if batch_limit is not None or isinstance(number, list):
                 return [_page(document, reader, n, raw, tables) for n in numbers]
             return _page(document, reader, number, raw, tables)
     except MemoryError:
@@ -921,10 +906,17 @@ if __name__ == '__main__':
         import resource
 
     tables = ()
+    validate_all = False
+    batch_limit = None
     match sys.argv[1:]:
         case ['validate', value, *limits]:
             pages, pixels, memory, seconds = _arguments([value, *limits])
             number = None
+        case ['pages', start, limit, value, *limits]:
+            pages, pixels, memory, seconds = _arguments([value, *limits])
+            number = int(start)
+            batch_limit = int(limit)
+            validate_all = number == 1
         case ['page', value, *limits]:
             if limits[:1] == ['--tables']:
                 tables = json.loads(limits[1])
@@ -936,7 +928,10 @@ if __name__ == '__main__':
     try:
         if os.name == 'posix':
             limit_resources(resource, memory, seconds)
-        result = _extract(sys.stdin.buffer.read(), number, pixels, max_pages=pages, tables=tables)
+        result = _extract(
+            sys.stdin.buffer.read(), number, pixels, max_pages=pages, tables=tables,
+            validate_all=validate_all, batch_limit=batch_limit,
+        )
         if os.name == 'posix' and peak_memory(resource) > memory:
             result = {'error': 'memory_limit'}
         for item in result if isinstance(result, list) else [result]:
