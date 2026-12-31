@@ -117,6 +117,7 @@ def _inside():
                 sys.stdout.buffer.write(b'missing_office' if len(checks) > 1 else b'missing_extra')
                 return
         try:
+            runpy.run_path('/opt/parser/limits.py')
             runpy.run_path('/opt/parser/text.py')
         except (ImportError, OSError):
             sys.stdout.buffer.write(b'missing_text')
