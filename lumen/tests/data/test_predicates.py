@@ -17,6 +17,7 @@ except ImportError:
     duckdb = None
 
 from panel_flowdash.queryable import Predicate
+from sqlglot import exp
 
 from lumen.data.predicates import (
     And, Between, Compare, Contains, Eq, In, IsNull, Not, Or, PredicateError,
@@ -360,6 +361,71 @@ class TestPreAggregationAndGrainPushdown:
         assert unapplied[0][0] == Eq("year", 2020)
         assert "aggregation" in unapplied[0][1]
         assert "2020" not in rewritten
+
+    @pytest.mark.parametrize("sql, column, value, ids", [
+        ("SELECT o.*, c.region FROM orders o JOIN customers c ON o.customer_id = c.customer_id", "customer_id", 10, [1, 2]),
+        ("SELECT o.* FROM orders o, customers c WHERE o.customer_id = c.customer_id", "customer_id", 10, [1, 2]),
+        ("FROM orders o JOIN customers c ON o.customer_id = c.customer_id SELECT o.*", "customer_id", 10, [1, 2]),
+        ("SELECT o.* FROM (orders o JOIN customers c ON o.customer_id = c.customer_id)", "customer_id", 10, [1, 2]),
+        ("SELECT * EXCLUDE (status), TRIM(status) AS status FROM orders", "status", "paid", [1, 2]),
+        ("SELECT order_id, TRIM(status) AS status FROM orders", "status", "paid", [1, 2]),
+        ("SELECT order_id, TRIM(status) AS Status FROM orders", "status", "paid", [1, 2]),
+        ("SELECT *, customer_id AS order_id FROM orders", "order_id", 1, [1]),
+        ("SELECT *, order_id % 2 AS customer_id FROM orders", "customer_id", 10, [1, 2]),
+        ("SELECT order_id, TRIM(status) AS status FROM orders", "Status", "paid", [1, 2]),
+        ("SELECT o.order_id, o.customer_id FROM orders o JOIN customers c ON o.customer_id = c.customer_id", "customer_id", 10, [1, 2]),
+        ("SELECT * REPLACE (TRIM(status) AS status) FROM orders", "status", "paid", [1, 2]),
+        ("SELECT o.* REPLACE (TRIM(status) AS Status) FROM orders o", "status", "paid", [1, 2]),
+        ("SELECT * REPLACE (TRIM(status) AS status) FROM orders", "STATUS", "paid", [1, 2]),
+        ("SELECT * RENAME (customer_id AS order_id, order_id AS customer_id) FROM orders", "customer_id", 3, [20]),
+    ])
+    @pytest.mark.parametrize("dimension", [None, str, exp.column])
+    def test_output_column_filters_the_result_not_a_source_column(self, sql, column, value, ids, dimension):
+        con = pytest.importorskip("duckdb").connect(":memory:")
+        con.execute("CREATE TABLE orders AS FROM (VALUES (1, 10, 'paid'), (2, 10, 'paid '), (3, 20, 'open')) t(order_id, customer_id, status)")
+        con.execute("CREATE TABLE customers AS FROM (VALUES (10, 'EU'), (20, 'US')) t(customer_id, region)")
+        rewritten, unapplied = push_predicates_into_sql(
+            sql, [Eq("dim" if dimension else column, value)], dialect="duckdb",
+            pre_aggregation_columns=dimension and {"dim": dimension(column)},
+        )
+        assert unapplied == []
+        assert sorted(con.execute(rewritten).df()["order_id"]) == ids
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT * FROM customers",
+        "SELECT region FROM customers",
+        "SELECT * REPLACE (TRIM(status) AS status) FROM customers",
+        "SELECT * FROM (SELECT o.*, c.region FROM orders o JOIN customers c ON o.customer_id = c.customer_id)",
+    ])
+    @pytest.mark.parametrize("pre", [None, {"dim": "region"}])
+    def test_star_still_pushes_a_column_it_leaves_alone(self, sql, pre):
+        rewritten, unapplied = push_predicates_into_sql(
+            sql, [Eq("dim" if pre else "region", "EU")], dialect="duckdb", pre_aggregation_columns=pre
+        )
+        assert unapplied == []
+        assert "_lumen_filtered" not in rewritten
+
+    @pytest.mark.parametrize("columns", ["o.*", "o.region"])
+    def test_dimension_of_a_joined_table_is_pushed_into_the_join(self, columns):
+        sql = f"SELECT {columns} FROM orders o JOIN customers c ON o.customer_id = c.customer_id"
+        dimensions = {"area": exp.column("region", table="c")}
+        rewritten, _ = push_predicates_into_sql(
+            sql, [Eq("area", "EU")], dialect="duckdb", pre_aggregation_columns=dimensions
+        )
+        assert rewritten.endswith("ON o.customer_id = c.customer_id WHERE c.region = 'EU'")
+
+    def test_bucket_beside_the_star_column_it_is_named_like_filters_that_column(self):
+        con = pytest.importorskip("duckdb").connect(":memory:")
+        sql = (
+            "SELECT *, DATE_TRUNC('month', day) AS day "
+            "FROM (VALUES (1, DATE '2025-01-05'), (2, DATE '2025-01-20')) t(id, day)"
+        )
+        rewritten = apply_predicates_to_sql(sql, [Eq("day", dt.date(2025, 1, 5))], dialect="duckdb")
+        assert list(con.execute(rewritten).df()["id"]) == [1]
+
+    def test_lateral_view_column_filters_the_result(self):
+        sql = "SELECT * FROM t LATERAL VIEW EXPLODE(x) y AS id"
+        assert "_lumen_filtered" in apply_predicates_to_sql(sql, [Eq("id", 1)], dialect="spark")
 
     def test_cte_query_lifts_with_clause_when_wrapping_post_aggregation(self):
         cte_sql = "WITH base AS (SELECT state, mw FROM turbines) SELECT state, SUM(mw) AS total_mw FROM base GROUP BY state"
