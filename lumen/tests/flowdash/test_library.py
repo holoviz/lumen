@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 pytest.importorskip("duckdb")
@@ -55,6 +57,7 @@ def test_flowdash_app_offers_the_library(tmp_path):
 
 
 def test_library_ids_clash_with_a_project_component():
-    project = {SOURCE_ID: library_components("lumen.flowdash")[TABLE_ID]}
+    # Another component under the library's id for its source, in the library's namespace.
+    project = {SOURCE_ID: replace(library_components("lumen.flowdash")[TABLE_ID], app_id=SOURCE_ID)}
     with pytest.raises(ComponentLibraryError, match="Lumen/source"):
         merge_libraries(project, ["lumen.flowdash"])

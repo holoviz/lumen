@@ -406,7 +406,7 @@ def _assert_header_actions(header, actions, meta, *, size=28, gap=4, native_clos
 
     Lumen's own buttons also share one icon size and colour. With
     *native_close* the last button is FlowDash's own inspector close
-    button, which keeps its ordinary glyph and target.
+    button, which keeps its own icon and target.
     """
     handles = [action.element_handle() for action in actions]
     metrics = header.page.evaluate(_ACTION_METRICS, handles)
@@ -422,7 +422,7 @@ def _assert_header_actions(header, actions, meta, *, size=28, gap=4, native_clos
         assert item['disabled'] or item['color'] == own[-1]['color'], metrics
     if native_close:
         close = metrics[-1]
-        assert not close['material'] and close['text'] == '\u00d7', metrics
+        assert not close['material'], metrics
         assert close['after'] in ('none', 'normal'), metrics
     gaps = [b['x'] - (a['x'] + a['width']) for a, b in itertools.pairwise(metrics)]
     assert all(abs(g - gap) <= 1 for g in gaps), gaps
@@ -600,10 +600,11 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         expect(page.locator('.mui-light').first).to_be_visible(timeout=10000)
         expect(page.locator('.mui-dark')).to_have_count(0)
 
-        # Narrow desktop window (~356px inspector split): single-line meta, icons inside bounds, no outer scroll.
+        # Narrow desktop window (the inspector overlays the chat, about 460px wide):
+        # single-line meta, icons inside bounds, no outer scroll.
         page.set_viewport_size({'width': 1000, 'height': 800})
         page.wait_for_function(
-            'el => el.getBoundingClientRect().width <= 410',
+            'el => el.getBoundingClientRect().width <= 470',
             arg=inspector.element_handle(),
         )
         dlg_box = inspector.bounding_box()
@@ -611,7 +612,7 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         btn_box = open_data.bounding_box()
         narrow_scroll = body_el.evaluate('el => el.scrollHeight - el.clientHeight')
         assert dlg_box and meta_box and btn_box
-        assert 300 <= dlg_box['width'] <= 410
+        assert 300 <= dlg_box['width'] <= 470
         assert meta_box['height'] <= 30
         assert btn_box['x'] + btn_box['width'] <= dlg_box['x'] + dlg_box['width'] + 1
         close_box = close.bounding_box()

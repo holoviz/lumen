@@ -40,6 +40,7 @@ from panel_flowdash.admin import project_admins
 from panel_flowdash.admin.access import (
     admin_names, is_admin, shared_password_sign_in,
 )
+from panel_flowdash.agent import ChatNotice
 from panel_flowdash.app import FlowDashApp
 from panel_flowdash.asset_store import CHAT_KIND, AssetStoreError
 from panel_flowdash.auth import Identity
@@ -99,6 +100,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 PAGE_SIZE = 12
+#: The id of the notice above a document chat's composer saying why a question was not sent.
+DOCUMENT_NOTICE_ID = "lumen.documents"
 _FOLDER = DataChip(id="documents", label="Local PDFs")
 
 
@@ -2172,8 +2175,28 @@ class _DocumentChat:
             if selection and selection.answer:
                 selection.answer.close()
 
+    def notice(self, surface, title, text):
+        """
+        Show ``title`` and ``text`` above the composer of ``surface`` until the
+        next question or a change of the chat's documents.
+
+        Unlike ``AgentSession.show_notice``, a surface without a composer gets
+        ``text`` alone in a snackbar: each title summarises its text, so the
+        two joined would say the same thing twice.
+        """
+        notices = self.app.agent_session.surface_notices(surface)
+        if notices is None:
+            self.app._notify("info", text)
+        else:
+            notices.show(DOCUMENT_NOTICE_ID, ChatNotice("info", title, text))
+
+    def clear_notice(self, surface):
+        self.app.agent_session.show_notice(surface, DOCUMENT_NOTICE_ID, None)
+
     def forget(self, *_):
         self.previous = self.followup = None
+        for surface in ("explore", "assistant"):
+            self.clear_notice(surface)
         if self._restored:
             self.hide_history()
         updating = self.attachments and self.attachments.updating
@@ -2291,6 +2314,7 @@ class _DocumentChat:
                 if scope is not None and not scope.denied:
                     continue
             del turns.scopes[key]
+            surfaces = {selection.run.surface for selection in views}
             for selection in views:
                 surface = selection.run.surface
                 selection.dispose()
@@ -2301,7 +2325,11 @@ class _DocumentChat:
                     self.previous = None
             if current is not None and key == current.asset_id:
                 self.app.editor.explore_feed._sync_scope()
-                self.app._notify("info", "Document access or contents changed. Select your documents again.")
+                # A chat picks its documents in Explore's composer, a dashboard in the drawer's picker.
+                surfaces = surfaces or {"explore" if current.kind == CHAT_KIND else "assistant"}
+            # After _sync_scope, whose change of scope clears the stacks.
+            for surface in sorted(surfaces):
+                self.notice(surface, "Select your documents again", "Document access or contents changed. Select your documents again.")
 
     def files(self, requested=None):
         from ..data.sharing import sharing
@@ -2389,6 +2417,7 @@ class _DocumentChat:
     def begin(self, run):
         if self.session is None:
             return None
+        self.clear_notice(run.surface)
         attachments = self.attachments if run.surface == 'explore' else None
         if attachments and attachments.wait_for_upload(run):
             return None
@@ -2400,14 +2429,14 @@ class _DocumentChat:
             prior.dispose(clear_draft=False)
         scope = Scope.of(run.scope, self.app.editor.context)
         if scope is None:
-            self.app._notify("info", "Pick an available document, collection or table to ask about.")
+            self.notice(run.surface, "Pick a document, collection or table", "Pick an available document, collection or table to ask about.")
             return None
         if scope.denied:
-            self.app._notify("warning", "Selected data is unavailable in this scope.")
+            self.notice(run.surface, "Selected data is unavailable", "Selected data is unavailable in this scope.")
             return None
         sql_deps = self.sql_dependencies(scope)
         if not files and not scope.document_refs and not scope.ordinary_refs:
-            self.app._notify("info", "Pick an available document, collection or table to ask about.")
+            self.notice(run.surface, "Pick a document, collection or table", "Pick an available document, collection or table to ask about.")
             return None
         selection = _Selection(
             self, run, files, self.generation, mention,
@@ -2416,7 +2445,7 @@ class _DocumentChat:
         if not selection.current():
             return None
         if files and not selection.direct and not any(d.indexed for d in files):
-            self.app._notify("info", "Wait for indexing or select fewer, smaller documents.")
+            self.notice(run.surface, "Wait for indexing", "Wait for indexing or select fewer, smaller documents.")
             return None
         selection.caption = pn.ui.Typography(escape_markdown(selection.coverage), variant="caption")
         self._views[run.surface] = selection
@@ -2647,7 +2676,7 @@ class _PrivateRequest:
         if selection.mention:
             selected = await turn.reissue([selection.mention.citation], '')
             if not selected:
-                chat.app._notify('info', 'Select the passage again in the current documents.')
+                chat.notice(run.surface, 'Select the passage again', 'Select the passage again in the current documents.')
                 raise unavailable()
         question = ''
         if prior := await self._prior(library):

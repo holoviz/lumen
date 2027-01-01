@@ -20,7 +20,7 @@ from lumen.documents import turns as saved_turns
 from lumen.documents.policy import Policy
 from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
 from lumen.tests.agent import test_documents
-from lumen.tests.agent.test_documents import _ask, _scope
+from lumen.tests.agent.test_documents import _answer, _ask, _scope
 from lumen.tests.documents.test_index import publish
 
 hosted = test_documents.hosted
@@ -39,7 +39,7 @@ async def _saved(hosted, user='alice', question='PRIVATE question'):
         ('search_documents', {'query': 'CANARY'}), lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
     ])
     slot = await _ask(host, question)
-    assert slot.visible and 'Sources' in slot[2].object
+    assert slot.visible and 'Sources' in _answer(slot)
     turns = host.agent_session.chat_turns
     ref, = turns.references(host, host.editor.dashboard.asset_id)
     return host, ref
@@ -134,7 +134,7 @@ async def test_reopened_follow_up_reissues_only_current_evidence_and_inherits_un
     confirmations = []
     hosted.steps.append(lambda prompt: 'Derived revenue 45 ' + re.search(r'\[\[[a-f0-9]{24}\]\]', prompt)[0])
     slot = await _ask(host, 'Again?', confirmations=confirmations)
-    assert slot.visible and 'Derived' in slot[2].object
+    assert slot.visible and 'Derived' in _answer(slot)
     assert 'selected question' in confirmations[0]
     messages = repr(hosted.calls[-1][0])
     assert 'PRIVATE question' in messages and 'CANARY' in messages
@@ -221,8 +221,8 @@ async def test_session_only(hosted, monkeypatch, reason):
         assert len(attempted) == 1
     chat = host.document_chat
     chat.refresh()
-    assert slot.visible and slot[1].object == 'Private · Not saved'
-    assert 'Revenue 45' in slot[2].object and chat.previous[0].selection.current()
+    assert slot.visible and host.editor.explore_feed._chat_bar.privacy == 'Private · Not saved'
+    assert 'Revenue 45' in _answer(slot) and chat.previous[0].selection.current()
     assert not host.store._load_any(host.editor.dashboard.asset_id).protected_turns()
     with hosted.owner._store.transaction() as db:
         assert not db.execute('SELECT * FROM document_turns').fetchall()

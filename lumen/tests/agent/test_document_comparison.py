@@ -28,7 +28,7 @@ from lumen.documents.text import TextLibrary
 from lumen.flowdash.home import COLLECTION_PREFIX
 from lumen.tests.agent import test_documents
 from lumen.tests.agent.test_documents import (
-    _ask, _scope, scripted, text_page,
+    _answer, _ask, _scope, scripted, text_page,
 )
 from lumen.tests.documents.test_index import publish
 from lumen.tests.documents.test_pdf import line, make_pdf
@@ -309,7 +309,7 @@ async def test_unindexed_report_and_denied_report(hosted):
     slot = await _ask(host)
     assert hosted.calls[1][0][-1].parts[-1].content == {'status': 'error', 'reason': 'unavailable'}
     assert 'OTHER' not in repr(hosted.calls)
-    assert 'Not indexed yet' in slot[2].object and '45' in slot[2].object
+    assert 'Not indexed yet' in _answer(slot) and '45' in _answer(slot)
 
 
 @posix

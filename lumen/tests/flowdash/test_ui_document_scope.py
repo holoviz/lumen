@@ -112,9 +112,18 @@ def test_ask_confirms_model_and_clears_the_answer_when_access_ends(page, reports
     _shot(page, 'partial')
     owner.set_policy(key, Policy())
     expect(answer).to_have_count(0, timeout=10000)
-    expect(page.get_by_text('Document access or contents changed.', exact=False)).to_be_visible()
+    stack = page.locator('.flowdash-explore').get_by_role('region', name='Notices')
+    row = stack.locator('.pa-ns-row.sev-info').filter(has_text='Select your documents again')
+    expect(row).to_contain_text('Document access or contents changed.')
     expect(page.get_by_text('Annual report.pdf', exact=False)).to_have_count(0)
     _shot(page, 'revoked')
+    owner.set_policy(key, Policy(assistant=True, readers=frozenset({'bob'})))
+    composer = page.locator('.flowdash-explore textarea').first
+    composer.fill('How did revenue change?')
+    composer.press('Enter')
+    # Asking without documents replaces the row rather than adding one.
+    expect(stack.locator('.pa-ns-row')).to_have_count(1)
+    expect(stack.locator('.pa-ns-row')).to_contain_text('Pick a document, collection or table')
 
 
 def test_index_completion_updates_coverage_without_removing_the_answer(page, reports_chat):
@@ -141,7 +150,7 @@ def test_index_completion_updates_coverage_without_removing_the_answer(page, rep
 def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path):
     from panel_flowdash import AssetStore
 
-    routes, calls, _, _ = reports_chat
+    routes, calls, owner, key = reports_chat
     store = AssetStore(str(tmp_path / 'chat.db'))
     try:
         asset = store.create_asset('bob', 'Revenue')
@@ -178,3 +187,15 @@ def test_choose_a_document_in_the_dashboard_drawer(page, reports_chat, tmp_path)
     page.keyboard.press('Escape')
     expect(dialog).to_be_hidden()
     expect(answer).to_contain_text('1 of 1 PDF indexed')
+
+    owner.set_policy(key, Policy())
+    expect(answer).to_have_count(0, timeout=10000)
+    stack = page.get_by_role('region', name='Notices').filter(visible=True)
+    row = stack.locator('.pa-ns-row.sev-info').filter(has_text='Select your documents again')
+    expect(row).to_contain_text('Document access or contents changed.')
+    expect(page.locator('.flowdash-explore').get_by_text('Select your documents again')).to_have_count(0)
+    owner.set_policy(key, Policy(assistant=True, readers=frozenset({'bob'})))
+    picker.click()
+    page.get_by_role('option', name=re.compile('Annual report')).click(timeout=10000)
+    page.keyboard.press('Escape')
+    expect(row).to_have_count(0)

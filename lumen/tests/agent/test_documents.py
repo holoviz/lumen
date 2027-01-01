@@ -137,6 +137,22 @@ async def _ask(host, question='CANARY question', surface='explore', confirmation
     return slot
 
 
+def _answer(slot):
+    """The answer's text in a private turn's slot."""
+    import panel as pn
+
+    return next(m.object.object for m in slot.select(pn.ui.ChatMessage)
+                if m.user == 'Ask' and isinstance(getattr(m.object, 'object', None), str))
+
+
+def _view(slot):
+    """The view under the answer in a private turn's slot."""
+    import panel as pn
+
+    return next(m.object for m in slot.select(pn.ui.ChatMessage)
+                if m.user == 'Ask' and not isinstance(getattr(m.object, 'object', None), str))
+
+
 @pytest.mark.parametrize(('kind', 'surface'), [('chat', 'explore'), ('dashboard', 'assistant')])
 async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog):
     from lumen.flowdash.home import (
@@ -157,7 +173,7 @@ async def test_hosted_private_answer_and_follow_up(hosted, kind, surface, caplog
     slot = await _ask(host, surface=surface, confirmations=confirmations)
     assert len(confirmations) == 1 and 'last question' not in confirmations[0]
     assert len(hosted.calls) == 3
-    assert slot.visible and 'Sources' in slot[2].object and 'CANARY' in slot[2].object
+    assert slot.visible and 'Sources' in _answer(slot) and 'CANARY' in _answer(slot)
     assert all(tools == {
         'list_documents', 'search_documents', 'read_passage', 'quote_passage', 'compare_documents',
         'list_document_tables', 'preview_document_table', 'quote_document_cell',
@@ -267,7 +283,7 @@ async def test_hosted_tools_and_notices_use_the_same_selection(hosted, user):
     slot = await _ask(host)
     assert len(hosted.calls) == 4
     assert 'unavailable' in repr(hosted.calls[1]) and 'OTHER' not in repr(hosted.calls)
-    assert 'revenue 45' in slot[2].object and 'CANARY' not in slot[2].object
+    assert 'revenue 45' in _answer(slot) and 'CANARY' not in _answer(slot)
     buttons = slot.select(pn.ui.Button)
     if user == 'alice':
         assert len(buttons) == 1 and buttons[0].label == 'Add to chat: Report'
@@ -289,7 +305,7 @@ async def test_hosted_discards_the_whole_prior_question(hosted, change, monkeypa
         ('search_documents', {'query': 'CANARY'}), lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
     ])
     slot = await _ask(host)
-    assert 'Sources' in slot[2].object
+    assert 'Sources' in _answer(slot)
     if change == 'scope':
         _scope(host, DOCUMENT_PREFIX + hosted.first)
         _scope(host, COLLECTION_PREFIX + hosted.key)
@@ -344,7 +360,7 @@ async def test_hosted_sync_preserves_the_answer_until_a_selected_file_changes(ho
     hosted.index.add(version, [page(version, 'Ready')])
     chat.refresh()
     assert slot.visible and chat.previous is previous and chat.turns.scope(host.editor.dashboard) is scope
-    assert ('2 of 2 PDFs' if selected else '1 of 1 PDF') in slot[3][0].object
+    assert ('2 of 2 PDFs' if selected else '1 of 1 PDF') in _view(slot)[0].object
     hosted.steps.extend([
         ('search_documents', {'query': 'CANARY'}), lambda data: 'Revenue 45 ' + data['passages'][0]['marker'],
     ])
@@ -433,10 +449,10 @@ async def test_hosted_partial_index_cannot_report_absence(hosted):
     _scope(host, COLLECTION_PREFIX + hosted.key)
     hosted.steps.extend([('search_documents', {'query': 'absent'}), 'NO_ANSWER'])
     slot = await _ask(host)
-    assert 'partial search coverage' in slot[2].object
-    assert 'No matches' not in slot[2].object
+    assert 'partial search coverage' in _answer(slot)
+    assert 'No matches' not in _answer(slot)
     assert 'incomplete' in repr(hosted.calls[-1])
-    assert 'absent' not in slot[2].object
+    assert 'absent' not in _answer(slot)
 
 
 async def test_hosted_large_selection_needs_indexing(hosted):
@@ -474,7 +490,7 @@ async def test_hosted_direct_read_uses_the_project_launcher(hosted, monkeypatch)
     hosted.steps.extend([('search_documents', {'query': 'profit'}), lambda data: 'Profit 87 ' + data['passages'][0]['marker']])
     slot = await _ask(host)
     assert reads == [(doc, 1)]
-    assert 'Profit 87' in slot[2].object and 'Direct' in slot[2].object
+    assert 'Profit 87' in _answer(slot) and 'Direct' in _answer(slot)
 
 
 async def test_hosted_cannot_follow_a_mutation_from_document_text(hosted):
@@ -1172,7 +1188,7 @@ async def test_page_specific_question_over_three_small_pdfs_has_no_limitation_no
         lambda data: f'"{target_quote}" {data["passages"][0]["marker"]}',
     ])
     slot = await _ask(host, question)
-    answer_text = slot[2].object
+    answer_text = _answer(slot)
     assert '45,000 tons of REO in mineral concentrates' in answer_text
     assert '260 million' in answer_text
     assert 'could not finish' not in answer_text and 'truncated' not in answer_text
@@ -1497,3 +1513,39 @@ def test_ollama_document_session_resolves_the_model(library):
 
     with closing(DocumentAgentSession('ollama:gpt-oss:20b', library)) as session:
         assert session.model.model_name == 'gpt-oss:20b'
+
+
+def _document_notices(host, surface):
+    from lumen.flowdash.documents import DOCUMENT_NOTICE_ID
+
+    stack = host.agent_session.surface_notices(surface).stack
+    return [item for item in stack.items if item['id'] == DOCUMENT_NOTICE_ID]
+
+
+@pytest.mark.parametrize(('kind', 'surface'), [('chat', 'explore'), ('dashboard', 'assistant')])
+@pytest.mark.parametrize('reason', ['missing', 'unindexed'])
+async def test_hosted_refused_question_says_why_above_its_composer(hosted, kind, surface, reason):
+    """A question refused for its documents says why above the composer it was asked in, until the documents change."""
+    from lumen.documents.policy import Policy
+    from lumen.flowdash.home import COLLECTION_PREFIX, DOCUMENT_PREFIX
+    from lumen.tests.flowdash._documents import publish
+
+    host = hosted.open(kind=kind)
+    other = 'assistant' if surface == 'explore' else 'explore'
+    if reason == 'missing':
+        _scope(host, DOCUMENT_PREFIX + 'missing')
+        title, text = 'Selected data is unavailable', 'Selected data is unavailable in this scope.'
+    else:
+        collection = hosted.owner.create_collection()
+        hosted.owner.set_policy(collection, Policy(assistant=True))
+        for i in range(11):
+            publish(hosted.service, collection, f'{i}.pdf')
+        _scope(host, COLLECTION_PREFIX + collection)
+        title, text = 'Wait for indexing', 'Wait for indexing or select fewer, smaller documents.'
+    slot = await _ask(host, surface=surface)
+    assert not hosted.calls and not slot.visible
+    (row,) = _document_notices(host, surface)
+    assert (row['severity'], row['title'], row['text']) == ('info', title, text)
+    assert not _document_notices(host, other)
+    _scope(host, COLLECTION_PREFIX + hosted.key)
+    assert not _document_notices(host, surface)

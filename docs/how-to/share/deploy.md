@@ -97,7 +97,7 @@ ENV PATH="/opt/venv/bin:${PATH}"
 # Add only the connector or database extras your project needs (for example
 # 'lumen[sql]', or 'panel-flowdash[sql]' and 'psycopg[binary]' for FLOWDASH_DATABASE_URL).
 RUN pip install --no-cache-dir \
-    "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@b64ec738b07e88d8e6e92a2b714bb6f8412f15c5" \
+    "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@977a961de02ea3db9c0b8cd5e38f38061610cb48" \
     "lumen @ git+https://github.com/holoviz/lumen@branch_2.0"
 
 FROM python:3.14-slim
