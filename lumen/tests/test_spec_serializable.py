@@ -34,6 +34,12 @@ class CachedMarkdown(pui.Markdown):
 
     cache = param.Integer(default=0, serializable=False)
 
+    # A subclass takes part in pn.panel's dispatch, where it would render other tests'
+    # strings; None still lets the specs construct it by name
+    @classmethod
+    def applies(cls, obj):
+        return None
+
 
 class CachedOperation(param.ParameterizedFunction):
 
