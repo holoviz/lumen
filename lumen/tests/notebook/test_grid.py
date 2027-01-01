@@ -1,6 +1,8 @@
 import runpy
+import sys
 
 import holoviews as hv
+import nbformat
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,7 +15,10 @@ pytest.importorskip("pydantic_ai")
 from pydantic_ai.messages import TextPart, ToolCallPart
 
 from lumen import read
+from lumen.notebook import Answer, chat
+from lumen.pipeline import Pipeline
 from lumen.tests.notebook._scripted import Scripted
+from lumen.views import hvPlotView
 
 
 @pytest.fixture
@@ -24,14 +29,18 @@ def air():
     )
 
 
-def _ask(grid, *queries):
+def _model(*queries):
     calls = [[ToolCallPart("describe_table", {"table": "air"})]]
     for i, sql in enumerate(queries):
         calls.extend([
             [ToolCallPart("add_sql", {"source": "data", "name": f"temperatures_{i}", "sql": sql})],
             [TextPart("Air temperature.")],
         ])
-    return read(grid).ask("Map the mean air temperature", llm=Scripted(*calls).model)
+    return Scripted(*calls).model
+
+
+def _ask(grid, *queries):
+    return read(grid).ask("Map the mean air temperature", llm=_model(*queries))
 
 
 def test_mean_grid_preserves_cells_and_refines_to_daily_frames(air, tmp_path):
@@ -66,6 +75,79 @@ def test_mean_grid_preserves_cells_and_refines_to_daily_frames(air, tmp_path):
     replay = rebuilt.get_panel().object
     assert isinstance(replay, hv.DynamicMap) and len(replay.kdims[0].values) == 3
     np.testing.assert_array_equal(replay[replay.kdims[0].values[-1]].dimension_values(2, flat=False), air.air[-1, ::-1])
+
+
+def test_grid_card_ignores_missing_slider_dimension(air):
+    pipeline = Pipeline(source=read(air.isel(time=0, drop=True)), table="air")
+    view = hvPlotView(pipeline=pipeline, kind="quadmesh", x="lon", y="lat", z="air")
+    answer = Answer(question="Map air", view=view, status="success")
+    spec = yaml.safe_load(answer._chart_spec()[1])
+    edited = answer.with_spec({**spec, "groupby": ["missing"]})
+    edited.__panel__().get_root()
+    assert isinstance(edited.chart, hv.QuadMesh)
+
+
+def test_grid_tweak_explores_the_query_result(air):
+    answer = _ask(air, "SELECT lat, lon, time, air - 5 AS change FROM air")
+    explorer = answer.tweak()
+    assert (explorer.kind, explorer.x, explorer.y) == ("quadmesh", "lon", "lat")
+    chart = explorer.hvplot()
+    assert isinstance(chart, hv.DynamicMap)
+    last = chart[chart.kdims[0].values[-1]]
+    np.testing.assert_array_equal(last.dimension_values(2, flat=False), air.air[-1, ::-1] - 5)
+
+
+def test_chat_notebook_rebuilds_grid(air):
+    conversation = chat(air, llm=_model("SELECT lat, lon, AVG(air) AS mean_air FROM air GROUP BY lat, lon"))
+    answer = conversation.ask("Map mean air")
+    assert isinstance(answer.chart, hv.QuadMesh)
+    notebook = nbformat.reads(conversation.to_notebook(), as_version=4)
+    namespace = {}
+    for cell in notebook.cells:
+        if cell.cell_type == "code":
+            exec(cell.source, namespace)
+    chart = namespace["view"].get_panel().object
+    assert isinstance(chart, hv.QuadMesh)
+    np.testing.assert_array_equal(chart.dimension_values(2, flat=False), air.air.mean("time")[::-1])
+
+
+@pytest.mark.parametrize("name", ["year", "month", "day", "date"])
+def test_only_measure_is_not_a_time_axis(air, name):
+    answer = _ask(air, f'SELECT lat, lon, 2020 AS "{name}" FROM air GROUP BY lat, lon')
+    assert isinstance(answer.chart, hv.QuadMesh)
+    assert answer.ds[name].dims == ("lat", "lon")
+    np.testing.assert_array_equal(answer.ds[name], 2020)
+
+
+def test_static_grid_without_matplotlib_keeps_the_answer(air, monkeypatch):
+    answer = _ask(air, "SELECT * FROM air")
+    renderer = hv.renderer
+
+    def without_matplotlib(backend):
+        if backend == "matplotlib":
+            raise ImportError("No Matplotlib renderer")
+        return renderer(backend)
+
+    monkeypatch.setattr(hv, "renderer", without_matplotlib)
+    bundle = answer._repr_mimebundle_()
+    assert "image/png" not in bundle
+    assert "Air temperature." in bundle["text/html"]
+
+
+@pytest.mark.parametrize("overlay", [{"coastline": True}, {"tiles": "OSM"}])
+def test_static_grid_with_map_overlay(air, monkeypatch, overlay):
+    pytest.importorskip("geoviews")
+    from cartopy.feature import NaturalEarthFeature
+    from cartopy.io.img_tiles import GoogleTiles
+
+    # Keep the test offline and ensure the PNG doesn't request web tiles.
+    monkeypatch.setattr(NaturalEarthFeature, "geometries", lambda self: iter(()))
+    monkeypatch.setattr(GoogleTiles, "image_for_domain", lambda *args: pytest.fail("requested tiles"))
+    answer = _ask(air, "SELECT lat, lon, AVG(air) AS mean_air FROM air GROUP BY lat, lon")
+    spec = yaml.safe_load(answer._chart_spec()[1])
+    edited = answer.with_spec({**spec, "geo": True, **overlay})
+    assert isinstance(edited.chart, hv.Overlay)
+    assert edited._chart_bundle()["image/png"]
 
 
 @pytest.mark.parametrize("sql", [
@@ -104,6 +186,16 @@ def test_calendar_and_single_step(air, calendar):
     single = _ask(grid.isel(time=[0]), "SELECT * FROM air")
     assert isinstance(single.chart, hv.QuadMesh)
     assert single.ds.sizes["time"] == 1 and "slider" not in single._text
+
+
+def test_large_grid_without_datashader_explains_how_to_rasterize(air, monkeypatch):
+    from lumen.notebook import _grid
+
+    monkeypatch.setitem(sys.modules, "datashader", None)
+    monkeypatch.setattr(_grid, "GRID_RASTERIZE_CELLS", 11)
+    answer = _ask(air, "SELECT * FROM air")
+    assert not answer.view.kwargs["rasterize"]
+    assert "Install datashader" in answer._cap_note
 
 
 def test_rasterization_counts_cells_per_frame_and_keeps_all_rows(air, monkeypatch):

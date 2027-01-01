@@ -747,6 +747,9 @@ async def test_answer_code_explains_joined_grids_after_a_chat_follow_up():
     follow_up = await conversation.aask("Only the warm ones")
     with pytest.raises(ValueError, match="joins xarray data"):
         _ = follow_up.code
+    cells = json.loads(conversation.to_notebook())["cells"]
+    assert [cell["cell_type"] for cell in cells] == ["code", "markdown", "markdown"]
+    assert "Warm." in "".join(cells[-1]["source"])
 
 
 class FakeShell:

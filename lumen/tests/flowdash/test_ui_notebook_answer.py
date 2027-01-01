@@ -50,7 +50,7 @@ def test_grid_answer_steps_through_time(page):
         [TextPart("Air temperature (K) for January 1 to 3, 2014.")],
     )
     answer = read(grid).ask("Map the air temperature over time", llm=model.model)
-    serve_component(page, answer.__panel__())
+    messages, _ = serve_component(page, answer.__panel__())
     expect(page.get_by_text("Air temperature (K)", exact=False).first).to_be_visible()
     slider = page.get_by_role("slider")
     expect(slider).to_be_visible()
@@ -60,6 +60,7 @@ def test_grid_answer_steps_through_time(page):
     slider.press("End")
     expect(page.get_by_text("2014-01-03", exact=False).first).to_be_visible()
     wait_until(lambda: canvas.screenshot() != first, page=page)
+    assert not [m.text for m in messages if m.type == "error" and "favicon" not in m.text]
 
 
 def test_answer_card_and_selection_show_markup_and_math_as_typed(page):

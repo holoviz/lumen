@@ -202,6 +202,7 @@ openpyxl = ">=3.1"
 obstore = ">=0.8"
 
 [feature.xarray.dependencies]
+matplotlib-base = ">=3.4"
 xarray = "*"
 netcdf4 = "*"
 zarr = "*"

@@ -19,6 +19,10 @@ from ..views import hvPlotView
 GRID_RASTERIZE_CELLS = 250_000
 
 
+def large_grid(rows: int, steps: int) -> bool:
+    return rows > GRID_RASTERIZE_CELLS * steps
+
+
 def _calendar_dates(dataset, name: str, column: pd.Series) -> dict:
     """Look up CF dates by the timestamps or offsets xarray-sql gave the engine."""
     import xarray as xr
@@ -58,13 +62,15 @@ class Grid:
             return None
         # SQL can replace time with a key such as CAST(time AS DATE) AS day.
         time = None
-        for name in frame.columns.drop([x, y]):
-            kind = pd.api.types.infer_dtype(frame[name])
-            if kind == "date":
-                frame = frame.assign(**{name: pd.to_datetime(frame[name])})
-            if kind in ("date", "datetime", "datetime64") or name.lower() in ("time", "valid_time", "date", "day", "month", "year"):
-                time = name
-                break
+        candidates = frame.columns.drop([x, y])
+        if len(candidates) > 1:  # Leave at least one column for the cell values.
+            for name in candidates:
+                kind = pd.api.types.infer_dtype(frame[name])
+                if kind == "date":
+                    frame = frame.assign(**{name: pd.to_datetime(frame[name])})
+                if kind in ("date", "datetime", "datetime64") or name.lower() in ("time", "valid_time", "date", "day", "month", "year"):
+                    time = name
+                    break
         if set(dims.values()) - {x, y, time}:
             # Keep higher-dimensional results on the source's native dataset path.
             return None
@@ -107,8 +113,7 @@ class Grid:
         # Pivot the answer's exact rows, including derived axes. Re-running the
         # source SQL can collapse dates that weren't dimensions of the input.
         pipeline = Pipeline(source=InMemorySource(tables={"grid": frame}), table="grid")
-        large = len(frame) // steps > GRID_RASTERIZE_CELLS
-        rasterize = large and importlib.util.find_spec("datashader") is not None
+        rasterize = large_grid(len(frame), steps) and importlib.util.find_spec("datashader") is not None
         return hvPlotView(
             pipeline=pipeline, kind="quadmesh", x=self.x, y=self.y, z=measures[0],
             groupby=[self.time] if steps > 1 else [], rasterize=rasterize, height=400, responsive=True,

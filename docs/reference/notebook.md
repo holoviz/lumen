@@ -253,7 +253,7 @@ daily = mean_air.refine("Map the daily means with a slider over the five days")
 2. The model can use `lat` and `lon` to plot points.
 3. The chart shows one mean per cell. Use the slider in the follow-up to compare February 24 to 28.
 
-For an xarray Dataset, Lumen draws an hvPlot quadmesh when the query returns both spatial dimensions (`lon` and `lat`, `longitude` and `latitude`, or `x` and `y`) and one numeric value per cell. A time axis with more than one step adds a slider. Static output shows the first step. If rows are missing, repeated or cut off at `max_rows`, Lumen keeps the rows in `answer.pipeline.data` instead of drawing a partial grid.
+For an xarray Dataset, Lumen draws an hvPlot quadmesh when the query returns both spatial dimensions (`lon` and `lat`, `longitude` and `latitude`, or `x` and `y`) and one numeric value per cell. A time axis with more than one step adds a slider. If rows are missing, repeated or cut off at `max_rows`, Lumen keeps the rows in `answer.pipeline.data` instead of drawing a partial grid.
 
 With datashader installed, Lumen rasterizes frames above 250,000 cells at screen resolution. This only changes how the chart is drawn. `answer.ds` keeps every cell, and `answer.export("temperature")` saves the query result with the chart.
 
@@ -303,11 +303,11 @@ Files, globs and URLs stay on disk and are queried in place, so `lumen.read({"sa
 |-----------|--------------|
 | JupyterLab, Notebook 7 | The interactive card: answer, chart and an expandable SQL section |
 | Google Colab | The interactive card. Panel warns that `jupyter_bokeh` is missing; the card still works without it. With panel-material-ui 0.16.7 or earlier the card stays light in Colab's dark theme |
-| VS Code | The interactive card once `jupyter_bokeh` is installed in the kernel's environment. Without it, Panel prints an install hint and you get the answer, the Vega-Lite chart and the SQL as plain outputs |
+| VS Code | The interactive card once `jupyter_bokeh` is installed in the kernel's environment. Without it, Panel prints an install hint and you get the answer, the chart (when available) and the SQL as plain outputs |
 | marimo | A static card with the answer, a PNG and the SQL. Pick the Vega-Lite output in the cell's output menu for the interactive chart |
 | Python REPL or script | Echoing `answer` shows its status and first line; `answer.value` and `answer.sql` hold the full text |
 
-The PNG and plain-output fallbacks cover Vega-Lite charts only. An hvPlot chart shows in the interactive card and nowhere else.
+Vega-Lite charts have a PNG fallback. With Matplotlib installed (included in `lumen[xarray]`), hvPlot grids also have a PNG fallback showing the first step when there is a slider. Other hvPlot charts appear only in the interactive card.
 
 For VS Code, install the widget bridge into the same environment as the kernel:
 
