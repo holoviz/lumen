@@ -774,6 +774,12 @@ def test_data_rechecks_the_publication_on_a_viewer_error(service, change):
     class Reader(pn.ui.Str):
         page = param.Integer(default=1)
 
+        # A subclass takes part in pn.panel's dispatch until it is collected, where it
+        # would render other tests' objects; None still lets the test construct it
+        @classmethod
+        def applies(cls, obj):
+            return None
+
         def on_load_error(self, callback):
             self.report_error = callback
 
