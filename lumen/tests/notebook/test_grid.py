@@ -2,7 +2,6 @@ import runpy
 import sys
 
 import holoviews as hv
-import nbformat
 import numpy as np
 import pandas as pd
 import pytest
@@ -98,6 +97,7 @@ def test_grid_tweak_explores_the_query_result(air):
 
 
 def test_chat_notebook_rebuilds_grid(air):
+    nbformat = pytest.importorskip("nbformat")
     conversation = chat(air, llm=_model("SELECT lat, lon, AVG(air) AS mean_air FROM air GROUP BY lat, lon"))
     answer = conversation.ask("Map mean air")
     assert isinstance(answer.chart, hv.QuadMesh)
