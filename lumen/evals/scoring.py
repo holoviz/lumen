@@ -148,10 +148,11 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
             )
         if expected.turn_tables is not None:
             checks["turn_tables"] = len(ctx.output.turns) == len(expected.turn_tables) and all(
-                table in (turn.sql or "").lower() for turn, table in zip(ctx.output.turns, expected.turn_tables, strict=True)
+                table.lower() in (turn.sql or "").lower() for turn, table in zip(ctx.output.turns, expected.turn_tables, strict=True)
             )
         if expected.sql_contains is not None:
-            checks["sql_contains"] = all(fragment in (last.sql or "").lower() for fragment in expected.sql_contains)
+            sql = (last.sql or "").lower()
+            checks["sql_contains"] = all(fragment.lower() in sql for fragment in expected.sql_contains)
         if expected.turn_planner_actors is not None:
             checks["planner_actors"] = len(ctx.output.turns) == len(expected.turn_planner_actors) and all(
                 set(turn.planner_actors or []) == set(actors)
