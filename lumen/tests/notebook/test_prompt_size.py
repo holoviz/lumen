@@ -45,6 +45,20 @@ def prefix(info) -> int:
     return len(info.instructions or "") + len(json.dumps(tools))
 
 
+def first_difference(infos) -> str:
+    """Where the first request whose prefix differs from the first request's departs from it, or ``""``."""
+    prefixes = [
+        (info.instructions or "") + "\n" + json.dumps([t.parameters_json_schema for t in info.function_tools])
+        for info in infos
+    ]
+    for n, other in enumerate(prefixes[1:], 1):
+        if other != prefixes[0]:
+            at = next((i for i, (a, b) in enumerate(zip(prefixes[0], other)) if a != b), min(len(prefixes[0]), len(other)))
+            start = max(at - 80, 0)
+            return f"request {n} departs at {at}:\n  first: {prefixes[0][start:at + 400]!r}\n  then:  {other[start:at + 400]!r}"
+    return ""
+
+
 async def ask_with(tables):
     source = DuckDBSource(uri=":memory:", tables=tables)
     model = Sizing(*CHART_TURN)
@@ -65,7 +79,7 @@ async def test_a_simple_question_sends_only_the_tools_and_instructions_a_noteboo
         assert {tool.name for tool in info.function_tools} == NOTEBOOK_TOOLS
         assert prefix(info) < PREFIX_BUDGET, prefix(info)
     # The same prefix on every request of the turn, so providers keep it cached
-    assert len({(info.instructions, json.dumps([t.parameters_json_schema for t in info.function_tools])) for info in infos}) == 1
+    assert not first_difference(infos), first_difference(infos)
     for dashboard_only in ("add_metric", "add_map", "add_row_map", "add_text", "@name"):
         assert dashboard_only not in infos[0].instructions
 
