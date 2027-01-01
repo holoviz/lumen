@@ -1195,20 +1195,26 @@ def detect_file_encoding(file_obj: Path | str | io.BytesIO | io.StringIO | bytes
     # pull it in, only the ai extra does.
     try:
         import chardet
-        result = chardet.detect(data)
     except ImportError:
         return _western_encoding(data)
-    encoding = result.get('encoding')
-    # A short sample with a few accented bytes fits many single-byte code pages equally
-    # badly; chardet then picks one almost at random, so a weak guess falls back to the
-    # Western default instead.
-    if not encoding or (result.get('confidence') or 0) < 0.5:
+    detect_all = getattr(chardet, 'detect_all', None)
+    candidates = (detect_all(data) if detect_all else None) or [chardet.detect(data)]
+    top = candidates[0]
+    encoding = (top.get('encoding') or '').lower()
+    if not encoding:
         return _western_encoding(data)
-    if encoding.lower() == 'ascii':
-        return 'utf-8'
-    if encoding.lower() == 'iso-8859-1':
-        return 'latin-1'
-    return encoding.lower()
+    # A short Western sample with a few accented bytes fits several single-byte code
+    # pages equally well, and chardet breaks the tie almost at random (e.g. Baltic
+    # iso8859-4 for "Doña"). Prefer the Western default whenever it is in a near tie.
+    top_confidence = top.get('confidence') or 0
+    for candidate in candidates:
+        name = (candidate.get('encoding') or '').lower()
+        if name in _WESTERN_ENCODINGS and (candidate.get('confidence') or 0) >= 0.9 * top_confidence:
+            return _western_encoding(data)
+    return encoding
+
+
+_WESTERN_ENCODINGS = {'windows-1252', 'cp1252', 'iso-8859-1', 'iso8859-1', 'latin-1'}
 
 
 def _western_encoding(data: bytes) -> str:
@@ -1218,6 +1224,7 @@ def _western_encoding(data: bytes) -> str:
     except UnicodeDecodeError:
         return 'latin-1'
     return 'cp1252'
+
 
 def _set_backend_opts(element, cur_opts, compat_opts):
     """Utility to make it possible to serialize hvPlot generated plots"""
