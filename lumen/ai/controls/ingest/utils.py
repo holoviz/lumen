@@ -7,6 +7,7 @@ import json
 import re
 import zipfile
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlparse
 
@@ -73,6 +74,48 @@ def extract_filename_from_url(url: str) -> tuple[str, bool]:
         return filename, True
 
     return filename, False
+
+
+def unique_document_filename(filename: str, existing: Iterable[str]) -> str:
+    """Return a unique document filename by appending a numeric suffix on collision."""
+    existing_set = set(existing)
+    if filename not in existing_set:
+        return filename
+
+    if "." in filename:
+        stem, ext = filename.rsplit(".", 1)
+        suffix = f".{ext}"
+    else:
+        stem, suffix = filename, ""
+
+    counter = 1
+    candidate = f"{stem}_{counter}{suffix}"
+    while candidate in existing_set:
+        counter += 1
+        candidate = f"{stem}_{counter}{suffix}"
+    return candidate
+
+
+def extract_metadata_content(file_obj: io.BytesIO | io.StringIO, extension: str) -> str:
+    """Extract readable text content from a metadata or document stream."""
+    file_obj.seek(0)
+    ext = extension.lstrip(".").lower()
+    if ext in ("md", "txt", "yaml", "yml", "json"):
+        raw = file_obj.read()
+        if isinstance(raw, bytes):
+            encoding = detect_file_encoding(raw)
+            content = raw.decode(encoding, errors="replace")
+        else:
+            content = raw
+        if ext == "json":
+            try:
+                return json.dumps(json.loads(content), indent=2)
+            except json.JSONDecodeError:
+                return content
+        return content
+    from ...config import get_markitdown
+
+    return get_markitdown().convert_stream(file_obj, file_extension=ext).text_content
 
 
 def extract_filename_from_headers(
