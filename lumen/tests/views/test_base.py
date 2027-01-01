@@ -21,8 +21,8 @@ from lumen.state import state
 from lumen.tests.utils import Polygon, gpd, requires_geopandas
 from lumen.variables.base import Variables
 from lumen.views.base import (
-    DeckGLView, Table, VegaLiteView, View, _force_light_theme, hvOverlayView,
-    hvPlotView,
+    DeckGLView, IndicatorView, Table, VegaLiteView, View, _force_light_theme,
+    hvOverlayView, hvPlotView,
 )
 
 # duckdb is a core dependency but the minimal test-core env omits it, and the
@@ -42,6 +42,16 @@ requires_geoviews = pytest.mark.skipif(
 
 def test_resolve_module_type():
     assert View._get_type('lumen.views.base.View') is View
+
+
+@pytest.mark.parametrize('latest, expected', [(pd.NA, None), (0, 0)])
+def test_indicator_nullable_integer(latest, expected):
+    df = pd.DataFrame({'power': pd.Series([125, latest], dtype='Int64')})
+    source = InMemorySource(tables={'turbines': df})
+    pipeline = Pipeline(source=source, table='turbines')
+    view = IndicatorView(pipeline=pipeline, field='power', indicator='number')
+
+    assert view.get_panel().value == expected
 
 
 def test_view_hvplot_limit(set_root):
