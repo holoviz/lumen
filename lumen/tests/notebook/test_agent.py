@@ -291,7 +291,7 @@ assert "lumen.notebook.magic" not in sys.modules
     subprocess.run([sys.executable, "-c", code], check=True, timeout=90)
 
 
-def test_grid_questions_run_on_the_agent_and_explain_the_chart_limit():
+def test_grid_aggregate_without_dimensions_stays_a_table():
     xr = pytest.importorskip("xarray")
     pytest.importorskip("xarray_sql")
     from lumen import read
@@ -303,7 +303,8 @@ def test_grid_questions_run_on_the_agent_and_explain_the_chart_limit():
         [TextPart("Mean 4.5.")],
     )
     answer = grid.ask("Mean temperature?", llm=model.model)
-    assert answer.status == "success" and "Grid charts are not available" in answer.value
+    assert answer.status == "success" and answer.value == "Mean 4.5."
+    assert answer.chart is None and answer.ds is None
     assert answer.pipeline.data.iloc[0, 0] == 4.5
 
 

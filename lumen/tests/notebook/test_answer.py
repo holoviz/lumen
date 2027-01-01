@@ -1886,7 +1886,9 @@ def test_a_map_with_a_time_slider_says_so_and_a_rasterized_grid_is_not_called_po
     pipeline = Pipeline(source=read({"grid": frame}), table="grid")
     view = hvPlotView(pipeline=pipeline, kind="quadmesh", x="lon", y="lat", z="v", groupby=["time"], rasterize=True)
     answer = Answer(question="?", status="success", pipeline=pipeline, view=view)
-    assert answer._cap_note == "The chart has a slider over 3 time steps."
+    assert "12 grid cells at screen resolution" in answer._cap_note
+    assert "slider over 3 time steps" in answer._cap_note
+    assert "points" not in answer._cap_note
 
 
 def test_records_turn_every_missing_value_into_null():

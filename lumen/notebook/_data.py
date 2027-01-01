@@ -24,6 +24,7 @@ from ..sources.xarray_sql import XArraySQLSource
 from ..transforms.sql import SQLLimit
 from ..util import as_pandas, in_kernel as _in_kernel, is_geodataframe
 from ..views import View
+from ._grid import Grid
 from .export import (
     _table_files, _write_table_files, format_output, make_preamble,
 )
@@ -122,11 +123,15 @@ class DataMixin:
     def ds(self) -> Any:
         """
         The answer's data as an xarray Dataset, for an answer about a grid,
-        or None otherwise. xarray-sql builds it from the answer's query,
-        so it keeps the grid's dimensions instead of a long table.
+        or None otherwise. A grid includes the time axis even when SQL
+        derived it, for example by grouping observations by day.
         """
         if self.pipeline is None or not isinstance(self.pipeline.source, XArraySQLSource):
             return None
+        if self.truncated_at is not None:
+            return None
+        if (grid := Grid.from_pipeline(self.pipeline)) is not None:
+            return grid.dataset() if grid.complete() else None
         return self.pipeline.get_dataset()
 
     @property
@@ -328,6 +333,15 @@ class DataMixin:
                 "in memory, so they cannot be rebuilt from a spec. Read the xarray data on its "
                 "own for answer.code and answer.export."
             )
+        if (
+            self.view is not None and self.pipeline is not None and self.view.pipeline is not self.pipeline
+            and isinstance(self.pipeline.source, XArraySQLSource)
+        ):
+            # In-memory xarray sources have no URI to reopen. Export only the result rows.
+            source = DuckDBSource.from_df({"grid": self.view.pipeline.data})
+            pipeline = Pipeline(source=source, table="grid")
+            settings = {k: v for k, v in self.view.to_spec().items() if k not in ("pipeline", "type")}
+            return type(self.view)(pipeline=pipeline, **settings)
         return self.view if self.view is not None else self.pipeline
 
     @property
