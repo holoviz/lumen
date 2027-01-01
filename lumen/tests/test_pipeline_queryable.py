@@ -24,7 +24,7 @@ from panel_flowdash.queryable import (
 
 from lumen.data.predicates import (
     And, Between, Compare, Contains, Eq, In, Not, Or, PredicateError, Within,
-    compile_predicate,
+    compile_predicate, from_lumen_condition,
 )
 from lumen.pipeline import Pipeline
 from lumen.sources.base import InMemorySource
@@ -570,6 +570,148 @@ class TestAggregationAndMetricPushdown:
             filtered, unapplied = p.apply_filters(filters)
             assert unapplied == []
             assert sorted(filtered.to_frame()["total"].to_list()) == expected
+
+    def _monthly(self, dimension="month", **columns):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "ts": pd.to_datetime(["2025-01-05", "2025-01-20", "2025-02-10"]),
+            "state": ["TX", "TX", "CA"],
+            "v": [10, 20, 40],
+            **columns,
+        })
+        monthly = MetricAggregate(
+            dimensions=[(dimension, "DATE_TRUNC('month', ts)")],
+            measures=[("total", "SUM(v)")],
+            columns=list(df.columns),
+            temporal=[dimension],
+            read="duckdb",
+            write="duckdb",
+        )
+        return Pipeline(source=DuckDBSource.from_df({"t": df}), table="t", sql_transforms=[monthly])
+
+    @staticmethod
+    def _totals(pipeline, dimension="month"):
+        df = pipeline.to_frame()
+        return {month.month: total for month, total in zip(df[dimension], df["total"], strict=True)}
+
+    @pytest.mark.parametrize("dimension", ["month", "ts"])
+    @pytest.mark.parametrize("build, expected", [
+        (lambda jan, feb, whole_jan: Or((jan, feb)), {1: 20, 2: 40}),
+        (lambda jan, feb, whole_jan: Not(jan), {1: 10, 2: 40}),
+        (lambda jan, feb, whole_jan: Not(Not(jan)), {1: 20}),
+        (lambda jan, feb, whole_jan: Or((Eq("state", "CA"), jan)), {1: 20, 2: 40}),
+        (lambda jan, feb, whole_jan: Or((whole_jan, feb)), {1: 30, 2: 40}),
+        (lambda jan, feb, whole_jan: Or((whole_jan, Compare("total", ">", 35))), {1: 30, 2: 40}),
+        (lambda jan, feb, whole_jan: Or((Compare("total", ">", 35), Compare("total", "<", 5))), {2: 40}),
+    ], ids=["ranges", "not", "double-not", "other-column", "bucket", "bucket-or-measure", "measure"])
+    def test_or_and_not_on_a_metric_filter_like_their_members(self, dimension, build, expected):
+        jan = Between(dimension, dt.datetime(2025, 1, 10), dt.datetime(2025, 1, 31))
+        feb = Between(dimension, dt.datetime(2025, 2, 5), dt.datetime(2025, 2, 28))
+        whole_jan = Eq(dimension, dt.datetime(2025, 1, 1))
+        filtered, unapplied = self._monthly(dimension).apply_filters([build(jan, feb, whole_jan)])
+        assert unapplied == []
+        assert self._totals(filtered, dimension) == expected
+
+    def test_list_of_ranges_on_a_metric_keeps_each_month(self):
+        ranges = [
+            (dt.datetime(2025, 1, 10), dt.datetime(2025, 1, 31)),
+            (dt.datetime(2025, 2, 5), dt.datetime(2025, 2, 28)),
+        ]
+        filtered, unapplied = self._monthly().apply_filters([from_lumen_condition("month", ranges)])
+        assert unapplied == []
+        assert self._totals(filtered) == {1: 20, 2: 40}
+
+    def test_or_on_a_metric_keeps_a_column_with_the_internal_name(self):
+        days = pd.to_datetime(["2025-04-01", "2025-04-02", "2025-04-03"])
+        jan = Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 1, 31))
+        filtered, unapplied = self._monthly(__rows_month=days).apply_filters(
+            [Or((Eq("__rows_month", dt.datetime(2025, 4, 3)), jan))]
+        )
+        assert unapplied == []
+        assert self._totals(filtered) == {1: 20, 2: 40}
+
+    @pytest.mark.parametrize("member, column", [
+        (Eq("state", "CA"), "state"),
+        (Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 1, 31)), "month"),
+    ], ids=["other-column", "range"])
+    def test_or_of_rows_and_a_measure_is_reported(self, member, column):
+        over = Compare("total", ">", 35)
+        for predicate in (Or((member, over)), Not(And((member, over)))):
+            filtered, unapplied = self._monthly().apply_filters([predicate])
+            assert [u.column for u in unapplied] == [column]
+            assert "rows with a filter on an aggregated column" in unapplied[0].reason
+            assert self._totals(filtered) == {1: 30, 2: 40}
+
+    @pytest.mark.parametrize("sql", [
+        "SELECT ts, month, v FROM base",
+        "SELECT ts, month, v FROM base LIMIT 10",
+    ], ids=["select", "limit"])
+    @pytest.mark.parametrize("build, expected", [
+        (lambda jan, feb: jan, {1: 20}),
+        (lambda jan, feb: Or((jan, feb)), {1: 20, 2: 40}),
+        (lambda jan, feb: Not(jan), {1: 10, 2: 40}),
+    ], ids=["range", "ranges", "not"])
+    def test_or_and_ranges_on_a_metric_ignore_a_source_column_with_its_name(self, sql, build, expected):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({
+            "ts": pd.to_datetime(["2025-01-05", "2025-01-20", "2025-02-10"]),
+            "month": pd.to_datetime(["2025-01-01", "2025-01-01", "2025-02-01"]),
+            "v": [10, 20, 40],
+        })
+        source = DuckDBSource.from_df({"base": df})
+        source.tables = {**source.tables, "t": sql}
+        monthly = MetricAggregate(
+            dimensions=[("month", "DATE_TRUNC('month', ts)")], measures=[("total", "SUM(v)")],
+            columns=list(df.columns), temporal=["month"], read="duckdb", write="duckdb",
+        )
+        jan = Between("month", dt.datetime(2025, 1, 10), dt.datetime(2025, 1, 31))
+        feb = Between("month", dt.datetime(2025, 2, 5), dt.datetime(2025, 2, 28))
+        filtered, unapplied = Pipeline(source=source, table="t", sql_transforms=[monthly]).apply_filters([build(jan, feb)])
+        assert unapplied == []
+        assert self._totals(filtered) == expected
+
+    def test_or_on_a_metric_picks_the_column_its_members_pick(self):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({"state": ["TX", "TX", "CA"], "region": ["a", "b", "b"], "kind": ["x", "y", "z"], "v": [10, 20, 40]})
+        source = DuckDBSource.from_df({"base": df})
+        source.tables = {**source.tables, "t": "SELECT state, region, kind, v FROM base"}
+        metric = MetricAggregate(
+            dimensions=[("region", "state")], measures=[("total", "SUM(v)")],
+            columns=list(df.columns), read="duckdb", write="duckdb",
+        )
+        pipeline = Pipeline(source=source, table="t", sql_transforms=[metric])
+        for predicate in (Eq("region", "a"), Or((Eq("region", "a"), Eq("kind", "other")))):
+            filtered, unapplied = pipeline.apply_filters([predicate])
+            assert unapplied == []
+            assert filtered.to_frame()["total"].to_list() == [10]
+
+    def _by_state(self):
+        pytest.importorskip("duckdb")
+        from lumen.sources.duckdb import DuckDBSource
+
+        df = pd.DataFrame({"state": ["TX", "TX", "CA"], "kind": ["a", "b", "a"], "v": [10, 20, 40]})
+        grouped = SQLGroupBy(by=["state"], aggregates={"SUM": "v"}, write="duckdb")
+        return Pipeline(source=DuckDBSource.from_df({"t": df}), table="t", sql_transforms=[grouped])
+
+    @pytest.mark.parametrize("predicate, expected", [
+        (Or((Eq("state", "CA"), Eq("kind", "b"))), [20, 40]),
+        (Not(And((Eq("state", "TX"), Eq("kind", "b")))), [10, 40]),
+    ], ids=["or", "not"])
+    def test_or_and_not_on_grouped_rows_filter_before_the_grouping(self, predicate, expected):
+        filtered, unapplied = self._by_state().apply_filters([predicate])
+        assert unapplied == []
+        assert sorted(filtered.to_frame()["v"].to_list()) == expected
+
+    def test_or_of_grouped_rows_and_an_aggregated_column_is_reported(self):
+        filtered, unapplied = self._by_state().apply_filters([Or((Eq("kind", "b"), Compare("v", ">", 35)))])
+        assert [u.column for u in unapplied] == ["kind"]
+        assert sorted(filtered.to_frame()["v"].to_list()) == [30, 40]
 
     def test_and_on_grouped_rows_filters_like_its_members(self):
         pytest.importorskip("duckdb")
