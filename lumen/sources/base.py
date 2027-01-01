@@ -1413,6 +1413,17 @@ class BaseSQLSource(Source):
             sql_expr = sql_transform.apply(sql_expr)
         return type(source)(**dict(source._init_args, sql_expr=sql_expr))
 
+    def _in_dialect(self, transform: SQLTransform) -> SQLTransform:
+        """
+        ``transform`` reading and writing the source's dialect, unless it
+        names one itself. It reads the SQL of the filter before it, which
+        quotes columns as the source does.
+        """
+        if transform.read or not self.dialect:
+            return transform
+        params = {p: v for p, v in transform.param.values().items() if p != 'name'}
+        return type(transform)(**dict(params, read=self.dialect, write=self.dialect))
+
     def _cast_to_supported_dtypes(self, df: pd.DataFrame, sample: int = 100) -> pd.DataFrame:
         """
         Convert decimal.Decimal values to float, as Bokeh's ColumnDataSource
@@ -1679,7 +1690,7 @@ class BaseSQLSource(Source):
 
         conditions = list(query.items())
         if conditions:
-            sql_filter = SQLFilter(conditions=conditions, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)
+            sql_filter = SQLFilter(conditions=conditions, read=self.dialect, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)
             sql_expr = sql_filter.apply(sql_expr)
 
         # Through execute_async rather than fetch, because a source with a

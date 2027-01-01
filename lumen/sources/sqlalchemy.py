@@ -463,10 +463,10 @@ class SQLAlchemySource(BaseSQLSource):
         conditions = list(query.items())
 
         if self.filter_in_sql:
-            sql_transforms = [SQLFilter(conditions=conditions, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)] + sql_transforms
+            sql_transforms = [SQLFilter(conditions=conditions, read=self.dialect, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)] + sql_transforms
 
         for st in sql_transforms:
-            sql_expr = st.apply(sql_expr)
+            sql_expr = self._in_dialect(st).apply(sql_expr)
 
         params = self.table_params.get(table, None)
         df = self.fetch(sql_expr, params)
@@ -496,10 +496,10 @@ class SQLAlchemySource(BaseSQLSource):
         conditions = list(query.items())
 
         if self.filter_in_sql:
-            sql_transforms = [SQLFilter(conditions=conditions, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)] + sql_transforms
+            sql_transforms = [SQLFilter(conditions=conditions, read=self.dialect, boolean_literals=self.dialect not in NO_BOOLEAN_LITERALS)] + sql_transforms
 
         for st in sql_transforms:
-            sql_expr = st.apply(sql_expr)
+            sql_expr = self._in_dialect(st).apply(sql_expr)
 
         params = self.table_params.get(table, None)
         return await self.execute_async(sql_expr, params)

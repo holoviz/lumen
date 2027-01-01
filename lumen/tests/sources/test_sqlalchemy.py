@@ -9,7 +9,8 @@ from unittest.mock import PropertyMock, patch
 import pandas as pd
 import pytest
 
-from lumen.transforms.sql import SQLGroupBy
+from lumen.sources.base import BaseSQLSource
+from lumen.transforms.sql import SQLColumns, SQLGroupBy
 
 try:
     from sqlalchemy import text
@@ -869,13 +870,46 @@ def test_sqlalchemy_missing_table_by_dialect(memory_source, dialect, message):
         assert memory_source.missing_table(Exception("syntax error at or near \"FORM\"")) is None
 
 
-@pytest.mark.parametrize("dialect, where", [("sqlite", '"D" = TRUE'), ("mssql", '"D" = 1'), ("oracle", '"D" IN (1, 0)')])
+@pytest.mark.parametrize("dialect, where", [("sqlite", '"D" = TRUE'), ("mssql", '[D] = 1'), ("oracle", '"D" IN (1, 0)')])
 def test_sqlalchemy_boolean_filter_uses_the_dialect_literals(sqlalchemy_source, dialect, where):
     value = [True, False] if dialect == "oracle" else True
     with patch.object(SQLAlchemySource, "dialect", new_callable=PropertyMock, return_value=dialect), \
          patch.object(SQLAlchemySource, "fetch", return_value=pd.DataFrame()) as fetch:
         sqlalchemy_source.get("test_sql", D=value)
     assert where in fetch.call_args[0][0]
+
+
+@pytest.mark.parametrize("value, where", [
+    ("foo1", "`C` = 'foo1'"), (["foo1", "foo2"], "`C` IN ('foo1', 'foo2')"), (("a", "b"), "`C` BETWEEN 'a' AND 'b'"),
+])
+def test_sqlalchemy_filter_quotes_columns_as_mysql_does(sqlalchemy_source, value, where):
+    # MySQL reads "C" as a string, so the filter would compare two constants and keep no rows
+    with patch.object(SQLAlchemySource, "dialect", new_callable=PropertyMock, return_value="mysql"), \
+         patch.object(SQLAlchemySource, "fetch", return_value=pd.DataFrame()) as fetch:
+        sqlalchemy_source.get("test_sql", C=value)
+    assert where in fetch.call_args[0][0]
+
+
+@pytest.mark.parametrize("dialect, expected", [
+    ("mysql", "SELECT A FROM (SELECT * FROM (SELECT * FROM mixed) AS subquery WHERE `C` = 'foo1') AS subquery"),
+    ("mssql", "SELECT A FROM (SELECT * FROM (SELECT * FROM mixed) AS subquery WHERE [C] = 'foo1') AS subquery"),
+])
+def test_sqlalchemy_transform_without_a_dialect_reads_the_filtered_query(sqlalchemy_source, dialect, expected):
+    transform = SQLColumns(columns=["A"])
+    with patch.object(SQLAlchemySource, "dialect", new_callable=PropertyMock, return_value=dialect), \
+         patch.object(SQLAlchemySource, "fetch", return_value=pd.DataFrame()) as fetch:
+        sqlalchemy_source.get("test_sql", C="foo1", sql_transforms=[transform])
+    assert fetch.call_args[0][0] == expected
+    assert transform.read is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("get_async", [SQLAlchemySource.get_async, BaseSQLSource.get_async])
+async def test_sqlalchemy_async_filter_quotes_columns_as_mysql_does(sqlalchemy_source, get_async):
+    with patch.object(SQLAlchemySource, "dialect", new_callable=PropertyMock, return_value="mysql"), \
+         patch.object(SQLAlchemySource, "execute_async", return_value=pd.DataFrame()) as execute:
+        await get_async(sqlalchemy_source, "test_sql", C="foo1")
+    assert "`C` = 'foo1'" in execute.call_args[0][0]
 
 
 def test_sqlite_memory_deadline_query_runs_on_the_calling_thread():
