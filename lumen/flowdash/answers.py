@@ -26,7 +26,6 @@ import param
 # panel.ui.Tooltip doesn't send hover or focus requests to Python.
 from panel.custom import Children, JSComponent
 from panel.util import edit_readonly
-from panel_agents.security import untrusted_markdown
 from panel_flowdash.ui.text import code_block, text_typography
 
 logger = logging.getLogger(__name__)
@@ -158,6 +157,21 @@ def _size_actions(header, actions, size: str, *, gap: str, reserve: bool) -> Non
     header.sx = {**header.sx, "gap": gap}
 
 
+def _short_location(citation) -> str:
+    """Where a citation sits, without internal locators such as ``pptx:slide-2/shape-2``."""
+    from ..documents.text import TextEvidence
+
+    if not isinstance(citation, TextEvidence):
+        return f"p. {citation.page}"
+    if citation.headings:
+        return " / ".join(citation.headings)
+    if citation.position and ":" in citation.locator:
+        return f"section {citation.position}"
+    if citation.locator:
+        return f"section {citation.locator}"
+    return ""
+
+
 def _inspector_meta(citation, document) -> str:
     """One short provenance line with no hashes or internal IDs."""
     from ..documents.text import TextEvidence
@@ -165,17 +179,12 @@ def _inspector_meta(citation, document) -> str:
     parts = [document.title]
     if alias := (document.alias or "").strip():
         parts.append(alias)
+    if location := _short_location(citation):
+        parts.append(location)
     if isinstance(citation, TextEvidence):
-        if citation.headings:
-            parts.append(" / ".join(citation.headings))
-        elif citation.position and ":" in citation.locator:
-            parts.append(f"section {citation.position}")
-        elif citation.locator:
-            parts.append(f"section {citation.locator}")
         if citation.cell:
             parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
     else:
-        parts.append(f"p. {citation.page}")
         if citation.cell:
             parts.append(f"table cell, row {citation.cell.row + 1}, column {citation.cell.column + 1}")
         elif citation.figure:
@@ -456,55 +465,197 @@ def attach_answers(app: t.Any) -> None:
         feed.page_actions.setdefault("navigate", navigate)
 
 
+_CHIP_CSS = """
+:host { display: inline-block; vertical-align: baseline; max-width: 100%; }
+button {
+  --c: var(--mui-palette-primary-main, #1976d2);
+  --on: var(--mui-palette-primary-contrastText, #fff);
+  --fg: color-mix(in srgb, var(--c) 55%, var(--mui-palette-text-primary, #000));
+  position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 2px;
+  box-sizing: border-box; min-width: 18px; height: 18px; padding: 0 4px; margin: 0;
+  border: 1px solid transparent; border-radius: 999px; cursor: pointer; vertical-align: baseline;
+  background: color-mix(in srgb, var(--c) 18%, transparent); color: var(--fg);
+  font-family: inherit; font-size: 0.6875rem; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums;
+}
+button:hover { border-color: var(--c); }
+button:focus-visible { outline: 2px solid var(--c); outline-offset: 1px; }
+button.active { background: var(--c); color: var(--on); }
+button.failed { --c: var(--mui-palette-error-main, #d32f2f); --on: var(--mui-palette-error-contrastText, #fff); }
+button svg { width: 11px; height: 11px; flex: none; }
+button:not(.pill).pending::after, button.pill.pending .n::after {
+  content: ""; position: absolute; inset: -3px; border-radius: 999px;
+  border: 2px solid var(--c); border-right-color: transparent; animation: spin .8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { button:not(.pill).pending::after, button.pill.pending .n::after { animation: none; border-right-color: var(--c); } }
+@media (pointer: coarse) {
+  button { min-width: 22px; height: 22px; font-size: 0.75rem; }
+  button::before { content: ""; position: absolute; inset: -11px; }
+}
+button.pill {
+  max-width: 100%; height: 26px; padding: 0 8px 0 4px; gap: 4px;
+  border-color: var(--mui-palette-divider, #0000001f); background: transparent;
+  color: var(--mui-palette-text-primary, inherit); font-size: 0.8125rem; font-weight: 400;
+}
+button.pill:hover { border-color: var(--c); }
+button.pill .n {
+  position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px;
+  padding: 0 4px; box-sizing: border-box; border-radius: 999px; font-size: 0.6875rem; font-weight: 600;
+  background: color-mix(in srgb, var(--c) 18%, transparent); color: var(--fg);
+}
+button.pill.active { background: color-mix(in srgb, var(--c) 10%, transparent); border-color: var(--c); color: inherit; }
+button.pill.active .n { background: var(--c); color: var(--on); }
+button.pill.failed { border-color: color-mix(in srgb, var(--c) 45%, transparent); }
+button.pill .t { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+@media (pointer: coarse) { button.pill { height: 32px; } button.pill::before { inset: -6px 0; } }
+"""
+
+
 class CitationBadge(JSComponent):
     """The browser can request only the citation bound to this button."""
 
+    active = param.Boolean(default=False, doc="""Whether this citation is open in the inspector.""")
+
+    failed = param.Boolean(default=False, doc="""Whether its page could not be loaded.""")
+
+    label = param.String(default="", doc="""Source name shown next to the number, making this a pill.""")
+
     number = param.Integer(bounds=(1, None), default=1, doc="""One-based citation number.""")
 
+    _stylesheets = [_CHIP_CSS]
+
     _esm = """
+    const ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M11 15h2v2h-2zm0-8h2v6h-2zm1-5a10 10 0 1 0 0 20 10 10 0 0 0 0-20m0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16"/></svg>'
+    const CARD = `position:fixed;inset:auto;margin:0;padding:12px 16px;box-sizing:border-box;
+      border:1px solid var(--mui-palette-divider,#8885);border-radius:12px;
+      background:var(--mui-palette-background-paper,Canvas);color:var(--mui-palette-text-primary,CanvasText);
+      box-shadow:0 6px 24px #0003;font-family:inherit;font-size:0.875rem;line-height:1.45;
+      width:max-content;max-width:min(360px,calc(100vw - 24px));max-height:45vh;overflow:auto;overflow-wrap:anywhere`
+
     export function render({model, el}) {
       const button = document.createElement('button')
       button.type = 'button'
-      button.textContent = model.number
-      button.ariaLabel = `Inspect source ${model.number}`
-      button.style.cssText = `border:1px solid currentColor;border-radius:999px;cursor:pointer;
-        background:transparent;color:var(--mui-palette-primary-main,#1976d2);font:bold 13px system-ui;
-        min-width:28px;height:28px;padding:0 4px`
       const tip = document.createElement('div')
       tip.popover = 'manual'
       tip.id = 'passage'
       tip.role = 'tooltip'
-      tip.style.cssText = `position:fixed;inset:auto;margin:0;padding:12px;border:1px solid #8886;
-        border-radius:12px;box-shadow:0 4px 18px #0002;white-space:pre-wrap;overflow-wrap:anywhere;
-        font:14px/1.5 system-ui;max-width:min(360px,calc(100vw - 52px));max-height:40vh;overflow:auto`
+      tip.style.cssText = CARD
       el.append(button, tip)
+      let pending = false
+      function draw() {
+        button.replaceChildren()
+        if (model.label) {
+          const n = document.createElement('span')
+          n.className = 'n'
+          n.textContent = model.number
+          if (model.failed) n.insertAdjacentHTML('afterbegin', ICON)
+          const t = document.createElement('span')
+          t.className = 't'
+          t.textContent = model.label
+          button.append(n, t)
+          button.ariaLabel = `Open source ${model.number}: ${model.label}`
+        } else {
+          if (model.failed) button.insertAdjacentHTML('afterbegin', ICON)
+          button.append(String(model.number))
+          button.ariaLabel = `Inspect source ${model.number}`
+        }
+        button.className = [model.label && 'pill', model.active && 'active', model.failed && 'failed',
+                            pending && 'pending'].filter(Boolean).join(' ')
+        if (model.active) button.setAttribute('aria-current', 'true')
+        else button.removeAttribute('aria-current')
+      }
+      function settle() { pending = false; draw() }
+      model.on(['active', 'failed', 'label', 'number'], settle)
+      draw()
       let request = 0
+      let timer = null
       function hide() {
         request++
+        clearTimeout(timer)
         if (tip.hidePopover && tip.matches(':popover-open')) tip.hidePopover()
-        tip.textContent = ''
+        tip.replaceChildren()
         button.removeAttribute('aria-describedby')
       }
-      function preview() {
+      function preview(delay) {
         if (!tip.showPopover) return
+        document.dispatchEvent(new CustomEvent('lumen-citation-card', {detail: tip}))
         hide()
-        model.send_event('preview', new CustomEvent('preview', {detail: request}))
+        const id = request
+        timer = setTimeout(() => {
+          if (id === request) model.send_event('preview', new CustomEvent('preview', {detail: request}))
+        }, delay)
+      }
+      function line(text, css) {
+        const div = document.createElement('div')
+        div.textContent = text
+        div.style.cssText = css
+        return div
       }
       model.on('msg:custom', data => {
+        if (data.settled) { settle(); return }
         if (data.request !== request || !button.isConnected) return
-        tip.textContent = data.text
+        const head = document.createElement('div')
+        head.style.cssText = 'margin-bottom:8px'
+        const title = document.createElement('strong')
+        title.textContent = data.title
+        title.style.fontWeight = '600'
+        const meta = document.createElement('span')
+        meta.textContent = data.meta
+        meta.style.color = 'var(--mui-palette-text-secondary,GrayText)'
+        head.append(title, meta)
+        const quote = line(data.quote, `white-space:pre-wrap;padding-left:12px;
+          border-left:3px solid var(--mui-palette-primary-main,#1976d2)`)
+        const hint = model.failed ? "Couldn't load the page. Click to try again." : 'Click to open the source'
+        const foot = line(hint, `margin-top:8px;font-size:0.75rem;color:${model.failed ?
+          'var(--mui-palette-error-main,#d32f2f)' : 'var(--mui-palette-text-secondary,GrayText)'}`)
+        tip.replaceChildren(head, quote, foot)
         tip.showPopover()
         const box = button.getBoundingClientRect()
-        tip.style.left = `${Math.max(8, Math.min(box.left, innerWidth-tip.offsetWidth-8))}px`
-        tip.style.top = `${box.top > tip.offsetHeight+12 ? box.top-tip.offsetHeight-8 : box.bottom+8}px`
+        const width = tip.offsetWidth, height = tip.offsetHeight
+        tip.style.left = `${Math.max(12, Math.min(box.left + box.width / 2 - width / 2, innerWidth - width - 12))}px`
+        tip.style.top = `${box.top > height + 16 ? box.top - height - 8 : box.bottom + 8}px`
         button.setAttribute('aria-describedby', tip.id)
       })
-      button.onpointerenter = e => { if (e.pointerType === 'mouse') preview() }
-      button.onfocus = preview
+      button.onpointerenter = e => { if (e.pointerType === 'mouse') preview(250) }
+      button.onfocus = () => {
+        if (matchMedia('(hover: hover)').matches || button.matches(':focus-visible')) preview(0)
+      }
       button.onpointerleave = button.onblur = hide
       button.onkeydown = e => { if (e.key === 'Escape') hide() }
-      button.onclick = () => { hide(); model.send_event('inspect', new CustomEvent('inspect')) }
-      model.on('remove', hide)
+      button.onclick = () => {
+        hide()
+        if (!model.active || model.failed) { pending = true; draw() }
+        model.send_event('inspect', new CustomEvent('inspect'))
+      }
+      const others = e => { if (e.detail !== tip) hide() }
+      document.addEventListener('lumen-citation-card', others)
+      model.on('remove', () => { hide(); document.removeEventListener('lumen-citation-card', others) })
+    }
+    """
+
+
+class CitationText(JSComponent):
+    """Literal answer lines, each cited line ending in its chip."""
+
+    chips = Children(doc="""Citation chips in the order the lines cite them.""")
+
+    lines = param.List(doc="""Pairs of literal text and the index of its chip, or None.""")
+
+    _stylesheets = ["""
+    :host { display: block; width: 100%; }
+    p { margin: 0 0 .75em; font: inherit; color: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+    p:last-child { margin-bottom: 0; }
+    """]
+
+    _esm = """
+    export function render({model, el}) {
+      const chips = model.get_child('chips')
+      for (const [text, index] of model.lines) {
+        const p = document.createElement('p')
+        p.textContent = text
+        if (index !== null && chips[index]) p.append('\\u00a0', chips[index])
+        el.append(p)
+      }
     }
     """
 
@@ -611,29 +762,35 @@ class CitationAnswer:
         self.dialog = None
         self.view = pn.ui.Column(sizing_mode="stretch_width", min_width=0)
         self.closed = False
+        self._chips = []
+        self._host_watcher = None
 
-    def _badge(self, number):
-        badge = CitationBadge(number=number, width=32, height=28, margin=0, align="center")
+    def _badge(self, number, label=""):
+        badge = CitationBadge(number=number, label=label, margin=0)
         badge.on_event("preview", partial(self._preview, number, badge))
-        badge.on_event("inspect", partial(self.open, number))
+        badge.on_event("inspect", partial(self.open, number, badge=badge))
+        self._chips.append(badge)
         return badge
 
-    def _lines(self, output, escape):
+    def _mark(self, number=None):
+        """Fill the chips of the citation open in the inspector."""
+        for chip in self._chips:
+            chip.active = chip.number == number
+
+    def _lines(self, output):
+        lines, chips = [], []
         for line in output.splitlines():
+            if not line.strip():
+                continue
             match = _NUMBERED.fullmatch(line)
             if not match or int(match[2]) > len(self.citations):
-                self.view.append(untrusted_markdown(escape(line), sizing_mode="stretch_width"))
+                lines.append([line, None])
                 continue
-            number = int(match[2])
-            badge = self._badge(number)
-            self.view.append(pn.ui.FlexBox(
-                untrusted_markdown(escape(match[1].rstrip() + match[3]), margin=0, align="center"), badge,
-                sx={"alignItems": "center", "gap": 0.5}, sizing_mode="stretch_width",
-            ))
+            lines.append([match[1].rstrip() + match[3], len(chips)])
+            chips.append(self._badge(int(match[2])))
+        self.view.append(CitationText(lines=lines, chips=chips, sizing_mode="stretch_width", margin=(4, 8)))
 
-    def render(self, output, escape, comparison=None):
-        from ..documents.text import TextEvidence
-
+    def render(self, output, comparison=None):
         if comparison:
             self.view.append(ComparisonTable(
                 headings=comparison.topics,
@@ -645,29 +802,27 @@ class CitationAnswer:
                 sizing_mode="stretch_width", min_width=0, margin=0,
             ))
         else:
-            self._lines(output, escape)
+            self._lines(output)
         mention = self.selection.mention
         if mention and mention.citation not in self.citations:
             self.citations += (mention.citation,)
         if not self.citations:
             return
-        sources = pn.ui.Column(sizing_mode="stretch_width")
+        pills = []
         for number, citation in enumerate(self.citations, 1):
-            location = citation.location if isinstance(citation, TextEvidence) else f"page {citation.page}"
-            cell_tag = f" · {citation.cell_id}" if getattr(citation, "cell_id", None) else ""
-            button = pn.ui.Button(
-                label=f"[{number}] {citation.title}, {location}{cell_tag}", variant="text", margin=0,
-                sx={"justifyContent": "flex-start", "overflowWrap": "anywhere", "textTransform": "none"},
-            )
-            button.on_click(partial(self.open, number))
-            sources.append(button)
+            label = " · ".join(filter(None, (citation.title, _short_location(citation))))
+            pills.append(self._badge(number, label))
         if mention:
             number = self.citations.index(mention.citation) + 1
             back = pn.ui.Button(label='Return to selected passage', icon='format_quote', size='small', variant='text')
             back.on_click(partial(self.open, number))
             self.view.append(back)
-        self.view.append(pn.ui.Accordion(
-            ("Sources", sources), active=[], title_variant="subtitle2", elevation=0, sizing_mode="stretch_width",
+        self.view.append(pn.ui.FlexBox(
+            text_typography("Sources", variant="body2", color="text.secondary", margin=0),
+            *pills,
+            sizing_mode="stretch_width", min_width=0, margin=(4, 8),
+            css_classes=["lumen-citation-sources"],
+            sx={"alignItems": "center", "gap": 1, "flexWrap": "wrap", "minWidth": 0},
         ))
 
     def _authorize(self, number, deferred=False):
@@ -824,6 +979,9 @@ class CitationAnswer:
         if denied:
             self.unavailable()
         else:
+            for chip in self._chips:
+                if chip.number == number:
+                    chip.failed = True
             self.preview.fallback()
             self.body.sizing_mode = "stretch_width"
             if self.dialog is not None and self.dialog.open:
@@ -832,7 +990,13 @@ class CitationAnswer:
     def _preview(self, number, badge, event):
         request = event.data.get("detail")
         if type(request) is int and (source := self._authorize(number)):
-            badge._send_msg({"request": request, "text": f"{_inspector_meta(*source)}\n\n{source[0].quote}"})
+            citation, doc = source
+            badge._send_msg({
+                "request": request,
+                "title": doc.title,
+                "meta": _inspector_meta(citation, doc).removeprefix(doc.title),
+                "quote": citation.quote,
+            })
 
     def _action_buttons(self, number):
         buttons = []
@@ -851,8 +1015,16 @@ class CitationAnswer:
         buttons.append(data)
         return buttons
 
+    def open(self, number, event, badge=None):
+        try:
+            self._open(number)
+        finally:
+            # Clicks that change nothing (a stale or unauthorized one) must still stop the spinner.
+            if badge is not None and not self.closed:
+                badge._send_msg({"settled": True})
+
     @pn.io.hold()
-    def open(self, number, event):
+    def _open(self, number):
         from ..documents import DocumentError
         from ..documents.text import TextEvidence
 
@@ -869,6 +1041,13 @@ class CitationAnswer:
             return self.unavailable()
         self.choice.clear()
         self.choice.visible = False
+        if any(chip.failed for chip in self._chips if chip.number == number):
+            # fallback() keeps the failed key so library refreshes don't retry; a click should.
+            self.preview.clear()
+        for chip in self._chips:
+            if chip.number == number:
+                chip.failed = False
+        self._mark(number)
         mention = self.selection.mention
         viewport = mention.viewport if mention and mention.citation == citation else None
         self.preview.show(
@@ -948,6 +1127,8 @@ class CitationAnswer:
             self.body[:] = [header, *choice, self.preview.layout]
             self.feed.open_inspector(self.body, title=label)
             if self.body in inspector.body.objects:
+                if self._host_watcher is None:
+                    self._host_watcher = inspector.body.param.watch(self._host_changed, "objects")
                 return
             _size_actions(header, actions, _ACTION_SIZE, gap=_ACTION_GAP, reserve=False)
         # The host split belongs to Explore, not the dashboard's drawer.
@@ -974,8 +1155,17 @@ class CitationAnswer:
             open=True,
         )
 
+    def _host_changed(self, event):
+        if self.body in event.old and self.body not in event.new:
+            self._mark()
+            self.choice.clear()
+            self.choice.visible = False
+            self.preview.clear()
+            self.body.clear()
+
     def _dialog_changed(self, event):
         if not event.new:
+            self._mark()
             self.choice.clear()
             self.choice.visible = False
             self.preview.clear()
@@ -990,6 +1180,7 @@ class CitationAnswer:
             chat.app.navigate(f"/data/documents/{doc.document_id}/{doc.version}")
 
     def close(self):
+        self._mark()
         self.choice.clear()
         self.choice.visible = False
         self.preview.clear()
@@ -1012,6 +1203,9 @@ class CitationAnswer:
                 with edit_readonly(self.composer):
                     self.composer.value_input = ""
         self.close()
+        if self._host_watcher is not None and self.feed.inspector is not None:
+            self.feed.inspector.body.param.unwatch(self._host_watcher)
+            self._host_watcher = None
         self.view.clear()
 
     def unavailable(self):
