@@ -268,11 +268,11 @@ class Pipeline(Viewer, Component):
     steps.
     """
 
-    data = DataFrame(doc="The current data on this source.")
+    data = DataFrame(serializable=False, doc="The current data on this source.")
 
-    schema = _SchemaParam(doc="The schema of the input data (dict; also callable for Queryable.schema()).")
+    schema = _SchemaParam(serializable=False, doc="The schema of the input data (dict; also callable for Queryable.schema()).")
 
-    predicates = param.ClassSelector(class_=tuple, default=(), doc="""
+    predicates = param.ClassSelector(class_=tuple, default=(), serializable=False, doc="""
         Immutable tuple of typed :data:`lumen.data.predicates.SQLPredicate`
         filters attached to this pipeline via :meth:`apply_filters`. They are
         not part of ``to_spec()``, so a filtered pipeline does not round-trip
@@ -325,11 +325,10 @@ class Pipeline(Viewer, Component):
         Update event trigger (if manual update is set)."""
     )
 
-    _stale = param.Boolean(default=False, precedence=-1, doc="""
+    _stale = param.Boolean(default=False, precedence=-1, serializable=False, doc="""
         Whether the pipeline is stale."""
     )
 
-    _internal_params: ClassVar[list[str]] = ['data', 'name', 'schema', '_stale', 'predicates']
     _required_fields: ClassVar[list[str | tuple[str, str]]] = [('source', 'pipeline')]
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
@@ -1040,9 +1039,12 @@ class Pipeline(Viewer, Component):
                     unapplied.append(UnappliedFilter(missing[0], missing_reason(missing[0])))
                     continue
                 try:
-                    applied.append(self._coerce_compound(raw_pred, {c: col_type(c) for c in raw_pred.columns}))
+                    coerced = self._coerce_compound(raw_pred, {c: col_type(c) for c in raw_pred.columns})
                 except P.PredicateError as exc:
                     unapplied.append(UnappliedFilter(sorted(raw_pred.columns)[0], str(exc)))
+                    continue
+                # Each member of an And filters where it would on its own, before or after an aggregation.
+                applied.extend(P._split_conjunction(coerced))
                 continue
 
             col = raw_pred.column if is_sql_pred else raw_pred.field
@@ -1814,6 +1816,7 @@ class Pipeline(Viewer, Component):
         elif isinstance(spec, Pipeline):
             return spec
 
+        cls._refuse_unserializable_(spec)
         spec = spec.copy()
         if source is not None:
             spec['source'] = source

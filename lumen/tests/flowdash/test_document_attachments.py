@@ -189,7 +189,7 @@ def test_transient_chips_are_hidden_in_another_chat_with_the_same_scope(uploadin
 
 def test_selection_on_a_different_page_is_rejected_before_reading(monkeypatch):
     read = Mock()
-    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex.read', read)
+    monkeypatch.setattr('lumen.documents.index.PassageIndex.read', read)
     answer = Mock(choice=pn.ui.Column())
     answer._authorize.return_value = (Mock(), Mock())
     CitationAnswer._selected(answer, 1, SimpleNamespace(page=1), {'page': 2})
@@ -508,7 +508,7 @@ def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
     words = ocr_layer_words(scanned)
     detail = dict(page=2, text='Glacier 28.4', quads=[list(words[2]['quad']), list(words[3]['quad'])])
     reads = [scanned, replace(scanned, extraction_id='ext2')]
-    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=lambda doc_id, num: reads.pop(0)))
+    monkeypatch.setattr('lumen.documents.index.PassageIndex', lambda store: SimpleNamespace(read=lambda doc_id, num: reads.pop(0)))
 
     doc = SimpleNamespace(document_id='doc', title='Survey.pdf', version='v1', revision=1)
     citation = SimpleNamespace(document_id='doc', version='v1', extraction_id='ext1')
@@ -536,7 +536,7 @@ def test_confirm_ask_about_selection_reresolves_server_span(monkeypatch):
         raise DocumentError('changed', 'Page changed')
 
     reads.append(scanned)
-    monkeypatch.setattr('lumen.flowdash.answers.PassageIndex', lambda store: SimpleNamespace(read=read_or_fail))
+    monkeypatch.setattr('lumen.documents.index.PassageIndex', lambda store: SimpleNamespace(read=read_or_fail))
     CitationAnswer._selected(answer, 1, reader, detail)
     ask = next(obj for obj in answer.choice if isinstance(obj, pn.ui.Button))
     ask.clicks += 1

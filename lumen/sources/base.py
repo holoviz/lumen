@@ -19,7 +19,7 @@ from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from concurrent import futures
 from contextvars import ContextVar
-from functools import wraps
+from functools import lru_cache, wraps
 from itertools import product
 from os.path import basename
 from pathlib import Path
@@ -366,7 +366,7 @@ class Source(MultiTypeComponent):
         May be used to override the default _get_table_metadata
         implementation of the Source.""")
 
-    root = param.ClassSelector(class_=Path, precedence=-1, doc="""
+    root = param.ClassSelector(class_=Path, precedence=-1, serializable=False, doc="""
         Root folder of the cache_dir, default is config.root""")
 
     shared = param.Boolean(default=False, doc="""
@@ -392,9 +392,6 @@ class Source(MultiTypeComponent):
 
     __abstract = True
 
-    # Specification configuration
-    _internal_params: ClassVar[list[str]] = ['name', 'root']
-
     # Only reuse a cache across instances when the parameters identify the data.
     _cache_by_params: bool = False
     _annotation_params: ClassVar[tuple[str, ...]] = ('descriptions', 'metadata', 'metadata_func')
@@ -405,7 +402,7 @@ class Source(MultiTypeComponent):
     # Declare whether source supports SQL transforms
     _supports_sql: ClassVar[bool] = False
 
-    # Valid keys incude all parameters (except _internal_params)
+    # Specification configuration
     _valid_keys: ClassVar[list[str] | Literal['params'] | None] = 'params'
 
     # Query results kept in memory; the least recently used is dropped first.
@@ -500,6 +497,7 @@ class Source(MultiTypeComponent):
         spec = spec.copy()
         src_type_name = spec.pop('type', None)
         source_type = Source._get_type(src_type_name)
+        source_type._refuse_unserializable_(spec)
         if cls is Source:
             spec['type'] = src_type_name
             return source_type.from_spec(spec)
@@ -1324,6 +1322,11 @@ class QueryTimeoutError(TimeoutError):
     """Raised when a query does not finish within the allotted time."""
 
 
+@lru_cache(maxsize=1024)
+def _select_from_sql(table: str, sql_expr: str, dialect: str | None) -> str:
+    return SQLSelectFrom(sql_expr=sql_expr, read=dialect).apply(table)
+
+
 class BaseSQLSource(Source):
     """
     The BaseSQLSource implements the additional API required by
@@ -1456,8 +1459,9 @@ class BaseSQLSource(Source):
         else:
             table = self.normalize_table(table)
 
-        sql_expr = SQLSelectFrom(sql_expr=self.sql_expr, read=self.dialect).apply(table)
-        return sql_expr
+        if isinstance(table, str):
+            return _select_from_sql(table, self.sql_expr, self.dialect)
+        return SQLSelectFrom(sql_expr=self.sql_expr, read=self.dialect).apply(table)
 
     def create_sql_expr_source(self, tables: dict[str, str], params: dict[str, list | dict] | None = None, **kwargs):
         """
@@ -1824,14 +1828,31 @@ class BaseSQLSource(Source):
 
         # NULL counts as one of the values, and one value past the cap
         # is enough to know a column has too many
+        enum_values = self._get_enum_values(sql_expr, params, enums)
+        return count, enum_values, minmax_values
+
+    def _get_enum_values(
+        self, sql_expr: str, params: list | dict | None, enums: list[str]
+    ) -> dict[str, list | None]:
         enum_values: dict[str, list | None] = {}
+        if not enums:
+            return enum_values
+        from sqlglot.expressions import Identifier, select
+
+        helper = SQLDistinct(read=self.dialect)
+        subquery = helper._to_subquery(helper.parse_sql(sql_expr))
+        limit = self.max_enum_values + 1
         for col in enums:
-            distinct_expr = SQLDistinct(columns=[col], read=self.dialect).apply(sql_expr)
-            distinct_expr = SQLLimit(limit=self.max_enum_values + 1, read=self.dialect).apply(distinct_expr)
-            distinct_expr = ' '.join(distinct_expr.splitlines())
+            expr = (
+                select(Identifier(this=col, quoted=True), copy=False)
+                .from_(subquery.copy(), copy=False)
+                .distinct(copy=False)
+                .limit(limit, copy=False)
+            )
+            distinct_expr = ' '.join(helper.to_sql(expr).splitlines())
             values = self.execute(distinct_expr, params)[col].tolist()
             enum_values[col] = None if len(values) > self.max_enum_values else values
-        return count, enum_values, minmax_values
+        return enum_values
 
 
 class JSONSource(FileSource):
@@ -2140,12 +2161,19 @@ class JoinedSource(Source):
 
     @cached
     def get(self, table: str, **query) -> DataFrame:
+        specs = self.tables[table]
+        if len(specs) == 1:
+            spec = specs[0]
+            return self.sources[spec['source']].get(spec['table'], **query)
+
+        # Filtering a child before the outer merge can bring excluded rows
+        # back with nulls. Only restrict the lookup keys until the join is done.
         df, left_key = None, None
-        for spec in self.tables[table]:
+        for spec in specs:
             source, subtable = spec['source'], spec['table']
-            source_query = dict(query)
+            source_query = {}
             right_key = spec.get('index')
-            if df is not None and left_key and right_key not in query:
+            if df is not None and left_key:
                 source_query[right_key] = list(df[left_key].unique())
             df_merge = self.sources[source].get(subtable, **source_query)
             if df is None:
@@ -2154,6 +2182,8 @@ class JoinedSource(Source):
             else:
                 df = pd.merge(df, df_merge, left_on=left_key,
                               right_on=right_key, how='outer')
+        if query and df is not None:
+            return FilterTransform.apply_to(df, conditions=list(query.items()))
         return df  # type: ignore
 
     @property

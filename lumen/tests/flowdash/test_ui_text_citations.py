@@ -57,6 +57,9 @@ def test_ask_opens_the_second_identically_named_section(page, reports_chat):
     meta = page.locator('.lumen-citation-meta-line').first
     expect(meta).to_contain_text('Survey.html · Annual results')
     expect(meta).not_to_contain_text('html:4')
+    pill = answer.get_by_role('button', name='Open source 1: Survey.html · Annual results')
+    expect(pill).to_be_visible()
+    expect(pill).not_to_contain_text('html:4')
     _shot(page, 'DX37-chat-section')
     meta.hover()
     expect(page.get_by_role('tooltip')).to_contain_text('section html:4')

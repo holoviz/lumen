@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import re
 
@@ -17,7 +18,7 @@ from panel_flowdash.agent import (
 )
 from panel_flowdash.agent.assistant import Offer
 from pydantic_ai import (
-    Agent, FunctionToolset, ModelRetry, RunContext,
+    Agent, FunctionToolset, ModelRetry, RunContext, Tool,
 )
 from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
 from pydantic_ai.exceptions import (
@@ -30,16 +31,19 @@ from pydantic_ai.messages import (
 
 from ..flowdash import SOURCE_ID
 from . import _graph, documents
+from ._tools import clone_tools
 from .authoring import (
-    EMBED_ID, CheckedConfig, _refused, authoring_toolset,
+    AUTHORING_TOOL_NAMES, EMBED_ID, CheckedConfig, _refused, authoring_toolset,
 )
-from .controls import controls_toolset, kpi_toolset
+from .controls import (
+    CONTROLS_TOOL_NAMES, KPI_TOOL_NAMES, controls_toolset, kpi_toolset,
+)
 from .data import (
     TableSearchCapability, WithheldDashboard, _stats_of, data_toolset,
     node_shown,
 )
 from .edits import KeepTileSlots, add_dashboard_state
-from .facts import find_value_mismatches
+from .facts import answer_notes, find_value_mismatches
 from .history import stub_superseded_lookups
 from .honesty import REVIEW_MARK, TurnGuard
 from .labels import register_tool_labels
@@ -401,7 +405,9 @@ CUT_OFF = "Your answer was cut off at the output limit; answer again, more brief
 UNPLACED = ("The user only sees nodes on the dashboard, not run_sql results. Place the query your answer "
             "is based on with add_sql, or change a node with set_config, then answer again.")
 # The tools that place or change a node: the authoring and control tools, and FlowDash's add_node and set_config.
-PLACING_TOOLS = frozenset({*authoring_toolset().tools, *kpi_toolset().tools, *controls_toolset().tools, "add_node", "set_config"})
+PLACING_TOOLS = frozenset({
+    *AUTHORING_TOOL_NAMES, *KPI_TOOL_NAMES, *CONTROLS_TOOL_NAMES, "add_node", "set_config",
+})
 
 
 VALUE_MISMATCH_RETRY_MARK = "The placed query returned an empty result because of a value mismatch"
@@ -496,7 +502,7 @@ async def value_mismatch_retry(ops: Any, messages: list[ModelMessage]) -> str | 
     if node is None:
         return None
     shown = node_shown(ops, node, frame)
-    if not (shown.labels and shown.values):
+    if not (shown.labels and shown.values) or not answer_notes(frame, shown):
         return None
     from ..flowdash.results import expand
 
@@ -721,8 +727,7 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
 
     async def after_model_request(self, ctx, *, request_context, response):
         turn = documents._turn(ctx, request_context.model)
-        available = turn.window - response.usage.input_tokens - response.usage.output_tokens
-        turn.limit = min(turn.limit, turn.spent + max(0, available) // 4)
+        turn.requests.append((turn.spent, response.usage.input_tokens + response.usage.output_tokens))
         return response
 
     async def prepare_tools(self, ctx, tool_defs):
@@ -799,6 +804,21 @@ class DocumentSqlGuard(AbstractCapability[DocumentSqlDeps]):
         return result
 
 
+@functools.lru_cache(maxsize=1)
+def _document_tools() -> tuple[Tool[Any], ...]:
+    return tuple(
+        FunctionToolset[documents.DocumentDeps](list(documents.DOCUMENT_TOOLS), sequential=True).tools.values()
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _document_sql_authoring_tools() -> tuple[Tool[Any], ...]:
+    return tuple(
+        tool for name, tool in authoring_toolset().tools.items()
+        if name in _DOCUMENT_SQL_AUTHORING_TOOLS
+    )
+
+
 def create_document_sql_agent(
     model: Any, *, instructions: str = "", model_settings: dict[str, Any] | None = None,
 ) -> Agent[DocumentSqlDeps, str]:
@@ -810,11 +830,10 @@ def create_document_sql_agent(
     """
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
-    doc_tools = FunctionToolset[DocumentSqlDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
+    doc_tools = FunctionToolset[DocumentSqlDeps](clone_tools(_document_tools()), sequential=True)
     data = data_toolset()
-    raw_authoring = authoring_toolset()
     safe_authoring = FunctionToolset[DocumentSqlDeps](
-        [tool.function for name, tool in raw_authoring.tools.items() if name in _DOCUMENT_SQL_AUTHORING_TOOLS],
+        clone_tools(_document_sql_authoring_tools()),
         max_retries=3, sequential=True,
     )
     kpi = kpi_toolset()
@@ -866,7 +885,7 @@ def create_document_agent(model: Any, *, instructions: str = "", model_settings:
     model = resolve_model(model)
     settings: Any = (lambda ctx: model_settings_for(ctx.model)) if model_settings is None else dict(model_settings)
     text = documents.INSTRUCTIONS + "\nNever put links or images in your replies." + (f"\n{instructions}" if instructions else "")
-    tools = FunctionToolset[documents.DocumentDeps](list(documents.DOCUMENT_TOOLS), sequential=True)
+    tools = FunctionToolset[documents.DocumentDeps](clone_tools(_document_tools()), sequential=True)
     agent = Agent(
         model, deps_type=documents.DocumentDeps, name="FlowDash", instructions=text, model_settings=settings,
         toolsets=[tools],

@@ -6,6 +6,7 @@ review flags back once.
 import asyncio
 import inspect
 import logging
+import threading
 import time
 
 from types import SimpleNamespace
@@ -35,6 +36,7 @@ from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.agent._access import _session as access_session
+from lumen.tests.offloop import Gate, returns_while_held, runs_off_the_loop
 
 TABLES = {
     "people": (
@@ -507,37 +509,26 @@ async def test_the_agent_review_lists_tables_once_off_the_event_loop(places, mon
 
     source = _graph.output(places.deps.ops, "data", "source")
     [table] = source.get_tables()
-    listings = []
+    listings, gate = [], Gate()
     get_tables, get_sql_expr = source.get_tables, source.get_sql_expr
 
     def slow_tables():
         listings.append(1)
-        time.sleep(0.2)
+        gate.hold()
         return get_tables()
 
     def slow_sql_expr(table):
-        time.sleep(0.2)
+        gate.hold()
         return get_sql_expr(table)
 
     monkeypatch.setattr(source, "get_tables", slow_tables)
     monkeypatch.setattr(source, "get_sql_expr", slow_sql_expr)
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.02)
-            ticks += 1
-
-    ticker = asyncio.create_task(tick())
-    try:
-        assert await review_once(places.deps.ops, source, f"SELECT n FROM {table}") is None
-        assert listings == []
-        review = await review_once(places.deps.ops, source, f"SELECT a.n FROM {table} a, {table} b")
-    finally:
-        ticker.cancel()
+    assert await review_once(places.deps.ops, source, f"SELECT n FROM {table}") is None
+    assert listings == []
+    review = await runs_off_the_loop(
+        review_once(places.deps.ops, source, f"SELECT a.n FROM {table} a, {table} b"), gate)
     assert "without a spatial predicate" in review
-    assert listings == [1] and ticks >= 10
+    assert listings == [1]
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])
@@ -558,6 +549,15 @@ async def test_withheld_pivot_headings_stay_withheld_in_every_later_call(ctx, mo
     for text in texts:
         assert leaked(text, PERSONAL) == [], text
     assert "columns withheld" in texts[0] and "columns withheld" in texts[1]
+    # A result on the pivot is classified with the pivot's query inlined, also when no rows are read
+    from lumen.agent.authoring import add_analysis
+
+    ctx.deps.ops.editor.context["lumen.analyses"] = [PickColumn]
+    try:
+        text = await add_analysis(ctx, "follower", "PickColumn", "picked", {"column": "missing"})
+    except ModelRetry as retry:
+        text = str(retry)
+    assert leaked(text, PERSONAL) == [] and "withholds" in text, text
 
 
 @pytest.mark.parametrize("setting, sql", [
@@ -591,6 +591,38 @@ class PickColumn(Analysis):
 
     def __call__(self, pipeline, context):
         return pipeline.data
+
+
+class SpreadByEmployer(Analysis):
+    """Spread the scores into a column per employer."""
+
+    def __call__(self, pipeline, context):
+        return pipeline.data.pivot_table(columns="employer", values="score", aggfunc="sum")
+
+
+@pytest.mark.parametrize("setting", [("share", "schema"), ("mask_pii", True)])
+async def test_column_names_told_from_schemas_are_never_shared_where_rows_withhold_them(ctx, monkeypatch, setting):
+    from lumen.agent.authoring import add_analysis, add_table
+    from lumen.agent.data import node_disclosure
+
+    monkeypatch.setattr(sharing, *setting)
+    ops = ctx.deps.ops
+    ops.editor.context["lumen.analyses"] = [PickColumn, SpreadByEmployer]
+    await list_tables(ctx)
+    await add_sql(ctx, "data", "plain", "SELECT employer, score FROM people")
+    await add_sql(ctx, "data", "pivoted", "PIVOT people ON full_name USING sum(salary)")
+    await add_sql(ctx, "pivoted", "follower", "SELECT * FROM pivoted")
+    await add_metric(ctx, "pivot_pay", "pivot_metric")
+    await add_analysis(ctx, "plain", "PickColumn", "picked", {"column": "employer"})
+    await add_analysis(ctx, "plain", "SpreadByEmployer", "spread")
+    add_table(ctx, "plain", "plain_table")
+    for name in ("plain", "pivoted", "follower", "pivot_metric", "picked", "spread", "plain_table"):
+        from_schema, from_rows = data_module._schema_shown(ops, name).labels, node_disclosure(ops, name).labels
+        assert from_schema <= from_rows, name
+        if _graph.component_of(ops, name) in ("Lumen/sql", "Lumen/metric"):
+            assert from_schema == from_rows, name
+    assert all(data_module._schema_shown(ops, name).labels for name in ("plain", "picked", "plain_table"))
+    assert not any(data_module._schema_shown(ops, name).labels for name in ("pivoted", "follower", "spread"))
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none")])
@@ -1175,36 +1207,31 @@ async def test_an_analysis_that_builds_headings_from_withheld_values_withholds_t
 
 
 class SlowSample(GridSource):
-    """A source whose first look at a table, 50 rows of it, takes a while."""
+    """A source whose first look at a table, 50 rows of it, takes a while, or waits on its ``gate``."""
+
+    gate = None
+    sampled = property(lambda self: self.__dict__.setdefault("_sampled", []))
 
     def _fetch_df(self, cursor, sql, *args, **kwargs):
         if "LIMIT 50" in sql.upper():
-            time.sleep(0.25)
+            self.sampled.append(sql)
+            if self.gate:
+                self.gate.hold()
+            else:
+                time.sleep(0.25)
         return super()._fetch_df(cursor, sql, *args, **kwargs)
 
 
 async def test_sampling_a_table_for_masking_leaves_the_event_loop_free(monkeypatch):
     monkeypatch.setattr(sharing, "mask_pii", True)
-    session = AgentSession(
-        SlowSample(uri=":memory:", tables=TABLES), FunctionModel(lambda m, i: ModelResponse([TextPart("")])),
-    )
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
+    source = SlowSample(uri=":memory:", tables=TABLES)
+    session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
     try:
         sctx = SimpleNamespace(deps=session.deps)
         await list_tables(sctx)
-        ticker = asyncio.ensure_future(tick())
-        try:
-            text = await run_sql(sctx, "SELECT contact || ' work' AS info FROM mails")
-        finally:
-            ticker.cancel()
-        assert leaked(text, PERSONAL) == [] and ticks >= 10
+        source.gate = gate = Gate()
+        text = await runs_off_the_loop(run_sql(sctx, "SELECT contact || ' work' AS info FROM mails"), gate)
+        assert leaked(text, PERSONAL) == []
     finally:
         session.close()
 
@@ -1218,9 +1245,8 @@ def test_a_listing_runs_no_query_and_masks_what_was_not_sampled():
     sharing.mask_pii = True
     try:
         source = SlowSample(uri=":memory:", tables=TABLES)
-        start = time.perf_counter()
         shown = shown_of(source, "SELECT contact || ' work' AS info FROM mails", pd.DataFrame({"info": ["office work"]}))
-        assert time.perf_counter() - start < 0.2 and "info" in shown.masked
+        assert "info" in shown.masked and source.sampled == []
     finally:
         sharing.mask_pii = sharing_before
 
@@ -1455,8 +1481,8 @@ async def test_a_pivot_whose_sample_fails_withholds_its_headings(ctx, source, mo
 class Cursor:
     """A cursor that records an interrupt."""
 
-    def __init__(self, cursor, interrupts):
-        self.cursor, self.interrupts = cursor, interrupts
+    def __init__(self, cursor, interrupts, interrupted):
+        self.cursor, self.interrupts, self.interrupted = cursor, interrupts, interrupted
 
     def __getattr__(self, name):
         return getattr(self.cursor, name)
@@ -1470,29 +1496,34 @@ class Cursor:
 
     def interrupt(self):
         self.interrupts.append(time.perf_counter())
+        self.interrupted.set()
         self.cursor.interrupt()
 
 
 class Interruptible(GridSource):
-    """A source whose samples run until interrupted, up to a second; it records when they stop."""
+    """A source whose samples run until a cursor is interrupted; it records when they stop.
+
+    Tests set ``interrupted`` themselves when they finish, so a failing run releases the sample.
+    """
 
     interrupts = property(lambda self: self.__dict__.setdefault("_interrupts", []))
     stopped = property(lambda self: self.__dict__.setdefault("_stopped", []))
     running = property(lambda self: self.__dict__.setdefault("_running", []))
+    sampling = property(lambda self: self.__dict__.setdefault("_sampling", threading.Event()))
+    interrupted = property(lambda self: self.__dict__.setdefault("_interrupted", threading.Event()))
 
     def _fetch_df(self, cursor, sql, *args, **kwargs):
         if "LIMIT 50" not in sql.upper():
             return super()._fetch_df(cursor, sql, *args, **kwargs)
         self.running.append(sql)
-        end = time.perf_counter() + 1
-        while time.perf_counter() < end and not self.interrupts:
-            time.sleep(0.005)
+        self.sampling.set()
+        self.interrupted.wait(30)
         self.stopped.append(time.perf_counter())
         return None
 
     @property
     def _connection(self):
-        return type("Connection", (), {"cursor": lambda _: Cursor(self._duck.cursor(), self.interrupts)})()
+        return type("Connection", (), {"cursor": lambda _: Cursor(self._duck.cursor(), self.interrupts, self.interrupted)})()
 
     @_connection.setter
     def _connection(self, value):
@@ -1504,10 +1535,18 @@ async def test_a_sample_the_deadline_cuts_off_is_interrupted_in_the_source(monke
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = Interruptible(uri=":memory:", tables=TABLES)
-    assert await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05) is None
-    assert source.running and source.interrupts and source.stopped
-    await asyncio.sleep(0.1)
-    assert len(source.stopped) == len(source.running)
+    # The deadline passes on the loop's clock once the sample runs, however long it took to start
+    loop, ahead = asyncio.get_running_loop(), 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + ahead)
+    preparing = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=60))
+    try:
+        assert await asyncio.to_thread(source.sampling.wait, 30)
+        ahead = 120
+        assert await preparing is None
+        assert source.interrupts and len(source.stopped) == len(source.running) == 1
+    finally:
+        source.interrupted.set()
 
 
 async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
@@ -1515,20 +1554,25 @@ async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = Interruptible(uri=":memory:", tables=TABLES)
-    task = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=5))
-    while not source.running:
-        await asyncio.sleep(0.01)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert source.interrupts and source.stopped
+    task = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=60))
+    try:
+        assert await asyncio.to_thread(source.sampling.wait, 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert source.interrupts and source.stopped
+    finally:
+        source.interrupted.set()
 
 
 class SlowListing(GridSource):
-    """A source whose table listing blocks for a while."""
+    """A source whose table listing blocks on its ``gate``, once it has one."""
+
+    gate = None
 
     def get_tables(self):
-        time.sleep(0.25)
+        if self.gate:
+            self.gate.hold()
         return super().get_tables()
 
 
@@ -1541,27 +1585,17 @@ async def test_preparing_to_share_lists_the_tables_only_when_it_samples_and_off_
     monkeypatch.setattr(sharing, *setting)
     source = SlowListing(uri=":memory:", tables=TABLES)
     session = AgentSession(source, FunctionModel(lambda m, i: ModelResponse([TextPart("")])))
+    source.gate = gate = Gate()
     listings = []
     get_tables = source.get_tables
     monkeypatch.setattr(source, "get_tables", lambda: listings.append(1) or get_tables())
-    ticks = 0
-
-    async def tick():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    ticker = asyncio.ensure_future(tick())
     try:
-        start = time.perf_counter()
-        await prepare_shown(session.deps.ops, source, "SELECT contact FROM mails")
-        elapsed = time.perf_counter() - start
+        preparing = prepare_shown(session.deps.ops, source, "SELECT contact FROM mails")
+        await (runs_off_the_loop(preparing, gate) if listed else preparing)
     finally:
-        ticker.cancel()
+        gate.release()
         session.close()
     assert bool(listings) == listed
-    assert (ticks >= 10) if listed else (elapsed < 0.1)
 
 
 async def test_a_sample_classified_past_its_deadline_leaves_the_loop_free_and_is_not_kept(monkeypatch):
@@ -1570,31 +1604,16 @@ async def test_a_sample_classified_past_its_deadline_leaves_the_loop_free_and_is
     monkeypatch.setattr(sharing, "mask_pii", True)
     classify = sql_module._classify
 
+    gate = Gate()
+
     def slow(frame):
-        time.sleep(0.4)
+        gate.hold()
         return classify(frame)
 
     monkeypatch.setattr(sql_module, "_classify", slow)
     source = GridSource(uri=":memory:", tables=TABLES)
-    ticks, gaps = 0, []
-
-    async def tick():
-        nonlocal ticks
-        last = time.perf_counter()
-        while True:
-            await asyncio.sleep(0.005)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last, ticks = now, ticks + 1
-
-    ticker = asyncio.ensure_future(tick())
-    try:
-        found = await sql_module.prepare_disclosure("SELECT contact FROM mails", source, timeout=0.1)
-        await asyncio.sleep(0.5)
-    finally:
-        ticker.cancel()
-    assert found is None
-    assert max(gaps) < 0.15, max(gaps)
+    preparing = sql_module.prepare_disclosure("SELECT contact FROM mails", source, timeout=0.5)
+    assert await returns_while_held(preparing, gate) is None
 
 
 async def test_a_sample_that_completes_after_its_deadline_is_not_kept(monkeypatch):
@@ -1831,9 +1850,8 @@ async def test_every_dashboard_read_withholds_global_filters_on_headings_and_ste
     # A filter on a column a node lists keeps it, and its values where every node with the column shares them
     column = "<withheld by data sharing>" if setting == ("share", "none") else "employer"
     assert filters[1] == {"column": column, "widget": "select", "value": "<withheld by data sharing>"}
-    value = [-1000, 13] if setting == ("mask_pii", True) else "<withheld by data sharing>"
     column = "<withheld by data sharing>" if setting == ("share", "none") else "score"
-    assert filters[2] == {"column": column, "widget": "range", "value": value}
+    assert filters[2] == {"column": column, "widget": "range", "value": "<withheld by data sharing>"}
 
 
 def _dashboard_doc(text):
@@ -1951,7 +1969,7 @@ async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks
     filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
-    assert filters["score"]["value"] == [-1000, 13], text
+    assert filters["score"]["value"] == "<withheld by data sharing>", text
     # The nodes that carry the masked origin still hold it once no view shows them
     ops.remove_node("copied_table")
     ops.remove_node("heads_table")
@@ -1962,16 +1980,46 @@ async def test_a_global_filter_default_is_withheld_where_any_node_masks_or_lacks
     filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
     assert filters["copy"]["value"] == "<withheld by data sharing>", text
     assert filters["person"]["value"] == "<withheld by data sharing>", text
-    assert filters["score"]["value"] == [-1000, 13], text
+    assert filters["score"]["value"] == "<withheld by data sharing>", text
 
 
-async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch):
+async def test_masked_filter_defaults_stay_withheld_after_source_pipelines_are_removed(ctx, monkeypatch):
+    from lumen.agent.authoring import add_table
+
+    monkeypatch.setattr(sharing, "mask_pii", True)
+    await list_tables(ctx)
+    ops = ctx.deps.ops
+    await add_sql(ctx, "data", "ssns", "SELECT ssn FROM contacts")
+    ops.add_node("Lumen/derive", {"column": "copy", "expression": "ssn"}, name="copied")
+    ops.connect("ssns.result", "copied.pipeline")
+    await _graph.settled(ops, "copied")
+    add_table(ctx, "copied", "copied_table")
+    await add_metric(ctx, "staff", "heads", ["headcount"], [])
+    add_table(ctx, "heads", "heads_table")
+    ops.add_filter("copy", value=[-999, 523456789])
+    ops.add_filter("person", value=["Zebulon Quarry"])
+    # Remove the masked source pipelines and replace them with unrelated columns of the same names
+    for name in ("copied_table", "copied", "ssns", "heads_table", "heads"):
+        ops.remove_node(name)
+    await add_sql(ctx, "data", "unrelated", "SELECT score AS copy, employer AS person FROM people")
+    add_table(ctx, "unrelated", "unrelated_table")
+    text = await _dashboard_read(ctx)
+    assert "523456789" not in text and "Zebulon" not in text, text
+    filters = {entry["column"]: entry for entry in yaml.safe_load(text.split("\n", 1)[1])["filters"]}
+    assert filters["copy"]["value"] == "<withheld by data sharing>", text
+    assert filters["person"]["value"] == "<withheld by data sharing>", text
+
+
+@pytest.mark.parametrize("share, mask_pii", [("schema", False), ("sample", True)])
+@pytest.mark.parametrize("metric_first", [False, True])
+async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch, metric_first, share, mask_pii):
     from panel_flowdash.asset_store import MemoryAssetStore
 
     from lumen.agent.authoring import add_table
     from lumen.sources.duckdb import DuckDBSource
 
-    monkeypatch.setattr(sharing, "share", "schema")
+    monkeypatch.setattr(sharing, "share", share)
+    monkeypatch.setattr(sharing, "mask_pii", mask_pii)
     await list_tables(ctx)
     ops = ctx.deps.ops
     await add_sql(ctx, "data", "rows", "SELECT employer, score FROM people")
@@ -1980,15 +2028,19 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     ops.editor.store = MemoryAssetStore()
     dashboard_id = ops.save()
     ops.new_dashboard("other")
-    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
-    add_table(ctx, "firms", "firms_table")
     calls = []
     original = DuckDBSource._fetch_df
     monkeypatch.setattr(DuckDBSource, "_fetch_df", lambda self, cursor, sql, *a, **k: (
         calls.append(sql) if "sum(salary)" in sql.lower() else None, original(self, cursor, sql, *a, **k))[1])
-    # A cold metric under the stored dashboard's node name, which nothing has computed
-    ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
-                 name="rows")
+    if metric_first:
+        ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                     name="rows")
+    await add_sql(ctx, "data", "firms", "SELECT employer FROM contacts")
+    add_table(ctx, "firms", "firms_table")
+    if not metric_first:
+        # A cold metric under the stored dashboard's node name, which nothing has computed
+        ops.add_node("Lumen/metric", {"metric": "pay", "measures": ["total_salary"], "dimensions": ["employer"]},
+                     name="rows")
     ops.add_filter("employer", value=["Quokka Works"])
     calls.clear()
     stored = await _dashboard_read(ctx, args={"dashboard_id": dashboard_id})
@@ -1997,9 +2049,11 @@ async def test_redacting_global_filters_runs_no_unrelated_query(ctx, monkeypatch
     live = await _dashboard_read(ctx)
     assert "Quokka" not in live and calls == [], (calls, live)
     # A live read that checks the filter reads the cold metric's schema, not its rows
-    monkeypatch.setattr(sharing, "share", "schema")
+    monkeypatch.setattr(sharing, "share", share)
     live = await _dashboard_read(ctx)
     assert "Quokka" not in live and calls == [], (calls, live)
+    filters = yaml.safe_load(live.split("\n", 1)[1])["filters"]
+    assert filters == [{"column": "employer", "widget": "select", "value": "<withheld by data sharing>"}], live
 
 
 @pytest.mark.parametrize("setting", [("share", "schema"), ("share", "none"), ("mask_pii", True)])

@@ -5,6 +5,8 @@ platforms = ["linux-64", "osx-arm64", "win-64"]
 # Name the PyPI packages the dev label's conda packages provide, so PyPI packages depending
 # on them (panel-flowdash, panel-agents, ...) do not install a second copy from PyPI.
 conda-pypi-map = { "pyviz/label/dev" = "pixi-dev-label-map.json" }
+# Builds Param from git, see [dependencies].
+preview = ["pixi-build"]
 
 [tasks]
 install = 'python -m pip install --no-deps --disable-pip-version-check -e .'
@@ -37,15 +39,17 @@ httpx = "*"
 hvplot = "*"
 jinja2 = ">3.0"
 jsonschema = "*"
-lxml = "*"
 markdown-it-py = "*"
+linkify-it-py = "<3"
 narwhals = ">=2"
 numpy = "*"
 packaging = "*"
 pandas = "*"
 # TODO: Move Panel to conda-forge once 1.11.3 is out.
 panel = { version = ">=1.11.3a0", channel = "pyviz/label/dev" }
-param = { version = ">=2.5.0", channel = "conda-forge" }
+# The `serializable` trait (holoviz/param#1282) is unreleased; Param 2.6.0 does not have it. Remove
+# both git overrides and go back to conda-forge `>=2.7` once the release containing #1282 ships.
+param = { git = "https://github.com/holoviz/param.git", rev = "6b251fb1e233a21c0cc3be3f535650949b175f28" }
 pillow = ">=13.0.0"
 pip = "*"
 platformdirs = "*"
@@ -56,11 +60,23 @@ sqlglot = ">=26.26.0"
 tornado = "*"
 tqdm = "*"
 
+[pypi-options.dependency-overrides]
+# panel-flowdash requires `param >=2.6.0`; without an override the PyPI solve would pick 2.6.0 from
+# PyPI over the git build. Overriding with the same git commit keeps the one Param with `serializable`.
+param = { git = "https://github.com/holoviz/param.git", rev = "6b251fb1e233a21c0cc3be3f535650949b175f28" }
+
+[pypi-dependencies]
+# pixi does not tell the PyPI solve that the git build above provides `param`, so PyPI packages
+# that need it would install Param 2.5.0 from PyPI over it. The same commit from git instead.
+param = { git = "https://github.com/holoviz/param.git", rev = "6b251fb1e233a21c0cc3be3f535650949b175f28" }
+
 # fastmcp is the MCP client of both pydantic-ai's MCPToolset (FlowDash's MCP servers) and Lumen's
 # MCPTool, bounded to the range pydantic-ai-slim[mcp] supports; pydantic-ai-slim comes from conda-forge,
 # so pixi ignores its mcp extra. The mcp extra of panel-flowdash brings panel-agents[pydantic-ai].
 [feature.flowdash.dependencies]
 fastmcp = ">=3.3.0,<4.2.6"
+# Normal envs take lxml from conda-forge; py314t installs lxml >=7.0.0b1 from PyPI for free-threading support.
+lxml = "*"
 # Building panel-flowdash from git below compiles its component bundles with esbuild.
 # On Windows, uv's build step does not add conda's Library/bin to PATH, so CI installs
 # esbuild globally via npm before pixi-install (ESBUILD_VERSION in .github/workflows/test.yaml,
@@ -79,6 +95,11 @@ nodejs = "*"
 # scenario cassettes in tests/evals/scenarios replay against this exact revision. Bump the rev on purpose and re-record
 # the cassettes in the same PR (`python -m lumen.agent.scenarios --live`, see tests/evals/README.md).
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "977a961de02ea3db9c0b8cd5e38f38061610cb48", extras = ["agent", "mcp"] }
+# PyPI ruamel.yaml >=0.19 is pure Python (clib is an optional extra); conda-forge still pulls ruamel.yaml.clib.
+ruamel-yaml = ">=0.19"
+# Test against panel-agents 0.3.1, which shows pending approvals, questions and queued
+# follow-ups in a dock above the chat's composer instead of in the tool-call cards.
+panel-agents = ">=0.3.1"
 
 # fastmcp's dependencies (caio) have no free-threaded build, so the 3.14t env installs
 # panel-flowdash without the mcp extra. test_import.py checks the rev matches the flowdash feature.
@@ -88,6 +109,8 @@ nodejs = "*"
 
 [feature.flowdash-314t.pypi-dependencies]
 panel-flowdash = { git = "https://github.com/panel-extensions/panel-flowdash", rev = "977a961de02ea3db9c0b8cd5e38f38061610cb48", extras = ["agent"] }
+ruamel-yaml = ">=0.19"
+panel-agents = ">=0.3.1"
 
 # dbt-sl-sdk requires Python <3.14, so test-314 runs without it.
 [feature.dbt.pypi-dependencies]
@@ -115,6 +138,10 @@ COVERAGE_CORE = "sysmon"
 # session when it loaded an extension module that would turn the GIL back on.
 [feature.py314t.dependencies]
 python-freethreading = "3.14.*"
+
+[feature.py314t.pypi-dependencies]
+# lxml 7 declares free-threading support (Py_MOD_GIL_NOT_USED); conda-forge only has 6.x.
+lxml = ">=7.0.0b1"
 
 [feature.py314t.activation.env]
 COVERAGE_CORE = "sysmon"
@@ -210,6 +237,9 @@ test-unit = 'pytest lumen/tests tests/evals -n logical --dist loadgroup --durati
 [feature.test-314t.dependencies]
 cryptography = "*"
 sqlalchemy = "*"
+
+[feature.test-314t.pypi-dependencies]
+openpyxl = "*"
 
 [feature.test.tasks]
 eval-documents = 'pytest -q -s --timeout=90 tests/evals/test_document*.py lumen/tests/documents/test_evals.py'

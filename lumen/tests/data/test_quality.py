@@ -182,3 +182,28 @@ class TestLintData:
         finding = next(f for f in lint_data(df) if "Missing values" in f)
         assert finding.startswith("Missing values in 20 column(s):")
         assert "and 12 more columns" in finding
+
+
+def test_lint_data_short_frames_keep_their_findings():
+    # A single row has no duplicates and too few rows for outliers.
+    df_small = pd.DataFrame({"a": [1.0], "b": [2], "txt": ["x"]})
+    findings = lint_data(df_small)
+    assert not any("duplicate" in f.lower() for f in findings)
+    assert not any("outlier" in f.lower() for f in findings)
+    df_outlier = pd.DataFrame({"v": [1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0, 100.0]})
+    assert any("outlier" in f.lower() for f in lint_data(df_outlier))
+
+    # Whitespace findings count every padded or empty string, whatever the frame size.
+    base_rows = [" ok ", "", "   ", "clean", None, 42]
+    df_le = pd.DataFrame({"s": pd.Series(base_rows * 10, dtype=object)})
+    df_gt = pd.DataFrame({"s": pd.Series(base_rows * 20, dtype=object)})
+    assert lint_data(df_le, actionable_only=True) == [
+        'Missing values in 1 column(s): "s" (16.7% null).',
+        "54 of 60 rows are exact duplicates of an earlier row.",
+        'Untrimmed or empty text in "s" (20 padded, 20 empty).',
+    ]
+    assert lint_data(df_gt, actionable_only=True) == [
+        'Missing values in 1 column(s): "s" (16.7% null).',
+        "114 of 120 rows are exact duplicates of an earlier row.",
+        'Untrimmed or empty text in "s" (40 padded, 40 empty).',
+    ]

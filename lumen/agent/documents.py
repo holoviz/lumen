@@ -33,6 +33,7 @@ from .citations import (
     cited_answer, cited_mixed_answer, quoted_literals,
 )
 from .history import ComparisonHistory, document_prompt, referenced_documents
+from .local import context_window
 
 if TYPE_CHECKING:
     from panel_agents.adapters.pydantic_ai import AgentRunner
@@ -67,6 +68,10 @@ STALE = 'Document access or contents changed. Ask again to read the current file
 UNVERIFIED = 'I could not verify the answer against the passages I read.'
 FAILED = 'Document request failed.'
 CANCELLED = 'Run cancelled.'
+BUDGET_SPENT = (
+    'The evidence budget for this question is used up, so no passages were returned. '
+    'Answer from the passages you already have and say what you could not check.'
+)
 
 # Fixed, user-readable reasons for failed document tool steps. Only strings from
 # this allowlist reach the chat step UI so document text and model arguments never do.
@@ -582,6 +587,7 @@ class DocumentTurn:
         self.exact_topics: set[str] = set()
         self.comparison: Comparison | None = None
         self.compared_versions: dict[str, str] = {}
+        self.model = model
         self.table_versions: dict[str, str] = {}
         self.review_needed: dict[tuple[str, str], ReviewTarget] = {}
         self.review_requested: bool = False
@@ -589,10 +595,22 @@ class DocumentTurn:
         self.placed_views: list[str] = []
         self.sql_grant: Any = None
         self.confirm_edit: Callable[[str, Any], bool] | None = None
-        # Unknown profiles get a conservative 16k window. Reserve room for tools and the reply.
-        self.window = model.context_window or 16_384
-        self.limit = min(32_000, max(0, self.window - len(prompt.encode()) - 4096) // 4)
         self.spent = 0
+        # Evidence spent and tokens used as of each model response.
+        self.requests: list[tuple[int, int]] = []
+
+    @property
+    def window(self) -> int:
+        # Read on every use: an Ollama model's context is only known after its first response.
+        # Unknown profiles get a conservative 16k window.
+        return context_window(self.model) or 16_384
+
+    @property
+    def limit(self) -> int:
+        # Reserve room for tools and the reply, and keep each request's remaining context a quarter evidence.
+        window = self.window
+        limit = min(32_000, max(0, window - len(self.prompt.encode()) - 4096) // 4)
+        return min([limit, *(spent + max(0, window - tokens) // 4 for spent, tokens in self.requests)])
 
     async def listing(self):
         selection = self.access.selection
@@ -825,6 +843,7 @@ class DocumentTurn:
         used = _size(result) + 10  # Allow for changing 'ok' to 'incomplete'.
         issued = {}
         dropped_start: int | None = None
+        overflow = False
         for item in self.titles if documents else anchors:
             if documents:
                 row = {'document_id': item, 'title': self.titles[item]}
@@ -837,10 +856,16 @@ class DocumentTurn:
                 else:
                     dropped_start = item.start
                 result.update(status='incomplete', truncated=True)
+                overflow = True
                 break
             rows.append(row)
             if not documents:
                 issued[row['marker']] = citation
+        # Nothing fits, or a scan that found nothing yet has no room left for what it finds next.
+        if not rows and budget < 12_000 and (overflow or (result.get('more') and used >= budget)):
+            if not overflow and read_key is None:
+                self.errors.add('truncated')
+            result.update(status='incomplete', truncated=True, more=False, reason=BUDGET_SPENT)
         if read_key is not None:
             if dropped_start is not None:
                 previous = self._truncated_reads.get(read_key)
@@ -964,8 +989,7 @@ class DocumentRequests(AbstractCapability[DocumentDeps]):
 
     async def after_model_request(self, ctx, *, request_context, response):
         turn = _turn(ctx, request_context.model)
-        available = turn.window - response.usage.input_tokens - response.usage.output_tokens
-        turn.limit = min(turn.limit, turn.spent + max(0, available) // 4)
+        turn.requests.append((turn.spent, response.usage.input_tokens + response.usage.output_tokens))
         return response
 
     async def wrap_tool_execute(self, ctx, *, call, tool_def, args, handler):

@@ -99,7 +99,7 @@ Add an answer to a dashboard or a report, or ask the assistant to build one from
 ![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-light.webp#only-light)
 ![The Data section listing metrics from flowdash.yaml with their measures, dimensions, parameters and a Valid check](assets/images/lumen-data-dark.webp#only-dark)
 
-<p class="lumen-card__title" markdown>[Share one set of definitions](configuration/flowdash.md#metrics)</p>
+<p class="lumen-card__title" markdown>[Share one set of definitions](how-to/data/metrics.md)</p>
 
 Metrics live in `flowdash.yaml`, are checked when the app starts and are used by every dashboard and the assistant.
 
@@ -195,7 +195,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-database-outline:</span>Connect data</p>
 <p markdown>Files, DuckDB, PostgreSQL, Snowflake, BigQuery, metrics and the catalog.</p>
-<p class="lumen-card__links" markdown>[SQL databases](configuration/sources.md#database-connections) [Metrics](configuration/flowdash.md#metrics) [Catalog](how-to/data/catalog.md)</p>
+<p class="lumen-card__links" markdown>[SQL databases](how-to/data/sql-databases.md) [Metrics](how-to/data/metrics.md) [Catalog](how-to/data/catalog.md)</p>
 </div>
 
 <div class="lumen-card" markdown>

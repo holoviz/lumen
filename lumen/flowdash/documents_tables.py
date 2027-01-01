@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial, wraps
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from weakref import WeakSet
 
 import duckdb
@@ -36,14 +36,15 @@ import param
 from panel_flowdash import current_dashboard, dashboard_context
 from panel_flowdash.auth import Identity
 
-from ..documents.models import DocumentError, TableCandidate
-from ..documents.policy import unavailable
-from ..documents.publications import Publication, Publications, TableReview
 from ..pipeline import DataFrame, Pipeline, _SchemaParam
 from ..sources.base import BaseSQLSource, Source
 from ..sources.duckdb import DuckDBSource
 from .audit import record_document
 from .project import DOCUMENT_SERVICE, DOCUMENT_SESSION
+
+if TYPE_CHECKING:
+    from ..documents.models import TableCandidate
+    from ..documents.publications import Publication, TableReview
 
 logger = logging.getLogger(__name__)
 
@@ -481,6 +482,8 @@ class DocumentTables:
     """Publish immutable reviews and bind only this session's authorized engines."""
 
     def __init__(self, session):
+        from ..documents.publications import Publications
+
         self._session = session
         self._publications = Publications(session._store, session._rights.settings.launcher.profile)
         self._bound: dict[str, _DocumentSource] = {}
@@ -507,6 +510,8 @@ class DocumentTables:
         return publication
 
     def unpublish(self, ref: str) -> None:
+        from ..documents.models import DocumentError
+
         self._publications.unpublish(ref)
         try:
             with self._session._store.transaction(write=True) as db:
@@ -556,6 +561,8 @@ class DocumentTables:
 
     def provenance(self, ref: str) -> tuple[TableCandidate, int]:
         """Physical candidate lineage and current parent policy revision for a bound table."""
+        from ..documents.policy import unavailable
+
         with self._lock:
             source = self._bound.get(ref)
         if source is None:
@@ -568,6 +575,8 @@ class DocumentTables:
         return self.provenance(ref)[0]
 
     def _policy(self, context, ref, version):
+        from ..documents.models import DocumentError
+
         if context.get(DOCUMENT_SESSION) is not self._session:
             return None
         try:
@@ -576,6 +585,8 @@ class DocumentTables:
             return None
 
     def _assistant_policy(self, context, ref, version):
+        from ..documents.models import DocumentError
+
         if context.get(DOCUMENT_SESSION) is not self._session or not self._session._rights.assistant:
             return None
         try:
@@ -635,6 +646,7 @@ class DocumentTables:
 
     def refresh(self):
         """Reconcile by ref and grant, never sharing sources or replacing host bindings."""
+        from ..documents.models import DocumentError
         from .access import session_identity
         from .nodes import SOURCES_KEY
 
@@ -657,6 +669,7 @@ class DocumentTables:
                     self._bind(context, identity, publication)
 
     def _bind(self, context, identity, publication):
+        from ..documents.models import DocumentError
         from .nodes import SOURCE_ALIASES_KEY, SOURCES_KEY, bind_source
 
         ref, table = publication.ref, publication.table
@@ -827,6 +840,8 @@ def source_provenance(
     session = context.get(DOCUMENT_SESSION)
     titles: dict[str, str] = {}
     if session is not None:
+        from ..documents.models import DocumentError
+
         try:
             for doc in session._store.list():
                 titles[doc.document_id] = doc.title

@@ -2509,7 +2509,7 @@ class _DocumentChat:
         text = ""
         if (citations or comparison) and self.interactive:
             answer = selection.answer = CitationAnswer(selection, citations)
-            answer.render(output, _chat_text, comparison)
+            answer.render(output, comparison)
             view.insert(0, answer.view)
         else:
             text = _cited_text(output, citations)

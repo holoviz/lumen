@@ -251,3 +251,38 @@ def test_check_query_refuses_snowflake_system_functions():
     source = SnowflakeSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
     with pytest.raises(ValueError, match=r"calls system\$allowlist\(\)"):
         check_query("SELECT revenue, SYSTEM$ALLOWLIST() AS s FROM sales", source)
+
+
+def test_check_query_caches_passing_checks_and_invalidates_on_table_change():
+    from unittest.mock import patch
+
+    from lumen.flowdash.checks import forget_probes
+
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
+    sql = "SELECT revenue FROM sales"
+    check_query(sql, source)
+    with patch("lumen.flowdash.checks._parse_read_only_sql", side_effect=AssertionError("reparsed")):
+        check_query(sql, source)
+
+    # Dropping the table invalidates the cached pass.
+    source.tables = {"other": "SELECT 2 AS revenue"}
+    with pytest.raises(ValueError, match="not a table"):
+        check_query(sql, source)
+
+    # Explicit forget_probes also clears cached checks.
+    source.tables = {"sales": "SELECT 1 AS revenue"}
+    check_query(sql, source)
+    forget_probes(source)
+    with patch("lumen.flowdash.checks._parse_read_only_sql", side_effect=AssertionError("reparsed")):
+        with pytest.raises(AssertionError, match="reparsed"):
+            check_query(sql, source)
+
+
+def test_check_query_reads_a_table_ignores_unused_ctes_and_follows_nested_ctes():
+    source = DuckDBSource(uri=":memory:", tables={"sales": "SELECT 1 AS revenue"})
+    with pytest.raises(ValueError, match="reads no table"):
+        check_query("WITH unused AS (SELECT revenue FROM sales) SELECT 1 AS x", source)
+    check_query(
+        "WITH a AS (SELECT revenue FROM sales), b AS (SELECT revenue FROM a) SELECT revenue FROM b",
+        source,
+    )

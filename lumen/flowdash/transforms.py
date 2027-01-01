@@ -31,8 +31,6 @@ from panel_flowdash import register
 from panel_flowdash.dataflow_engine import failure_text
 from panel_flowdash.util import is_failure
 from sqlglot import exp
-from sqlglot.optimizer.annotate_types import annotate_types
-from sqlglot.optimizer.qualify import qualify
 
 from ..pipeline import Pipeline
 from ..sources.duckdb import DuckDBSource
@@ -241,6 +239,9 @@ def expression_type(expression: str, schema: Mapping[str, Any], dialect: str) ->
             name = names.setdefault(column, f"c{len(names)}")
             types[name] = _SQL_TYPES[kind]
             reference.replace(exp.column(name))
+        from sqlglot.optimizer.annotate_types import annotate_types
+        from sqlglot.optimizer.qualify import qualify
+
         tables = {"frame": types} if types else {}
         select = exp.select(_alias(parsed, "value"))
         select = select.from_("frame") if types else select
