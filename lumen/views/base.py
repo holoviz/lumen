@@ -1437,9 +1437,14 @@ class hvPlotView(hvPlotBaseView):
         else the long-form frame pivoted to xarray."""
         gridded = self._source_dataset()
         if gridded is not None:
-            # Deferred: registers hvPlot's xarray accessor, and xarray is optional.
-            import hvplot.xarray  # type: ignore  # noqa: F401
-            return gridded
+            missing_groupby = [
+                col for col in (self.groupby or ())
+                if col not in gridded.dims and col not in gridded.coords
+            ]
+            if not (missing_groupby and isinstance(df, pd.DataFrame) and self._gridded_pivot_blocker(df) is None):
+                # Deferred: registers hvPlot's xarray accessor, and xarray is optional.
+                import hvplot.xarray  # type: ignore  # noqa: F401
+                return gridded
         if isinstance(df, pd.DataFrame):
             blocker = self._gridded_pivot_blocker(df)
             if blocker is not None:

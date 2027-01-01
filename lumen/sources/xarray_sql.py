@@ -8,10 +8,14 @@ the dataset is exposed as a separate SQL table with coordinate columns.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
 import param
+import sqlglot
+
+from sqlglot import exp
 
 from ..transforms.sql import SQLFilter
 from ..util import try_import_xarray
@@ -47,6 +51,146 @@ def _cf_description(attrs: dict, calendar: str | None = None) -> str:
     if calendar and calendar not in ("standard", "gregorian", "proleptic_gregorian"):
         parts.append(f"calendar: {calendar}")
     return " ".join(part for part in parts if part)
+
+
+def _lookup_case(mapping: dict[str, Any], name: str) -> Any:
+    if name in mapping:
+        return mapping[name]
+    lowered = name.lower()
+    for key, val in mapping.items():
+        if key.lower() == lowered:
+            return val
+    return None
+
+
+def _expr_dim_deps(
+    node: exp.Expression,
+    by_alias: dict[str, dict[str, frozenset[str]]],
+    all_dims: dict[str, frozenset[str]],
+) -> frozenset[str] | None:
+    """Original dataset dims a projected SQL expression depends on, or None."""
+    if node.find(exp.AggFunc, exp.Window):
+        return None
+    cols = list(node.find_all(exp.Column))
+    if not cols:
+        return None
+    deps: set[str] = set()
+    for col in cols:
+        if col.table:
+            src_dims = _lookup_case(by_alias, col.table)
+            col_deps = _lookup_case(src_dims, col.name) if src_dims is not None else None
+        else:
+            col_deps = _lookup_case(all_dims, col.name)
+        if col_deps is None:
+            return None
+        deps |= col_deps
+    return frozenset(deps)
+
+
+def _select_dim_deps(
+    node: exp.Expression | None,
+    dataset_dims: set[str],
+    grid_tables_lower: set[str],
+    parent_ctes: dict[str, dict[str, frozenset[str]]],
+) -> dict[str, frozenset[str]]:
+    """Trace each output column of a query that is an original or derived grid dim."""
+    if node is None:
+        return {}
+    ctes = dict(parent_ctes)
+    with_ = node.args.get("with_")
+    if with_ is not None:
+        for cte in with_.expressions:
+            ctes[cte.alias_or_name] = _select_dim_deps(cte.this, dataset_dims, grid_tables_lower, ctes)
+    if isinstance(node, exp.Subquery):
+        return _select_dim_deps(node.this, dataset_dims, grid_tables_lower, ctes)
+    if isinstance(node, exp.SetOperation):
+        return _select_dim_deps(node.this, dataset_dims, grid_tables_lower, ctes)
+    if not isinstance(node, exp.Select):
+        return {}
+
+    sources: list[exp.Expression] = []
+    if (frm := node.args.get("from_")) is not None:
+        sources.append(frm.this)
+    for join in node.args.get("joins") or []:
+        sources.append(join.this)
+
+    by_alias: dict[str, dict[str, frozenset[str]]] = {}
+    all_dims: dict[str, frozenset[str]] = {}
+    base_dims = {d: frozenset({d}) for d in dataset_dims}
+    for src in sources:
+        alias = src.alias_or_name
+        if isinstance(src, exp.Subquery):
+            src_map = _select_dim_deps(src.this, dataset_dims, grid_tables_lower, ctes)
+        elif isinstance(src, exp.Table):
+            if not src.db and (cte_map := _lookup_case(ctes, src.name)) is not None:
+                src_map = cte_map
+            elif src.name.lower() in grid_tables_lower:
+                src_map = dict(base_dims)
+            else:
+                src_map = {}
+        else:
+            src_map = {}
+        if alias:
+            by_alias[alias] = src_map
+        all_dims.update(src_map)
+
+    out: dict[str, frozenset[str]] = {}
+    for proj in node.expressions:
+        if isinstance(proj, exp.Star):
+            excluded = {c.name.lower() for c in (proj.args.get("except_") or []) if isinstance(c, exp.Column)}
+            for name, deps in all_dims.items():
+                if name.lower() not in excluded:
+                    out[name] = deps
+            for rep in proj.args.get("replace") or []:
+                alias = rep.alias_or_name
+                if not alias:
+                    continue
+                inner = rep.unalias() if isinstance(rep, exp.Alias) else rep
+                rep_deps = _expr_dim_deps(inner, by_alias, all_dims)
+                if rep_deps is None:
+                    out.pop(alias, None)
+                else:
+                    out[alias] = rep_deps
+        elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+            star_dims = _lookup_case(by_alias, proj.table) if proj.table else all_dims
+            if star_dims is not None:
+                out.update(star_dims)
+        else:
+            alias = proj.alias_or_name
+            inner = proj.unalias() if isinstance(proj, exp.Alias) else proj
+            if alias and (deps := _expr_dim_deps(inner, by_alias, all_dims)) is not None:
+                out[alias] = deps
+    return out
+
+
+def _result_dims(
+    sql: str,
+    result_columns: Sequence[str],
+    dataset_dims: Sequence[str],
+    grid_tables: set[str],
+    dialect: str | None,
+) -> list[str]:
+    """Grid dimensions present in a SQL result, including aliased or derived dims."""
+    dim_set = set(dataset_dims)
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+        traced = _select_dim_deps(tree, dim_set, {t.lower() for t in grid_tables}, {})
+    except sqlglot.errors.ParseError:
+        traced = {d: frozenset({d}) for d in dataset_dims}
+
+    matched: list[tuple[str, frozenset[str]]] = []
+    for col in result_columns:
+        deps = _lookup_case(traced, col)
+        if deps is not None:
+            matched.append((col, deps))
+
+    direct = {col for col, _ in matched if col in dim_set}
+    dims = [col for col, deps in matched if col in direct or not (deps & direct)]
+    # A 1D series whose dim is only derived/renamed (e.g. monthly mean
+    # renaming time to month) is a table rather than a spatial/multi-dim grid.
+    if len(dim_set) >= 2 and len(dims) < 2 and not direct:
+        return []
+    return dims
 
 
 class XArraySQLSource(BaseSQLSource):
@@ -376,16 +520,17 @@ class XArraySQLSource(BaseSQLSource):
         if duckdb:
             from xarray_sql import to_dataset
             result = self._ctx._connection.sql(sql)
-            names = set(result.columns)
+            columns = list(result.columns)
         else:
             result = self._ctx.sql(sql)
-            names = set(result.schema().names)
-        # Pass only the dims the result actually has a column for. Multiple
-        # data vars need dims passed explicitly (the FROM clause is
-        # ambiguous), but a bounds dim (e.g. nbnds) or a projecting/
-        # aggregating sql_transform can leave a dataset dim out of the
-        # result, and to_dataset(dims=...) errors on a dim it can't find.
-        dims = [d for d in self._dataset.dims if d in names]
+            columns = list(result.schema().names)
+        # Keep dataset dims present in the result as well as columns derived
+        # from or aliasing a replaced dataset dim (e.g. CAST(time AS DATE) AS
+        # date, or time AS timestamp). Multiple data vars need dims passed
+        # explicitly, while dropped bounds/projected dims must be omitted.
+        dims = _result_dims(
+            sql, columns, list(self._dataset.dims), set(self._registered_tables), self.dialect
+        )
         if not dims:
             # Nothing left to grid on (e.g. a monthly mean renaming time to
             # month, or a single aggregate): the result is a table, so let

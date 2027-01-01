@@ -778,6 +778,57 @@ class TestToDataset:
         assert list(pipeline.data.columns) == ["month", "t"]
         assert len(pipeline.data) == 1   # the fixture's ten days are all in January 2020
 
+    @pytest.mark.parametrize("sql_engine", ["datafusion", "duckdb"])
+    @pytest.mark.parametrize("dim_name,sql,expected_len", [
+        (
+            "date",
+            "SELECT lat, lon, CAST(time AS DATE) AS date, AVG(temperature) AS t "
+            "FROM temperature GROUP BY lat, lon, CAST(time AS DATE)",
+            10,
+        ),
+        (
+            "timestamp",
+            "SELECT time AS timestamp, lat, lon, temperature FROM temperature",
+            10,
+        ),
+        (
+            "day",
+            "WITH daily AS ("
+            "SELECT lat, lon, CAST(time AS DATE) AS day, AVG(temperature) AS t "
+            "FROM temperature GROUP BY 1, 2, 3"
+            ") SELECT * FROM daily",
+            10,
+        ),
+    ], ids=["derived-cast", "aliased", "cte"])
+    def test_to_dataset_keeps_derived_and_aliased_dims(
+        self, synthetic_dataset, sql_engine, dim_name, sql, expected_len
+    ):
+        """A derived or aliased dimension (e.g. CAST(time AS DATE) AS date or
+        time AS timestamp) remains a Dataset dimension rather than collapsing (#2443)."""
+        source = XArraySQLSource(_dataset=synthetic_dataset, sql_engine=sql_engine).create_sql_expr_source({
+            "derived": sql
+        })
+        ds = source.to_dataset("derived")
+        assert ds is not None
+        assert set(ds.dims) == {dim_name, "lat", "lon"}
+        assert ds.sizes[dim_name] == expected_len
+        assert ds.sizes["lat"] == 5
+        assert ds.sizes["lon"] == 4
+
+    def test_to_dataset_ignores_aggregate_and_redundant_dim_expressions(self, synthetic_dataset):
+        """Aggregate expressions over a dim and redundant dim expressions when
+        the original dim is still present must not become extra Dataset dims."""
+        source = XArraySQLSource(_dataset=synthetic_dataset, sql_engine="duckdb").create_sql_expr_source({
+            "summary": (
+                "SELECT lat, lon, lat * 2 AS lat2, MAX(time) AS last_time, AVG(temperature) AS t "
+                "FROM temperature GROUP BY lat, lon"
+            )
+        })
+        ds = source.to_dataset("summary")
+        assert ds is not None
+        assert set(ds.dims) == {"lat", "lon"}
+        assert set(ds.data_vars) == {"lat2", "last_time", "t"}
+
     def test_get_still_returns_long_form(self, synthetic_dataset):
         """get() is unchanged: it returns the long-form pandas frame."""
         source = XArraySQLSource(_dataset=synthetic_dataset)
