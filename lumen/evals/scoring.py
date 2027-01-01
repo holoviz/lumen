@@ -41,7 +41,7 @@ def _answer_contains(answer: str, expected: str | int | float) -> bool:
     # after the amount, but reject suffixes that scale it (35k, 35%).
     numbers = re.finditer(
         r"(?<![\w.+-])([+-]?)[$£€₹]?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
-        r"(?:USD)?(?!\w|[.,]\d|%)",
+        r"(?:USD)?(?!\w|[.,]\d|[^\S\r\n]*%)",
         answer,
     )
     target = Decimal(str(expected))
@@ -133,7 +133,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
             checks["tool_calls"] = all(tool in names for tool in expected.tool_calls)
         if expected.tool_arguments is not None:
             checks["tool_arguments"] = all(
-                any(trace.name == tool and all(trace.arguments.get(key) == value for key, value in arguments.items()) for trace in (last.tool_calls or []))
+                any(trace.name == tool and arguments.items() <= trace.arguments.items() for trace in (last.tool_calls or []))
                 for tool, arguments in expected.tool_arguments.items()
             )
         if expected.tool_result_contains is not None:
