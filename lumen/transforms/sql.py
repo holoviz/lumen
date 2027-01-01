@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import pathlib
 import re
 
@@ -943,6 +944,22 @@ def _python_value(value):
     return value
 
 
+def _is_number(value) -> bool:
+    """Whether a value has a SQL number literal, which inf and NaN do not."""
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _literal(value) -> Expression:
+    """
+    A filter value as a SQL literal. A number is left unquoted: DuckDB casts
+    the string '2.5' to an INTEGER column's type, rounding it to 3, and SQLite
+    never finds the number an aggregate returns equal to a string.
+    """
+    return SQLLiteral.number(value) if _is_number(value) else SQLLiteral.string(str(value))
+
+
 class SQLFilterBase(SQLTransform):
     """
     Base class for SQL filtering transforms that provides common filtering logic.
@@ -979,14 +996,14 @@ class SQLFilterBase(SQLTransform):
         start, start_in, end, end_in = value.bounds(temporal=True)
         lower = upper = None
         if start is not None:
-            literal = SQLLiteral.string(str(start))
+            literal = _literal(start)
             lower = column_expr >= literal if start_in else column_expr > literal
         if end is not None:
-            literal = SQLLiteral.string(str(end))
+            literal = _literal(end)
             upper = column_expr <= literal if end_in else column_expr < literal
         if lower is not None and upper is not None:
             if start_in and end_in:
-                return column_expr.between(SQLLiteral.string(str(start)), SQLLiteral.string(str(end)))
+                return column_expr.between(_literal(start), _literal(end))
             return and_(lower, upper)
         return lower if lower is not None else upper
 
@@ -1003,10 +1020,10 @@ class SQLFilterBase(SQLTransform):
         if isinstance(end, dt.date) and not isinstance(end, dt.datetime):
             end = f"{end} 23:59:59"
         if start is None:
-            return column_expr <= SQLLiteral.string(str(end))
+            return column_expr <= _literal(end)
         if end is None:
-            return column_expr >= SQLLiteral.string(str(start))
-        return column_expr.between(SQLLiteral.string(str(start)), SQLLiteral.string(str(end)))
+            return column_expr >= _literal(start)
+        return column_expr.between(_literal(start), _literal(end))
 
     def _build_filter_conditions(self, conditions: list) -> list:
         """
@@ -1088,6 +1105,9 @@ class SQLFilterBase(SQLTransform):
                     # Handle missing values (None or NaN) separately in lists
                     non_none_values = [v for v in val if not _is_missing(v)]
                     has_none = len(non_none_values) != len(val)
+                    # Numbers listed with strings are for a text column, so they stay quoted
+                    numeric = all(_is_number(v) for v in non_none_values)
+                    literals = [_literal(v if numeric else str(v)) for v in non_none_values]
 
                     if has_none and not non_none_values:
                         # All values are None
@@ -1095,11 +1115,11 @@ class SQLFilterBase(SQLTransform):
                     elif has_none:
                         # Mix of None and non-None values
                         none_filter = column_expr.is_(Null())
-                        in_filter = column_expr.isin(*[SQLLiteral.string(str(v)) for v in non_none_values])
+                        in_filter = column_expr.isin(*literals)
                         filters.append(or_(none_filter, in_filter))
                     else:
                         # No None values
-                        filters.append(column_expr.isin(*[SQLLiteral.string(str(v)) for v in val]))
+                        filters.append(column_expr.isin(*literals))
             elif isinstance(val, slice):
                 range_filter = self._range_condition(column_expr, val.start, val.stop)
                 if range_filter is not None:
