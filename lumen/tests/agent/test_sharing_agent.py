@@ -6,6 +6,7 @@ review flags back once.
 import asyncio
 import inspect
 import logging
+import threading
 import time
 
 from types import SimpleNamespace
@@ -1439,8 +1440,8 @@ async def test_a_pivot_whose_sample_fails_withholds_its_headings(ctx, source, mo
 class Cursor:
     """A cursor that records an interrupt."""
 
-    def __init__(self, cursor, interrupts):
-        self.cursor, self.interrupts = cursor, interrupts
+    def __init__(self, cursor, interrupts, interrupted):
+        self.cursor, self.interrupts, self.interrupted = cursor, interrupts, interrupted
 
     def __getattr__(self, name):
         return getattr(self.cursor, name)
@@ -1454,29 +1455,34 @@ class Cursor:
 
     def interrupt(self):
         self.interrupts.append(time.perf_counter())
+        self.interrupted.set()
         self.cursor.interrupt()
 
 
 class Interruptible(GridSource):
-    """A source whose samples run until interrupted, up to a second; it records when they stop."""
+    """A source whose samples run until a cursor is interrupted; it records when they stop.
+
+    Tests set ``interrupted`` themselves when they finish, so a failing run releases the sample.
+    """
 
     interrupts = property(lambda self: self.__dict__.setdefault("_interrupts", []))
     stopped = property(lambda self: self.__dict__.setdefault("_stopped", []))
     running = property(lambda self: self.__dict__.setdefault("_running", []))
+    sampling = property(lambda self: self.__dict__.setdefault("_sampling", threading.Event()))
+    interrupted = property(lambda self: self.__dict__.setdefault("_interrupted", threading.Event()))
 
     def _fetch_df(self, cursor, sql, *args, **kwargs):
         if "LIMIT 50" not in sql.upper():
             return super()._fetch_df(cursor, sql, *args, **kwargs)
         self.running.append(sql)
-        end = time.perf_counter() + 1
-        while time.perf_counter() < end and not self.interrupts:
-            time.sleep(0.005)
+        self.sampling.set()
+        self.interrupted.wait(30)
         self.stopped.append(time.perf_counter())
         return None
 
     @property
     def _connection(self):
-        return type("Connection", (), {"cursor": lambda _: Cursor(self._duck.cursor(), self.interrupts)})()
+        return type("Connection", (), {"cursor": lambda _: Cursor(self._duck.cursor(), self.interrupts, self.interrupted)})()
 
     @_connection.setter
     def _connection(self, value):
@@ -1488,10 +1494,18 @@ async def test_a_sample_the_deadline_cuts_off_is_interrupted_in_the_source(monke
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = Interruptible(uri=":memory:", tables=TABLES)
-    assert await prepare_disclosure("SELECT contact FROM mails", source, timeout=0.05) is None
-    assert source.running and source.interrupts and source.stopped
-    await asyncio.sleep(0.1)
-    assert len(source.stopped) == len(source.running)
+    # The deadline passes on the loop's clock once the sample runs, however long it took to start
+    loop, ahead = asyncio.get_running_loop(), 0
+    clock = loop.time
+    monkeypatch.setattr(loop, "time", lambda: clock() + ahead)
+    preparing = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=60))
+    try:
+        assert await asyncio.to_thread(source.sampling.wait, 30)
+        ahead = 120
+        assert await preparing is None
+        assert source.interrupts and len(source.stopped) == len(source.running) == 1
+    finally:
+        source.interrupted.set()
 
 
 async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
@@ -1499,13 +1513,15 @@ async def test_cancelling_the_caller_interrupts_its_sample_reads(monkeypatch):
 
     monkeypatch.setattr(sharing, "mask_pii", True)
     source = Interruptible(uri=":memory:", tables=TABLES)
-    task = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=5))
-    while not source.running:
-        await asyncio.sleep(0.01)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert source.interrupts and source.stopped
+    task = asyncio.ensure_future(prepare_disclosure("SELECT contact FROM mails", source, timeout=60))
+    try:
+        assert await asyncio.to_thread(source.sampling.wait, 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert source.interrupts and source.stopped
+    finally:
+        source.interrupted.set()
 
 
 class SlowListing(GridSource):
