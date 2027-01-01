@@ -211,7 +211,11 @@ async def test_redirect_limit(wire):
     assert wire.connect.await_count == 2
 
 
-async def test_throttle_shared_across_clients_and_hops(wire):
+async def test_throttle_shared_across_clients_and_hops(wire, monkeypatch):
+    # At this tick, adding 60 before subtracting the current time rounds the delay above 60.
+    clock = Mock()
+    clock.monotonic.return_value = 455.007
+    monkeypatch.setattr('lumen.documents.connectors.transport.time', clock)
     policy = wire.policy(per_minute=2)
     wire.reply('302 Found', 'Location: /more\r\n')
     wire.reply('429 Slow', 'Retry-After: 30\r\n')
@@ -220,8 +224,16 @@ async def test_throttle_shared_across_clients_and_hops(wire):
     assert err.value.retry_after == 30
     with pytest.raises(TransientError) as err:
         await fetch(policy.transport(ORIGIN))
-    assert 0 < err.value.retry_after <= 60
+    assert err.value.retry_after == 60
     assert wire.connect.await_count == 2
+    clock.monotonic.return_value += 15
+    with pytest.raises(TransientError) as err:
+        await fetch(policy.transport(ORIGIN))
+    assert err.value.retry_after == pytest.approx(45)
+    clock.monotonic.return_value += 45
+    wire.reply()
+    await fetch(policy.transport(ORIGIN))
+    assert wire.connect.await_count == 3
 
 
 def test_sdk_needs_a_trusted_egress_factory_and_explicit_credentials(wire):
