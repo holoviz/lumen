@@ -19,7 +19,7 @@ The data arguments are files, folders, URLs, `duckdb://` and SQLAlchemy connecti
 
 Ask can show a headline number as a KPI in a chat or in Explore. The card stays in the answer until you add it to a dashboard or report. In Edit, Ask puts KPIs in the dashboard's top bar or in the report as blocks. Filter controls are available only when editing a dashboard.
 
-The Lumen AI explorer of Lumen 1.x and its `lumen-ai serve` command are removed; `lumen serve` refuses their options (`--provider`, `--api-key`, `--model`, `--temperature` and the like). Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](#whats-removed-in-20) lists what went with them.
+The Lumen AI explorer of Lumen 1.x and its `lumen-ai serve` command are removed; `lumen serve` refuses their options (`--provider`, `--api-key`, `--model`, `--temperature` and the like). Lumen 1.x YAML dashboards are no longer served; [What's removed in 2.0](../concepts/lumen-and-flowdash.md#whats-removed-in-20) lists what went with them.
 
 ## Documents
 
@@ -47,7 +47,7 @@ Charts, tables, maps and grids are FlowDash's own views (`Views/VegaLite`, `View
 
 Edges between Lumen nodes carry a Lumen pipeline rather than a table of rows, so the work happens in the source's engine. A table node fetches nothing by itself. A filter node fed by a widget, say a Select on `species`, adds `WHERE "species" = 'Adelie'` and the row limit to the query the source runs, rather than Lumen filtering all rows after fetching them. A filter's value can be a single value, a list (from a MultiChoice) or a `(start, end)` range; an empty value keeps every row.
 
-Rows are fetched where they are needed: by a **Lumen Data** node, which outputs a DataFrame for any FlowDash component that takes one, by a chart, or by a node's own preview when it is shown. Every query is capped at 100,000 rows; a table or SQL node's `limit` can lower that.
+Rows are fetched where they are needed: by a **Lumen Data** node, which outputs a DataFrame for any FlowDash component that takes one, by a chart, or by a node's own preview when it is shown. Every query is capped at 100,000 rows; a table or SQL node's `limit` can lower that. A map that must draw every row of a larger table reads it another way, see [Plot hundreds of millions of points](../how-to/dashboards/large-point-maps.md).
 
 ### Querying an earlier result
 
@@ -89,24 +89,3 @@ A query placed before its source is connected is checked against the source when
 ## In your own app
 
 The nodes are a FlowDash component library. To offer them in a `flowdash serve` project, or to serve Lumen's routes from your own Panel app, see [Add your own components](../how-to/extend/components.md) and [Embed Lumen in your app](../how-to/extend/embed.md).
-
-## What's removed in 2.0
-
-Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is no converter for 1.x YAML specs: rebuild a dashboard in the FlowDash editor, or with Lumen's agent. The Python data APIs (`Source`, `Pipeline`, the SQL transforms, `ConstantFilter`, `WidgetFilter`, `ParamFilter`, `Columns`, `Iloc`, `Range` and the views) stay. The Lumen AI explorer and its `lumen-ai serve` command are removed too: ask questions in the FlowDash app's Ask or with the notebook API.
-
-| Removed | Replacement |
-| --- | --- |
-| YAML dashboard specs (`sources`, `pipelines`, `layouts`, `variables`, `defaults`, `config`, `auth`), `lumen.Dashboard`, `lumen.Layout`, `lumen serve spec.yaml`, `lumen-spec`, the dashboard builder and the gallery | FlowDash dashboards served by `lumen serve` and saved in its database; `lumen run` runs a dashboard's graph YAML without a server. |
-| Layout trees (rows, columns, grids, tabs, accordions) and `Facet` cards per value combination | FlowDash tiles, groups and text blocks. A chart can facet itself with Vega-Lite; there are no generated cards per facet. |
-| Templates, logos, themes, loading and traceback settings in `config:` | Branding and appearance only: the title, logo, favicon, color scheme and colors go in the project file's `theme:` section, and workspace options in `general:`. Classic templates, the loading switches and the traceback settings have no project-file equivalent. |
-| YAML session hooks (`on_session_created`, `on_session_destroyed`, `on_loaded`, `on_error`, `on_update`) | None in the project file. In your own app use Panel's `pn.state.on_session_created` and `on_session_destroyed`. |
-| `auth:` specs, claim mapping (`YamlAuthMapperPlugin`, `case_sensitive`) | FlowDash users, groups and permissions, and `allow_users`, `allow_groups`, `deny_users`, `deny_groups` on catalog sources, tables, metrics and analyses. Claims are not mapped automatically; set up permissions before serving data, since empty rules allow access. |
-| `$variables` references and the `Constant`, `Widget`, `Parameter` and `EnvVariable` variables | FlowDash parameters and widget nodes wired to the nodes that use them, and `${NAME}` environment expansion in the project file. |
-| The `URLQuery`, `Cookie`, `Header` and `UserInfo` session variables | None. |
-| `DateFilter`, `DatetimeFilter`, `BinFilter` and `FacetFilter` | Filter nodes and the dashboard's global filters (select, range and date range). There is no facet expansion. |
-| The pandas transforms `Aggregate`, `Astype`, `Compute`, `Corr`, `Count`, `DropNA`, `Eval`, `HistoryTransform`, `Melt`, `Pivot`, `PivotTable`, `Query`, `Rename`, `RenameAxis`, `ResetIndex`, `Sample`, `SetIndex`, `Sort`, `Stack`, `Sum`, `Unstack` and `project_lnglat` | FlowDash's Select, Sort, Aggregate, Derive and Filter transform nodes, SQL nodes, or an [analysis](../how-to/extend/analyses.md) for the rest. |
-| `Pipeline.precache` | None. Source caching (`cache_dir`, `cache_per_query`) stays. |
-| Full-table downloads in a dashboard (`Download` in a layout, CSV, JSON, XLSX and Parquet) | A node's data preview downloads its rows as CSV; reports export to HTML, PDF, DOCX, Markdown and notebooks. |
-| The REST provider (`panel serve --rest-provider lumen`, `lumen.rest.publish`) | None. |
-| The Lumen AI explorer: the `lumen-ai serve` command and its options (`--provider`, `--api-key`, `--model`, `--agents` and the rest), `ExplorerUI`, `ChatUI`, and the `lumen.ai` agents, coordinators, tools, source controls, reports, stories, embeddings and vector stores | Ask in the FlowDash app served by `lumen serve`, whose agent takes its models from `--agent-model` or the project file's `ai:` section, and the notebook API (`lumen.read(...).ask(...)`). |
-| `IntakeSource`, `IntakeSQLSource`, `IntakeDremioSource` and `IntakeDremioSQLSource` | None. Materialize the data to files or a database Lumen reads (DuckDB, SQLAlchemy, Snowflake, BigQuery). |
