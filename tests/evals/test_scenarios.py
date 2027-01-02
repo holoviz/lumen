@@ -9,6 +9,7 @@ import pandas as pd
 import panel_flowdash
 import pytest
 
+from panel_agents.adapters.cassette import Divergence
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import FunctionModel
 
@@ -743,11 +744,13 @@ def stale(name: str) -> bool:
 
 
 _REPLAYS: dict[str, object] = {}
+_CASSETTES: dict[str, object] = {}
 
 
 async def replay(name: str):
     if name not in _REPLAYS:
-        _REPLAYS[name] = await run_scenario(BY_NAME[name], load_cassette(cassette_path(BASELINE_DIR, name)))
+        _CASSETTES[name] = load_cassette(cassette_path(BASELINE_DIR, name))
+        _REPLAYS[name] = await run_scenario(BY_NAME[name], _CASSETTES[name])
     return _REPLAYS[name]
 
 
@@ -790,18 +793,35 @@ def test_most_recorded_replays_run():
 ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
 }
 
-# Divergences a replay may or may not see, by scenario, each with why. An entry leaves out the
-# request number, which moves whenever the scenario is recorded again.
-POSSIBLE_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
-    "click_to_filter": ([{"kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB may "
-        "return the tied rows at row 5 in another order than on the platform the scenario was "
-        "recorded on, so add_sql's sample differs in row order alone")),
-    "largest_projects": ([{"kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB may "
-        "return the tied rows in another order than on the platform the scenario was recorded on, "
-        "so add_sql's sample differs in row order alone")),
-}
+def tied_projects() -> set[tuple[str, str, float]]:
+    """The fixture's 39 MW projects, which tie for row 5 of the largest_projects sample."""
+    turbines = fixture_source("turbines").get("turbines")
+    tied = turbines[turbines["p_cap"] == 39]
+    return set(tied[["p_name", "t_state", "p_cap"]].itertuples(index=False, name=None))
+
+
+def without_tied_row(content: str) -> list:
+    """
+    The lines of an add_sql result, with a sample row of a tied project replaced by a marker.
+
+    The recorded query sorts projects by capacity alone, so DuckDB may put
+    any of the tied ones in the last sample row.
+    """
+    tied, lines = tied_projects(), []
+    for line in content.splitlines():
+        if line.startswith("|"):
+            line = tuple(cell.strip() for cell in line.strip("|").split("|"))
+            if any(line == (name, state, f"{capacity:g}") for name, state, capacity in tied):
+                line = "a tied project"
+        lines.append(line)
+    return lines
+
+
+def only_ties_differ(divergence) -> bool:
+    return (
+        (divergence.kind, divergence.tool_name) == ("tool_return", "add_sql")
+        and without_tied_row(divergence.expected) == without_tied_row(divergence.actual)
+    )
 
 
 def group(name: str):
@@ -816,10 +836,34 @@ async def test_recorded_replay_matches_the_recording(name):
     result = await replay(name)
     assert [t.error for t in result.turns] == [None] * len(result.turns)
     expected, _ = ALLOWED_DIVERGENCES.get(name, ([], ""))
-    possible, _ = POSSIBLE_DIVERGENCES.get(name, ([], ""))
-    seen = [d for d in result.divergences
-            if {k: v for k, v in d.items() if k != "request"} not in possible]
+    seen = [
+        found for found, divergence in zip(result.divergences, _CASSETTES[name].divergences, strict=True)
+        if not (name == "largest_projects" and only_ties_differ(divergence))
+    ]
     assert seen == expected
+
+
+LARGEST_PROJECTS_SAMPLE = """\
+Sample (first 5 of 10 rows):
+| p_name       | t_state   |   p_cap |
+|:-------------|:----------|--------:|
+| High Ridge   | NM        |    45   |
+| High Peak    | WA        |    39   |"""
+
+
+@pytest.mark.parametrize(("recorded", "replayed", "allowed"), [
+    pytest.param("| High Peak    | WA ", "| {name:<12} | {state} ", True, id="tied-project"),
+    pytest.param("| High Peak    | WA ", "| {name:<12} | ZZ ", False, id="tied-project-in-another-state"),
+    pytest.param("| High Peak    ", "| Wrong Project ", False, id="unknown-project"),
+    pytest.param("| High Ridge   ", "| Wrong Project ", False, id="changed-leader"),
+    pytest.param("first 5 of 10", "first 5 of 9", False, id="row-count"),
+])
+def test_only_a_tied_row_may_differ_from_the_recording(recorded, replayed, allowed):
+    name, state, _ = next(p for p in sorted(tied_projects()) if p[0] != "High Peak")
+    actual = LARGEST_PROJECTS_SAMPLE.replace(recorded, replayed.format(name=name, state=state))
+    assert actual != LARGEST_PROJECTS_SAMPLE
+    divergence = Divergence(3, "tool_return", LARGEST_PROJECTS_SAMPLE, actual, "add_sql")
+    assert only_ties_differ(divergence) is allowed
 
 
 CHECKS = [
