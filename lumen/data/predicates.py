@@ -1419,6 +1419,33 @@ def _dimension_expr(mapped: str | exp.Expression | None) -> exp.Expression | Non
     return mapped
 
 
+def _reads_joined_tables(select: exp.Select) -> bool:
+    """Whether *select* reads more than one table, so a bare column name may be ambiguous in it."""
+    if select.args.get("joins") or select.args.get("laterals"):
+        return True
+    # ``FROM a JOIN b SELECT *`` and ``FROM (a JOIN b)`` keep the join on the first table.
+    source = select.args.get("from_") or select.args.get("from")
+    while isinstance(source, (exp.From, exp.Subquery, exp.Table)):
+        if source.args.get("joins"):
+            return True
+        source = source.this
+    return False
+
+
+def _star_changes(select: exp.Select, names: Iterable[str]) -> bool:
+    """Whether an output column in *names* of a ``SELECT *`` may be another column in its ``WHERE``.
+
+    A joined table can have a column of that name too, and ``REPLACE`` or
+    ``RENAME`` only apply after ``WHERE``.
+    """
+    if _reads_joined_tables(select):
+        return True
+    names = {name.lower() for name in names}
+    stars = [proj.this if isinstance(proj, exp.Column) else proj for proj in select.expressions if proj.is_star]
+    changed = [column for star in stars for key in ("replace", "rename") for column in star.args.get(key) or []]
+    return any(column.alias.lower() in names for column in changed)
+
+
 def push_predicates_into_sql(
     sql: str,
     predicates: Sequence[SQLPredicate],
@@ -1443,6 +1470,11 @@ def push_predicates_into_sql(
     norm_dialect = normalize_dialect(dialect)
     ast = sqlglot.parse_one(sql, read=norm_dialect)
     can_push, has_agg, has_star, plain_cols, trunc_cols, output_names = analyze_select_pushdown(ast)
+    if has_star:
+        # The star may return a column of the same name, which the result then means.
+        plain_cols, trunc_cols = {}, {}
+    # Engines fold the case of unquoted names, so the result may spell a name differently.
+    folded_outputs = {name.lower() for name in output_names}
 
     pre_exprs: list[exp.Expression] = []
     post_exprs: list[exp.Expression] = []
@@ -1504,14 +1536,27 @@ def push_predicates_into_sql(
             # 3. Pre-aggregation source column not in output projections (e.g. metric dimension).
             if col_name in pre_col_map and col_name not in output_names:
                 if can_push:
+                    dimension = _col_expr(col_name, column_map=pre_col_map)
+                    refs = list(dimension.find_all(exp.Column))
+                    computed = {ref.name for ref in refs} - plain_cols.keys()
+                    # Only the query itself can resolve a table-qualified column.
+                    pushable = any(ref.table for ref in refs) or not (
+                        any(name.lower() in folded_outputs for name in computed)
+                        or (computed and has_star and _star_changes(ast, computed))
+                    )
+                    if pushable:
+                        dimension = dimension.transform(
+                            lambda n: plain_cols[n.name].copy()
+                            if isinstance(n, exp.Column) and not n.table and n.name in plain_cols else n
+                        )
                     expr = compile_predicate(
                         pred,
                         dialect=norm_dialect,
                         column_types=column_types,
-                        column_map={col_name: pre_col_map[col_name]},
+                        column_map={col_name: dimension},
                     )
                     if expr is not None:
-                        pre_exprs.append(expr)
+                        (pre_exprs if pushable else post_exprs).append(expr)
                 else:
                     unapplied.append(
                         (pred, f"cannot push filter on {col_name!r} past query boundary")
@@ -1519,8 +1564,9 @@ def push_predicates_into_sql(
                 continue
 
             # 4. Simple non-aggregated SELECT (SELECT * or unprojected base column).
-            if can_push and not has_agg and col_name not in output_names:
-                if has_star or pre_aggregation_columns is None:
+            if can_push and not has_agg and col_name.lower() not in folded_outputs:
+                pushable = not _star_changes(ast, cols) if has_star else pre_aggregation_columns is None
+                if pushable:
                     expr = compile_predicate(
                         pred,
                         dialect=norm_dialect,
@@ -1531,7 +1577,7 @@ def push_predicates_into_sql(
                     continue
 
             # 5. Non-output column when query has explicit projections and cannot push.
-            if has_explicit_outputs and col_name not in output_names:
+            if has_explicit_outputs and col_name.lower() not in folded_outputs:
                 reason = (
                     f"cannot push filter on {col_name!r} past aggregation"
                     if has_agg
