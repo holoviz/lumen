@@ -73,6 +73,23 @@ async def test_file_join_eval_checks_query_table_choice():
     assert report.cases[0].assertions["sql_contains"].value is False
 
 
+@pytest.mark.parametrize(("fragment", "table", "sql_matches", "table_matches"), [
+    ("SUM", "Sales", True, True),
+    ("AVG", "sales", False, True),
+    ("sum", "Orders", True, False),
+])
+@pytest.mark.asyncio
+async def test_sql_expectations_ignore_case(fragment, table, sql_matches, table_matches):
+    expected = Expected(sql_contains=[fragment], turn_tables=[table])
+    case = Case(name="total", inputs=Inputs(["Total sales?"]), metadata=expected)
+    dataset = Dataset(name="sales", cases=[case], evaluators=[CheckResult()])
+    turn = Turn("Total sales?", "success", "35", [], [], "SELECT SUM(amount) FROM Sales", ["total"], [[35]], 1, [])
+    report = await dataset.evaluate(lambda inputs: Output([turn]))
+    checks = report.cases[0].assertions
+    assert checks["sql_contains"].value is sql_matches
+    assert checks["turn_tables"].value is table_matches
+
+
 def test_bird_stratified_cases_cover_all_databases():
     questions = Path(__file__).parent / "results" / "bird-mini-dev-sqlite.json"
     databases = Path(__file__).parent / "results"
