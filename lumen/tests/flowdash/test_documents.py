@@ -1155,6 +1155,7 @@ def chat_page(tmp_path, monkeypatch, require_document_chat):
         app.store.close()
 
 
+@posix
 @pytest.mark.parametrize("chat_fails", [False, True])
 def test_a_destroyed_session_closes_its_document_chat_and_page(chat_page, chat_fails):
     server_session, context, doc, app, session = chat_page
@@ -1185,6 +1186,7 @@ def test_a_destroyed_session_closes_its_document_chat_and_page(chat_page, chat_f
     assert session.chat is session.on_close is session.on_change is session._app is None
 
 
+@posix
 def test_closing_a_live_document_chat_stops_its_refresh(chat_page):
     _, _, doc, app, session = chat_page
     def refreshes():
