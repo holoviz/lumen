@@ -15,6 +15,7 @@ import zoneinfo
 
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import narwhals as nw
@@ -679,12 +680,37 @@ def _is_range_predicate(pred: SQLPredicate) -> bool:
     return isinstance(pred, P.Between) or (isinstance(pred, P.Compare) and pred.op in ("<", "<=", ">", ">="))
 
 
+def _leaves(pred: SQLPredicate) -> list[SQLPredicate]:
+    """Return the predicates an ``And``/``Or``/``Not`` is built from, or *pred* on its own."""
+    if isinstance(pred, P.Not):
+        return _leaves(pred.predicate)
+    if isinstance(pred, (P.And, P.Or)):
+        return [leaf for part in pred.predicates for leaf in _leaves(part)]
+    return [pred]
+
+
+def _filters_rows(pred: SQLPredicate) -> bool:
+    """Whether *pred* is a range that filters a time dimension's own times instead of whole buckets."""
+    return _is_range_predicate(pred) and not getattr(pred, "bucket", False)
+
+
+def _ranges_on_rows(pred: SQLPredicate, names: Mapping[str, str]) -> SQLPredicate:
+    """Return *pred* with the ranges that filter rows renamed to the column *names* gives for their dimension."""
+    if isinstance(pred, P.Not):
+        return P.Not(_ranges_on_rows(pred.predicate, names))
+    if isinstance(pred, (P.And, P.Or)):
+        return type(pred)(tuple(_ranges_on_rows(part, names) for part in pred.predicates))
+    return replace(pred, column=names[pred.column]) if _filters_rows(pred) and pred.column in names else pred
+
+
 def split_metric_predicates(
     transform: MetricAggregate,
     predicates: Sequence[SQLPredicate],
     dialect: str | None,
-) -> tuple[list[tuple[list[SQLPredicate], dict[str, exp.Expression]]], list[SQLPredicate]]:
-    """Split *predicates* into pre-aggregation push groups and post-aggregation predicates.
+) -> tuple[
+    list[tuple[list[SQLPredicate], dict[str, exp.Expression]]], list[SQLPredicate], list[tuple[SQLPredicate, str]]
+]:
+    """Split *predicates* into pre-aggregation push groups, post-aggregation predicates and those that fit neither.
 
     A range predicate on a grain-truncated column time dimension filters the
     raw column's own times before aggregation, so a range spanning the column
@@ -692,6 +718,11 @@ def split_metric_predicates(
     predicates and expression-based dimensions filter on the truncation
     expression below ``GROUP BY`` so whole buckets are kept, as does a
     ``Between`` with ``bucket`` set.
+
+    An ``Or`` or ``Not`` cannot be split, so all of it filters before the
+    aggregation when every column allows it, each member as it would on its
+    own. One that combines a condition on the rows with a measure is returned
+    in the last list, with the reason.
     """
     read_dialect = P.normalize_dialect(transform.read or dialect)
     dims: dict[str, exp.Expression] = {}
@@ -714,21 +745,43 @@ def split_metric_predicates(
 
     outputs = {name for name, _ in transform.dimensions} | {name for name, _ in transform.measures}
     before_raw: list[SQLPredicate] = []
-    raw_map: dict[str, exp.Expression] = {}
+    # By the raw column's name, as the source can have another column with the dimension's name.
+    raw_names = {name: raw.name for name, raw in trunc_raw.items()}
     before_dim: list[SQLPredicate] = []
     dim_map: dict[str, exp.Expression] = {}
     after: list[SQLPredicate] = []
+    blocked: list[tuple[SQLPredicate, str]] = []
     for pred in predicates:
         cols = pred.columns
+        if isinstance(pred, (P.And, P.Or, P.Not)):
+            leaves = _leaves(pred)
+            row_dims = {leaf.column for leaf in leaves if _filters_rows(leaf)} & trunc_raw.keys()
+            if row_dims and len(cols) == 1 and all(map(_filters_rows, leaves)):
+                before_raw.append(_ranges_on_rows(pred, raw_names))
+                continue
+            if cols and cols <= (base_cols - outputs) | dims.keys():
+                names: dict[str, str] = {}
+                for name in row_dims:
+                    # A name of its own, as the same predicate can also pick whole buckets of the dimension.
+                    alias = f"__rows_{name}"
+                    while alias in base_cols | outputs:
+                        alias = f"_{alias}"
+                    names[name] = alias
+                    dim_map[alias] = trunc_raw[name]
+                before_dim.append(_ranges_on_rows(pred, names))
+                dim_map.update({name: dims[name] for name in cols if name in dims})
+                continue
+            if row_dims or cols & (base_cols - outputs):
+                blocked.append((pred, "cannot combine a filter on rows with a filter on an aggregated column"))
+                continue
         if isinstance(pred, P.Within) and cols <= (base_cols - outputs) | dims.keys():
             before_dim.append(pred)
             dim_map.update({name: dims[name] for name in cols if name in dims})
             continue
         if len(cols) == 1:
             col = next(iter(cols))
-            if col in trunc_raw and _is_range_predicate(pred) and not getattr(pred, "bucket", False):
-                before_raw.append(pred)
-                raw_map[col] = trunc_raw[col]
+            if col in trunc_raw and _filters_rows(pred):
+                before_raw.append(_ranges_on_rows(pred, raw_names))
                 continue
             if col in dims:
                 before_dim.append(pred)
@@ -741,10 +794,10 @@ def split_metric_predicates(
 
     groups: list[tuple[list[SQLPredicate], dict[str, exp.Expression]]] = []
     if before_raw:
-        groups.append((before_raw, raw_map))
+        groups.append((before_raw, {}))
     if before_dim:
         groups.append((before_dim, dim_map))
-    return groups, after
+    return groups, after, blocked
 
 
 def split_groupby_predicates(
@@ -765,7 +818,7 @@ def split_groupby_predicates(
     for pred in predicates:
         cols = pred.columns
         if (len(cols) == 1 and (next(iter(cols)) in by_set or next(iter(cols)) not in outputs)) or (
-            len(cols) > 1 and (cols <= by_set or (isinstance(pred, P.Within) and cols.isdisjoint(agg_cols)))
+            len(cols) > 1 and (cols <= by_set or (isinstance(pred, (P.Within, P.And, P.Or, P.Not)) and cols.isdisjoint(agg_cols)))
         ):
             before.append(pred)
         else:

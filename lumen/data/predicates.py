@@ -1541,12 +1541,21 @@ def push_predicates_into_sql(
                 continue
 
         # Default: apply post-aggregation on the query result.
-        # A two-coordinate predicate can reference two differently aliased dimensions.
+        # A predicate on several columns can reference differently aliased dimensions.
+        # The members of an And, Or or Not choose their column as they would on their own.
+        column_map = None
+        if isinstance(pred, Within):
+            column_map = pre_col_map
+        elif isinstance(pred, (And, Or, Not)):
+            column_map = {
+                name: mapped for name, mapped in pre_col_map.items()
+                if name not in output_names or _dimension_expr(mapped) is not None
+            }
         expr = compile_predicate(
             pred,
             dialect=norm_dialect,
             column_types=column_types,
-            column_map=pre_col_map if isinstance(pred, Within) else None,
+            column_map=column_map,
         )
         if expr is not None:
             post_exprs.append(expr)

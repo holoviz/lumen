@@ -860,7 +860,8 @@ class Pipeline(Viewer, Component):
 
         for index, transform in enumerate(chain):
             if isinstance(transform, MetricAggregate) and pending:
-                groups, pending = Q.split_metric_predicates(transform, pending, dialect)
+                groups, pending, blocked = Q.split_metric_predicates(transform, pending, dialect)
+                unapplied += blocked
                 for before, col_map in groups:
                     push_types = {
                         **col_types,
@@ -898,6 +899,11 @@ class Pipeline(Viewer, Component):
         blocked = [p for p in pending if isinstance(p, P.Within) and not p.columns <= output_names]
         if blocked:
             unapplied.extend((p, "cannot push both coordinates past aggregation") for p in blocked)
+            pending = [p for p in pending if p not in blocked]
+        # An Or or a Not that also reads a column the result does not have cannot filter it.
+        blocked = [p for p in pending if isinstance(p, (P.Or, P.Not)) and len(p.columns) > 1 and p.columns - output_names]
+        if blocked:
+            unapplied.extend((p, "cannot combine a filter on rows with a filter on an aggregated column") for p in blocked)
             pending = [p for p in pending if p not in blocked]
         if pending:
             sql, dropped = P.push_predicates_into_sql(
@@ -1243,7 +1249,7 @@ class Pipeline(Viewer, Component):
                 sql = transform.apply(sql)
         remaining: list[SQLPredicate] = []
         if pending:
-            groups, remaining = Q.split_metric_predicates(metric_agg, pending, dialect)
+            groups, remaining, _ = Q.split_metric_predicates(metric_agg, pending, dialect)
             for before, col_map in groups:
                 push_types = {
                     **col_types,
