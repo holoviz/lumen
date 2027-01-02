@@ -20,7 +20,9 @@ from panel_flowdash.agent.assistant import Offer
 from pydantic_ai import (
     Agent, FunctionToolset, ModelRetry, RunContext, Tool,
 )
-from pydantic_ai.capabilities import AbstractCapability, ProcessHistory
+from pydantic_ai.capabilities import (
+    AbstractCapability, Capability, ProcessHistory,
+)
 from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
@@ -34,7 +36,7 @@ from . import _graph, documents
 from ._tools import clone_tools
 from .authoring import (
     AUTHORING_TOOL_NAMES, EMBED_ID, CheckedConfig, _refused, authoring_toolset,
-    has_row_map,
+    grid_sources, has_row_map,
 )
 from .controls import (
     CONTROLS_TOOL_NAMES, KPI_TOOL_NAMES, controls_toolset, kpi_toolset,
@@ -396,6 +398,19 @@ ROW_MAP_INSTRUCTIONS = """
   is exploratory (distances and cluster sizes are not meaningful).
 """
 
+def grid_instructions(ctx: RunContext[FlowDashDeps]) -> Capability[FlowDashDeps]:
+    """
+    The guidance for add_grid where the app has a gridded source, else
+    nothing. Given as literal instructions at the start of each run, like
+    FlowDash's own, so the provider caches them with the rest.
+    """
+    sources = grid_sources(ctx.deps)
+    if not sources:
+        return Capability()
+    listed = ", ".join(sources[:-1]) + f" and {sources[-1]}" if len(sources) > 1 else sources[0]
+    return Capability(instructions=GRID_INSTRUCTIONS.format(sources=listed).strip())
+
+
 # Tools most questions never use, offered on demand: every request lists each bundle's name and what
 # it is for, and the model calls load_tools for the ones a request needs, which offers their tools for
 # the rest of the conversation and returns their guidance. Leaving them out of the requests of most
@@ -436,6 +451,17 @@ TEXT_INSTRUCTIONS = """\
 """
 MAP_INSTRUCTIONS = """\
 - When the user asks for a map of rows with longitude and latitude, place it with add_map on a SQL node.
+"""
+# Sent only by an app with a gridded source, which alone is offered add_grid, see ``grid_instructions``.
+GRID_INSTRUCTIONS = """\
+## Gridded data
+{sources} hold gridded data, e.g. from NetCDF or Zarr: each table is a variable over dimension
+columns such as time, lat and lon.
+- To show a variable over two dimensions, e.g. a field over lon and lat, place a grid with add_grid
+  on a SQL node rather than a chart or a map. A series over one dimension or a summary is a chart.
+- The SQL node of a grid keeps the dimension columns, one row per cell. Keep the dimensions that
+  are on no axis too rather than averaging them away, unless the user asks for a mean or total
+  over them. To change a grid, call add_grid again with its name.
 """
 
 TOOL_BUNDLES = {
@@ -834,7 +860,7 @@ _FORBIDDEN_DOC_TOOLS = _FREE_TEXT_TOOLS | frozenset({
     "remove_node", "add_node", "replace_dashboard", "preview_dashboard", "view_dashboard",
 })
 _MARKER_RE = re.compile(r"\[\[[a-f0-9]{24}\]\]")
-_VIEW_TOOLS = frozenset({"add_chart", "add_table", "add_map", "add_kpi"})
+_VIEW_TOOLS = frozenset({"add_chart", "add_table", "add_map", "add_grid", "add_kpi"})
 # The only authoring tools offered in a document-backed chat: the ones DocumentSqlGuard tracks.
 _DOCUMENT_SQL_AUTHORING_TOOLS = frozenset({"add_sql", "add_chart", "add_table", "add_map", "update_chart"})
 _DEFAULT_READ_ONLY_TOOLS = frozenset({
@@ -1187,6 +1213,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         *kwargs.pop("capabilities", []), KeepTileSlots(keep_slots),
         TableSearchCapability(), WithheldDashboard(), CheckedConfig(), ReasoningRequired(), OllamaContext(),
         *([ReasoningBudget()] if model_settings is None else []), *([OnDemandTools(bundles)] if bundles else []),
+        *([grid_instructions] if "add_grid" in present else []),
     ]
     # set_config now runs the SQL it is given, so fixing a query may take a few tries, and a
     # second cut-off answer or the review after an unplaced one would otherwise end the run.
@@ -1266,7 +1293,9 @@ def _replace(text: str, old: str, new: str = "") -> str:
 # What a notebook answer shows: the data of the last SQL node the turn placed or changed and the
 # last chart's spec. Tools that place anything else, or read what a notebook never has (the app's
 # metrics and analyses), are left out of every request, and so is the guidance about them.
-NOTEBOOK_OMITTED_TOOLS = frozenset({"add_table", "add_map", "add_row_map", "add_text", "add_metric", "add_analysis"})
+NOTEBOOK_OMITTED_TOOLS = frozenset({
+    "add_table", "add_map", "add_row_map", "add_grid", "add_text", "add_metric", "add_analysis",
+})
 NOTEBOOK_DASHBOARD_TOOLS = ("set_config",)
 JOIN_TOOLS = frozenset({"suggest_joins"})
 

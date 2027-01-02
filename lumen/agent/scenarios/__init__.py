@@ -378,10 +378,10 @@ def recorded_fingerprints(path: str | os.PathLike) -> set[str]:
         }
 
 
-def stale_cassette(path: str | os.PathLike) -> bool:
+def stale_cassette(path: str | os.PathLike, gridded: bool = False) -> bool:
     """
     Whether a cassette was recorded against other agent instructions or
-    tools than the scenario agent offers now. Only the first request's
+    tools than the scenario agent offers now, on a ``gridded`` fixture or not. Only the first request's
     fingerprint is compared: panel-flowdash adds lines to the instructions
     as a run goes (a refused step, an unsaved dashboard), so later requests
     carry other fingerprints, and replaying the cassette checks those.
@@ -389,15 +389,15 @@ def stale_cassette(path: str | os.PathLike) -> bool:
     with gzip.open(path, "rt") as f:
         for line in f:
             if line.strip() and (stamp := ((json.loads(line).get("metadata") or {}).get("panel_agents") or {}).get("fingerprint")):
-                return stamp != agent_fingerprint()
+                return stamp != agent_fingerprint(gridded)
     return True
 
 
-def agent_fingerprint() -> str:
-    """The fingerprint the scenario agent stamps on its responses, to tell a stale cassette."""
+def agent_fingerprint(gridded: bool = False) -> str:
+    """The fingerprint the scenario agent stamps on its responses, on a ``gridded`` fixture or not, to tell a stale cassette."""
     from ..evals import agent_fingerprint as fingerprint
 
-    return fingerprint(dashboard_tools="layout")
+    return fingerprint(dashboard_tools="layout", gridded=gridded)
 
 
 # -- reports ---------------------------------------------------------------------------------------

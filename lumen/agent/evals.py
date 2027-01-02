@@ -33,6 +33,7 @@ from ..evals.results import (
     TurnArtifacts,
 )
 from ..evals.subjects import register_subject
+from ..sources.base import Source
 from ..sources.duckdb import DuckDBSource
 from ..usage import ToolCall
 from ..util import as_pandas
@@ -212,18 +213,27 @@ def snapshot(session: AgentSession | DocumentAgentSession, turn: TurnResult, tur
     )
 
 
-def _reference_source() -> DuckDBSource:
+def _reference_source(gridded: bool = False) -> Source:
+    if gridded:
+        import numpy as np
+        import xarray as xr
+
+        from ..sources.xarray_sql import XArraySQLSource
+
+        dataset = xr.Dataset({"v": (("y", "x"), np.zeros((2, 2)))}, coords={"y": [0.0, 1.0], "x": [0.0, 1.0]})
+        return XArraySQLSource.from_dataset(dataset, sql_engine="duckdb")
     return DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS x"})
 
 
 @functools.cache
-def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data") -> str:
+def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data", gridded: bool = False) -> str:
     """
     The hash of the instructions and tool schemas the agent offers, as
     ``AgentRunner`` stamps it on every response it records. Neither depends
-    on the data or on the app: the tools are the same with or without
+    on the data, only on whether the app has a ``gridded`` source, which
+    adds add_grid and its guidance: the tools are the same with or without
     metrics (add_metric refuses in an app without them), so it is the same
-    for every source and every recorded session; extra ``instructions``,
+    for every other source and every recorded session; extra ``instructions``,
     e.g. a suite's, are part of it, and so is the set of ``dashboard_tools``
     given to ``create_agent``. It is computed from the first request of
     a run on a model that only captures it, in a thread of its own so it can
@@ -240,7 +250,7 @@ def agent_fingerprint(instructions: str = "", dashboard_tools: str = "data") -> 
     async def run():
         model = FunctionModel(capture)
         agent = create_agent(model, instructions=instructions or None, dashboard_tools=dashboard_tools)
-        session = AgentSession(_reference_source(), model, agent=agent)
+        session = AgentSession(_reference_source(gridded), model, agent=agent)
         try:
             await session.ask("")
         finally:

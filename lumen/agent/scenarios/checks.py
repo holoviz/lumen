@@ -28,7 +28,7 @@ import yaml
 from panel_flowdash.transforms import apply_transform, parse_transform
 
 from ...flowdash import (
-    DECKGL_ID, FILTER_ID, METRIC_ID, SQL_ID, TABLE_VIEW_ID, VIEW_ID,
+    DECKGL_ID, FILTER_ID, GRID_ID, METRIC_ID, SQL_ID, TABLE_VIEW_ID, VIEW_ID,
 )
 from ...flowdash.chart_design import bars_drawn
 from ...usage import ToolCall
@@ -43,6 +43,7 @@ KINDS: dict[str, tuple[str, ...]] = {
     "chart": (VIEW_ID,),
     "table": (TABLE_VIEW_ID,),
     "map": (DECKGL_ID,),
+    "grid": (GRID_ID,),
     "projection": (EMBED_ID,),
     "kpi": (KPI_ID, "Views/kpi"),
     "heading": (HEADING_ID,),
@@ -51,7 +52,7 @@ KINDS: dict[str, tuple[str, ...]] = {
     "metric": (METRIC_ID,),
     "filter": (FILTER_ID,),
 }
-VIEW_KINDS = ("chart", "table", "map", "kpi")
+VIEW_KINDS = ("chart", "table", "map", "grid", "kpi")
 
 # Unit factors a dashboard number may be shown at relative to its reference, e.g. kW as MW or GW.
 UNIT_SCALES = (1.0, 1e-3, 1e-6, 1e3, 1e6)
@@ -349,6 +350,54 @@ def has_view(kind: str, count: int = 1, *, workstream: str = "W1", id: str | Non
             return f"{len(shown)} visible {kind} node(s), wanted {count}" + (f"; hidden: {hidden}" if hidden else "")
         return None
     return Check(id or f"{kind}_visible", f"{count}+ visible {kind}", test, workstream)
+
+
+def grid_view(
+    variable: str | None, *, x: str, y: str, keeps: tuple[str, ...] = (), values: str | None = None, workstream: str = "W2",
+) -> Check:
+    """
+    A visible grid shows ``variable`` (any, if None) over ``x`` and ``y`` (set, or left to
+    the view's default) from rows with one row per cell that keep the
+    dimension columns ``keeps``; with ``values``, a reference query of the
+    cells' dimensions and value, the grid's rows hold the same values.
+    """
+    def test(state):
+        grids = [n for n in state.of_kind("grid") if state.visible(n)]
+        if not grids:
+            return "no visible grid"
+        problems = []
+        for name in grids:
+            spec = state.config(name).get("spec") or {}
+            axes = (spec.get("x"), spec.get("y"))
+            shown = spec.get("variable")
+            if not shown or variable not in (shown, None) or axes[0] not in (x, None) or axes[1] not in (y, None):
+                problems.append(f"{name} shows {spec.get('variable')} over x={axes[0]}, y={axes[1]}")
+                continue
+            frame = state.data(name)
+            if frame is None:
+                problems.append(f"{name} has no rows")
+                continue
+            dims = [d for d in (*keeps, x, y) if d in frame.columns]
+            if missing := [d for d in (*keeps, x, y) if d not in frame.columns]:
+                problems.append(f"{name}'s rows lack {missing}")
+                continue
+            if frame.duplicated(dims).any():
+                problems.append(f"{name}'s rows have several per cell of {dims}")
+                continue
+            if values is not None:
+                expected = state.reference(values).copy()
+                keys = [str(column) for column in expected.columns[:-1]]
+                expected.columns = [*keys, "expected"]
+                if shown not in frame.columns or set(keys) != set(dims):
+                    problems.append(f"{name}'s rows have {list(frame.columns)}, wanted {keys} and its value")
+                    continue
+                merged = frame[[*dims, shown]].merge(expected, on=keys, how="outer")
+                if len(merged) != len(expected) or not (merged[shown] - merged["expected"]).abs().le(0.051).all():
+                    problems.append(f"{name}'s values differ from {values!r}")
+                    continue
+            return None
+        return "; ".join(problems)
+    return Check("grid", f"a grid of {variable or 'a variable'} over {x} and {y}", test, workstream)
 
 
 def kpis(count: int, *, top: bool = True, workstream: str = "W1") -> Check:

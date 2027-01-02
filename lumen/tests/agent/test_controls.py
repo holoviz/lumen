@@ -863,7 +863,7 @@ def test_the_agent_fingerprint_does_not_depend_on_the_apps_metrics(monkeypatch):
 
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
     plain = evals.agent_fingerprint.__wrapped__()
-    monkeypatch.setattr(evals, "_reference_source", lambda: DuckDBSource(uri=":memory:", tables=TABLES))
+    monkeypatch.setattr(evals, "_reference_source", lambda gridded=False: DuckDBSource(uri=":memory:", tables=TABLES))
     real = evals.AgentSession
     monkeypatch.setattr(evals, "AgentSession", lambda *a, **k: real(*a, metrics=metrics, **k))
     assert evals.agent_fingerprint.__wrapped__() == plain

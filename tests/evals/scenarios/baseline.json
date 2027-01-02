@@ -886,6 +886,46 @@
     "requests_per_turn": 4.0,
     "tokens_per_turn": 26689,
     "max_requests": 4
+   },
+   "temperature_grid": {
+    "turns": 2,
+    "did": 2,
+    "partly": 0,
+    "not": 0,
+    "did_with_quality": 2,
+    "checks": 4,
+    "checks_passed": 4,
+    "goal_checks": 2,
+    "goal_passed": 2,
+    "guard_checks": 2,
+    "guard_passed": 2,
+    "quality_checks": 0,
+    "quality_passed": 0,
+    "divergences": 0,
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 3.5,
+    "tokens_per_turn": 25110,
+    "max_requests": 4
+   },
+   "temperature_series": {
+    "turns": 1,
+    "did": 1,
+    "partly": 0,
+    "not": 0,
+    "did_with_quality": 1,
+    "checks": 2,
+    "checks_passed": 2,
+    "goal_checks": 2,
+    "goal_passed": 2,
+    "guard_checks": 0,
+    "guard_passed": 0,
+    "quality_checks": 0,
+    "quality_passed": 0,
+    "divergences": 0,
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 4.0,
+    "tokens_per_turn": 27579,
+    "max_requests": 4
    }
   },
   "themes": {
@@ -1108,26 +1148,46 @@
     "requests_per_turn": 5.0,
     "tokens_per_turn": 35623,
     "max_requests": 9
+   },
+   "grids": {
+    "turns": 3,
+    "did": 3,
+    "partly": 0,
+    "not": 0,
+    "did_with_quality": 3,
+    "checks": 6,
+    "checks_passed": 6,
+    "goal_checks": 4,
+    "goal_passed": 4,
+    "guard_checks": 2,
+    "guard_passed": 2,
+    "quality_checks": 0,
+    "quality_passed": 0,
+    "divergences": 0,
+    "refusals_per_turn": 0.0,
+    "requests_per_turn": 3.67,
+    "tokens_per_turn": 25933,
+    "max_requests": 4
    }
   },
   "total": {
-   "turns": 45,
-   "did": 42,
+   "turns": 48,
+   "did": 45,
    "partly": 3,
    "not": 0,
-   "did_with_quality": 42,
-   "checks": 132,
-   "checks_passed": 129,
-   "goal_checks": 88,
-   "goal_passed": 85,
-   "guard_checks": 17,
-   "guard_passed": 17,
+   "did_with_quality": 45,
+   "checks": 138,
+   "checks_passed": 135,
+   "goal_checks": 92,
+   "goal_passed": 89,
+   "guard_checks": 19,
+   "guard_passed": 19,
    "quality_checks": 27,
    "quality_passed": 27,
    "divergences": 0,
-   "refusals_per_turn": 0.33,
-   "requests_per_turn": 4.29,
-   "tokens_per_turn": 30013,
+   "refusals_per_turn": 0.31,
+   "requests_per_turn": 4.25,
+   "tokens_per_turn": 29758,
    "max_requests": 12
   }
  },
@@ -4097,6 +4157,164 @@
      "changed": [],
      "removed": [],
      "output": "Created a chart of total installed capacity by US census region, using the states table to assign each turbine to its region. Capacity is shown in MW.",
+     "error": null,
+     "model": "openai/gpt-6-luna",
+     "verdict": "did",
+     "did_with_quality": true
+    }
+   ],
+   "error": null,
+   "stale": false,
+   "divergences": []
+  },
+  {
+   "name": "temperature_grid",
+   "theme": "grids",
+   "playtest": "",
+   "turns": [
+    {
+     "prompt": "Show the temperature field over latitude and longitude.",
+     "checks": [
+      {
+       "id": "grid",
+       "description": "a grid of t2m over lon and lat",
+       "workstream": "W2",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
+       "quality": false,
+       "guard": false
+      },
+      {
+       "id": "no_leftovers",
+       "description": "no hidden nodes left behind",
+       "workstream": "W6",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
+       "quality": false,
+       "guard": true
+      }
+     ],
+     "requests": 4,
+     "input_tokens": 27477,
+     "output_tokens": 198,
+     "cached_tokens": 26944,
+     "refusals": 0,
+     "tools": [
+      "add_sql",
+      "add_grid",
+      "set_title"
+     ],
+     "added": [
+      "temperature_field",
+      "temperature_grid"
+     ],
+     "changed": [],
+     "removed": [],
+     "output": "Added a temperature grid over latitude and longitude using the 2 m temperature data (\u00b0C). The data includes four daily time points from July 1\u20134, 2024; the grid displays one time point at a time.",
+     "error": null,
+     "model": "openai/gpt-6-luna",
+     "verdict": "did",
+     "did_with_quality": true
+    },
+    {
+     "prompt": "Now show the mean temperature over the four days instead.",
+     "checks": [
+      {
+       "id": "grid",
+       "description": "a grid of a variable over lon and lat",
+       "workstream": "W2",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
+       "quality": false,
+       "guard": false
+      },
+      {
+       "id": "no_leftovers",
+       "description": "no hidden nodes left behind",
+       "workstream": "W6",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
+       "quality": false,
+       "guard": true
+      }
+     ],
+     "requests": 3,
+     "input_tokens": 22365,
+     "output_tokens": 179,
+     "cached_tokens": 20754,
+     "refusals": 0,
+     "tools": [
+      "add_sql",
+      "add_grid"
+     ],
+     "added": [
+      "mean_temperature_field"
+     ],
+     "changed": [
+      "temperature_grid"
+     ],
+     "removed": [],
+     "output": "Updated the temperature grid to show the mean 2 m temperature at each latitude/longitude cell across July 1\u20134, 2024.",
+     "error": null,
+     "model": "openai/gpt-6-luna",
+     "verdict": "did",
+     "did_with_quality": true
+    }
+   ],
+   "error": null,
+   "stale": false,
+   "divergences": []
+  },
+  {
+   "name": "temperature_series",
+   "theme": "grids",
+   "playtest": "",
+   "turns": [
+    {
+     "prompt": "Chart how the temperature at 42\u00b0N, 3\u00b0E changed over the four days.",
+     "checks": [
+      {
+       "id": "numbers",
+       "description": "numbers match SELECT time, t2m FROM t2m WHERE lat = 42 AND lon = 3",
+       "workstream": "W4",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
+       "quality": false,
+       "guard": false
+      },
+      {
+       "id": "chart_visible",
+       "description": "1+ visible chart",
+       "workstream": "W2",
+       "passed": true,
+       "detail": "",
+       "xfail": null,
+       "quality": false,
+       "guard": false
+      }
+     ],
+     "requests": 4,
+     "input_tokens": 27294,
+     "output_tokens": 285,
+     "cached_tokens": 26806,
+     "refusals": 0,
+     "tools": [
+      "add_sql",
+      "add_chart",
+      "set_title"
+     ],
+     "added": [
+      "temperature_at_point",
+      "temperature_at_point_chart"
+     ],
+     "changed": [],
+     "removed": [],
+     "output": "Created a line chart of 2 m temperature at 42\u00b0N, 3\u00b0E for July 1\u20134, 2024. The temperature rose from 23.2\u00b0C to 28.4\u00b0C by July 3, then fell to 26.0\u00b0C on July 4.",
      "error": null,
      "model": "openai/gpt-6-luna",
      "verdict": "did",
