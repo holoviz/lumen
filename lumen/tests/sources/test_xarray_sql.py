@@ -837,6 +837,126 @@ class TestToDataset:
 
 # ---- DuckDB engine ----
 
+
+ENGINES = ["datafusion", "duckdb"]
+
+
+@pytest.fixture
+def half_day_dataset():
+    """Two samples a day, so casting time to a date collides: time(8) x lat(2) x lon(3)."""
+    rng = np.random.default_rng(0)
+    return xr.Dataset(
+        {"air": (("time", "lat", "lon"), rng.random((8, 2, 3)))},
+        coords={
+            "time": pd.date_range("2020-01-01", periods=8, freq="12h"),
+            "lat": [10.0, 20.0],
+            "lon": [100.0, 110.0, 120.0],
+        },
+    )
+
+
+def _values_match_sql(source, sql, ds, var):
+    """``ds`` holds one cell for every row the SQL returns, with the same values."""
+    frame = source.execute(sql).sort_values(list(ds[var].dims))
+    values = ds[var].transpose(*ds[var].dims).values.ravel()
+    np.testing.assert_allclose(values[~np.isnan(values)], frame[var].to_numpy())
+
+
+class TestToDatasetGridKey:
+    """to_dataset_sql grids only on a key that is unique per row, and
+    otherwise returns None rather than dropping or merging rows."""
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_grouped_derived_dim_matches_sql(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        sql = (
+            "SELECT lat, lon, CAST(time AS DATE) AS d, AVG(air) AS air "
+            "FROM air GROUP BY lat, lon, CAST(time AS DATE)"
+        )
+        ds = source.to_dataset_sql(sql)
+        assert ds is not None
+        assert ds["air"].dims == ("d", "lat", "lon")
+        assert ds.sizes["d"] == 4
+        _values_match_sql(source, sql, ds, "air")
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    @pytest.mark.parametrize("sql", [
+        "SELECT lat, lon, CAST(time AS DATE) AS d, air FROM air",
+        "SELECT lat, lon, air FROM air",
+        "SELECT DISTINCT lat, lon, air FROM air",
+        "SELECT * FROM air UNION ALL SELECT * FROM air",
+        "SELECT a.time, a.lat, a.lon, a.air FROM air AS a JOIN air AS b ON a.lat = b.lat",
+        "SELECT air AS time, lat, lon FROM air",
+        "SELECT time, lat, lon, AVG(air) AS air FROM air GROUP BY ROLLUP (time, lat, lon)",
+    ], ids=["ungrouped-cast", "dropped-dim", "distinct", "union-all", "join", "variable-as-dim", "rollup"])
+    def test_rows_that_are_not_unique_per_axes_stay_a_table(self, half_day_dataset, sql_engine, sql):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        assert source.to_dataset_sql(sql) is None
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_second_alias_of_a_dim_is_a_variable(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        ds = source.to_dataset_sql("SELECT time AS ts, time AS step, lat, lon, air FROM air")
+        assert ds["air"].dims == ("ts", "lat", "lon")
+        assert "step" in ds.data_vars
+        assert ds.sizes == {"ts": 8, "lat": 2, "lon": 3}
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_dependent_derived_axes_over_the_size_budget_stay_a_table(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        sql = (
+            "SELECT CAST(time AS DATE) AS d, date_part('hour', time) AS h, "
+            "time + INTERVAL '1 hour' AS t1, lat, lon, air FROM air"
+        )
+        assert source.to_dataset_sql(sql) is None
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_swapped_dims_follow_their_source(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        ds = source.to_dataset_sql("SELECT lat AS lon, lon AS x, time, air FROM air")
+        assert ds["air"].dims == ("time", "lon", "x")
+        assert list(ds["lon"].values) == [10.0, 20.0]
+        assert list(ds["x"].values) == [100.0, 110.0, 120.0]
+        np.testing.assert_array_equal(ds["air"].values, half_day_dataset["air"].values)
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_quoted_names_keep_the_measure_a_variable(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        ds = source.to_dataset_sql('SELECT time AS "T", lat, lon, air AS "t" FROM air')
+        (var,) = ds.data_vars
+        assert ds[var].dims == ("T", "lat", "lon")
+        np.testing.assert_array_equal(ds[var].values, half_day_dataset["air"].values)
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_reordered_projection_keeps_the_dataset_dim_order(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        ds = source.to_dataset_sql("SELECT lon, lat, time, air FROM air")
+        assert ds["air"].dims == ("time", "lat", "lon")
+        np.testing.assert_array_equal(ds["air"].values, half_day_dataset["air"].values)
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    def test_positional_cte_column_list(self, half_day_dataset, sql_engine):
+        source = XArraySQLSource(_dataset=half_day_dataset, sql_engine=sql_engine)
+        ds = source.to_dataset_sql(
+            "WITH c(ts, la, lo, v) AS (SELECT time, lat, lon, air FROM air) SELECT * FROM c"
+        )
+        assert ds["v"].dims == ("ts", "la", "lo")
+
+    @pytest.mark.parametrize("sql_engine", ENGINES)
+    @pytest.mark.parametrize("sql,gridded", [
+        ("SELECT time, air FROM air", True),
+        ("SELECT time AS ts, air FROM air", False),
+        ("SELECT DATE_TRUNC('day', time) AS day, AVG(air) AS t FROM air GROUP BY 1", False),
+    ], ids=["own-dim", "renamed", "derived"])
+    def test_one_dimensional_source(self, sql_engine, sql, gridded):
+        series = xr.Dataset(
+            {"air": (("time",), np.arange(8.0))},
+            coords={"time": pd.date_range("2020-01-01", periods=8, freq="12h")},
+        )
+        source = XArraySQLSource(_dataset=series, sql_engine=sql_engine)
+        assert (source.to_dataset_sql(sql) is not None) is gridded
+
+
 class TestDuckDBEngine:
 
     def test_default_engine_is_datafusion(self, synthetic_dataset):

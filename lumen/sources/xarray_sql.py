@@ -8,7 +8,10 @@ the dataset is exposed as a separate SQL table with coordinate columns.
 
 from __future__ import annotations
 
+import math
+
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -17,8 +20,9 @@ import sqlglot
 
 from sqlglot import exp
 
+from ..data.relations import with_of
 from ..transforms.sql import SQLFilter
-from ..util import try_import_xarray
+from ..util import log, try_import_xarray
 from .base import BaseSQLSource, cached
 from .duckdb import DuckDBSource
 
@@ -53,144 +57,187 @@ def _cf_description(attrs: dict, calendar: str | None = None) -> str:
     return " ".join(part for part in parts if part)
 
 
-def _lookup_case(mapping: dict[str, Any], name: str) -> Any:
-    if name in mapping:
-        return mapping[name]
-    lowered = name.lower()
-    for key, val in mapping.items():
-        if key.lower() == lowered:
-            return val
-    return None
+@dataclass(frozen=True)
+class _Col:
+    """An output column of a query: the dataset dims its values are a pure
+    function of (None when it reads a data variable, aggregates or is a
+    constant) and the dim it passes through unchanged, if any."""
+
+    name: str
+    deps: frozenset[str] | None = None
+    ident: str | None = None
 
 
-def _expr_dim_deps(
-    node: exp.Expression,
-    by_alias: dict[str, dict[str, frozenset[str]]],
-    all_dims: dict[str, frozenset[str]],
-) -> frozenset[str] | None:
-    """Original dataset dims a projected SQL expression depends on, or None."""
-    if node.find(exp.AggFunc, exp.Window):
+@dataclass(frozen=True)
+class _Rel:
+    """What a query returns: its columns in order (None when unknown) and
+    the output columns whose values are unique per row (None when the query
+    can duplicate or merge rows)."""
+
+    cols: tuple[_Col, ...] | None
+    key: tuple[str, ...] | None = None
+
+
+_UNKNOWN = _Rel(None)
+
+
+def _from_sources(select: exp.Select) -> list[exp.Expression] | None:
+    frm = select.args.get("from_", select.args.get("from"))
+    if frm is None:
         return None
-    cols = list(node.find_all(exp.Column))
-    if not cols:
-        return None
-    deps: set[str] = set()
-    for col in cols:
-        if col.table:
-            src_dims = _lookup_case(by_alias, col.table)
-            col_deps = _lookup_case(src_dims, col.name) if src_dims is not None else None
-        else:
-            col_deps = _lookup_case(all_dims, col.name)
-        if col_deps is None:
-            return None
-        deps |= col_deps
-    return frozenset(deps)
+    return [frm.this, *(join.this for join in select.args.get("joins") or [])]
 
 
-def _select_dim_deps(
-    node: exp.Expression | None,
-    dataset_dims: set[str],
-    grid_tables_lower: set[str],
-    parent_ctes: dict[str, dict[str, frozenset[str]]],
-) -> dict[str, frozenset[str]]:
-    """Trace each output column of a query that is an original or derived grid dim."""
-    if node is None:
-        return {}
-    ctes = dict(parent_ctes)
-    with_ = node.args.get("with_")
-    if with_ is not None:
-        for cte in with_.expressions:
-            ctes[cte.alias_or_name] = _select_dim_deps(cte.this, dataset_dims, grid_tables_lower, ctes)
-    if isinstance(node, exp.Subquery):
-        return _select_dim_deps(node.this, dataset_dims, grid_tables_lower, ctes)
-    if isinstance(node, exp.SetOperation):
-        return _select_dim_deps(node.this, dataset_dims, grid_tables_lower, ctes)
-    if not isinstance(node, exp.Select):
-        return {}
+def _renamed(rel: _Rel, alias: exp.TableAlias | None) -> _Rel:
+    """Apply a positional column list such as ``t(a, b)`` to a relation."""
+    names = [c.name for c in alias.columns] if alias is not None and alias.columns else None
+    if not names:
+        return rel
+    if rel.cols is None or len(names) != len(rel.cols):
+        return _UNKNOWN
+    mapping = {c.name: n for c, n in zip(rel.cols, names, strict=True)}
+    cols = tuple(_Col(n, c.deps, c.ident) for c, n in zip(rel.cols, names, strict=True))
+    key = tuple(mapping[k] for k in rel.key) if rel.key is not None else None
+    return _Rel(cols, key)
 
-    sources: list[exp.Expression] = []
-    if (frm := node.args.get("from_")) is not None:
-        sources.append(frm.this)
-    for join in node.args.get("joins") or []:
-        sources.append(join.this)
 
-    by_alias: dict[str, dict[str, frozenset[str]]] = {}
-    all_dims: dict[str, frozenset[str]] = {}
-    base_dims = {d: frozenset({d}) for d in dataset_dims}
-    for src in sources:
-        alias = src.alias_or_name
-        if isinstance(src, exp.Subquery):
-            src_map = _select_dim_deps(src.this, dataset_dims, grid_tables_lower, ctes)
-        elif isinstance(src, exp.Table):
-            if not src.db and (cte_map := _lookup_case(ctes, src.name)) is not None:
-                src_map = cte_map
-            elif src.name.lower() in grid_tables_lower:
-                src_map = dict(base_dims)
-            else:
-                src_map = {}
-        else:
-            src_map = {}
-        if alias:
-            by_alias[alias] = src_map
-        all_dims.update(src_map)
+class _Lineage:
+    """Traces which output columns of a query pass through or derive from
+    the dataset's dims, and whether its rows stay unique per the grid table's
+    dims. Only the shapes handled here are traced; anything else is unknown."""
 
-    out: dict[str, frozenset[str]] = {}
-    for proj in node.expressions:
-        if isinstance(proj, exp.Star):
-            excluded = {c.name.lower() for c in (proj.args.get("except_") or []) if isinstance(c, exp.Column)}
-            for name, deps in all_dims.items():
-                if name.lower() not in excluded:
-                    out[name] = deps
-            for rep in proj.args.get("replace") or []:
-                alias = rep.alias_or_name
-                if not alias:
-                    continue
-                inner = rep.unalias() if isinstance(rep, exp.Alias) else rep
-                rep_deps = _expr_dim_deps(inner, by_alias, all_dims)
-                if rep_deps is None:
-                    out.pop(alias, None)
-                else:
-                    out[alias] = rep_deps
-        elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
-            star_dims = _lookup_case(by_alias, proj.table) if proj.table else all_dims
-            if star_dims is not None:
-                out.update(star_dims)
-        else:
-            alias = proj.alias_or_name
+    def __init__(self, tables: dict[str, tuple[str, ...]], variables: dict[str, str]):
+        self._tables = tables
+        self._variables = variables
+
+    def relation(self, node: exp.Expression, ctes: dict[str, _Rel]) -> _Rel:
+        if (with_ := with_of(node)) is not None:
+            ctes = dict(ctes)
+            for cte in with_.expressions:
+                ctes[cte.alias_or_name.lower()] = _renamed(self.relation(cte.this, ctes), cte.args.get("alias"))
+        if isinstance(node, exp.Subquery):
+            return _renamed(self.relation(node.this, ctes), node.args.get("alias"))
+        if isinstance(node, exp.Union | exp.Intersect | exp.Except):
+            return self._set_operation(node, ctes)
+        if isinstance(node, exp.Select):
+            return self._select(node, ctes)
+        return _UNKNOWN
+
+    def _set_operation(self, node: exp.Expression, ctes: dict[str, _Rel]) -> _Rel:
+        left, right = self.relation(node.left, ctes), self.relation(node.right, ctes)
+        if left.cols is None or right.cols is None or len(left.cols) != len(right.cols):
+            return _UNKNOWN
+        cols = tuple(
+            l if (l.deps, l.ident) == (r.deps, r.ident) else _Col(l.name)
+            for l, r in zip(left.cols, right.cols, strict=True)
+        )
+        return _Rel(cols)
+
+    def _source(self, node: exp.Expression, ctes: dict[str, _Rel]) -> _Rel:
+        if isinstance(node, exp.Table):
+            if not node.db and (cte := ctes.get(node.name.lower())) is not None:
+                return cte
+            if not node.db and (var := self._variables.get(node.name.lower())) is not None:
+                dims = self._tables[var]
+                cols = tuple(_Col(d, frozenset({d}), d) for d in dims) + (_Col(var),)
+                return _renamed(_Rel(cols, dims), node.args.get("alias"))
+            return _UNKNOWN
+        if isinstance(node, exp.Subquery):
+            return self.relation(node, ctes)
+        return _UNKNOWN
+
+    def _select(self, node: exp.Select, ctes: dict[str, _Rel]) -> _Rel:
+        sources = _from_sources(node)
+        if sources is None:
+            return _UNKNOWN
+        scope = {}
+        for src in sources:
+            scope[src.alias_or_name.lower()] = self._source(src, ctes)
+        rels = list(scope.values())
+
+        def resolve(col: exp.Column) -> _Col | None:
+            candidates = [scope.get(col.table.lower())] if col.table else rels
+            found = [
+                c for rel in candidates if rel is not None and rel.cols is not None
+                for c in rel.cols if c.name.lower() == col.name.lower()
+            ]
+            return found[0] if len(found) == 1 else None
+
+        def column(expr: exp.Expression, name: str) -> _Col:
+            if isinstance(expr, exp.Column) and not isinstance(expr.this, exp.Star):
+                src = resolve(expr)
+                return _Col(name, src.deps, src.ident) if src is not None else _Col(name)
+            if expr.find(exp.AggFunc, exp.Window, exp.Subquery):
+                return _Col(name)
+            deps: set[str] = set()
+            refs = list(expr.find_all(exp.Column))
+            for ref in refs:
+                src = resolve(ref)
+                if src is None or src.deps is None:
+                    return _Col(name)
+                deps |= src.deps
+            return _Col(name, frozenset(deps)) if deps else _Col(name)
+
+        cols: list[_Col] = []
+        passed: dict[str, str] = {}
+        for proj in node.expressions:
+            if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)):
+                star = proj if isinstance(proj, exp.Star) else proj.this
+                expanded = [scope.get(proj.table.lower())] if isinstance(proj, exp.Column) and proj.table else rels
+                if any(v for v in star.args.values()) or any(r is None or r.cols is None for r in expanded):
+                    return _UNKNOWN
+                for c in (c for r in expanded for c in r.cols):
+                    cols.append(c)
+                    passed.setdefault(c.name.lower(), c.name)
+                continue
             inner = proj.unalias() if isinstance(proj, exp.Alias) else proj
-            if alias and (deps := _expr_dim_deps(inner, by_alias, all_dims)) is not None:
-                out[alias] = deps
-    return out
+            cols.append(column(inner, proj.alias_or_name))
+            if isinstance(inner, exp.Column):
+                passed.setdefault(inner.name.lower(), proj.alias_or_name)
+        return _Rel(tuple(cols), self._key(node, sources, rels, passed))
+
+    @staticmethod
+    def _key(node: exp.Select, sources: list, rels: list[_Rel], passed: dict[str, str]) -> tuple[str, ...] | None:
+        """The output columns rows stay unique on: a single source's key
+        passed through by plain column references, or plain GROUP BY columns."""
+        if node.args.get("distinct") or node.args.get("laterals") or len(sources) != 1:
+            return None
+        group = node.args.get("group")
+        if group is not None:
+            # ROLLUP, CUBE and GROUPING SETS add subtotal rows
+            if any(value for arg, value in group.args.items() if arg != "expressions"):
+                return None
+            keys = [e.name for e in group.expressions if isinstance(e, exp.Column)]
+            if not keys or len(keys) != len(group.expressions):
+                return None
+        elif any(proj.find(exp.AggFunc) and not proj.find(exp.Window) for proj in node.expressions):
+            return None
+        elif (keys := rels[0].key) is None:
+            return None
+        names = [passed.get(k.lower()) for k in keys]
+        return tuple(names) if all(names) else None
 
 
-def _result_dims(
-    sql: str,
-    result_columns: Sequence[str],
-    dataset_dims: Sequence[str],
-    grid_tables: set[str],
-    dialect: str | None,
-) -> list[str]:
-    """Grid dimensions present in a SQL result, including aliased or derived dims."""
-    dim_set = set(dataset_dims)
-    try:
-        tree = sqlglot.parse_one(sql, read=dialect)
-        traced = _select_dim_deps(tree, dim_set, {t.lower() for t in grid_tables}, {})
-    except sqlglot.errors.ParseError:
-        traced = {d: frozenset({d}) for d in dataset_dims}
+def _bind(rel: _Rel, columns: Sequence[str]) -> list[_Col] | None:
+    """Match traced columns to the engine's result columns, by position."""
+    if rel.cols is None or len(rel.cols) != len(columns):
+        return None
+    return [_Col(name, c.deps, c.ident) for c, name in zip(rel.cols, columns, strict=True)]
 
-    matched: list[tuple[str, frozenset[str]]] = []
-    for col in result_columns:
-        deps = _lookup_case(traced, col)
-        if deps is not None:
-            matched.append((col, deps))
 
-    direct = {col for col, _ in matched if col in dim_set}
-    dims = [col for col, deps in matched if col in direct or not (deps & direct)]
-    # A 1D series whose dim is only derived/renamed (e.g. monthly mean
-    # renaming time to month) is a table rather than a spatial/multi-dim grid.
-    if len(dim_set) >= 2 and len(dims) < 2 and not direct:
-        return []
-    return dims
+def _candidate_axes(bound: list[_Col], dims: Sequence[str]) -> list[_Col]:
+    """Candidate axes in the dataset's dim order. A dim passed through keeps
+    its first pass-through column and any other column derived from it alone
+    stays a variable; otherwise every column derived from it alone is a
+    candidate. Columns combining several dims are never axes."""
+    axes = []
+    for dim in dims:
+        idents = [c for c in bound if c.ident == dim]
+        if idents:
+            axes.append(idents[0])
+        else:
+            axes.extend(c for c in bound if c.ident is None and c.deps == frozenset({dim}))
+    return axes
 
 
 class XArraySQLSource(BaseSQLSource):
@@ -513,9 +560,74 @@ class XArraySQLSource(BaseSQLSource):
     def get(self, table, **query):
         return self.fetch(self._build_sql(table, **query))
 
+    #: How many cells a grid inferred from a derived or transformed result
+    #: may have per row before it is returned as a table instead.
+    _max_grid_fill: ClassVar[int] = 2
+
+    def _grid_table_dims(self) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+        tables = {var: tuple(self._dataset[var].dims) for var in self._registered_tables if var in self._dataset.data_vars}
+        return tables, {var.lower(): var for var in tables}
+
+    def _grid_axes(self, sql: str, columns: Sequence[str]) -> tuple[list[str], bool]:
+        """The result columns to grid on, in the dataset's dim order, and
+        whether the query provably keeps one row per cell of a grid table."""
+        dims = list(self._dataset.dims)
+        tables, variables = self._grid_table_dims()
+        try:
+            rel = _Lineage(tables, variables).relation(sqlglot.parse_one(sql, read=self.dialect), {})
+        except sqlglot.errors.SqlglotError:
+            rel = _UNKNOWN
+        bound = _bind(rel, columns)
+        if bound is None:
+            # Lineage unknown: grid on the columns named like a dim, as long
+            # as the result proves unique per them.
+            return [d for d in dims if d in columns], False
+        axes = _candidate_axes(bound, dims)
+        if len(axes) == 1 and axes[0].ident != axes[0].name:
+            # A 1D series over a renamed or derived dim (a monthly mean
+            # renaming time to month) is a table.
+            return [], False
+        intact = rel.key is not None and set(rel.key) == {a.name for a in axes}
+        return [a.name for a in axes], intact
+
+    def _validate_grid(self, sql: str, axes: list[str]) -> str | None:
+        """Why the result is not one row per cell of a dense grid over
+        ``axes``, or None when it is."""
+        quoted = [exp.to_identifier(a, quoted=True).sql(self.dialect) for a in axes]
+        keys = ", ".join(quoted)
+        nulls = " OR ".join(f"{q} IS NULL" for q in quoted)
+        distinct = ", ".join(f"(SELECT COUNT(DISTINCT {q}) FROM r) AS size_{i}" for i, q in enumerate(quoted))
+        check = (
+            f"WITH r AS ({sql}) SELECT (SELECT COUNT(*) FROM r) AS n_rows, "
+            f"(SELECT COUNT(*) FROM (SELECT DISTINCT {keys} FROM r) AS k) AS n_cells, "
+            f"(SELECT COUNT(*) FROM r WHERE {nulls}) AS n_nulls, {distinct}"
+        )
+        if self.sql_engine == "duckdb":
+            row = self._ctx._connection.sql(check).fetchall()[0]
+        else:
+            row = list(self._ctx.sql(check).to_pylist()[0].values())
+        rows, cells, nulls_, *sizes = (int(v) for v in row)
+        if nulls_:
+            return f"{nulls_} rows have a null in {axes}"
+        if cells != rows:
+            return f"{rows} rows but only {cells} distinct {axes}"
+        dense = math.prod(sizes)
+        if dense > self._max_grid_fill * max(rows, 1):
+            return f"a grid over {axes} would have {dense} cells for {rows} rows"
+        return None
+
     def to_dataset_sql(self, sql: str):
         """Execute a pre-compiled SQL statement and return a gridded ``xr.Dataset``,
-        or None when the result keeps none of the dataset's dims."""
+        or None when the result is a table rather than a grid.
+
+        A query that keeps one row per cell of a variable, under the dims'
+        own or plain renamed names, is gridded lazily. Other results grid on
+        the columns passed through or derived from a single dim (such as
+        ``CAST(time AS DATE) AS day``) only when the engine confirms they
+        are a unique, non-null and dense key; otherwise, and for a series
+        over a single renamed or derived dim, this returns None so callers
+        use the long-form table. Rows are never dropped or merged.
+        """
         duckdb = self.sql_engine == "duckdb"
         if duckdb:
             from xarray_sql import to_dataset
@@ -524,17 +636,11 @@ class XArraySQLSource(BaseSQLSource):
         else:
             result = self._ctx.sql(sql)
             columns = list(result.schema().names)
-        # Keep dataset dims present in the result as well as columns derived
-        # from or aliasing a replaced dataset dim (e.g. CAST(time AS DATE) AS
-        # date, or time AS timestamp). Multiple data vars need dims passed
-        # explicitly, while dropped bounds/projected dims must be omitted.
-        dims = _result_dims(
-            sql, columns, list(self._dataset.dims), set(self._registered_tables), self.dialect
-        )
+        dims, intact = self._grid_axes(sql, columns)
         if not dims:
-            # Nothing left to grid on (e.g. a monthly mean renaming time to
-            # month, or a single aggregate): the result is a table, so let
-            # callers fall back to the long-form frame.
+            return None
+        if not intact and (reason := self._validate_grid(sql, dims)):
+            log.info("XArraySQLSource: returning the result as a table, not a grid: %s.", reason)
             return None
         ds = to_dataset(result, dims=dims) if duckdb else result.to_dataset(dims=dims)
         # Coordinates come in the order the rows did, which a GROUP BY leaves
