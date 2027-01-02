@@ -18,7 +18,7 @@ PYTHONIOENCODING = "utf-8"
 test-312 = ["py312", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "docs-cloud", "evals"]
 test-313 = ["py313", "flowdash", "dbt", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "docs-cloud", "evals"]
 test-314 = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "geo", "docs-office", "docs-cloud", "evals", "docs-embed"]
-test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "docs-office", "docs-cloud", "test-ui"]
+test-ui = ["py314", "flowdash", "test-core", "test", "ai", "sql", "xarray", "docs-office", "docs-cloud", "test-ui"]
 evals = ["py314", "flowdash", "test-core", "ai", "sql", "evals"]
 test-core = ["py313", "flowdash", "test-core"]
 test-314t = ["py314t", "flowdash-314t", "test-core", "test-314t"]
@@ -202,6 +202,7 @@ openpyxl = ">=3.1"
 obstore = ">=0.8"
 
 [feature.xarray.dependencies]
+matplotlib-base = ">=3.4"
 xarray = "*"
 netcdf4 = "*"
 zarr = "*"

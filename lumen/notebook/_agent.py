@@ -21,11 +21,11 @@ from sqlglot import exp
 from ..config import SOURCE_TABLE_SEPARATOR
 from ..data.utils import format_error
 from ..model_identity import model_identity
-from ..sources.data import joins_grids
 from ..sources.xarray_sql import XArraySQLSource
 from ..usage import UsageCollector
 from ..util import as_pandas, log
 from ._bridge import _loop, step_title_callback
+from ._grid import Grid
 from .models import _shapes, shared_rows
 
 if TYPE_CHECKING:
@@ -298,10 +298,18 @@ class AgentBackend:
             self.document_access = DocumentAccess(documents, model, allow_document_text)
 
     def _instructions(self) -> str:
-        if self.visible_slugs is None:
-            return ""
-        tables = sorted(slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs)
-        return f"Answer from the table{'s' if len(tables) > 1 else ''} {', '.join(tables)} only."
+        instructions = []
+        if self.visible_slugs is not None:
+            tables = sorted(slug.split(SOURCE_TABLE_SEPARATOR, 1)[-1] for slug in self.visible_slugs)
+            instructions.append(f"Answer from the table{'s' if len(tables) > 1 else ''} {', '.join(tables)} only.")
+        if isinstance(self.source, XArraySQLSource):
+            instructions.append(
+                "For a grid map use add_sql alone. The notebook draws the grid from its rows. "
+                "Return both spatial dimensions under their original names and one numeric value per cell. "
+                "For a slider also return time or a date derived from it. Group by all returned coordinates "
+                "when aggregating. Never sample or LIMIT a grid."
+            )
+        return "\n".join(instructions)
 
     def _session(self, identity: tuple) -> Conversation:
         from ..agent import AgentSession
@@ -483,13 +491,21 @@ class AgentBackend:
         if not failed and (outside := self._outside(parts)):
             # A backstop: the session's catalog already turns the other tables off
             failed, parts.error = True, f"The agent read {', '.join(outside)}, which this question is not about."
-        if self.document_access is None and (isinstance(self.source, XArraySQLSource) or joins_grids(self.source)):
-            note = "Grid charts are not available yet. Ask for a table or plot the data with xarray."
-            if failed:
-                parts.error = f"{parts.error} {note}"
-            elif parts.spec is None:
-                parts.value = f"{parts.value}\n\n{note}".strip()
+        truncated_at = _row_cap_hit(parts.pipeline)
         view = _chart_view(parts)
+        if (
+            not failed and view is None and parts.pipeline is not None
+            and isinstance(parts.pipeline.source, XArraySQLSource)
+            and not any(step.tool == "add_table" for step in parts.steps)
+            and (grid := Grid.from_pipeline(parts.pipeline)) is not None
+        ):
+            if truncated_at is not None:
+                parts.value = f"{parts.value}\n\nNo grid drawn because the row limit cut the result short.".strip()
+            elif grid.complete():
+                view = grid.view()
+            else:
+                reason = "the query returned no rows" if grid.frame.empty else "the result needs one row per cell at every step"
+                parts.value = f"{parts.value}\n\nNo grid drawn: {reason}.".strip()
         if view is not None and (dense := _density_view(view, parts.pipeline)) is not view:
             view, parts.spec = dense, None
         answer = Answer(
@@ -497,7 +513,7 @@ class AgentBackend:
             _backend=self, citations=tuple(parts.citations), context=context, data=data, llm=self.requested,
             error=parts.error, pipeline=parts.pipeline, question=question, source=self.source,
             spec=parts.spec, sql=parts.sql, status="error" if failed else "success",
-            truncated_at=_row_cap_hit(parts.pipeline), usage=parts.usage, view=view,
+            truncated_at=truncated_at, usage=parts.usage, view=view,
             value=parts.value or (f"Lumen could not answer {question!r}." if failed else ""),
         )
         answer._shown = shown

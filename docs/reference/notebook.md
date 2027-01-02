@@ -251,12 +251,17 @@ air = lumen.read({"air": hvsampledata.air_temperature("xarray")})
 
 income = states.ask("Return each state, median_income and geometry in a table", llm=Kilo())  # (1)!
 quake_map = quakes.ask("Map the earthquakes, coloured by magnitude", llm=Kilo())  # (2)!
-mean_air = air.ask("What is the unweighted average of air over all cells and times in degrees Celsius? Use SQL.", llm=Kilo())  # (3)!
+mean_air = air.ask("Map the mean air temperature at each grid cell", llm=Kilo())  # (3)!
+daily = mean_air.refine("Map the daily means with a slider over the five days")
 ```
 
 1. Keep the state polygons in the result to draw them with `income.map()`.
 2. The model can use `lat` and `lon` to plot points.
-3. The agent can query a grid as a table. It cannot draw native grid charts yet.
+3. The chart shows one mean per cell. Use the slider in the follow-up to compare February 24 to 28.
+
+For an xarray Dataset, Lumen draws an hvPlot quadmesh when the query returns both spatial dimensions (`lon` and `lat`, `longitude` and `latitude`, or `x` and `y`) and one numeric value per cell. A time axis with more than one step adds a slider. If rows are missing, repeated or cut off at `max_rows`, Lumen keeps the rows in `answer.pipeline.data` instead of drawing a partial grid.
+
+With datashader installed, Lumen rasterizes frames above 250,000 cells at screen resolution. This only changes how the chart is drawn. `answer.ds` keeps every cell, and `answer.export("temperature")` saves the query result with the chart.
 
 An answer over a table with a geometry column, or over an xarray Dataset, has a few more fields:
 
@@ -271,7 +276,8 @@ An answer over a table with a geometry column, or over an xarray Dataset, has a 
 income.gdf.head()               # a GeoDataFrame in EPSG:4326
 income.to_file("income.parquet", overwrite=True)  # GeoParquet, CRS kept
 income.map()                    # lonboard, or hvPlot on a basemap
-mean_air.pipeline.data          # one row with the mean
+mean_air.ds                     # an xarray Dataset indexed by latitude and longitude
+daily.chart                     # a HoloViews DynamicMap
 ```
 
 ## Settings
@@ -303,11 +309,11 @@ Files, globs and URLs stay on disk and are queried in place, so `lumen.read({"sa
 |-----------|--------------|
 | JupyterLab, Notebook 7 | The interactive card: answer, chart and an expandable SQL section |
 | Google Colab | The interactive card. Panel warns that `jupyter_bokeh` is missing; the card still works without it. With panel-material-ui 0.16.7 or earlier the card stays light in Colab's dark theme |
-| VS Code | The interactive card once `jupyter_bokeh` is installed in the kernel's environment. Without it, Panel prints an install hint and you get the answer, the Vega-Lite chart and the SQL as plain outputs |
+| VS Code | The interactive card once `jupyter_bokeh` is installed in the kernel's environment. Without it, Panel prints an install hint and you get the answer, the chart (when available) and the SQL as plain outputs |
 | marimo | A static card with the answer, a PNG and the SQL. Pick the Vega-Lite output in the cell's output menu for the interactive chart |
 | Python REPL or script | Echoing `answer` shows its status and first line; `answer.value` and `answer.sql` hold the full text |
 
-The PNG and plain-output fallbacks cover Vega-Lite charts only. An hvPlot chart shows in the interactive card and nowhere else.
+Vega-Lite charts have a PNG fallback. With Matplotlib installed (included in `lumen[xarray]`), hvPlot grids also have a PNG fallback showing the first step when there is a slider. Other hvPlot charts appear only in the interactive card.
 
 For VS Code, install the widget bridge into the same environment as the kernel:
 

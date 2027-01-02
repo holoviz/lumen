@@ -1272,6 +1272,59 @@ class hvPlotBaseView(View):
         (xarray-sql ``to_dataset``), or None when the source can't produce one."""
         return self.pipeline.get_dataset() if self.pipeline is not None else None
 
+    def _gridded_index(self) -> list[str]:
+        """Columns that index the pivoted grid: any groupby axes (e.g. time)
+        that hvPlot pages through a widget, then the y/x grid axes."""
+        return [*(self.groupby or []), self.y, self.x]
+
+    def _gridded_pivot_blocker(self, df) -> str | None:
+        """Return None if df can be pivoted to a grid, else a human-readable reason."""
+        if try_import_xarray() is None:
+            return "xarray is not installed"
+        if not (self.x and self.y and self.z):
+            return "x, y, and z must all be set for gridded plot kinds"
+        index = self._gridded_index()
+        missing = {*index, self.z} - set(df.columns)
+        if missing:
+            return f"missing required column(s): {sorted(missing)}"
+        if df.duplicated(subset=index).any():
+            return f"duplicate {tuple(index)} rows prevent pivot to a grid"
+        n_cells = 1
+        for col in index:
+            n_cells *= df[col].nunique()
+        if n_cells > GRIDDED_MAX_CELLS:
+            return (
+                f"pivoted grid would have {n_cells:,} cells, exceeding the "
+                f"{GRIDDED_MAX_CELLS:,} safety cap"
+            )
+        return None
+
+    def _to_gridded(self, df, *, strict=False):
+        """Pivot a long-form DataFrame to an xarray DataArray for hvPlot's
+        quadmesh/image/contourf kinds.
+
+        The y/x columns form the 2D grid; any ``groupby`` columns become extra
+        axes hvPlot pages through with a widget. Returns the input unchanged if
+        it is already an xarray object or if the pivot is blocked (see
+        ``_gridded_pivot_blocker``), unless strict mode requests an error.
+        """
+        if isinstance(df, pd.DataFrame) and (blocker := self._gridded_pivot_blocker(df)) is not None:
+            if not strict:
+                return df
+            raise ValueError(
+                f"Cannot render kind={self.kind!r} from this pipeline: "
+                f"{blocker}. Either provide xarray-backed data, switch "
+                f"to a tabular kind (e.g. 'heatmap' for ordinal axes), "
+                f"or fix the spec."
+            )
+        # Reached only when xarray is available (an xarray object passed
+        # through, or a pivotable DataFrame). Register hvPlot's xarray accessor
+        # so .hvplot works on the returned xarray object.
+        import hvplot.xarray  # type: ignore  # noqa: F401
+        if not isinstance(df, pd.DataFrame):
+            return df
+        return df.set_index(self._gridded_index())[self.z].to_xarray()
+
 
 class hvPlotUIView(hvPlotBaseView):
     """
@@ -1314,9 +1367,10 @@ class hvPlotUIView(hvPlotBaseView):
         return (data,), dict(params, **kwargs)
 
     def _explored_dataset(self):
-        """The gridded Dataset to explore, narrowed to `z` when it names one of
-        its variables; otherwise the explorer opens on whichever comes first."""
+        """Explore the pivoted result or the source dataset narrowed to the plotted variable."""
         gridded = self._source_dataset()
+        if gridded is None and self.kind in GRIDDED_KINDS:
+            return self._to_gridded(self.get_data(), strict=True)
         if gridded is not None and self.z in gridded.data_vars:
             return gridded[[self.z]]
         return gridded
@@ -1384,53 +1438,6 @@ class hvPlotView(hvPlotBaseView):
         self._linked_objs = []
         super().__init__(**params)
 
-    def _gridded_index(self) -> list[str]:
-        """Columns that index the pivoted grid: any groupby axes (e.g. time)
-        that hvPlot pages through a widget, then the y/x grid axes."""
-        return [*(self.groupby or []), self.y, self.x]
-
-    def _gridded_pivot_blocker(self, df) -> str | None:
-        """Return None if df can be pivoted to a grid, else a human-readable reason."""
-        if try_import_xarray() is None:
-            return "xarray is not installed"
-        if not (self.x and self.y and self.z):
-            return "x, y, and z must all be set for gridded plot kinds"
-        index = self._gridded_index()
-        missing = {*index, self.z} - set(df.columns)
-        if missing:
-            return f"missing required column(s): {sorted(missing)}"
-        if df.duplicated(subset=index).any():
-            return f"duplicate {tuple(index)} rows prevent pivot to a grid"
-        n_cells = 1
-        for col in index:
-            n_cells *= df[col].nunique()
-        if n_cells > GRIDDED_MAX_CELLS:
-            return (
-                f"pivoted grid would have {n_cells:,} cells, exceeding the "
-                f"{GRIDDED_MAX_CELLS:,} safety cap"
-            )
-        return None
-
-    def _to_gridded(self, df):
-        """Pivot a long-form DataFrame to an xarray DataArray for hvPlot's
-        quadmesh/image/contourf kinds.
-
-        The y/x columns form the 2D grid; any ``groupby`` columns become extra
-        axes hvPlot pages through with a widget. Returns the input unchanged if
-        it is already an xarray object or if the pivot is blocked (see
-        ``_gridded_pivot_blocker``); callers that require gridded data should
-        check the blocker themselves and raise.
-        """
-        if isinstance(df, pd.DataFrame) and self._gridded_pivot_blocker(df) is not None:
-            return df
-        # Reached only when xarray is available (an xarray object passed
-        # through, or a pivotable DataFrame). Register hvPlot's xarray accessor
-        # so .hvplot works on the returned xarray object.
-        import hvplot.xarray  # type: ignore  # noqa: F401
-        if not isinstance(df, pd.DataFrame):
-            return df
-        return df.set_index(self._gridded_index())[self.z].to_xarray()
-
     def _gridded_plot_source(self, df):
         """Object to hand hvPlot for a gridded kind: a compact xarray Dataset
         straight from the source (xarray-sql ``to_dataset``) when available,
@@ -1440,16 +1447,7 @@ class hvPlotView(hvPlotBaseView):
             # Deferred: registers hvPlot's xarray accessor, and xarray is optional.
             import hvplot.xarray  # type: ignore  # noqa: F401
             return gridded
-        if isinstance(df, pd.DataFrame):
-            blocker = self._gridded_pivot_blocker(df)
-            if blocker is not None:
-                raise ValueError(
-                    f"Cannot render kind={self.kind!r} from this pipeline: "
-                    f"{blocker}. Either provide xarray-backed data, switch "
-                    f"to a tabular kind (e.g. 'heatmap' for ordinal axes), "
-                    f"or fix the spec."
-                )
-        return self._to_gridded(df)
+        return self._to_gridded(df, strict=True)
 
     def get_plot(self, df):
         self._check_render_size(df)

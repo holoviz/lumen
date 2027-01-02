@@ -1158,8 +1158,14 @@ class Chat(param.Parameterized):
         for answer in self.answers:
             text = answer.value if not answer.error else f"{answer.value}\n\n{answer.error}"
             cells.append(make_md_cell(f"## {escape_markdown(answer.question)}\n\n{inert_markdown(answer._prose(text))}"))
-            component = answer.view if answer.view is not None else answer.pipeline
-            if answer.status != "success" or component is None:
+            if answer.status != "success":
+                continue
+            try:
+                component = answer._rebuilt()
+            except ValueError:
+                # Joins with in-memory grids have no replayable spec.
+                continue
+            if component is None:
                 continue
             cell, extension = format_output(component)
             if cell is not None:

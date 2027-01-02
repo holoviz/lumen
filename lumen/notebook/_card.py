@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import base64
 import html
+import importlib.util
 import json
 import math
 
+from io import BytesIO
 from typing import Any
 
+import holoviews as hv
 import pandas as pd
 import panel as pn
 
@@ -18,7 +21,9 @@ from panel.ui import (
 
 from ..util import geometry_to_geojson, in_kernel as _in_kernel
 from ..views import View, hvPlotView
+from ..views.base import GRIDDED_KINDS
 from ._charts import LARGE_POINTS, _point_chart
+from ._grid import large_grid
 from ._text import (
     code_block, escape_markdown, markdown_pane, text_alert,
 )
@@ -157,6 +162,14 @@ class CardMixin:
                 severity="error", sizing_mode="stretch_width",
             )
         self._streams += watch_clicks(view, lambda rows: setattr(self, "selection", rows))
+        if isinstance(view, hvPlotView) and view.kind in GRIDDED_KINDS and view.groupby:
+            # Panel otherwise gives non-Gregorian date labels a drop-down.
+            data = view.pipeline.data
+            widgets = {
+                dim: pn.ui.DiscreteSlider for dim in view.groupby if dim in data and pd.api.types.is_string_dtype(data[dim])
+            }
+            if widgets:
+                view._panel.widgets = widgets
         if isinstance(view, hvPlotView) and view.kwargs.get("responsive"):
             # A responsive plot stretches to its container, and a notebook
             # output has no height to give it, so it would collapse
@@ -272,7 +285,36 @@ class CardMixin:
         }
 
     def _chart_bundle(self) -> dict | None:
-        """The chart as interactive Vega-Lite, with a PNG for viewers that cannot run it."""
+        """A PNG of the first grid frame, or interactive Vega-Lite with a PNG fallback."""
+        if isinstance(self.view, hvPlotView) and self.view.kind in GRIDDED_KINDS:
+            chart = self.chart
+            caption = ""
+            if isinstance(chart, hv.DynamicMap):
+                caption = ", ".join(f"{dim.name}: {dim.pprint_value(dim.values[0])}" for dim in chart.kdims)
+                chart = chart[tuple(dim.values[0] for dim in chart.kdims)]
+            try:
+                renderer = hv.renderer("matplotlib")
+            except ImportError:
+                # Matplotlib is optional. The static card still shows the answer and SQL.
+                return None
+            if isinstance(chart, hv.Overlay):
+                # Web tiles need a browser or a network request. Keep local features such as coastlines.
+                tiles = (hv.Tiles,)
+                if self.view.geo and self.view.tiles:
+                    from geoviews import WMTS
+                    tiles += (WMTS,)
+                chart = hv.Overlay([layer for layer in chart if not isinstance(layer, tiles)])
+            options = {"colorbar": self.view.kwargs.get("colorbar", True)}
+            if self.view.cmap:
+                options["cmap"] = self.view.cmap
+            chart = chart.map(
+                lambda layer: layer.opts(backend="matplotlib", **options),
+                [hv.QuadMesh, hv.Image, hv.Contours, hv.Polygons],
+            )
+            figure = renderer.get_plot_state(chart)
+            png = BytesIO()
+            figure.savefig(png, format="png", bbox_inches="tight", dpi=150)
+            return {"image/png": base64.b64encode(png.getvalue()).decode(), "text/plain": caption}
         if (spec := self._vega_lite_spec() or self._geoshape_spec()) is None:
             return None
         title = spec.get("title", "")
@@ -301,14 +343,22 @@ class CardMixin:
         rows = 0 if self.pipeline is None or self.view is None else len(self.pipeline.data)
         dense = isinstance(self.view, hvPlotView) and (self.view.datashade or self.view.kwargs.get("rasterize"))
         if dense and self.view.kind in ("scatter", "points", "line"):
-            # A rasterized grid is cells drawn at screen resolution, not points
             shown = "blending the categories where they overlap" if self.view.by else "so each pixel shows how many fall there"
             notes.append(f"The chart draws {rows:,} points as a density image, {shown}.")
-        if isinstance(self.view, hvPlotView) and self.view.groupby and self.pipeline is not None:
-            # A static output shows no slider, so say there is one
-            steps = ", ".join(f"{self.pipeline.data[col].nunique()} {col} steps" for col in self.view.groupby if col in self.pipeline.data)
+        if isinstance(self.view, hvPlotView) and self.pipeline is not None:
+            data = self.pipeline.data
+            steps = {col: data[col].nunique() for col in self.view.groupby or [] if col in data}
+            if self.view.kind in GRIDDED_KINDS:
+                if dense:
+                    notes.append(f"Datashader draws {rows:,} grid cells at screen resolution. The data keeps every cell.")
+                elif large_grid(rows, math.prod(steps.values())) and importlib.util.find_spec("datashader") is None:
+                    notes.append(
+                        f"The chart draws all {rows:,} grid cells, which can be slow. "
+                        "Install datashader to draw them at screen resolution instead."
+                    )
             if steps:
-                notes.append(f"The chart has a slider over {steps}.")
+                labels = ", ".join(f"{count} {col} steps" for col, count in steps.items())
+                notes.append(f"The chart has a slider over {labels}.")
         if rows > LARGE_POINTS and _point_chart(self.view) is not None:
             notes.append(
                 f"The chart draws all {rows:,} points, which can be slow. "
@@ -345,7 +395,9 @@ class CardMixin:
             bundle.update({k: v for k, v in chart.items() if k != "text/plain"})
             # Rendered at twice the size for sharpness, shown at the spec
             # width; a faceted or concatenated chart has none of its own
-            size = _image_width(chart["application/vnd.vegalite.v5+json"].get("width"))
+            size = _image_width(chart.get("application/vnd.vegalite.v5+json", {}).get("width"))
+            if "application/vnd.vegalite.v5+json" not in chart and chart.get("text/plain"):
+                card.append(f'<p>{html.escape(chart["text/plain"])}</p>')
             card.append(f'<img src="data:image/png;base64,{chart["image/png"]}"{size} style="max-width: 100%">')
         if self._cap_note:
             card.append(f"<p><em>{html.escape(self._cap_note)}</em></p>")
