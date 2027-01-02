@@ -1186,14 +1186,18 @@ class DocumentSession:
 
     def close(self):
         self._closed = True
-        self.tables.close()
         self._source_target = None
-        if self.chat:
-            self.chat.close()
-            self.chat = None
-        if self.on_close:
-            self.on_close()
-        self._app = self.on_change = self.on_close = None
+        # Every step runs, in reverse order of registration, even if an earlier one fails.
+        with ExitStack() as steps:
+            steps.callback(self._detach)
+            if self.on_close:
+                steps.callback(self.on_close)
+            if self.chat:
+                steps.callback(self.chat.close)
+            steps.callback(self.tables.close)
+
+    def _detach(self):
+        self._app = self.chat = self.on_change = self.on_close = None
 
     @property
     def uploads_enabled(self) -> bool:
@@ -1863,6 +1867,12 @@ class _Selection:
         return len(indexed) > 1 or any(d.partial for d in self.documents)
 
 
+def _remove_periodic_callback(doc, callback, context):
+    # Bokeh destroys a session's document, and its callbacks with it, before it runs the destroy hooks.
+    if context is None or not context.destroyed:
+        doc.remove_periodic_callback(callback)
+
+
 class _DocumentChat:
     """One signed-in app. Scope lives in FlowDash's session, never on a saved asset."""
 
@@ -2146,7 +2156,7 @@ class _DocumentChat:
         attach_home(self.app)
         if doc is not None:
             callback = doc.add_periodic_callback(self.refresh, 2000)
-            self._cleanup.callback(doc.remove_periodic_callback, callback)
+            self._cleanup.callback(_remove_periodic_callback, doc, callback, doc.session_context)
 
     def _data_version(self):
         with self._monitor_lock:
@@ -2221,9 +2231,11 @@ class _DocumentChat:
         self.session = None
         self.forget()
         self._catalog = ()
-        self._cleanup.close()
-        if attached:
-            self.turns.clear()
+        try:
+            self._cleanup.close()
+        finally:
+            if attached:
+                self.turns.clear()
 
     def refresh(self):
         if self.session is None:

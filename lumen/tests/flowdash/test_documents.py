@@ -1110,3 +1110,60 @@ def test_closing_the_monitor_waits_for_a_query_in_flight():
     reader.join(5)
     closer.join(5)
     assert events == ["query done", "closed"]
+
+
+@pytest.mark.parametrize("chat_fails", [False, True])
+def test_a_destroyed_session_closes_its_document_chat_and_page(chat_fails):
+    from bokeh.server.contexts import BokehSessionContext
+    from bokeh.server.session import ServerSession
+    from bokeh.util.token import generate_jwt_token
+
+    from lumen.flowdash.documents import (
+        DocumentSession, _DocumentChat, _remove_periodic_callback,
+    )
+
+    doc = Document()
+    server_session = ServerSession("doc-session", doc, IOLoop.current(), generate_jwt_token("doc-session"))
+    context = BokehSessionContext("doc-session", None, doc)
+    context._set_session(server_session)
+    doc._session_context = lambda: context
+    chat = _DocumentChat(SimpleNamespace(agent_session=Mock()), {})
+    chat.turns = Mock()
+    callback = doc.add_periodic_callback(chat.refresh, 2000)
+    chat._cleanup.callback(_remove_periodic_callback, doc, callback, doc.session_context)
+    if chat_fails:
+        chat._cleanup.callback(Mock(side_effect=RuntimeError("chat cleanup failed")))
+    tables, on_close = Mock(), Mock()
+    session = object.__new__(DocumentSession)
+    session._source_target = None
+    session.tables, session.chat, session.on_change, session.on_close, session._app = tables, chat, Mock(), on_close, object()
+    chat.session = session
+    doc.on_session_destroyed(lambda session_context: session.close())
+
+    # Bokeh's order: destroy the session and its document, then run the document's destroy hooks.
+    server_session.destroy()
+    for hook in doc.session_destroyed_callbacks:
+        if chat_fails:
+            with pytest.raises(RuntimeError, match="chat cleanup failed"):
+                hook(context)
+        else:
+            hook(context)
+
+    tables.close.assert_called_once_with()
+    chat.turns.clear.assert_called_once_with()
+    on_close.assert_called_once_with()
+    assert session._closed and chat.session is None
+    assert session.chat is session.on_close is session.on_change is session._app is None
+
+
+def test_closing_a_live_document_chat_stops_its_refresh():
+    from lumen.flowdash.documents import (
+        _DocumentChat, _remove_periodic_callback,
+    )
+
+    doc = Document()
+    chat = _DocumentChat(SimpleNamespace(agent_session=Mock()), {})
+    callback = doc.add_periodic_callback(chat.refresh, 2000)
+    chat._cleanup.callback(_remove_periodic_callback, doc, callback, doc.session_context)
+    chat.close()
+    assert doc.session_callbacks == []
