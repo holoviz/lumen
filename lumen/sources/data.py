@@ -158,6 +158,7 @@ def _remote_name(url: str) -> str:
 def read(
     data: DataT | list[DataT] | dict[str, DataT], *, variables: list[str] | None = None,
     sel: dict[str, Any] | None = None, bbox: tuple[float, float, float, float] | None = None,
+    extensions: list[str] | None = None,
 ) -> Source:
     """
     Load data into a single Lumen Source.
@@ -195,6 +196,12 @@ def read(
         Without it a remote (Geo)Parquet file is queried in place, which
         cannot skip row groups by Overture's bbox column and may download
         whole files for every question.
+    extensions: list[str] | None
+        DuckDB extensions to install and load into the source, e.g.
+        ``["h3"]`` to bin points into H3 cells in SQL. Extensions DuckDB does
+        not ship come from its community repository. The data must read into
+        a DuckDB source that is not locked down. The extensions are kept in
+        the source's ``initializers``, so its spec loads them again.
 
     Public remote data is read without credentials: ``https://``, and
     ``s3://`` or ``gs://`` buckets that allow anonymous reads, e.g. Overture
@@ -206,6 +213,19 @@ def read(
     -------
     Source
     """
+    if extensions is not None:
+        if isinstance(extensions, (str, bytes)):
+            raise TypeError(f"extensions takes a list of names, e.g. extensions=[{extensions!r}].")
+        extensions = [DuckDBSource._validate_extension_name(extension) for extension in extensions]
+    if extensions:
+        source = read(data, variables=variables, sel=sel, bbox=bbox)
+        if not isinstance(source, DuckDBSource):
+            raise ValueError(
+                f"extensions load into DuckDB, but this data reads into a {type(source).__name__}."
+            )
+        for extension in extensions:
+            source.load_extension(extension)
+        return source
     if variables or sel or bbox:
         name, url = next(iter(data.items())) if isinstance(data, dict) and len(data) == 1 else (None, data)
         if not isinstance(url, (str, Path)):

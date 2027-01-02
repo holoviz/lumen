@@ -305,10 +305,14 @@ class AgentBackend:
 
     def _session(self, identity: tuple) -> Conversation:
         from ..agent import AgentSession
+        from ..agent.assistant import create_notebook_agent
         from ..agent.headless import streamable
         from ..flowdash.nodes import MAX_ROW_CEILING, set_row_ceiling
 
-        session = AgentSession(self.source, PolicyGuard(streamable(self.model)), instructions=self._instructions())
+        model = PolicyGuard(streamable(self.model))
+        tables = self.visible_slugs if self.visible_slugs is not None else self.source.get_tables()
+        agent = create_notebook_agent(model, instructions=self._instructions() or None, joins=len(tables) > 1)
+        session = AgentSession(self.source, model, agent=agent)
         set_row_ceiling(session.editor, self.max_rows if self.max_rows is not None else MAX_ROW_CEILING)
         if self.visible_slugs is not None:
             self._keep_to_visible(session)

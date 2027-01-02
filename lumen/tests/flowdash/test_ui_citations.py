@@ -272,6 +272,26 @@ def test_aborted_range_preserves_the_passage_and_draft(page, reports_server):
     expect(page.get_by_text('Page 7 of 8', exact=False)).to_be_visible()
 
 
+def test_failed_chip_retries_the_page_on_click(page, reports_server):
+    pytest.importorskip('panel_pdf')
+    serve, _, _, _ = reports_server
+    badge = serve(page)
+    pill = page.get_by_role('button', name='Open source 1: Field notes.pdf · p. 8')
+    page.route('**/content', lambda route: route.abort())
+    badge.click()
+    expect(page.get_by_text("Couldn't display the PDF.", exact=True)).to_be_visible(timeout=15000)
+    expect(badge).to_have_class(re.compile(r'\bfailed\b'))
+    expect(pill).to_have_class(re.compile(r'\bfailed\b'))
+    badge.hover()
+    expect(page.get_by_role('tooltip')).to_contain_text("Couldn't load the page. Click to try again.")
+    page.unroute('**/content')
+    badge.click()
+    expect(page.get_by_role('button', name='Citation 1')).to_be_visible(timeout=15000)
+    expect(page.get_by_text("Couldn't display the PDF.", exact=True)).to_have_count(0)
+    expect(badge).not_to_have_class(re.compile(r'\b(failed|pending)\b'))
+    expect(pill).not_to_have_class(re.compile(r'\bfailed\b'))
+
+
 def test_a_late_failure_cannot_clear_a_different_source(page, reports_server):
     pytest.importorskip('panel_pdf')
     serve, _, _, _ = reports_server
@@ -288,6 +308,29 @@ def test_a_late_failure_cannot_clear_a_different_source(page, reports_server):
     expect(badge).to_be_focused()
     expect(highlight).to_have_count(0)
     expect(page.get_by_text('Source unavailable.', exact=False)).to_have_count(0)
+
+
+def test_chips_sit_in_the_sentence_and_mark_the_open_source(page, reports_server):
+    pytest.importorskip('panel_pdf')
+    serve, _, _, _ = reports_server
+    first = serve(page)
+    second = page.get_by_role('button', name='Inspect source 2')
+    pill = page.get_by_role('button', name='Open source 1: Field notes.pdf · p. 8')
+    sentence = page.locator('p').filter(has_text='The final measurement was 28.4')
+    chip, line = first.bounding_box(), sentence.bounding_box()
+    assert line['y'] <= chip['y'] + chip['height'] / 2 <= line['y'] + line['height']
+    assert chip['height'] <= 22
+    expect(pill).to_be_visible()
+    first.click()
+    expect(page.get_by_role('button', name='Citation 1')).to_be_visible(timeout=15000)
+    expect(first).to_have_attribute('aria-current', 'true')
+    expect(pill).to_have_attribute('aria-current', 'true')
+    page.get_by_role('button', name='Next source').click()
+    expect(second).to_have_attribute('aria-current', 'true')
+    expect(first).not_to_have_attribute('aria-current', 'true')
+    expect(pill).not_to_have_attribute('aria-current', 'true')
+    page.get_by_role('button', name='Close inspector').click()
+    expect(second).not_to_have_attribute('aria-current', 'true')
 
 
 @pytest.mark.browser_context_args(has_touch=True)
@@ -363,7 +406,7 @@ def _assert_header_actions(header, actions, meta, *, size=28, gap=4, native_clos
 
     Lumen's own buttons also share one icon size and colour. With
     *native_close* the last button is FlowDash's own inspector close
-    button, which keeps its ordinary glyph and target.
+    button, which keeps its own icon and target.
     """
     handles = [action.element_handle() for action in actions]
     metrics = header.page.evaluate(_ACTION_METRICS, handles)
@@ -379,7 +422,7 @@ def _assert_header_actions(header, actions, meta, *, size=28, gap=4, native_clos
         assert item['disabled'] or item['color'] == own[-1]['color'], metrics
     if native_close:
         close = metrics[-1]
-        assert not close['material'] and close['text'] == '\u00d7', metrics
+        assert not close['material'], metrics
         assert close['after'] in ('none', 'normal'), metrics
     gaps = [b['x'] - (a['x'] + a['width']) for a, b in itertools.pairwise(metrics)]
     assert all(abs(g - gap) <= 1 for g in gaps), gaps
@@ -557,10 +600,11 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         expect(page.locator('.mui-light').first).to_be_visible(timeout=10000)
         expect(page.locator('.mui-dark')).to_have_count(0)
 
-        # Narrow desktop window (~356px inspector split): single-line meta, icons inside bounds, no outer scroll.
+        # Narrow desktop window (the inspector overlays the chat, about 460px wide):
+        # single-line meta, icons inside bounds, no outer scroll.
         page.set_viewport_size({'width': 1000, 'height': 800})
         page.wait_for_function(
-            'el => el.getBoundingClientRect().width <= 410',
+            'el => el.getBoundingClientRect().width <= 470',
             arg=inspector.element_handle(),
         )
         dlg_box = inspector.bounding_box()
@@ -568,7 +612,7 @@ def test_compact_inspector_hides_ids_fills_height_and_works_narrow_and_dark(page
         btn_box = open_data.bounding_box()
         narrow_scroll = body_el.evaluate('el => el.scrollHeight - el.clientHeight')
         assert dlg_box and meta_box and btn_box
-        assert 300 <= dlg_box['width'] <= 410
+        assert 300 <= dlg_box['width'] <= 470
         assert meta_box['height'] <= 30
         assert btn_box['x'] + btn_box['width'] <= dlg_box['x'] + dlg_box['width'] + 1
         close_box = close.bounding_box()
@@ -661,6 +705,9 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
 
         dialog = page.get_by_role('dialog', name='Field notes.pdf · p. 8')
         expect(dialog).to_be_visible(timeout=15000)
+        chip = answer.get_by_role('button', name='Inspect source 1')
+        expect(chip).to_have_attribute('aria-current', 'true')
+        expect(answer.get_by_role('button', name=re.compile('^Open source 1: '))).to_have_attribute('aria-current', 'true')
         reader = dialog.locator('.pdf-reader')
         expect(reader.get_by_role('button', name='Citation 1')).to_be_in_viewport(timeout=15000)
 
@@ -716,6 +763,7 @@ def test_dashboard_drawer_dialog_compact_pdf_inspector(page, tmp_path, monkeypat
         # The modal dialog blocks the header's theme toggle, so reopen it in dark mode.
         dialog2.get_by_role('button', name='Close').click()
         expect(dialog2).to_be_hidden()
+        expect(answer.get_by_role('button', name='Inspect source 2')).not_to_have_attribute('aria-current', 'true')
         page.get_by_role('button', name='Toggle theme').click()
         page.mouse.move(0, 0)
         expect(page.locator('.mui-dark').first).to_be_visible(timeout=10000)

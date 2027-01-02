@@ -60,9 +60,13 @@ def _app(tmp_path, monkeypatch, limit):
         f"  models:\n    - id: {MODEL}\n      {limit}\n"
     )
     app = build_routes(["sales.csv"], db_path=tmp_path / "dash.db", project=project)["/"]()
-    notes = app._test_notes = []
-    monkeypatch.setattr(app, "_notify", lambda _severity, message, **_kw: notes.append(message))
     return app
+
+
+def _notice(app):
+    """The text of the one notice above the Explore composer."""
+    (item,) = app.agent_session.surface_notices("explore").stack.items
+    return f"{item['title']} {item.get('text', '')}"
 
 
 async def test_an_ask_is_recorded_against_its_model_and_the_person(tmp_path, monkeypatch, scripted):
@@ -83,7 +87,7 @@ async def test_an_ask_is_refused_at_the_models_monthly_limit(tmp_path, monkeypat
     assert await app.agent_session.explore_runner.run("How many rows?") is None
 
     assert scripted.calls == 0
-    assert "reached its monthly limit of $1.00" in app._test_notes[0]
+    assert "reached its monthly limit of $1.00" in _notice(app)
     assert ledger_for(tmp_path).month(MODEL) == (1.0, 1)
 
 
@@ -94,4 +98,4 @@ async def test_an_ask_is_refused_at_the_persons_monthly_limit(tmp_path, monkeypa
     assert await app.agent_session.explore_runner.run("How many rows?") is None
 
     assert scripted.calls == 0
-    assert "reached your monthly limit of $1.00" in app._test_notes[0]
+    assert "reached your monthly limit of $1.00" in _notice(app)

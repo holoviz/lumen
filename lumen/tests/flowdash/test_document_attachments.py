@@ -23,7 +23,7 @@ from lumen.documents import DocumentError, PageGeometry
 from lumen.documents.connectors.upload import Destination
 from lumen.documents.extractors import ocr
 from lumen.documents.models import OCRWord, Page, Version
-from lumen.flowdash.add_documents import ChatAttachments
+from lumen.flowdash.add_documents import UPLOAD_WAIT_ID, ChatAttachments
 from lumen.flowdash.answers import CitationAnswer
 from lumen.flowdash.doc_viewer_pane import (
     SourcePreview, _chip_text, ocr_layer_words, selected_anchor,
@@ -136,10 +136,18 @@ def test_answer_finishing_during_upload_keeps_the_follow_up(uploading):
     uploading._composer.param.update(disabled_enter=False, loading=False)
     run = SimpleNamespace(surface='explore', chat_id='chat', question='Compare them.')
     assert _DocumentChat.begin(chat, run) is None
-    chat.app._notify.assert_called_once_with('info', 'Wait for the upload or remove it from this chat.')
+    (nid, notice), kwargs = uploading.feed.notices.show.call_args
+    assert (nid, notice.severity, notice.text, kwargs) == (
+        UPLOAD_WAIT_ID, 'info', 'Wait for the upload or remove it from this chat.', {'dismissible': False},
+    )
+    chat.app._notify.assert_not_called()
     assert uploading._composer.value_input == run.question
     assert chat.previous is previous
     assert uploading.mention is mention
+    uploading.feed.notices.clear.reset_mock()
+    uploading.mention = None
+    uploading._remove_pending(SimpleNamespace(obj=uploading._progress_chip))
+    uploading.feed.notices.clear.assert_called_with(UPLOAD_WAIT_ID)
 
 
 @pytest.mark.parametrize('next_input', ['', 'New text'])

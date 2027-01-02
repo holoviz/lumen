@@ -12,6 +12,20 @@ def table_stats_store():
     set_stats_store(None)
 
 
+@pytest.fixture(autouse=True)
+def shared_turns_unchanged():
+    """Fail the test that changes a scripted turn every later test on the worker replays."""
+    try:
+        from lumen.tests.notebook import _scripted
+    except ImportError:
+        yield
+        return
+    shared = {name: getattr(_scripted, name) for name in ("TABLES", "DESCRIBE", "BY_REGION", "SPEC", "CHART_TURN")}
+    before = repr(shared)
+    yield
+    assert repr(shared) == before, "The test changed a shared scripted turn in lumen/tests/notebook/_scripted.py"
+
+
 @pytest.fixture
 def llm():
     """A Lumen Llm that has no pydantic-ai equivalent."""

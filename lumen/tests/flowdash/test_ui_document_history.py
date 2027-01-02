@@ -38,6 +38,11 @@ def _ask(page, routes):
     return live
 
 
+def _privacy(page):
+    """The privacy badge on the chat bar, which says whether the chat's private answers are saved."""
+    return page.locator('.fd-chat-bar .fd-chat-privacy .MuiChip-label').filter(visible=True)
+
+
 def test_failed_chat_write_keeps_the_citation_usable(page, reports_chat, monkeypatch):
     routes, _, _, _ = reports_chat
     save = AssetStore.save_asset
@@ -49,7 +54,7 @@ def test_failed_chat_write_keeps_the_citation_usable(page, reports_chat, monkeyp
 
     monkeypatch.setattr(AssetStore, 'save_asset', fail_protected_write)
     live = _ask(page, routes)
-    expect(live).to_contain_text('Private · Not saved')
+    expect(_privacy(page)).to_have_text('Private · Not saved')
     live.get_by_role('button', name='Inspect source 1').click()
     expect(page.get_by_text('Annual revenue increased by 8%.', exact=True)).to_be_visible()
 
@@ -88,7 +93,7 @@ def test_disposing_a_live_answer_keeps_the_open_inspector_header(page, reports_c
 def test_reload_inspect_follow_up_and_revoke(page, reports_chat):
     routes, calls, owner, _ = reports_chat
     live = _ask(page, routes)
-    expect(live).not_to_contain_text('Not saved')
+    expect(_privacy(page)).to_have_text('Private')
     page.reload()
     saved = page.locator('.fd-protected-turns:visible')
     expect(saved).to_contain_text('How did revenue change?', timeout=20000)

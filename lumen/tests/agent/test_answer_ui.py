@@ -17,7 +17,7 @@ from lumen.agent.authoring import add_sql
 from lumen.agent.data import (
     describe_table, distinct_values, list_tables, run_sql,
 )
-from lumen.agent.notices import open_table, why_turned_off
+from lumen.agent.notices import open_table
 from lumen.flowdash import CATALOG_KEY, Catalog, access
 from lumen.flowdash.answers import attach_answers, column_label
 from lumen.flowdash.home import chip_id
@@ -212,21 +212,31 @@ async def test_a_source_outside_the_chats_data_offers_the_whole_source(ctx, sess
     assert notice.actions[0].arguments["chip"]["id"] == chip_id("energy")
 
 
-async def test_a_table_turned_off_raises_a_warning_with_open_in_data(ctx, session):
+#: The Explore feed can navigate to the Data section; the dashboard drawer's chat gets no feed.
+EXPLORE_FEED = SimpleNamespace(page_actions={"navigate": lambda url: None})
+
+
+@pytest.mark.parametrize(("feed", "opens"), [(EXPLORE_FEED, True), (None, False)], ids=["explore", "drawer"])
+async def test_a_table_turned_off_raises_a_warning_with_open_in_data(ctx, session, feed, opens):
     session.editor.context[CATALOG_KEY] = Catalog({"data": frozenset({"salaries"})})
     for tool in (
         lambda: ran(describe_table(ctx, "salaries")),
         lambda: ran(run_sql(ctx, "SELECT AVG(salary) FROM salaries")),
         lambda: retried(add_sql(ctx, "data", "pay", "SELECT * FROM salaries")),
     ):
-        notice = notice_for(call("describe_table", {"table": "salaries"}, await tool()))
+        notice = notice_for(call("describe_table", {"table": "salaries"}, await tool()), feed=feed)
         assert notice.severity == "warning"
         assert notice.title == "salaries is switched off for the assistant"
         assert not notice.highlight_scope
-        open_it, why = notice.actions
-        assert (open_it.label, open_it.action) == ("Open salaries in Data", "lumen.open_table")
-        assert open_it.arguments == {"ref": "data", "table": "salaries"}
-        assert (why.label, why.quiet) == ("Why is it off?", True)
+        *open_it, why = notice.actions
+        if opens:
+            (open_it,) = open_it
+            assert (open_it.label, open_it.action) == ("Open salaries in Data", "lumen.open_table")
+            assert open_it.arguments == {"ref": "data", "table": "salaries"}
+        else:
+            assert open_it == []
+        assert (why.label, why.action, why.quiet) == ("Why is it off?", "details", True)
+        assert "An admin switched salaries off for the assistant in the Data section's catalog" in notice.details
 
 
 async def test_a_table_the_person_may_not_access_raises_a_warning(ctx, monkeypatch):
@@ -298,20 +308,11 @@ async def test_a_refusal_outside_a_tool_call_is_not_recorded(ctx, monkeypatch):
     assert not notices._REFUSALS
 
 
-def test_open_in_data_and_why_is_it_off_use_the_session_of_the_feed():
-    went, said = [], []
-    feed = SimpleNamespace(
-        page_actions={"navigate": went.append},
-        snackbar=SimpleNamespace(show=lambda text, **kwargs: said.append((text, kwargs))),
-    )
+def test_open_in_data_uses_the_session_of_the_feed():
+    went = []
     arguments = {"ref": "data", "table": "salaries"}
-    open_table(arguments, feed=feed)
+    open_table(arguments, feed=SimpleNamespace(page_actions={"navigate": went.append}))
     assert went == ["/data?table=data.salaries"]
-    why_turned_off(arguments, feed=feed)
-    text, kwargs = said[0]
-    assert "An admin switched salaries off for the assistant" in text
-    kwargs["on_open"]()
-    assert went[-1] == "/data?table=data.salaries"
     open_table(arguments, feed=SimpleNamespace(page_actions={}))
 
 

@@ -32,7 +32,9 @@ def pytest_collection_modifyitems(config, items):
 def stop_servers(request):
     yield
     if request.node.get_closest_marker("ui"):
-        pn.state.kill_all_servers()
+        from lumen.tests.flowdash._helpers import stop_ui_servers
+
+        stop_ui_servers()
 
 
 @pytest.fixture(autouse=True)
