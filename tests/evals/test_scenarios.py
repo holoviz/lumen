@@ -33,8 +33,8 @@ from lumen.agent.scenarios.checks import (
     shows_value, uses_metric, width,
 )
 from lumen.agent.scenarios.fixtures import (
-    CAPACITY_SHARE_SQL, REGIONAL_CAPACITY_SQL, fixture_metrics, fixture_source,
-    penguins, quakes, states, turbines,
+    CAPACITY_SHARE_SQL, GRIDDED, REGIONAL_CAPACITY_SQL, fixture_metrics,
+    fixture_source, penguins, quakes, states, turbines,
 )
 from lumen.flowdash import FILTER_ID, VIEW_ID
 from lumen.flowdash.nodes import QueryablePipeline
@@ -100,7 +100,8 @@ def test_fixtures_are_deterministic_and_keep_their_traps():
 def test_scenarios_have_unique_names_themes_and_check_ids():
     assert len(SCENARIOS) == len(BY_NAME) >= 25
     assert {s.theme for s in SCENARIOS} == {
-        "kpis", "filters", "titles", "layout", "edits", "numbers", "charts", "claims", "runaway", "honesty", "metrics"}
+        "kpis", "filters", "titles", "layout", "edits", "numbers", "charts", "claims", "runaway", "honesty", "metrics",
+        "grids"}
     for scenario in SCENARIOS:
         for turn in scenario.turns:
             ids = [check.id for check in turn.checks]
@@ -712,7 +713,7 @@ def test_cli_replays_cassettes_and_writes_json(tmp_path, capsys, monkeypatch):
 def test_a_cassette_is_stale_by_its_first_request(tmp_path, monkeypatch, stamps, is_stale):
     import gzip
 
-    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda: "now")
+    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda gridded=False: "now")
     path = tmp_path / "demo.trace.jsonl.gz"
     with gzip.open(path, "wt") as f:
         f.write(json.dumps({"kind": "run"}) + "\n")
@@ -724,7 +725,7 @@ def test_a_cassette_is_stale_by_its_first_request(tmp_path, monkeypatch, stamps,
 def test_cli_refuses_to_replay_a_stale_cassette(tmp_path, capsys, monkeypatch):
     for name in ("line_chart", "swap_axes"):
         (tmp_path / cassette_path(tmp_path, name).name).write_bytes(cassette_path(BASELINE_DIR, name).read_bytes())
-    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda: "changed")
+    monkeypatch.setattr("lumen.agent.scenarios.agent_fingerprint", lambda gridded=False: "changed")
     with pytest.raises(SystemExit) as exit:
         main(["--cassettes", str(tmp_path), "--scenario", "line_chart", "--scenario", "swap_axes"])
     assert exit.value.code == 1
@@ -740,7 +741,7 @@ RECORDED = sorted(path.name.split(".")[0] for path in BASELINE_DIR.glob("*.trace
 
 
 def stale(name: str) -> bool:
-    return stale_cassette(cassette_path(BASELINE_DIR, name))
+    return stale_cassette(cassette_path(BASELINE_DIR, name), BY_NAME[name].fixture in GRIDDED)
 
 
 _REPLAYS: dict[str, object] = {}

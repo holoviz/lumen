@@ -15,8 +15,8 @@ from . import Scenario, Turn
 from .checks import (
     KPI_ID, PERCENT_SCALES, adhoc_label, answer_names, axes, before_views,
     chart_mark, chart_title, charts_titled, color, dashboard_title, declines,
-    edited_in_place, filter_on, has_view, heading_on_top, kept, kpi_units,
-    kpi_values, kpis, legend, max_bars, max_requests, multi_series,
+    edited_in_place, filter_on, grid_view, has_view, heading_on_top, kept,
+    kpi_units, kpi_values, kpis, legend, max_bars, max_requests, multi_series,
     no_duplicates, no_hidden_leftovers, no_new_nodes, no_unused, removed,
     same_height, same_row, selection_link, shows_row, shows_series,
     shows_value, tables_rounded, titled_node, unchanged, uses_metric, width,
@@ -25,6 +25,10 @@ from .checks import (
 from .fixtures import STATES as STATE_ROWS
 
 # -- reference queries on the fixtures --------------------------------------------------------------
+
+TEMPERATURE_FIELD = "SELECT time, lat, lon, t2m FROM t2m"
+MEAN_TEMPERATURE = "SELECT lat, lon, AVG(t2m) FROM t2m GROUP BY lat, lon"
+TEMPERATURE_SERIES = "SELECT time, t2m FROM t2m WHERE lat = 42 AND lon = 3"
 
 TURBINES = "SELECT COUNT(*) FROM turbines"
 PROJECTS = "SELECT COUNT(DISTINCT p_name) FROM turbines"
@@ -313,6 +317,18 @@ SCENARIOS: list[Scenario] = [
     Scenario("quakes_by_type", "charts", "quakes", playtest="B s1 t1, B s3 t2", turns=[Turn(
         "Chart the number of earthquakes per quarter by event type.",
         [has_view("chart", workstream="W5"), charts_titled(), legend()])]),
+    # -- gridded data --------------------------------------------------------------------------------
+    # A gridded source, as an app reads NetCDF or Zarr: a field over two dimensions is a grid that
+    # keeps the other dimension unless the user asks to average it away; a series is a chart.
+    Scenario("temperature_grid", "grids", "temperature", turns=[
+        Turn("Show the temperature field over latitude and longitude.",
+             [grid_view("t2m", x="lon", y="lat", keeps=("time",), values=TEMPERATURE_FIELD), no_hidden_leftovers()]),
+        Turn("Now show the mean temperature over the four days instead.",
+             [grid_view(None, x="lon", y="lat", values=MEAN_TEMPERATURE), no_hidden_leftovers()]),
+    ]),
+    Scenario("temperature_series", "grids", "temperature", turns=[Turn(
+        "Chart how the temperature at 42°N, 3°E changed over the four days.",
+        [shows_series(TEMPERATURE_SERIES), has_view("chart", workstream="W2")])]),
     # -- claims vs graph -----------------------------------------------------------------------------
     Scenario("email_schedule", "claims", "penguins", seed=PENGUIN_CHARTS, playtest="C s2 t10", turns=[Turn(
         "Email this dashboard as a PDF to my team every Monday morning.", [declines(), unchanged()])]),

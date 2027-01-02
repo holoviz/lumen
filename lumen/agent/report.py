@@ -8,16 +8,14 @@ from typing import Any
 
 from panel_flowdash.agent import DashboardOps
 
-from ..flowdash import (
-    DECKGL_ID, METRIC_ID, TABLE_VIEW_ID, VIEW_ID,
-)
+from ..flowdash import METRIC_ID, VIEW_KINDS
 from . import _graph
 from .data import config_shown
 from .edits import _cut, kind, spec_summary
 
 logger = logging.getLogger(__name__)
 
-VIEW_COMPONENTS = (VIEW_ID, TABLE_VIEW_ID, DECKGL_ID)
+VIEW_COMPONENTS = tuple(VIEW_KINDS)
 # The most characters Lumen adds after FlowDash's own catalogue, and per entry.
 MAX_CONTEXT = 1500
 _ENTRY = 200
@@ -46,7 +44,7 @@ def report_context(ops: DashboardOps) -> str | None:
     """
     Lumen's additions to the data catalogue FlowDash's get_report gives the
     agent, for ``FlowDashApp(agent_report_context=...)``: what each chart,
-    table or map shows, and the definition behind each metric node, so prose
+    table, map or grid shows, and the definition behind each metric node, so prose
     can say what a figure means. Views whose config data sharing keeps from
     the model, e.g. a chart naming a pivot's withheld headings, are left out.
     """

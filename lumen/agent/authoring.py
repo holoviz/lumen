@@ -28,10 +28,10 @@ from pydantic_ai.messages import ToolReturn
 from ..data.sql import Disclosure
 from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
-    ANALYSIS_ID, DECKGL_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID, TABLE_ID,
-    TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query, check_sql_config,
-    effective_limit, fetch, pipeline_columns, primed_result, row_ceiling,
-    selection_warnings,
+    ANALYSIS_ID, DECKGL_ID, GRID_ID, METRIC_ID, QUERY_TIMEOUT, SQL_ID,
+    TABLE_ID, TABLE_VIEW_ID, VIEW_ID, CheckDiagnostic, check_query,
+    check_sql_config, effective_limit, fetch, pipeline_columns, primed_result,
+    row_ceiling, selection_warnings,
 )
 from ..flowdash.access import access_denied_source, can_access_source
 from ..flowdash.analysis import (
@@ -46,6 +46,7 @@ from ..flowdash.nodes import (
 from ..flowdash.results import expand, merge, root_of
 from ..pipeline import Pipeline
 from ..sources.base import Source
+from ..transforms.sql import SQLLimit
 from ..util import as_pandas
 from . import _graph
 from ._graph import (
@@ -851,6 +852,180 @@ def add_map(ctx: RunContext[FlowDashDeps], data: str, name: str, spec: dict[str,
     return placed + "".join(f"\nNote: {note}" for note in notes)
 
 
+GridKind = Literal["auto", "image", "quadmesh", "contourf", "line"]
+
+
+def gridded(src: Any) -> bool:
+    """Whether ``src`` is a gridded source, e.g. ``XArraySQLSource``, whose query results a grid view draws."""
+    return callable(getattr(src, "to_dataset_sql", None)) and getattr(src, "dataset", None) is not None
+
+
+def grid_sources(deps: FlowDashDeps) -> list[str]:
+    """
+    The names of the gridded sources the agent can read, as add_sql takes
+    them; none where it cannot list the sources, e.g. for someone who may
+    not read the dashboard's outputs.
+    """
+    try:
+        found = _sources_by_name(deps)
+    except Exception:
+        return []
+    return [name for name, (_, src) in found.items() if gridded(src)]
+
+
+async def _grid_cells(pipeline: Pipeline, dims: list[str]) -> tuple[int, int] | None:
+    """
+    How many rows ``pipeline``'s unbounded query has and the most of them
+    any one cell of ``dims`` has, or None if counting fails.
+    """
+    src = pipeline.source
+    sql = pipeline.compiled_sql(include_limit=False)
+    if sql is None:
+        return None
+    dialect = src.dialect
+    by = ", ".join(sqlglot.exp.to_identifier(dim, quoted=True).sql(dialect=dialect) for dim in dims)
+    query = (f'SELECT SUM(n) AS "rows", MAX(n) AS most FROM '
+             f'(SELECT COUNT(*) AS n FROM ({sql}) AS r GROUP BY {by}) AS c')
+    try:
+        frame = as_pandas(await src.execute_with_timeout(query, QUERY_TIMEOUT))
+        rows, most = frame.iloc[0, 0], frame.iloc[0, 1]
+    except Exception:
+        return None
+    return (0, 0) if pd.isna(rows) else (int(rows), int(most))
+
+
+async def _grid_shape(pipeline: Any, data: str, spec: dict[str, Any], labels: bool = True) -> list[str]:
+    """
+    Notes on what a grid of ``data``'s result misses; ``ModelRetry`` saying
+    what to change when the result is no grid: not of a gridded source,
+    without its dimension columns or with several rows in a cell. Without ``labels``, as when data sharing
+    withholds ``data``'s columns, a message names no column.
+    """
+    if not isinstance(pipeline, Pipeline) or not gridded(pipeline.source):
+        raise ModelRetry(
+            f"{data!r} does not read a gridded source, so it has no grid to draw; show it with add_chart or "
+            "add_table, or place a SQL node on a gridded source."
+        )
+    columns = pipeline_columns(pipeline)
+    dims = [str(dim) for dim in pipeline.source.dataset.dims]
+    kept = [dim for dim in dims if dim in columns]
+    dropped = [dim for dim in dims if dim not in kept]
+
+    def listed(names: list[str]) -> str:
+        return ", ".join(names) if labels else "the dimension columns"
+
+    if not kept:
+        raise ModelRetry(
+            f"The result of {data!r} keeps none of the grid's dimension columns"
+            f"{f' ({listed(dims)})' if labels else ''}, so it is a table, not a grid. Select them in its SQL, "
+            "and GROUP BY them where it aggregates."
+        )
+    if spec["variable"] in dims:
+        raise ModelRetry(f"variable {spec['variable']!r} is a dimension; pick one of the other columns of {data!r}.")
+    for axis in ("x", "y"):
+        if (dim := spec.get(axis)) is not None and dim in dropped:
+            raise ModelRetry(
+                f"{axis} {dim!r} cannot be an axis of {data!r}: its SQL leaves the dimension out. Select it too"
+                + (f"; the result keeps {listed(kept)}." if labels else ".")
+            )
+    notes = []
+    counted = await _grid_cells(pipeline, kept)
+    if counted is not None:
+        rows, most = counted
+        if most > 1:
+            fix = (
+                f" Its SQL leaves out {', '.join(dropped)}: select {'it' if len(dropped) == 1 else 'them'} too, or, "
+                f"only if the user asked for it, aggregate over {'it' if len(dropped) == 1 else 'them'} "
+                f"with GROUP BY {', '.join(kept)}."
+                if dropped else f" Aggregate the rows of a cell with GROUP BY {', '.join(kept)}."
+            )
+            raise ModelRetry(
+                f"{data!r} has up to {most} rows for one cell of ({listed(kept)}), and a grid holds one value "
+                f"per cell.{fix if labels else ' Select every dimension column, or aggregate the rows of a cell.'}"
+            )
+        limit = next((t.limit for t in pipeline.sql_transforms if isinstance(t, SQLLimit)), None)
+        if limit is not None and rows > limit:
+            notes.append(
+                f"{data!r} has {rows} cells, more than the {limit} rows it reads, so the grid misses some; "
+                "select fewer in its SQL, e.g. a smaller area or period."
+            )
+    return notes
+
+
+async def add_grid(
+    ctx: RunContext[FlowDashDeps], data: str, name: str, variable: str, x: str | None = None,
+    y: str | None = None, kind: GridKind = "auto", cmap: str | None = None,
+    clim: tuple[float, float] | None = None, slices: dict[str, float | int | str] | None = None,
+    title: str | None = None,
+) -> str:
+    """Place a grid view of a gridded source's variable: an image, mesh or filled contours over two dimensions, or a line over one.
+
+    Args:
+        data: SQL node on a gridded source whose result keeps the dimension columns, one row per cell.
+        name: snake_case name saying what the grid shows; a grid of this name is replaced by this one
+            in its tile.
+        variable: The column the cells show, e.g. "t2m".
+        x: The dimension on the x axis, e.g. "lon"; by default the last one of the result.
+        y: The dimension on the y axis, e.g. "lat"; by default the one before x. Leave out for a line.
+        kind: "auto" draws an image of a regular grid, else a quadmesh; "contourf" fills contours,
+            "line" plots the variable along x.
+        cmap: Colormap name, e.g. "viridis", "coolwarm", "RdBu_r" or "turbo".
+        clim: The [low, high] range the colours span; by default the data's.
+        slices: The value to show of each dimension that is on no axis, e.g. {"time": "2020-01-03"}.
+        title: What the grid shows; by default the variable's long name.
+    """
+    ops = ctx.deps.ops
+    change = _taken(ops, name, GRID_ID)
+    spec = {
+        key: value for key, value in {
+            "variable": variable, "x": x, "y": y, "kind": kind, "cmap": cmap,
+            "clim": list(clim) if clim is not None else None, "slices": slices or None, "title": title,
+        }.items() if value is not None
+    }
+    port = _upstream_port(ctx.deps, data)
+    if refusal := lineage_refusal(ops, data):
+        raise ModelRetry(refusal)
+    try:
+        pipeline = _graph.output(ops, data, port)
+    except OperationError as exc:
+        raise ModelRetry(str(exc)) from exc
+    labels = node_disclosure(ops, data).labels
+    notes = await _grid_shape(pipeline, data, spec, labels)
+    try:
+        _checked_spec(ops, data, _graph.view_kind(GRID_ID), spec, _view_columns(ops, data, pipeline))
+    except ValueError as exc:
+        raise ModelRetry(str(exc)) from exc
+    try:
+        dataset = await asyncio.to_thread(pipeline.to_dataset)
+    except Exception as exc:
+        raise ModelRetry(model_error(exc)) from exc
+    if dataset is None or variable not in dataset.data_vars:
+        raise ModelRetry(f"{data!r} gives no grid of {variable!r}; keep it and the dimension columns in its SQL.")
+    sizes = {str(dim): int(size) for dim, size in dataset[variable].sizes.items()}
+    x = x or (list(sizes)[-1] if sizes else None)
+    if kind == "line":
+        y = None
+    elif y is None:
+        y = next((dim for dim in reversed(sizes) if dim != x), None)
+    target, _ = place_view(ctx, GRID_ID, data, name, {"spec": spec}, change=change)
+    verb = "Changed" if change else "Placed"
+    if not labels:
+        # The axes and dimensions it picked would name columns data sharing withholds.
+        return f"{verb} grid {target!r} of {variable!r} from {data!r}." + _notes(notes)
+    axes = " over " + (f"{x} and {y}" if y else f"{x}") if x else ""
+    placed = f"{verb} grid {target!r} of {variable!r} from {data!r}{axes}"
+    placed += f" ({' x '.join(f'{sizes[d]} {d}' for d in (x, y) if d in sizes)})." if x in sizes else "."
+    if others := [dim for dim in sizes if dim not in (x, y)]:
+        shown = ", ".join(
+            f"{dim} ({sizes[dim]} values" + (f", showing {slices[dim]!r})" if slices and dim in slices else ")")
+            for dim in others
+        )
+        placed += f" The grid shows one value at a time of the dimensions on no axis: {shown}."
+    if kind != "line" and y is None:
+        notes.append(f"{data!r} keeps only the dimension {x!r}, so the grid draws a line.")
+    return placed + _notes(notes)
+
+
 # Metres per pixel at the equator at zoom 0, where deck.gl draws the world 512 pixels wide.
 _EQUATOR_METRES_PER_PIXEL = 40_075_016.686 / 512
 
@@ -1421,10 +1596,15 @@ async def _offer_row_map(ctx: RunContext[FlowDashDeps], tool_def):
     return tool_def if has_row_map(ctx.deps.ops) else None
 
 
+async def _offer_grid(ctx: RunContext[FlowDashDeps], tool_def):
+    # Only an app with a gridded source sees add_grid, so the others' requests stay as they were.
+    return tool_def if grid_sources(ctx.deps) else None
+
+
 _AUTHORING_TOOL_FUNCS = (
     add_sql, add_metric, add_analysis, add_chart, add_table, add_map, add_text, update_chart,
 )
-AUTHORING_TOOL_NAMES = frozenset({*(fn.__name__ for fn in _AUTHORING_TOOL_FUNCS), add_row_map.__name__})
+AUTHORING_TOOL_NAMES = frozenset({*(fn.__name__ for fn in _AUTHORING_TOOL_FUNCS), add_row_map.__name__, add_grid.__name__})
 
 
 @functools.lru_cache(maxsize=1)
@@ -1434,14 +1614,15 @@ def _authoring_tools() -> tuple[Tool[FlowDashDeps], ...]:
         max_retries=3, sequential=True,
     )
     tools.add_function(add_row_map, prepare=_offer_row_map)
+    tools.add_function(add_grid, prepare=_offer_grid)
     return tuple(tools.tools.values())
 
 
 def authoring_toolset() -> FunctionToolset[FlowDashDeps]:
     """
     The authoring tools: add_sql, add_metric, add_analysis, add_chart, add_table,
-    add_map, add_row_map (when FlowDash offers Embed and project), add_text and
-    update_chart. Each runs alone, as the calls of one response change the same
+    add_map, add_row_map (when FlowDash offers Embed and project), add_grid
+    (when the app has a gridded source), add_text and update_chart. Each runs alone, as the calls of one response change the same
     graph: e.g. update_chart waits for an add_sql adding the column a new layer
     shows, and two add_sql calls do not place a source node at once. The data
     tools, which only read, still run in parallel.

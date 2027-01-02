@@ -25,8 +25,8 @@ from pydantic_ai.messages import (
 )
 
 from ..flowdash import (
-    ANALYSIS_ID, DECKGL_ID, FILTER_ID, METRIC_ID, SOURCE_ID, SQL_ID, TABLE_ID,
-    TABLE_VIEW_ID, VIEW_ID,
+    ANALYSIS_ID, DECKGL_ID, FILTER_ID, GRID_ID, METRIC_ID, SOURCE_ID, SQL_ID,
+    TABLE_ID, TABLE_VIEW_ID, VIEW_ID, VIEW_KINDS,
 )
 from ..flowdash.analysis import analysis_doc
 from . import _graph
@@ -56,7 +56,8 @@ FENCE_MARKER = re.compile(r"<(?=\s*/?\s*(?:data|dashboard|tables)-)", re.IGNOREC
 STATE_STUB = "[The dashboard as it was at this turn; the latest user message has it as it is now.]"
 
 KINDS = {
-    SQL_ID: "SQL", VIEW_ID: "chart", TABLE_VIEW_ID: "table", DECKGL_ID: "map", METRIC_ID: "metric",
+    SQL_ID: "SQL", VIEW_ID: "chart", TABLE_VIEW_ID: "table", DECKGL_ID: "map", GRID_ID: "grid",
+    METRIC_ID: "metric",
     ANALYSIS_ID: "analysis", SOURCE_ID: "source", TABLE_ID: "table node", FILTER_ID: "filter",
     EMBED_ID: "projection",
     _graph.HEADING_ID: "heading", _graph.MARKDOWN_ID: "markdown", _graph.DIVIDER_ID: "divider",
@@ -126,6 +127,20 @@ def chart_summary(spec: Any) -> str:
     return text
 
 
+def grid_summary(spec: dict[str, Any]) -> str:
+    """What a grid view's spec shows, e.g. "t2m over lon, lat; image; slices time=2020-01-03"."""
+    variable = spec.get("variable") or "first variable"
+    axes = [str(spec[axis]) for axis in ("x", "y") if spec.get(axis)]
+    text = f"{variable} over {', '.join(axes)}" if axes else str(variable)
+    if (grid_kind := spec.get("kind")) not in (None, "auto"):
+        text += f"; {grid_kind}"
+    if isinstance(slices := spec.get("slices"), dict) and slices:
+        text += "; slices " + ", ".join(f"{dim}={value}" for dim, value in slices.items())
+    if title := _title(spec):
+        text += f"; title {title!r}"
+    return text
+
+
 def spec_summary(component: str, spec: Any) -> str:
     """What a Lumen view's spec shows, in a few words."""
     spec = spec if isinstance(spec, dict) else {}
@@ -134,6 +149,8 @@ def spec_summary(component: str, spec: Any) -> str:
     if component == DECKGL_ID:
         layers = [str(layer.get("@@type")) for layer in spec.get("layers") or [] if isinstance(layer, dict)]
         return f"layers {', '.join(layers) or 'none'}"
+    if component == GRID_ID:
+        return grid_summary(spec)
     options = ", ".join(sorted(spec))
     return f"options {options}" if options else "default options"
 
@@ -141,7 +158,7 @@ def spec_summary(component: str, spec: Any) -> str:
 def _gist(component: str, config: dict[str, Any]) -> str:
     if component == SQL_ID:
         return _cut(config.get("sql") or "", STATE_GIST_CHARS)
-    if component in (VIEW_ID, TABLE_VIEW_ID, DECKGL_ID):
+    if component in VIEW_KINDS:
         return spec_summary(component, config.get("spec"))
     if component == METRIC_ID:
         picked = [*(config.get("measures") or []), *(f"by {d}" for d in config.get("dimensions") or [])]
@@ -241,7 +258,7 @@ def dashboard_state(ops) -> str | None:
             head += f"; reads {_listed(upstream)}"
         if name in where:
             place = where[name]
-        elif component in (VIEW_ID, TABLE_VIEW_ID, DECKGL_ID, *_graph.TEXT_FIELDS):
+        elif component in VIEW_KINDS or component in _graph.TEXT_FIELDS:
             place = "HIDDEN tile"
         else:
             place = f"no tile, read by {_listed(followers)}" if (followers := readers(name)) else "no tile, nothing reads it"

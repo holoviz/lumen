@@ -3,7 +3,8 @@ Small synthetic tables the scenarios run on, generated deterministically so
 nothing large is committed. Each one keeps the trap a playtest fell into on
 the real data: a project-level column repeated on every turbine row, place
 names stored as ``, CA`` rather than ``California``, and a date column whose
-last month is not the current one.
+last month is not the current one. The gridded fixtures are small xarray
+datasets, read through ``XArraySQLSource`` as an app reads NetCDF or Zarr.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 
+from ...sources.base import Source
 from ...sources.duckdb import DuckDBSource
 
 STATES = [
@@ -217,6 +219,35 @@ def carriers() -> pd.DataFrame:
     return pd.DataFrame([(code, name) for code, (name, _) in CARRIERS.items()], columns=["carrier", "name"])
 
 
+@functools.cache
+def temperature_grid():
+    """
+    Daily 2 m temperature in °C over four days on a one-degree grid, 6
+    latitudes by 8 longitudes: colder to the north, with a warm spot that
+    moves a degree east each day, so each day's field differs from the
+    mean over the days.
+    """
+    import xarray as xr
+
+    times = pd.date_range("2024-07-01", periods=4, freq="D")
+    lats = np.arange(40.0, 46.0)
+    lons = np.arange(0.0, 8.0)
+    day, lat, lon = np.meshgrid(np.arange(len(times)), lats, lons, indexing="ij")
+    warm = 6.0 * np.exp(-((lon - 1.0 - day) ** 2 + (lat - 42.0) ** 2) / 2.0)
+    t2m = np.round(24.0 - 0.8 * (lat - 40.0) + warm, 1)
+    return xr.Dataset(
+        {"t2m": (("time", "lat", "lon"), t2m, {"long_name": "2 m temperature", "units": "degC"})},
+        coords={
+            "time": times,
+            "lat": ("lat", lats, {"units": "degrees_north"}),
+            "lon": ("lon", lons, {"units": "degrees_east"}),
+        },
+    )
+
+
+# Gridded fixtures, each a dataset whose variables are its tables.
+GRIDDED = {"temperature": temperature_grid}
+
 # Each fixture's tables, by table name.
 FIXTURES = {
     "turbines": lambda: {"turbines": turbines()},
@@ -291,12 +322,22 @@ metrics:
 METRICS = {"turbines": TURBINE_METRICS, "wind": WIND_METRICS, "flights": FLIGHT_METRICS}
 
 
-def fixture_source(name: str) -> DuckDBSource:
-    """A fresh in-memory DuckDB source holding the fixture's tables, single-threaded so row order is stable."""
+def fixture_source(name: str) -> Source:
+    """
+    A fresh in-memory DuckDB source holding the fixture's tables, or for a
+    gridded fixture an ``XArraySQLSource`` of its dataset on DuckDB,
+    single-threaded so row order is stable.
+    """
+    if name in GRIDDED:
+        from ...sources.xarray_sql import XArraySQLSource
+
+        source = XArraySQLSource.from_dataset(GRIDDED[name](), sql_engine="duckdb")
+        source._ctx._connection.execute("SET threads TO 1")
+        return source
     try:
         tables = FIXTURES[name]()
     except KeyError:
-        raise ValueError(f"Unknown scenario fixture {name!r}; one of {sorted(FIXTURES)}") from None
+        raise ValueError(f"Unknown scenario fixture {name!r}; one of {sorted([*FIXTURES, *GRIDDED])}") from None
     source = DuckDBSource.from_df({table: frame.copy() for table, frame in tables.items()})
     source._connection.execute("SET threads TO 1")
     return source

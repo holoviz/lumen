@@ -47,7 +47,7 @@ agent = create_agent(
 Key options on `create_agent`:
 
 - `instructions`: appended to Lumen's built-in SQL, chart design and node-authoring instructions. Pass `base_instructions=...` only if you want to replace Lumen's base prompt altogether.
-- `dashboard_tools`: selects which FlowDash dashboard tools the agent gets alongside Lumen's data (`list_tables`, `describe_table`, `distinct_values`, `run_sql`) and authoring (`add_sql`, `add_metric`, `add_analysis`, `add_chart`, `add_table`, `add_map`, `add_text`, `update_chart`) tools:
+- `dashboard_tools`: selects which FlowDash dashboard tools the agent gets alongside Lumen's data (`list_tables`, `describe_table`, `distinct_values`, `run_sql`) and authoring (`add_sql`, `add_metric`, `add_analysis`, `add_chart`, `add_table`, `add_map`, `add_text`, `update_chart`, and `add_grid` in an app with a gridded source such as NetCDF or Zarr read through `XArraySQLSource`) tools:
   - `"data"` (default): adds `set_config` and `remove_node`. Suited to headless Q&A sessions.
   - `"layout"`: adds FlowDash's layout tools (`place_tile`, `arrange_tiles`, `add_kpi`, `add_filter_control`, and so on). This is what `lumen serve` gives the dashboard drawer assistant.
   - A collection of tool names (for example `("set_config",)`): restricts FlowDash tools to that exact list.

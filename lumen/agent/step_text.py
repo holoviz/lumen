@@ -192,6 +192,14 @@ def add_map(args: Mapping[str, Any], _result: Any) -> StepText:
     )
 
 
+def add_grid(args: Mapping[str, Any], _result: Any) -> StepText:
+    variable = args.get("variable")
+    return StepText(
+        "Drew a grid", f"of {variable}" if variable else (f"of {args['data']}" if args.get("data") else ""),
+        "drew a grid", running="Drawing a grid", failed="Couldn't draw the grid",
+    )
+
+
 def add_row_map(args: Mapping[str, Any], _result: Any) -> StepText:
     return StepText(
         "Mapped rows", f"of {args['data']}" if args.get("data") else "", "mapped rows", running="Mapping rows",
@@ -310,6 +318,7 @@ STEP_TEXT = {
     "add_chart": add_chart,
     "add_table": add_table,
     "add_map": add_map,
+    "add_grid": add_grid,
     "add_row_map": add_row_map,
     "add_text": add_text,
     "update_chart": update_chart,

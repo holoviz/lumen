@@ -33,6 +33,7 @@ from . import (
     run_scenario, stale_cassette, table, to_json,
 )
 from .catalog import BY_NAME, SCENARIOS
+from .fixtures import GRIDDED
 
 CASSETTES = Path("tests/evals/scenarios")
 # Next to the cassettes: the commit of the agent code they were recorded against.
@@ -95,7 +96,7 @@ async def run(args) -> tuple[list, list[str]]:
             if not path.exists():
                 echo(f"{name}: no cassette at {path}", err=True)
                 continue
-            if stale_cassette(path):
+            if stale_cassette(path, scenario.fixture in GRIDDED):
                 stale.append(name)
                 continue
             result = await run_scenario(scenario, load_cassette(path))
