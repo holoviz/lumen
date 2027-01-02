@@ -44,7 +44,7 @@ PENGUINS_URL = "https://datasets.holoviz.org/penguins/v1/penguins.csv"
 
 VIEWPORT = {"width": 1440, "height": 900}
 DEVICE_SCALE = 2
-FORBIDDEN_PORTS = frozenset({5070, 5080, 5081, 5090, 5097})
+FORBIDDEN_PORTS = frozenset({5070, 5080, 5081, 5090, 5097, 5098})
 BROWSER_ARGS = [
     "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader",
@@ -1266,6 +1266,202 @@ def capture_models(cfg: CaptureConfig) -> list[Path]:
     return written
 
 
+DASHBOARD_DOCS = ROOT / "docs" / "how-to" / "dashboards"
+
+
+def _doc_files(page: Path, target: Path) -> dict[str, Path]:
+    """Write the titled code blocks of a docs page to ``target``, so a capture runs what the page shows."""
+    text = page.read_text(encoding="utf-8")
+    written = {}
+    for indent, title, body in re.findall(r'^( *)```\w+ title="([^"]+)"\n(.*?)^\1```', text, re.M | re.S):
+        if Path(title).name != title:
+            raise ValueError(f"Code block title {title!r} is not a plain file name")
+        lines = [line[len(indent):] for line in body.splitlines()]
+        path = target / title
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        written[title] = path
+    return written
+
+
+def _import_dashboard(page: Page, base: str, path: Path) -> str:
+    """Import a dashboard file through Dashboards > New dashboard > Import a file and return its URL."""
+    page.goto(f"{base}/dashboards", wait_until="domcontentloaded")
+    page.get_by_text("New dashboard").first.wait_for(timeout=60_000)
+    page.locator("button:right-of(:text('New dashboard'))").first.click()
+    page.get_by_text("Import a file").first.click()
+    page.wait_for_timeout(800)
+    page.locator("input[type=file]").last.set_input_files(str(path))
+    page.wait_for_url(re.compile(r".*/asset/.*"), timeout=60_000)
+    return page.url.split("?")[0]
+
+
+def _capture_ship_map(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Large point maps: 10M sample positions on a DatashaderLayer with a box selection."""
+    bundle = os.environ.get("FLOWDASH_DATASHADER_BUNDLE")
+    if not bundle:
+        raise RuntimeError("Set FLOWDASH_DATASHADER_BUNDLE to the datashader-js bundle to capture the ship map")
+    import datashader_rs  # noqa: F401
+    import panel_deckgl  # noqa: F401
+
+    written: list[Path] = []
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        files = _doc_files(DASHBOARD_DOCS / "large-point-maps.md", work)
+        subprocess.run([sys.executable, "make_ships.py"], cwd=work, check=True)
+        files["serve.py"].write_text(files["serve.py"].read_text().replace("5077", str(port)))
+        with launch_server([sys.executable, "serve.py"], cwd=work, url=f"{base}/"):
+            ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light")
+            url = _import_dashboard(ctx.new_page(), base, files["ship-map.yaml"])
+            ctx.close()
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme)
+                page = ctx.new_page()
+                page.goto(url, wait_until="domcontentloaded")
+                canvas = page.locator("canvas[data-selection-tool]").first
+                canvas.wait_for(timeout=120_000)
+                count = page.locator(".fd-kpi-value").first
+                expect(count).to_have_text("10,000,000", timeout=120_000)
+                _apply_scheme(page, scheme)
+                page.wait_for_timeout(6000)
+                page.get_by_text("Box", exact=True).click()
+                expect(canvas).to_have_attribute("data-selection-tool", "box")
+                box = canvas.bounding_box()
+                if box is None:
+                    raise RuntimeError("The map canvas is not visible")
+                x, y = box["x"] + box["width"] * 0.55, box["y"] + box["height"] * 0.35
+                page.mouse.move(x, y)
+                page.mouse.down()
+                page.mouse.move(x + 250, y + 150, steps=10)
+                page.mouse.move(x + 300, y + 200, steps=5)
+                page.mouse.up()
+                expect(count).not_to_have_text("10,000,000", timeout=60_000)
+                page.wait_for_timeout(4000)
+                written.append(save_webp(page, section_dir / f"ship-map-{scheme}.webp", cfg.quality))
+                ctx.close()
+    return written
+
+
+class _WebhookSink:
+    """A loopback HTTP server that records the JSON posts a webhook channel sends."""
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        posts = self.posts = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self._server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._server.server_port}/hook"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _capture_reports(browser: Browser, cfg: CaptureConfig, section_dir: Path) -> list[Path]:
+    """Reports: the report made from departures-brief.yaml and a schedule sent to a webhook."""
+    written: list[Path] = []
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    with _WebhookSink() as sink, tempfile.TemporaryDirectory() as tmp:
+        # A copy, since schedules are kept in the project's .flowdash folder.
+        project = Path(tmp) / "nyc_flights"
+        shutil.copytree(NYC_FLIGHTS, project, ignore=shutil.ignore_patterns("dashboards.db", ".flowdash", "uploads"))
+        files = _doc_files(DASHBOARD_DOCS / "reports.md", Path(tmp))
+        delivery = files["flowdash.yaml"].read_text().replace("https://flights.example.com", base)
+        with (project / "flowdash.yaml").open("a", encoding="utf-8") as f:
+            f.write("\n" + delivery)
+        db_path = Path(tmp) / "dashboards.db"
+        subprocess.run([sys.executable, "seed.py", "--db", str(db_path)], cwd=project, check=True, stdout=subprocess.DEVNULL)
+        env = dict(os.environ)
+        env.pop("PANEL_COOKIE_SECRET", None)
+        env["FLOWDASH_WEBHOOK_OPS"] = sink.url
+        env["FLOWDASH_ALLOW_PRIVATE_ENDPOINTS"] = "127.0.0.1"
+        cmd = [
+            _lumen_bin(), "serve", "data/flights", "data/weather.db",
+            "--project", "flowdash.yaml", "--db-path", str(db_path),
+            "--basic-auth", "demo_users.json", "--cookie-secret", secrets.token_urlsafe(32),
+            "--port", str(port), "--address", "127.0.0.1",
+        ]
+        with launch_server(cmd, cwd=project, url=f"{base}/", env=env):
+            cookies = _basic_auth_cookies(browser, base, "ana", "ana-demo")
+            ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light")
+            ctx.add_cookies(cookies)
+            page = ctx.new_page()
+            _import_dashboard(page, base, files["departures-brief.yaml"])
+            page.wait_for_timeout(6000)
+            page.get_by_role("button", name=re.compile("More actions", re.I)).first.click()
+            page.get_by_role("menuitem", name=re.compile("Create report from this dashboard")).click()
+            page.get_by_role("dialog").get_by_role("button", name="Create report").click()
+            expect(page).to_have_url(re.compile(r"/asset/.*\?edit=true"), timeout=60_000)
+            report_url = page.url.split("?")[0]
+
+            page.goto(f"{base}/admin/schedules", wait_until="domcontentloaded")
+            page.get_by_role("button", name=re.compile("New schedule", re.I)).first.click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_role("combobox").first.click()
+            page.get_by_role("option", name=re.compile(r"Departures in brief report \(report\)")).click()
+            dialog.get_by_role("combobox").nth(4).click()
+            page.get_by_role("option", name="Webhook ops").click()
+            dialog.get_by_role("button", name="Save schedule").click()
+            page.get_by_role("button", name="Send now").first.click()
+            page.get_by_text("Sent now").first.wait_for(timeout=120_000)
+            if not sink.posts or "336,776" not in sink.posts[-1]["text"]:
+                raise RuntimeError("The webhook did not receive the report")
+            ctx.close()
+
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme)
+                ctx.add_cookies(cookies)
+                page = ctx.new_page()
+                page.goto(f"{report_url}?edit=true", wait_until="domcontentloaded")
+                page.get_by_text("26,581").first.wait_for(timeout=60_000)
+                page.locator(".vega-embed").first.wait_for(timeout=60_000)
+                _apply_scheme(page, scheme)
+                page.wait_for_timeout(2000)
+                written.append(save_webp(page, section_dir / f"report-view-{scheme}.webp", cfg.quality))
+
+                page.goto(f"{base}/admin/schedules", wait_until="domcontentloaded")
+                page.get_by_text("Sent now").first.wait_for(timeout=60_000)
+                _apply_scheme(page, scheme)
+                page.wait_for_timeout(1500)
+                written.append(save_webp(page, section_dir / f"report-schedules-{scheme}.webp", cfg.quality))
+                ctx.close()
+    return written
+
+
+def capture_dashboards(cfg: CaptureConfig) -> list[Path]:
+    """Capture screenshots for the Dashboards and reports how-to guides."""
+    section_dir = cfg.out_dir / "dashboards"
+    section_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=BROWSER_ARGS)
+        try:
+            if cfg.want("ship-map"):
+                written.extend(_capture_ship_map(browser, cfg, section_dir))
+            if cfg.want("reports"):
+                written.extend(_capture_reports(browser, cfg, section_dir))
+        finally:
+            browser.close()
+    return written
+
+
 SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "get-started": capture_get_started,
     "connect-data": capture_connect_data,
@@ -1273,6 +1469,7 @@ SECTIONS: dict[str, Callable[[CaptureConfig], list[Path]]] = {
     "models": capture_models,
     "extend": capture_extend,
     "chat": capture_chat,
+    "dashboards": capture_dashboards,
 }
 
 SECTION_GROUPS: dict[str, frozenset[str]] = {
@@ -1282,6 +1479,7 @@ SECTION_GROUPS: dict[str, frozenset[str]] = {
     "models": frozenset({"model-picker"}),
     "extend": frozenset({"analysis", "mcp"}),
     "chat": frozenset({"answer-steps", "documents-ui", "citations"}),
+    "dashboards": frozenset({"ship-map", "reports"}),
 }
 
 
