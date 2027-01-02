@@ -1,5 +1,6 @@
 import asyncio
 import threading
+import time
 
 from unittest.mock import AsyncMock
 
@@ -28,10 +29,32 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.skip(reason="Pass --ui to run browser tests"))
 
 
+_UI_STARTED = pytest.StashKey[float]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    since = item.stash.get(_UI_STARTED, None)
+    if since is not None and report.when in ("setup", "call") and report.failed:
+        from lumen.tests.flowdash._stall import diagnostics
+
+        report.sections.append(("Captured stall diagnostics", diagnostics(since)))
+    return report
+
+
 @pytest.fixture(autouse=True)
 def stop_servers(request):
+    ui = request.node.get_closest_marker("ui") is not None
+    if ui:
+        from lumen.tests.flowdash._stall import WATCH, enabled
+
+        if enabled():
+            WATCH.reset()
+            WATCH.start()
+            request.node.stash[_UI_STARTED] = time.time()
     yield
-    if request.node.get_closest_marker("ui"):
+    if ui:
         from lumen.tests.flowdash._helpers import stop_ui_servers
 
         stop_ui_servers()
