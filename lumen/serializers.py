@@ -42,14 +42,25 @@ class CSVSerializer(Serializer):
             'type': self.serializer_type,
             'index': index,
             'date_cols': list(data.select_dtypes(np.datetime64).columns),
+            'text_cols': [
+                col for col, dtype in data.dtypes.items()
+                if pd.api.types.is_object_dtype(dtype)
+                and pd.api.types.infer_dtype(data[col], skipna=True) == 'string'
+            ],
             'dtypes': {col: str(data[col].dtype) for col in data.columns},
             'serializer': self.to_spec()
         }
 
     def deserialize(self, data) -> dict[str, any]:
         data_buf = StringIO(data['data'])
+        # Once CSV inference has parsed an identifier as a number, astype
+        # cannot recover leading zeros.
+        text_dtypes = {
+            col: dtype for col, dtype in data['dtypes'].items()
+            if dtype in ('str', 'string') or col in data.get('text_cols', ())
+        }
         df = pd.read_csv(
-            data_buf, parse_dates=data['date_cols']
+            data_buf, parse_dates=data['date_cols'], dtype=text_dtypes
         ).astype(data['dtypes'])
         index_cols = data['index']
         if index_cols:
