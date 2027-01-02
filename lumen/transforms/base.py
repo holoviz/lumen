@@ -46,13 +46,17 @@ if TYPE_CHECKING:
     Series = pd.Series | dSeries
 
 
+def _is_nan(value: Any) -> bool:
+    return isinstance(value, (float, np.floating)) and math.isnan(value)
+
+
 def _is_missing(value):
     """True for every spelling of a missing value a schema enum can carry.
 
     The pandas schema path emits NaN for a missing string where the narwhals
     path emits None, and either can arrive back here as a filter value.
     """
-    return value is None or (isinstance(value, float) and math.isnan(value))
+    return value is None or _is_nan(value)
 
 
 def _narwhals_dtype(dtype):
@@ -613,7 +617,12 @@ class Filter(Transform):
                 val = (val.start, val.stop)
             if isinstance(schema[k], (nw.Datetime, nw.Date)):
                 val = _whole_days(val)
-            if np.isscalar(val) or isinstance(val, dt.date):
+            if _is_nan(val):
+                # A NaN stands for a missing value, as in a list
+                expr = nw.col(k).is_null()
+                if schema[k].is_float():
+                    expr = expr | nw.col(k).is_nan()
+            elif np.isscalar(val) or isinstance(val, dt.date):
                 expr = nw.col(k) == val
             elif isinstance(val, list) and all(_is_range(v) for v in val):
                 ranges = [
@@ -633,19 +642,14 @@ class Filter(Transform):
             elif isinstance(val, list):
                 if not val:
                     continue
-                # A None in the list matches nulls for pandas isin on an object
-                # column, but polars drops those rows, so ask for nulls
-                # separately. The schema emits such lists for nullable columns.
-                # Numeric columns are excluded because pandas isin([None]) does
-                # not match NaN there, and matching it would be a difference.
-                # A missing marker matches nulls for pandas isin on an object
-                # column, but polars drops those rows, so ask for nulls
-                # separately. Numeric columns are excluded because pandas
-                # isin([None]) does not match NaN there.
+                # is_in never matches a null, so ask for missing values separately.
+                # A float column can hold a NaN as well as a null.
                 members = [v for v in val if not _is_missing(v)]
                 expr = nw.col(k).is_in(members) if members else nw.col(k).is_null() & ~nw.col(k).is_null()
-                if len(members) != len(val) and not schema[k].is_numeric():
+                if len(members) != len(val):
                     expr = expr | nw.col(k).is_null()
+                    if schema[k].is_float():
+                        expr = expr | nw.col(k).is_nan()
             elif isinstance(val, tuple):
                 expr = self._range_expr(k, *val)
             elif isinstance(val, Range):
@@ -687,7 +691,10 @@ class Filter(Transform):
                 val = (val.start, val.stop)
             if column.dtype.kind == 'M':
                 val = _whole_days(val)
-            if np.isscalar(val) or isinstance(val, dt.date):
+            if _is_nan(val):
+                # A NaN stands for a missing value, as in a list
+                mask = column.isna()
+            elif np.isscalar(val) or isinstance(val, dt.date):
                 mask = column == val
             elif isinstance(val, list) and all(_is_range(v) for v in val):
                 masks = [
@@ -707,7 +714,13 @@ class Filter(Transform):
             elif isinstance(val, list):
                 if not val:
                     continue
-                mask = column.isin(val)
+                members = [v for v in val if not _is_missing(v)]
+                # Which missing values isin matches depends on the dtype and on whether
+                # it is given None or NaN, so ask for them separately, as the narwhals
+                # path does.
+                mask = column.isin(members)
+                if len(members) != len(val):
+                    mask = mask | column.isna()
             elif isinstance(val, tuple):
                 mask = self._range_filter(column, *val)
             elif isinstance(val, Range):

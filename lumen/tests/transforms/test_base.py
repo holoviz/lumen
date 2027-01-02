@@ -282,3 +282,44 @@ def test_filter_date_on_a_date_column_is_unchanged():
 def test_filter_slice_on_a_number_column_is_a_range():
     df = pd.DataFrame({"A": [0, 1, 2, 3, 4]})
     assert Filter.apply_to(df, conditions=[("A", slice(1, 3))])["A"].tolist() == [1, 2, 3]
+
+
+def _missing_frames():
+    df = pd.DataFrame({"g": pd.Series(["a", None, "nan", "b"], dtype=object),
+                       "x": [1.0, np.nan, 2.0, 3.0], "n": [0, 1, 2, 3]})
+    df["b"] = pd.Series([True, None, False, False], dtype="boolean")
+    yield "pandas", lambda: df.copy()
+    yield "pandas-nullable", lambda: df.astype({"g": "string", "x": "Float64"})
+    yield "polars", lambda: pytest.importorskip("polars").from_pandas(df)
+
+
+@pytest.mark.parametrize("make", [m for _, m in _missing_frames()], ids=[n for n, _ in _missing_frames()])
+@pytest.mark.parametrize("column, value, expected", [
+    ("g", np.nan, [1]),
+    ("g", [np.nan], [1]),
+    ("g", ["a", np.nan], [0, 1]),
+    ("g", ["a", None], [0, 1]),
+    ("x", np.nan, [1]),
+    ("x", np.float32("nan"), [1]),
+    ("x", [np.nan], [1]),
+    ("x", [np.float32("nan")], [1]),
+    ("x", [None], [1]),
+    ("x", [1.0, np.nan], [0, 1]),
+    ("x", [1.0, None], [0, 1]),
+    ("x", [1.0, 2.0], [0, 2]),
+    ("b", [None], [1]),
+    ("b", [True, np.nan], [0, 1]),
+], ids=[
+    "str-nan", "str-[nan]", "str-[a,nan]", "str-[a,None]", "num-nan", "num-nan32", "num-[nan]",
+    "num-[nan32]", "num-[None]", "num-[1,nan]", "num-[1,None]", "num-list", "bool-[None]", "bool-[True,nan]",
+])
+def test_filter_nan_is_a_missing_value(make, column, value, expected):
+    out = Filter.apply_to(make(), conditions=[(column, value)])
+    assert list(out["n"]) == expected
+
+
+@pytest.mark.parametrize("value", [np.nan, [np.nan], [None]], ids=["nan", "[nan]", "[None]"])
+def test_filter_nan_on_a_polars_float_column_matches_nan_and_null(value):
+    pl = pytest.importorskip("polars")
+    df = pl.DataFrame({"x": [1.0, float("nan"), None], "n": [0, 1, 2]})
+    assert Filter.apply_to(df, conditions=[("x", value)])["n"].to_list() == [1, 2]

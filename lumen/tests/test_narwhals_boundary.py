@@ -329,12 +329,14 @@ def test_disk_cache_survives_an_uninstallable_backend(tmp_path):
     assert from_disk["i"].tolist() == [0, 1]
 
 
-def test_filter_numeric_enum_with_null_matches_pandas(constructor):
-    """pandas isin([None]) does not match NaN on a numeric column."""
+def test_filter_numeric_enum_with_null_matches_missing_rows(constructor):
+    """A None in the list matches a missing number on every backend, as in SQLFilter."""
     data = {"v": [1.0, None, 3.0]}
     reference = FilterTransform.apply_to(pd.DataFrame(data), conditions=[("v", [1.0, None])])
     result = as_pandas(FilterTransform.apply_to(constructor(data), conditions=[("v", [1.0, None])]))
-    assert result["v"].tolist() == reference["v"].tolist() == [1.0]
+    for values in (result["v"], reference["v"]):
+        assert values.isna().tolist() == [False, True]
+        assert values[0] == 1.0
 
 
 @pytest.mark.parametrize("backend", ["pandas", "polars", "pyarrow"])
