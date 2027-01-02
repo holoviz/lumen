@@ -1,5 +1,8 @@
 import asyncio
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 
@@ -11,6 +14,8 @@ import pandas as pd
 import pytest
 
 pytest.importorskip("sqlalchemy")
+
+from sqlalchemy import event
 
 from lumen.sources.base import QueryTimeoutError
 from lumen.sources.sqlalchemy import _STATEMENT_TIMEOUT, SQLAlchemySource
@@ -256,3 +261,135 @@ async def test_postgres_applies_the_statement_timeout_only_to_the_query_it_limit
         _STATEMENT_TIMEOUT.reset(token)
     after = source.execute(probe).iloc[0]
     assert after['pid'] == before['pid'] and after['timeout'] == before['timeout']
+
+
+# Counts to infinity, calling tick() for every row, so a test sees whether it is still running
+ENDLESS = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE tick()) SELECT COUNT(*) FROM n"
+
+
+class Ticks:
+
+    def __init__(self):
+        self.count = 0
+
+    def __call__(self):
+        self.count += 1
+        return 1
+
+    async def started(self) -> bool:
+        for _ in range(500):
+            if self.count:
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    async def stopped(self) -> bool:
+        """Whether the statement stops calling tick() within a second."""
+        for _ in range(20):
+            before = self.count
+            await asyncio.sleep(0.05)
+            if self.count == before:
+                return True
+        return False
+
+
+def sqlite_source(url: str, functions: dict) -> SQLAlchemySource:
+    # One pooled connection, so the query after an interrupted one reuses its connection
+    kwargs = {} if url == 'sqlite://' else {'engine_kwargs': {'pool_size': 1, 'max_overflow': 0}}
+    source = SQLAlchemySource(url=url, **kwargs)
+
+    @event.listens_for(source._engine, 'connect')
+    def register(connection, record):
+        for name, function in functions.items():
+            connection.create_function(name, 0, function)
+
+    return source
+
+
+@pytest.mark.parametrize('fetch', [False, True])
+@pytest.mark.parametrize('database', ['file', 'memory'])
+async def test_sqlite_stops_a_statement_that_times_out(tmp_path, fetch, database):
+    ticks = Ticks()
+    url = f"sqlite:///{tmp_path / 'db.sqlite'}" if database == 'file' else 'sqlite://'
+    source = sqlite_source(url, {'tick': ticks})
+    start = time.monotonic()
+    with pytest.raises(QueryTimeoutError, match=r'0\.2 seconds'):
+        await source.execute_with_timeout(ENDLESS, 0.2, fetch=fetch)
+    assert time.monotonic() - start < 5
+    assert ticks.count and await ticks.stopped()
+    df = await source.execute_with_timeout('SELECT 1 AS a', 5)
+    assert list(df['a']) == [1]
+    assert source.cancels_queries
+
+
+def test_sqlite_stops_a_statement_past_its_deadline_from_sync_code(tmp_path):
+    ticks = Ticks()
+    source = sqlite_source(f"sqlite:///{tmp_path / 'db.sqlite'}", {'tick': ticks})
+    with pytest.raises(QueryTimeoutError):
+        source.execute_with_deadline(ENDLESS, 0.2)
+    count = ticks.count
+    time.sleep(0.2)
+    assert ticks.count == count
+    assert list(source.execute('SELECT 1 AS a')['a']) == [1]
+
+
+async def test_sqlite_stops_the_statement_of_a_cancelled_query(tmp_path):
+    ticks = Ticks()
+    source = sqlite_source(f"sqlite:///{tmp_path / 'db.sqlite'}", {'tick': ticks})
+    task = asyncio.ensure_future(source.execute_with_timeout(ENDLESS, None))
+    assert await ticks.started()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await ticks.stopped()
+    df = await source.execute_with_timeout('SELECT 1 AS a', 5)
+    assert list(df['a']) == [1]
+
+
+async def test_stopping_a_sqlite_statement_leaves_a_parallel_query_running(tmp_path):
+    ticks, gate = Ticks(), threading.Event()
+    source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
+
+    @event.listens_for(source._engine, 'connect')
+    def register(connection, record):
+        connection.create_function('tick', 0, ticks)
+        connection.create_function('gate', 0, lambda: gate.wait(10))
+
+    # Waits inside the statement until the other query has been stopped, then runs on
+    parallel = asyncio.ensure_future(source.execute_with_timeout(
+        "WITH RECURSIVE n(i) AS (SELECT gate() UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT COUNT(*) AS c FROM n",
+        30,
+    ))
+    try:
+        with pytest.raises(QueryTimeoutError):
+            await source.execute_with_timeout(ENDLESS, 0.2)
+        assert await ticks.stopped()
+        assert not parallel.done()
+    finally:
+        gate.set()
+    df = await asyncio.wait_for(parallel, 30)
+    assert list(df['c']) == [100000]
+
+
+def test_a_process_whose_sqlite_query_timed_out_exits(tmp_path):
+    script = textwrap.dedent(f"""
+        import asyncio
+        from lumen.sources.base import QueryTimeoutError
+        from lumen.sources.sqlalchemy import SQLAlchemySource
+        from sqlalchemy import event
+
+        source = SQLAlchemySource(url={f"sqlite:///{tmp_path / 'db.sqlite'}"!r})
+        event.listen(source._engine, 'connect', lambda c, r: c.create_function('tick', 0, lambda: 1))
+
+        async def main():
+            try:
+                await source.execute_with_timeout({ENDLESS!r}, 0.2)
+            except QueryTimeoutError:
+                print('timed out')
+
+        asyncio.run(main())
+    """)
+    # Without stopping the statement, asyncio.run waits for its worker thread forever
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert 'timed out' in result.stdout

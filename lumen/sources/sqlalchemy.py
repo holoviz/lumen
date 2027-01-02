@@ -4,7 +4,11 @@ import asyncio
 import math
 import os
 import re
+import sqlite3
+import threading
+import time
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +18,7 @@ import param
 try:
     from sqlalchemy import create_engine, inspect, text
     from sqlalchemy.engine.url import URL, make_url
+    from sqlalchemy.exc import OperationalError
     from sqlalchemy.pool import SingletonThreadPool
 except ImportError as e:
     raise ImportError(
@@ -23,7 +28,7 @@ except ImportError as e:
 
 from ..transforms.base import Filter
 from ..transforms.sql import NO_BOOLEAN_LITERALS, SQLFilter
-from .base import BaseSQLSource, cached
+from .base import BaseSQLSource, QueryTimeoutError, cached
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
@@ -43,6 +48,28 @@ SQLGLOT_DIALECTS = {"clickhousedb": "clickhouse"}
 
 # Seconds a statement may run, set while execute_with_timeout runs one
 _STATEMENT_TIMEOUT: ContextVar[float | None] = ContextVar('_STATEMENT_TIMEOUT', default=None)
+
+# SQLite virtual machine steps between checks of whether a statement should stop
+_SQLITE_PROGRESS_STEPS = 1000
+
+
+class _Stop:
+    """
+    When the statement execute_with_timeout runs should stop: once
+    ``deadline`` passes, or once ``event`` is set because the caller gave
+    up on it or was cancelled.
+    """
+
+    def __init__(self, timeout: float | None):
+        self.deadline = math.inf if timeout is None else time.monotonic() + timeout
+        self.event = threading.Event()
+
+    def __call__(self) -> bool:
+        return self.event.is_set() or time.monotonic() >= self.deadline
+
+
+# Set while execute_with_timeout runs a statement an engine can stop itself
+_STATEMENT_STOP: ContextVar[_Stop | None] = ContextVar('_STATEMENT_STOP', default=None)
 
 # What ``text()`` reads as a bind parameter, e.g. ``:name``, but not ``::cast``.
 _BIND_PARAM = re.compile(r"(?<![:\w\\]):(\w+)(?!:)")
@@ -338,12 +365,44 @@ class SQLAlchemySource(BaseSQLSource):
         sql_query, params = self._convert_params(sql_query, params)
 
         # Use context manager to ensure connection is closed
-        with self._connection as connection:
+        with self._connection as connection, self._stoppable(connection):
             if limit := self._statement_timeout_sql():
                 connection.exec_driver_sql(limit)
             result = connection.execute(_text(sql_query, params), params, *args, **kwargs)
             df = pd.DataFrame(result.fetchall(), columns=result.keys())
             return self._cast_to_supported_dtypes(df)
+
+    @property
+    def cancels_queries(self) -> bool:
+        """
+        Whether execute_with_timeout stops the statement, on time and when
+        cancelled: only SQLite through the standard library driver does.
+        """
+        return self._engine is not None and self._engine.dialect.driver == 'pysqlite'
+
+    @contextmanager
+    def _stoppable(self, connection: Connection):
+        """
+        Stop the statement run on ``connection`` in the block when the
+        execute_with_timeout call running it times out or is cancelled,
+        where the driver can: SQLite checks a progress handler of this
+        connection only, so no other query is affected. The interrupted
+        statement raises QueryTimeoutError and the connection stays usable.
+        """
+        stop = _STATEMENT_STOP.get()
+        driver = connection.connection.driver_connection if stop is not None else None
+        if not isinstance(driver, sqlite3.Connection):
+            yield
+            return
+        driver.set_progress_handler(stop, _SQLITE_PROGRESS_STEPS)
+        try:
+            yield
+        except OperationalError as e:
+            if isinstance(e.orig, sqlite3.OperationalError) and str(e.orig) == 'interrupted' and stop():
+                raise QueryTimeoutError("The query was stopped at its deadline.") from e
+            raise
+        finally:
+            driver.set_progress_handler(None, 0)
 
     async def execute_async(self, sql_query: str, params: list | dict | None = None, *args, **kwargs) -> pd.DataFrame:
         """
@@ -392,20 +451,35 @@ class SQLAlchemySource(BaseSQLSource):
         self, sql_query: str, timeout: float | None, fetch: bool = False
     ) -> DataFrame:
         if self._thread_bound:
-            # Running inline is the only way to reach the data, so the timeout cannot apply.
-            return self.fetch(sql_query) if fetch else self.execute(sql_query)
+            # Running inline is the only way to reach the data; only the engine can apply the timeout.
+            return self._run_inline(sql_query, timeout, fetch)
+        stop = _Stop(timeout)
         # The worker thread inherits the context, so the engine stops the statement too where it can
-        token = _STATEMENT_TIMEOUT.set(timeout)
+        tokens = _STATEMENT_TIMEOUT.set(timeout), _STATEMENT_STOP.set(stop)
         try:
             return await super().execute_with_timeout(sql_query, timeout, fetch)
+        except (QueryTimeoutError, asyncio.CancelledError):
+            # The worker thread outlives the wait, so the statement is stopped there
+            stop.event.set()
+            raise
         finally:
-            _STATEMENT_TIMEOUT.reset(token)
+            _STATEMENT_STOP.reset(tokens[1])
+            _STATEMENT_TIMEOUT.reset(tokens[0])
 
     def execute_with_deadline(self, sql_query: str, timeout: float | None, fetch: bool = False) -> DataFrame:
         if self._thread_bound:
-            # Only the calling thread reaches its data, so the timeout cannot apply.
-            return self.fetch(sql_query) if fetch else self.execute(sql_query)
+            # Only the calling thread reaches its data; only the engine can apply the timeout.
+            return self._run_inline(sql_query, timeout, fetch)
         return super().execute_with_deadline(sql_query, timeout, fetch)
+
+    def _run_inline(self, sql_query: str, timeout: float | None, fetch: bool) -> DataFrame:
+        token = _STATEMENT_STOP.set(_Stop(timeout))
+        try:
+            return self.fetch(sql_query) if fetch else self.execute(sql_query)
+        except QueryTimeoutError as e:
+            raise QueryTimeoutError(f"The query did not finish within {timeout} seconds.") from e
+        finally:
+            _STATEMENT_STOP.reset(token)
 
     def _statement_timeout_sql(self) -> str | None:
         """
