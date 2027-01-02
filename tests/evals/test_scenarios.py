@@ -1,7 +1,6 @@
 """The assistant scenario suite: fixtures, checks, the runner and replay of the recorded baseline, offline."""
 
 import json
-import sys
 
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -791,17 +790,17 @@ def test_most_recorded_replays_run():
 ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
 }
 
-# Divergences that only some platforms see, by scenario, each with why. An entry leaves out the
+# Divergences a replay may or may not see, by scenario, each with why. An entry leaves out the
 # request number, which moves whenever the scenario is recorded again.
-PLATFORM_DIVERGENCES: dict[str, tuple[tuple[str, ...], list[dict], str]] = {
-    "click_to_filter": (("linux", "win32"), [{"kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB on Linux "
-        "and Windows may return the tied rows at row 5 in another order than on macOS, where the scenario "
-        "was recorded, so add_sql's sample differs in row order alone")),
-    "largest_projects": (("linux", "win32"), [{"kind": "tool_return", "tool": "add_sql"}], (
-        "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB on Linux "
-        "and Windows may return the tied rows in another order than on macOS, where the scenario was "
-        "recorded, so add_sql's sample differs in row order alone")),
+POSSIBLE_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
+    "click_to_filter": ([{"kind": "tool_return", "tool": "add_sql"}], (
+        "the recorded query orders projects tied on capacity without a tie-breaker, and DuckDB may "
+        "return the tied rows at row 5 in another order than on the platform the scenario was "
+        "recorded on, so add_sql's sample differs in row order alone")),
+    "largest_projects": ([{"kind": "tool_return", "tool": "add_sql"}], (
+        "the recorded queries order projects tied on capacity without a tie-breaker, and DuckDB may "
+        "return the tied rows in another order than on the platform the scenario was recorded on, "
+        "so add_sql's sample differs in row order alone")),
 }
 
 
@@ -817,10 +816,9 @@ async def test_recorded_replay_matches_the_recording(name):
     result = await replay(name)
     assert [t.error for t in result.turns] == [None] * len(result.turns)
     expected, _ = ALLOWED_DIVERGENCES.get(name, ([], ""))
-    platforms, divergences, _ = PLATFORM_DIVERGENCES.get(name, ((), [], ""))
-    # A platform's divergences depend on how its DuckDB breaks ties, so it may or may not see each.
+    possible, _ = POSSIBLE_DIVERGENCES.get(name, ([], ""))
     seen = [d for d in result.divergences
-            if sys.platform not in platforms or {k: v for k, v in d.items() if k != "request"} not in divergences]
+            if {k: v for k, v in d.items() if k != "request"} not in possible]
     assert seen == expected
 
 
