@@ -618,16 +618,17 @@ def _offers_row_map(offer: Offer) -> bool:
     return EMBED_ID in components and "Views/DeckGL" in components
 
 
-def offered_instructions(text: str, offer: Offer, lays_out: bool = False) -> str:
+def offered_instructions(text: str, offer: Offer, lays_out: bool = False, row_maps: bool = True) -> str:
     """
     Lumen's instructions ``text`` with the guidance for the FlowDash tools
     the run is offered, ``offer``: linking selections and reading tables
     with add_node, row maps when Embed and project is offered, citing
     numbers in a report with edit_report or set_report, templates, pending
     report questions and, for an agent that ``lays_out`` dashboards, laying
-    out tiles with place_tile, or else placing headline numbers.
+    out tiles with place_tile, or else placing headline numbers. An agent
+    without add_row_map passes ``row_maps=False``.
     """
-    if _offers_row_map(offer):
+    if row_maps and _offers_row_map(offer):
         text += ROW_MAP_INSTRUCTIONS
     if offer.has("add_node"):
         text += SELECTION_INSTRUCTIONS + TABLE_INSTRUCTIONS
@@ -908,7 +909,7 @@ def create_document_agent(model: Any, *, instructions: str = "", model_settings:
 def create_agent(model: Any = None, *, instructions: str | None = None, model_settings: dict[str, Any] | None = None,
                  dashboard_tools: str | Collection[str] | None = "data",
                  dashboard_instructions: bool | None = None, base_instructions: str = INSTRUCTIONS,
-                 shape_check: bool = False, review: bool | None = None,
+                 shape_check: bool = False, review: bool | None = None, omit_tools: Collection[str] = (),
                  **kwargs: Any) -> Agent[FlowDashDeps, str]:
     """
     The FlowDash agent with Lumen's data and authoring toolsets.
@@ -963,6 +964,9 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         tells a call that fails the same way again so, refuses it after two
         such failures, and gives a run at most ``REQUEST_BUDGET`` model
         requests, the last without tools.
+    omit_tools
+        Names of Lumen's own tools to leave out, e.g. those whose results
+        the host never shows (see ``create_notebook_agent``).
     **kwargs
         Passed on to ``panel_flowdash.agent.create_agent``, except
         ``instrument``: pydantic-ai instrumentation for this agent, False
@@ -981,6 +985,9 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         own.append(kpi_toolset())
     if lays_out:
         own.append(controls_toolset())
+    for toolset in own:
+        for name in omit_tools:
+            toolset.tools.pop(name, None)
     toolsets = [*own, *kwargs.pop("toolsets", [])]
     text = base_instructions + (f"\n{instructions}" if instructions else "")
     editing = [name for toolset in own[1:] for name in toolset.tools]
@@ -1004,7 +1011,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     lumen_layout = dashboard_tools is not None and "place_tile" in dashboard_tools
 
     def compose(offer: Offer) -> str:
-        return offered_instructions(text, offer, lays_out=lumen_layout)
+        return offered_instructions(text, offer, lays_out=lumen_layout, row_maps="add_row_map" in authoring.tools)
 
     if lays_out:
         kwargs.setdefault("local_filter", "add_filter_control")
@@ -1059,3 +1066,79 @@ def create_explore_agent(model: Any = None, **kwargs: Any) -> Agent[FlowDashDeps
     kwargs.setdefault("name", "Explore")
     kwargs.setdefault("dashboard_tools", EXPLORE_DASHBOARD_TOOLS)
     return create_agent(model, base_instructions=EXPLORE_INSTRUCTIONS, **kwargs)
+
+
+def _replace(text: str, old: str, new: str = "") -> str:
+    if old not in text:
+        raise ValueError(f"The instructions no longer hold {old[:60]!r}")
+    return text.replace(old, new)
+
+
+# What a notebook answer shows: the data of the last SQL node the turn placed or changed and the
+# last chart's spec. Tools that place anything else, or read what a notebook never has (the app's
+# metrics and analyses), are left out of every request, and so is the guidance about them.
+NOTEBOOK_OMITTED_TOOLS = frozenset({"add_table", "add_map", "add_row_map", "add_text", "add_metric", "add_analysis"})
+NOTEBOOK_DASHBOARD_TOOLS = ("set_config",)
+JOIN_TOOLS = frozenset({"suggest_joins"})
+
+NOTEBOOK_INTRO = """\
+You answer questions about data asked in a notebook by placing nodes on a FlowDash dashboard:
+the source node holds the data and SQL nodes hold query results. The user gets the data of
+the last SQL node you place or change and the last chart you place with add_chart.
+"""
+
+NOTEBOOK_BUILD_ON = """\
+- Build on nodes already on the dashboard when the question is about them. Place each new
+  result with add_sql and each chart with add_chart on a SQL node. Change a node in place:
+  call its add tool again with its name, or update_chart for part of a chart's spec, e.g.
+  its mark, one channel or a layer over it.
+"""
+
+
+def notebook_instructions(joins: bool = False) -> str:
+    """
+    Lumen's instructions for a notebook's agent: without the guidance about
+    tiles, @-mentions, metrics, analyses, maps, text nodes and tables,
+    which it has no tools for, nor about joins when it reads ``joins=False``
+    a single table.
+    """
+    text = _replace(INSTRUCTIONS, INSTRUCTIONS[:INSTRUCTIONS.index("- Each user message")], NOTEBOOK_INTRO)
+    for block in (
+        """- A message that starts with @name or @"name" is about that node, e.g. "@sales_chart make it
+  a line chart" changes sales_chart; "it" and "this" then mean that node.
+""",
+        """- When a metric in list_tables answers the question, place it with add_metric instead of
+  writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
+- When an analysis in list_tables fits the request, run it on a data node with add_analysis.
+""",
+        """- Place a title, prose or a divider only when asked, with add_text, writing its text in the
+  same call; state numbers only as a node shows them. When you have report tools, prose
+  about a dashboard goes in its report instead.
+- When the user asks for a map of rows with longitude and latitude, place it with add_map on a SQL node.
+""",
+        """ Check a ranking from a metric against its table with run_sql before
+  you state it.""",
+    ):
+        text = _replace(text, block)
+    text = _replace(text, BUILD_ON, NOTEBOOK_BUILD_ON)
+    text = _replace(text, ", in your answer, never in a text node, title or caption.", ", in your answer.")
+    if not joins:
+        text = _replace(text, """ suggest_joins suggests
+  joins, unions and unit mismatches across tables (confirm them with run_sql before
+  relying on them), and""", " and")
+    return text
+
+
+def create_notebook_agent(model: Any = None, *, joins: bool = False, **kwargs: Any) -> Agent[FlowDashDeps, str]:
+    """
+    The agent of ``lumen.notebook``: ``create_agent`` with only the tools
+    whose results a notebook answer shows, and ``notebook_instructions``.
+    ``joins`` also offers suggest_joins, for a source of several tables.
+    ``kwargs`` are passed on to ``create_agent``.
+    """
+    omit = NOTEBOOK_OMITTED_TOOLS if joins else NOTEBOOK_OMITTED_TOOLS | JOIN_TOOLS
+    kwargs.setdefault("name", "Notebook")
+    return create_agent(
+        model, base_instructions=notebook_instructions(joins), dashboard_tools=NOTEBOOK_DASHBOARD_TOOLS,
+        omit_tools=omit | KPI_TOOL_NAMES, **kwargs,
+    )
