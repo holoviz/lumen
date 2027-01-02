@@ -198,6 +198,41 @@ def test_filter_nat_range_bound_matches_nothing(bound):
     assert Filter._range_value_mask(df['A'], Range(None, bound)).sum() == 0
 
 
+@pytest.mark.parametrize("bound", [np.datetime64("NaT", "ns"), pd.NaT])
+def test_range_nat_spec_round_trips_through_yaml_and_json(bound):
+    value = Range(bound, dt.date(2024, 1, 5), closed="left")
+    spec = value.to_spec()
+    assert Range.is_spec(spec)
+    assert spec["start"] == "NaT"
+    assert spec["type"] == {"start": "datetime", "end": "date"}
+    assert value.bounds(True)[0] is pd.NaT
+    for text in (yaml.safe_dump(spec), json.dumps(spec)):
+        restored = Range.from_spec(yaml.safe_load(text))
+        assert restored.matches_nothing
+        assert restored.start is pd.NaT
+        assert restored.end == dt.date(2024, 1, 5)
+        assert restored.closed == "left"
+
+
+def test_range_nat_string_bound_stays_string():
+    value = Range("NaT", "z", closed="both")
+    spec = value.to_spec()
+    assert "type" not in spec
+    assert Range.from_spec(spec) == value
+
+
+def test_range_both_nat_bounds_round_trip():
+    value = Range(pd.NaT, np.datetime64("NaT", "ms"), closed="neither")
+    spec = value.to_spec()
+    assert spec == {"start": "NaT", "end": "NaT", "closed": "neither", "type": "datetime"}
+    for text in (yaml.safe_dump(spec), json.dumps(spec)):
+        restored = Range.from_spec(yaml.safe_load(text))
+        assert restored.matches_nothing
+        assert restored.start is pd.NaT
+        assert restored.end is pd.NaT
+        assert restored.closed == "neither"
+
+
 def test_filter_naive_range_bounds_are_read_in_the_columns_timezone():
     df = pd.DataFrame({'A': pd.date_range('2017-01-01', periods=4, freq='h', tz='America/New_York')})
     value = Range(dt.datetime(2017, 1, 1, 1), dt.datetime(2017, 1, 1, 3), closed="left")

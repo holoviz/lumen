@@ -341,7 +341,7 @@ def _is_nat(value: Any) -> bool:
 
 def _as_bound(value: Any) -> Any:
     if isinstance(value, np.datetime64):
-        return None if np.isnat(value) else pd.Timestamp(value).to_pydatetime(warn=False)
+        return pd.NaT if np.isnat(value) else pd.Timestamp(value).to_pydatetime(warn=False)
     if isinstance(value, pd.Timestamp):
         return value.to_pydatetime(warn=False)
     if isinstance(value, np.generic):
@@ -439,6 +439,8 @@ class Range:
                 return value
             if kind == "date":
                 return dt.date.fromisoformat(value)
+            if value == "NaT":
+                return pd.NaT
             return dt.datetime.fromisoformat(value)
         return cls(parse("start"), parse("end"), spec.get("closed", "both"))
 
