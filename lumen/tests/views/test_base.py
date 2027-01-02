@@ -11,8 +11,9 @@ import panel as pn
 import pytest
 
 from bokeh.core.serialization import Serializer
-from holoviews import Dataset
+from holoviews import Dataset, dim
 
+from lumen.filters.base import ParamFilter
 from lumen.panel import DownloadButton
 from lumen.pipeline import Pipeline
 from lumen.sources.base import FileSource, InMemorySource
@@ -39,6 +40,23 @@ requires_geoviews = pytest.mark.skipif(
 
 def test_resolve_module_type():
     assert View._get_type('lumen.views.base.View') is View
+
+
+def test_param_filter_tracks_plot_selection():
+    data = pd.DataFrame({'x': [1, 2, 3], 'y': [10, 20, 30]})
+    source = InMemorySource(tables={'points': data})
+    selection = ParamFilter(parameter='plot.selection_expr')
+    plot = View.from_spec(
+        {'type': 'hvplot', 'name': 'plot', 'table': 'points', 'kind': 'scatter', 'x': 'x', 'y': 'y'},
+        source, filters=[selection]
+    )
+    pipeline = Pipeline(source=source, table='points', filters=[selection])
+
+    plot.selection_expr = dim('x') > 1
+    pd.testing.assert_frame_equal(pipeline.data, data.iloc[1:])
+
+    plot.selection_expr = None
+    pd.testing.assert_frame_equal(pipeline.data, data)
 
 
 def test_view_hvplot_limit(set_root):
