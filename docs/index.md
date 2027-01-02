@@ -207,7 +207,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-view-dashboard-outline:</span>Dashboards and reports</p>
 <p markdown>Lumen's nodes, datashaded maps, brushing, global filters and reports.</p>
-<p class="lumen-card__links" markdown>[Lumen nodes](configuration/flowdash.md#nodes) [Large point maps](how-to/dashboards/large-point-maps.md) [Reports](how-to/dashboards/reports.md)</p>
+<p class="lumen-card__links" markdown>[Lumen nodes](reference/nodes.md) [Large point maps](how-to/dashboards/large-point-maps.md) [Reports](how-to/dashboards/reports.md)</p>
 </div>
 
 <div class="lumen-card" markdown>
@@ -230,8 +230,8 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 
 <div class="lumen-card" markdown>
 <p class="lumen-card__title" markdown><span class="lumen-card__icon">:material-code-braces:</span>Reference</p>
-<p markdown>Command line, project file sections, nodes and the Python API.</p>
-<p class="lumen-card__links" markdown>[CLI](configuration/cli.md) [API](reference/api.md)</p>
+<p markdown>Command line, nodes, the notebook API and the Python API.</p>
+<p class="lumen-card__links" markdown>[CLI](reference/cli.md) [Nodes](reference/nodes.md) [API](reference/api.md)</p>
 </div>
 
 </div>

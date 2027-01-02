@@ -56,7 +56,7 @@ Lumen 2.0 drops the 1.x dashboard runtime and the pieces only it used. There is 
 
 ## See also
 
-- [FlowDash app](../configuration/flowdash.md): `lumen serve`'s options and the Lumen nodes.
+- [Command line](../reference/cli.md) and [Lumen nodes](../reference/nodes.md): `lumen serve`'s options and the nodes it offers.
 - [Queries run where the data lives](queries.md): how the nodes and the assistant query your data.
 - [Embed Lumen in your app](../how-to/extend/embed.md) and [Add your own components](../how-to/extend/components.md): use Lumen's nodes and routes outside `lumen serve`.
 

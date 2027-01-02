@@ -43,7 +43,7 @@ python make_ships.py
 
 ## Give the map every row
 
-A map fed by a **Lumen Table** or **Lumen SQL** node draws at most the first 100,000 rows, the row ceiling every Lumen query has (see [The FlowDash app](../../configuration/flowdash.md#nodes)). The map does not say it cut the rows, so a larger table looks complete when it is not. To draw every row, give the map a DuckDB relation over the file instead. A small component outputs one, declared with `share_data` so every open map shares one copy of its columns:
+A map fed by a **Lumen Table** or **Lumen SQL** node draws at most the first 100,000 rows, the row ceiling every Lumen query has (see [Lumen nodes](../../reference/nodes.md#what-an-output-carries)). The map does not say it cut the rows, so a larger table looks complete when it is not. To draw every row, give the map a DuckDB relation over the file instead. A small component outputs one, declared with `share_data` so every open map shares one copy of its columns:
 
 ```python title="ship_points.py"
 from pathlib import Path

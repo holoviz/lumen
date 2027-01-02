@@ -48,3 +48,9 @@ Model-free data tools: describing data to a language model and making model-writ
         - source_schema
         - schema_problems
         - ColumnProblem
+
+::: lumen.data.predicates
+    options:
+      show_root_heading: true
+      show_source: false
+      members: true
