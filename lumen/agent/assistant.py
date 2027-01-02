@@ -25,8 +25,8 @@ from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
 from pydantic_ai.messages import (
-    ModelMessage, ModelRequest, ModelResponse, TextPart, ThinkingPart,
-    ToolCallPart, ToolReturn, ToolReturnPart, UserPromptPart,
+    ModelMessage, ModelRequest, ModelResponse, RetryPromptPart, TextPart,
+    ThinkingPart, ToolCallPart, ToolReturn, ToolReturnPart, UserPromptPart,
 )
 
 from ..flowdash import SOURCE_ID
@@ -498,6 +498,33 @@ class OnDemandTools(AbstractCapability[FlowDashDeps]):
         loaded = loaded_bundles(ctx.messages)
         hidden = {name for id, bundle in self.bundles.items() if id not in loaded for name in bundle.tools}
         return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
+
+    async def process_history(self, ctx: RunContext[FlowDashDeps], messages: list[ModelMessage]) -> list[ModelMessage]:
+        # A call to a tool of a bundle not loaded yet, e.g. one a chat saved before the tool was
+        # offered on demand made successfully, is refused as an unknown tool; point the model at
+        # load_tools instead of the tools it has.
+        owner = {name: id for id, bundle in self.bundles.items() for name in bundle.tools}
+
+        def redirect(part):
+            if (
+                isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name in owner
+                and isinstance(part.content, str) and part.content.startswith("Unknown tool name:")
+            ):
+                id = owner[part.tool_name]
+                return dataclasses.replace(part, content=(
+                    f"{part.tool_name} is offered on demand: call {LOAD_TOOLS} with bundle {id!r} "
+                    f"first, then call {part.tool_name} again."
+                ))
+            return part
+
+        out = []
+        for message in messages:
+            if isinstance(message, ModelRequest):
+                parts = [redirect(part) for part in message.parts]
+                if any(new is not old for new, old in zip(parts, message.parts, strict=True)):
+                    message = dataclasses.replace(message, parts=parts)
+            out.append(message)
+        return out
 
 
 def load_tools_toolset(bundles: dict[str, ToolBundle], present: Collection[str]) -> FunctionToolset[FlowDashDeps]:

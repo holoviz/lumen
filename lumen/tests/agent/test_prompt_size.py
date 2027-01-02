@@ -237,6 +237,54 @@ async def test_an_unknown_bundle_is_sent_back_with_the_bundles():
     assert "No bundle 'charts'. Bundles: maps, text, metrics." in str(retry.content)
 
 
+async def test_a_tool_of_a_bundle_not_loaded_points_the_model_at_load_tools():
+    model, infos, requests = scripted(
+        ("add_sql", {"source": "data", "name": "cities", "sql": POINTS_SQL}),
+        ("add_map", {"data": "cities", "name": "city_map", "spec": POINTS}),
+        ("load_tools", {"bundle": "maps"}),
+        ("add_map", {"data": "cities", "name": "city_map", "spec": POINTS}),
+        "Done.",
+    )
+    session = _session(model)
+    try:
+        turn = await session.ask("Map the cities")
+    finally:
+        session.close()
+    assert turn.error is None
+    assert returned(requests, "call-2") == (
+        "add_map is offered on demand: call load_tools with bundle 'maps' first, then call add_map again."
+    )
+    assert returned(requests, "call-4").startswith("Placed"), returned(requests, "call-4")
+
+
+async def test_a_chat_saved_before_a_tool_was_on_demand_recovers_when_it_calls_it():
+    # The saved chat placed its KPI when add_kpi was in every request, so it never called load_tools.
+    saved = [
+        ModelRequest(parts=[UserPromptPart("How much was paid? Show a KPI.")]),
+        ModelResponse(parts=[ToolCallPart("add_kpi", {"data": "paid_total", "name": "paid_kpi", "column": "paid"},
+                                          tool_call_id="saved-1")]),
+        ModelRequest(parts=[ToolReturnPart("add_kpi", "Placed KPI node 'paid_kpi'.", tool_call_id="saved-1")]),
+        ModelResponse(parts=[TextPart("Paid orders total 50.")]),
+    ]
+    model, infos, requests = scripted(
+        ("add_sql", {"source": "data", "name": "paid_total", "sql": "SELECT SUM(amount) AS paid FROM orders"}),
+        ("add_kpi", {"data": "paid_total", "name": "paid_kpi_2", "column": "paid"}),
+        ("load_tools", {"bundle": "kpis"}),
+        ("add_kpi", {"data": "paid_total", "name": "paid_kpi_2", "column": "paid"}),
+        "Done.",
+    )
+    session = _session(model, "layout")
+    session.runner.messages = saved
+    try:
+        turn = await session.ask("Add another one")
+    finally:
+        session.close()
+    assert turn.error is None
+    assert "add_kpi" not in {t.name for t in infos[1].function_tools}
+    assert returned(requests, "call-2").startswith("add_kpi is offered on demand: call load_tools with bundle 'kpis'")
+    assert returned(requests, "call-4").startswith("Placed"), returned(requests, "call-4")
+
+
 @pytest.mark.parametrize("instructions", [INSTRUCTIONS, EXPLORE_INSTRUCTIONS], ids=["app", "explore"])
 def test_the_guidance_moved_on_demand_is_in_the_instructions(instructions):
     for bundle in TOOL_BUNDLES.values():
