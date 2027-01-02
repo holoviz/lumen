@@ -200,7 +200,8 @@ def read(
         DuckDB extensions to install and load into the source, e.g.
         ``["h3"]`` to bin points into H3 cells in SQL. Extensions DuckDB does
         not ship come from its community repository. The data must read into
-        a DuckDB source.
+        a DuckDB source that is not locked down. The extensions are kept in
+        the source's ``initializers``, so its spec loads them again.
 
     Public remote data is read without credentials: ``https://``, and
     ``s3://`` or ``gs://`` buckets that allow anonymous reads, e.g. Overture
@@ -213,6 +214,11 @@ def read(
     Source
     """
     if extensions:
+        if isinstance(extensions, str):
+            raise TypeError(f"extensions takes a list of names, e.g. extensions=[{extensions!r}].")
+        for extension in extensions:
+            if not isinstance(extension, str) or not DuckDBSource._extension_name_pattern.match(extension):
+                raise ValueError(f"{extension!r} is not a DuckDB extension name.")
         source = read(data, variables=variables, sel=sel, bbox=bbox)
         if not isinstance(source, DuckDBSource):
             raise ValueError(

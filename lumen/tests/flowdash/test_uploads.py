@@ -331,6 +331,19 @@ def test_queries_on_an_upload_read_only_its_own_files(tmp_path, uploads):
             source.execute(sql)
 
 
+@pytest.mark.parametrize("sql", ['INSTALL "h3" FROM community', 'LOAD "h3"', "SET allow_community_extensions = true"])
+def test_an_upload_cannot_install_an_extension(uploads, sql):
+    import duckdb
+
+    uploads.add(CSV, "sales.csv", app=App())
+    source = uploads.sources["sales"]
+    with pytest.raises(RuntimeError, match="locked down"):
+        source.load_extension("h3")
+    with pytest.raises((duckdb.PermissionException, duckdb.InvalidInputException)):
+        source.execute(sql)
+    assert source.initializers == []
+
+
 def _frames_as(extension, tmp_path):
     import pandas as pd
 

@@ -581,7 +581,11 @@ class DuckDBSource(BaseSQLSource):
     cancels_queries: ClassVar[bool] = True
 
     _install_extension_pattern = re.compile(
-        r"^\s*INSTALL\s+([A-Za-z_][\w]*)(?:\s+FROM\s+community)?\s*;?\s*$", re.IGNORECASE
+        r'^\s*INSTALL\s+"?([A-Za-z_]\w*)"?(?:\s+FROM\s+community)?\s*;?\s*$', re.IGNORECASE
+    )
+
+    _extension_statement_pattern = re.compile(
+        r'^\s*(INSTALL|LOAD)\s+"?([A-Za-z_]\w*)"?(?:\s+FROM\s+community)?\s*;?\s*$', re.IGNORECASE
     )
 
     _extension_name_pattern = re.compile(r"^[A-Za-z_]\w*$")
@@ -1224,7 +1228,7 @@ class DuckDBSource(BaseSQLSource):
             # Counted as a write whatever it says: an initializer can change any setting or table
             with self._connection.cursor() as cursor, self._writing():
                 cursor.execute(init)
-            if re.search(r'\bLOAD\s+spatial\b', init, re.IGNORECASE):
+            if re.search(r'\bLOAD\s+"?spatial\b', init, re.IGNORECASE):
                 self._set_axis_order()
         except duckdb.IOException as e:
             message = str(e)
@@ -1252,21 +1256,44 @@ class DuckDBSource(BaseSQLSource):
 
         A core extension is installed from DuckDB's default repository, and
         any other from its community repository, e.g. ``h3``. The statements
-        are added to ``initializers``, so a source rebuilt from its spec
-        loads the extension again. Loading one the source has is a no-op.
+        are added to ``initializers``, so a source rebuilt from its spec or
+        derived from this one loads the extension again. Loading one the
+        source has is a no-op.
+
+        Extensions load only before ``lock_down``: a locked-down connection
+        refuses them, and loading one never lifts the lock.
 
         Parameters
         ----------
         name: str
             The extension's name, e.g. ``"spatial"`` or ``"h3"``.
         """
-        if not self._extension_name_pattern.match(name):
+        if not isinstance(name, str) or not self._extension_name_pattern.match(name):
             raise ValueError(f"{name!r} is not a DuckDB extension name.")
+        name = name.lower()
+        if self._locked_down():
+            raise RuntimeError(
+                f"Cannot load the DuckDB extension {name!r}: this source's connection is locked down. "
+                "Load extensions before lock_down(), e.g. with lumen.read(..., extensions=[...])."
+            )
+        present = {
+            (match.group(1).upper(), match.group(2).lower())
+            for init in self.initializers
+            if isinstance(init, str) and (match := self._extension_statement_pattern.match(init))
+        }
         repository = "" if self._is_core_extension(name) else " FROM community"
-        for statement in (f"INSTALL {name}{repository};", f"LOAD {name};"):
-            if statement not in self.initializers:
+        for verb, statement in (("INSTALL", f'INSTALL "{name}"{repository};'), ("LOAD", f'LOAD "{name}";')):
+            if (verb, name) not in present:
                 self._run_initializer(statement)
                 self.initializers = [*self.initializers, statement]
+
+    def _locked_down(self) -> bool:
+        """Whether the connection's configuration is locked or its external access is off, as ``lock_down`` leaves it."""
+        with self._connection.cursor() as cursor:
+            locked, external = cursor.execute(
+                "SELECT current_setting('lock_configuration'), current_setting('enable_external_access')"
+            ).fetchone()
+        return bool(locked) or not external
 
     def _is_core_extension(self, name: str) -> bool:
         """Whether DuckDB ships the extension, under its name or an alias, rather than its community repository."""

@@ -139,6 +139,19 @@ For large public remote datasets on `https://`, `s3://` or `gs://`:
   )
   ```
 
+### Load DuckDB extensions
+
+Pass `extensions=` to install and load DuckDB extensions into the source, so its SQL, and the assistant's, can use their functions. Extensions DuckDB ships (`spatial`, `json`, `httpfs` and the rest) come from its default repository; any other name, such as `h3`, comes from the [community repository](https://duckdb.org/community_extensions/):
+
+```python
+source = lumen.read("trips.parquet", extensions=["h3"])
+source.execute("SELECT h3_latlng_to_cell(lat, lon, 7) AS cell, COUNT(*) AS n FROM trips GROUP BY cell")
+```
+
+The data must read into a DuckDB source; `lumen.read` raises for data that stays its own source, such as an `xarray.Dataset`. On a source you already have, call `source.load_extension("h3")`. Either way the `INSTALL` and `LOAD` statements are kept in the source's `initializers`, so a source rebuilt from its spec, or derived from it, loads the extensions again.
+
+Only code you run, or a source spec you write, can choose an extension. Files uploaded in the app and the connections users add there take no extension list: they load only the core extensions their kind of data needs, such as `httpfs` or `spatial`. An upload's connection is also locked down (`DuckDBSource.lock_down`): it refuses community and unsigned extensions, network access and configuration changes, and `load_extension` on a locked-down source raises rather than lifting the lock. Load extensions before you lock a source down.
+
 ## See also
 
 - [Connect a SQL database](sql-databases.md): connect DuckDB, SQLite, PostgreSQL, Snowflake, BigQuery and other SQL engines.

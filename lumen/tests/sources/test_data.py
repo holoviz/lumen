@@ -476,6 +476,52 @@ def test_read_frame(make):
     assert list(source.get('data')['a']) == [1, 2, 3]
 
 
+def test_read_loads_extensions():
+    source = read(pd.DataFrame({'a': [1]}), extensions=['json'])
+    assert isinstance(source, DuckDBSource)
+    assert source.initializers[-2:] == ['INSTALL "json";', 'LOAD "json";']
+    assert source.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == '1'
+
+
+def test_read_extensions_round_trip_through_spec(tmp_path):
+    csv = tmp_path / 'orders.csv'
+    pd.DataFrame({'amount': [10, 20]}).to_csv(csv, index=False)
+    source = read(str(csv), extensions=['json'])
+    restored = DuckDBSource.from_spec(source.to_spec())
+    assert restored.initializers == source.initializers
+    assert restored.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == '1'
+    (table,) = restored.get_tables()
+    assert list(restored.get(table)['amount']) == [10, 20]
+
+
+def test_read_extensions_into_a_non_duckdb_source_raises():
+    xr = pytest.importorskip('xarray')
+    pytest.importorskip('xarray_sql')
+    grid = xr.Dataset({'t': (('x',), [1.0, 2.0])})
+    with pytest.raises(ValueError, match='extensions load into DuckDB'):
+        read(grid, extensions=['json'])
+
+
+def test_read_extensions_as_a_string_raises():
+    with pytest.raises(TypeError, match=r"extensions=\['json'\]"):
+        read(pd.DataFrame({'a': [1]}), extensions='json')
+
+
+@pytest.mark.parametrize('name', ['json; DROP TABLE data', 'h3 FROM community', '', 3])
+def test_read_invalid_extension_name_raises_before_reading(name):
+    with patch('lumen.sources.data.resolve_data') as resolve:
+        with pytest.raises(ValueError, match='is not a DuckDB extension name'):
+            read(pd.DataFrame({'a': [1]}), extensions=['json', name])
+    resolve.assert_not_called()
+
+
+def test_read_extensions_into_a_locked_down_source_raises(tmp_path):
+    source = DuckDBSource.from_df({'data': pd.DataFrame({'a': [1]})})
+    source.lock_down([tmp_path])
+    with pytest.raises(RuntimeError, match='locked down'):
+        read(source, extensions=['json'])
+
+
 def test_read_mixed_dict_is_one_source(tmp_path):
     pl = pytest.importorskip('polars')
     csv = tmp_path / 'orders.csv'
