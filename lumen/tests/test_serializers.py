@@ -4,7 +4,7 @@ import pytest
 from lumen.serializers import CSVSerializer
 
 
-@pytest.mark.parametrize('dtype', ['object', 'string'])
+@pytest.mark.parametrize('dtype', ['object', 'string', 'str'])
 def test_csv_serializer_preserves_leading_zeros(dtype):
     frame = pd.DataFrame({
         'code': pd.Series(['00123', '00004'], dtype=dtype),

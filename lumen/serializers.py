@@ -43,8 +43,9 @@ class CSVSerializer(Serializer):
             'index': index,
             'date_cols': list(data.select_dtypes(np.datetime64).columns),
             'text_cols': [
-                col for col in data.select_dtypes('object')
-                if pd.api.types.infer_dtype(data[col], skipna=True) == 'string'
+                col for col, dtype in data.dtypes.items()
+                if pd.api.types.is_object_dtype(dtype)
+                and pd.api.types.infer_dtype(data[col], skipna=True) == 'string'
             ],
             'dtypes': {col: str(data[col].dtype) for col in data.columns},
             'serializer': self.to_spec()
