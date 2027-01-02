@@ -21,3 +21,37 @@ def script(*responses):
         return ModelResponse(parts=list(responses[len(requests) - 1]))
 
     return FunctionModel(respond, model_name="scripted"), requests
+
+
+def bundle_of(tool: str) -> str | None:
+    """The id of the on-demand bundle holding ``tool``, or None for a tool every request offers."""
+    from lumen.agent.assistant import TOOL_BUNDLES
+
+    return next((id for id, bundle in TOOL_BUNDLES.items() if tool in bundle.tools), None)
+
+
+def with_loads(*steps):
+    """
+    Scripted ``(tool, args)`` steps with a load_tools call before the
+    first call to a tool of each on-demand bundle, as a model makes one.
+    """
+    loaded, out = set(), []
+    for step in steps:
+        if isinstance(step, tuple) and (id := bundle_of(step[0])) is not None and id not in loaded:
+            loaded.add(id)
+            out.append(("load_tools", {"bundle": id}))
+        out.append(step)
+    return tuple(out)
+
+
+def reachable(info) -> set[str]:
+    """The tools a request offers, with those of each bundle it lists under "Tools on demand"."""
+    from lumen.agent.assistant import ON_DEMAND_HEADER, TOOL_BUNDLES
+
+    names = {tool.name for tool in info.function_tools}
+    _, _, listed = (info.instructions or "").partition(ON_DEMAND_HEADER)
+    for line in listed.splitlines():
+        id, _, description = line.removeprefix("- ").partition(": ")
+        if line.startswith("- ") and id in TOOL_BUNDLES:
+            names |= {tool for tool in TOOL_BUNDLES[id].tools if tool in description}
+    return names

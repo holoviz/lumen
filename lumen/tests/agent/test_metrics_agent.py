@@ -209,6 +209,7 @@ async def test_add_metric_refuses_what_the_metric_does_not_take(ctx, session, kw
 async def test_metric_turn_is_scored_by_its_rows_and_sql():
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
     calls = iter([
+        [ToolCallPart("load_tools", {"bundle": "metrics"})],
         [ToolCallPart("add_metric", {"metric": "capacity", "name": "by_state", "measures": ["turbines"],
                                      "dimensions": ["state"], "order_by": ["state"]})],
         [TextPart("CA 1, IA 1, TX 2")],
@@ -226,6 +227,7 @@ async def test_metric_turn_is_scored_by_its_rows_and_sql():
 async def test_a_metric_turn_gives_answer_parts_with_its_rows():
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
     calls = iter([
+        [ToolCallPart("load_tools", {"bundle": "metrics"})],
         [ToolCallPart("add_metric", {"metric": "capacity", "name": "by_state", "measures": ["turbines"],
                                      "dimensions": ["state"], "order_by": ["state"]})],
         [TextPart("CA 1, IA 1, TX 2")],
@@ -238,7 +240,7 @@ async def test_a_metric_turn_gives_answer_parts_with_its_rows():
         session.close()
     assert parts.status == "success" and 'FROM (SELECT * FROM "turbines")' in parts.sql
     assert parts.pipeline.data.values.tolist() == [["CA", 1], ["IA", 1], ["TX", 2]]
-    assert [step.tool for step in parts.steps] == ["add_metric"]
+    assert [step.tool for step in parts.steps] == ["load_tools", "add_metric"]
 
 
 async def test_add_metric_in_explore_refuses_to_change_a_dashboard_metric_node(session):

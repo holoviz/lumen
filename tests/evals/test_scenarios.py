@@ -38,6 +38,7 @@ from lumen.agent.scenarios.fixtures import (
 )
 from lumen.flowdash import FILTER_ID, VIEW_ID
 from lumen.flowdash.nodes import QueryablePipeline
+from lumen.tests.agent._helpers import with_loads
 
 BASELINE_DIR = Path(__file__).parent / "scenarios"
 BASELINE = BASELINE_DIR / "baseline.json"
@@ -53,7 +54,7 @@ def scripted(*turns):
     A model that lists the tables, then makes each list of tool calls in
     turn, one request each, then answers ``done``.
     """
-    calls = [call for turn in turns for call in [*turn, None]]
+    calls = [call for turn in turns for call in [*with_loads(*turn), None]]
     if calls:
         calls.insert(0, ("list_tables", {}))
 
