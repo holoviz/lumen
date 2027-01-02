@@ -5,7 +5,7 @@ One page for coding agents and LLMs writing Python with Lumen: the smallest work
 ## Smallest working example
 
 ``` bash
-pip install "lumen[ai-openai] @ git+https://github.com/holoviz/lumen.git@branch_2.0"
+pip install "panel-flowdash[agent] @ git+https://github.com/panel-extensions/panel-flowdash@977a961de02ea3db9c0b8cd5e38f38061610cb48" "lumen[ai-openai] @ git+https://github.com/holoviz/lumen.git@branch_2.0"
 ```
 
 ``` py
@@ -66,7 +66,7 @@ answer.chart    # an Altair or HoloViews object to keep working with
 | Error or symptom | Fix |
 |---|---|
 | `RuntimeError: No LLM provider found` | Pass `llm=lumen.ai.llm.Kilo()`, set a provider key such as `OPENAI_API_KEY` and restart the kernel, or call `lumen.notebook.configure(llm=...)` |
-| An `ImportError` for a provider's client, e.g. `anthropic` | Install its extra: `pip install 'lumen[ai-anthropic]'`, `lumen[ai-google]`, `lumen[ai-mistralai]`. OpenAI-compatible providers (Ollama, Groq, OpenRouter, Kilo) need none |
+| An `ImportError` for a provider's client, e.g. `anthropic` | Install its extra: `pip install 'lumen[ai-anthropic]'`, `lumen[ai-google]`, `lumen[ai-mistralai]`. OpenAI-compatible providers (Ollama, OpenRouter, Kilo) need none; Groq needs `pip install 'pydantic-ai-slim[groq]'` |
 | Reading NetCDF, Zarr or an xarray Dataset asks for `lumen[xarray]` | `pip install 'lumen[xarray]'`; maps and geometry also want `lumen[geo]` |
 | `answer.pipeline is None` | Read `answer.value` before accessing the data. The agent may have explained what was missing instead of running a query |
 | `answer.status == "error"` | `answer.error` says why; `answer.retry(hint="...")` asks again with a hint |

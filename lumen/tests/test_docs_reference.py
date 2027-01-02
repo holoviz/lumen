@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from lumen.command import RETIRED_OPTIONS, LumenServe, Run
+from lumen.command import RETIRED_OPTIONS, build_parser
 
 DOCS = Path(__file__).parents[2] / "docs"
 CLI_PAGE = DOCS / "reference" / "cli.md"
@@ -19,13 +19,10 @@ OPTION = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
 
 @pytest.fixture(scope="module")
 def parsers():
-    parser = argparse.ArgumentParser(prog="lumen")
-    subs = parser.add_subparsers(dest="command")
-    serve = subs.add_parser(LumenServe.name)
-    LumenServe(parser=serve)
-    run = subs.add_parser(Run.name)
-    Run(parser=run)
-    return {LumenServe.name: serve, Run.name: run}
+    subparsers = next(
+        action for action in build_parser()._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    return dict(subparsers.choices)
 
 
 def options(parser, *, group=None):
@@ -87,6 +84,7 @@ def test_docs_commands_use_existing_options(parsers):
 
 def test_nodes_page_matches_the_components():
     pytest.importorskip("panel_flowdash")
+    pytest.importorskip("duckdb")
     from panel_flowdash import FlowDash
 
     from lumen.flowdash import COMPONENTS

@@ -12,7 +12,7 @@ from .. import __version__
 from .run import Run
 from .serve import YAML_SUFFIXES, LumenServe
 
-__all__ = ["YAML_SUFFIXES", "LumenServe", "Run", "main"]
+__all__ = ["YAML_SUFFIXES", "LumenServe", "Run", "build_parser", "main"]
 
 # Options of the Lumen AI explorer, which lumen serve no longer serves. Launch
 # scripts may still pass them with API keys or endpoints, so only their names
@@ -29,7 +29,8 @@ def _option_names(argv: list[str]) -> list[str]:
     return [arg.split("=", 1)[0] for arg in argv if arg.startswith("-")]
 
 
-def main(args=None):
+def build_parser() -> argparse.ArgumentParser:
+    """The ``lumen`` argument parser with a subparser for each command."""
     parser = argparse.ArgumentParser(
         prog="lumen",
         description=(
@@ -48,7 +49,11 @@ def main(args=None):
     run_parser = subs.add_parser(Run.name, help=Run.help)
     run_command = Run(parser=run_parser)
     run_parser.set_defaults(invoke=run_command.invoke)
+    return parser
 
+
+def main(args=None):
+    parser = build_parser()
     argv = list(sys.argv if args is None else args)
     if len(argv) == 1:
         argv.append(LumenServe.name)

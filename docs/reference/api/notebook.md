@@ -6,10 +6,41 @@ The notebook API: `lumen.read`, asking questions, answers, chats, checks and set
     options:
       show_root_heading: true
       show_source: false
-      members: true
+      members:
+        - read
+        - ask
+        - aask
+        - ask_many
+        - aask_many
+        - chat
+        - configure
+        - clear_cache
+        - Answer
+        - Answers
+        - Chat
+        - CheckResult
+        - Overview
+      inherited_members:
+        - chart
+        - code
+        - compile
+        - data
+        - ds
+        - explore
+        - export
+        - gdf
+        - map
+        - to_cell
+        - to_file
+        - to_vega
+        - tweak
 
 ::: lumen.notebook.testing
     options:
       show_root_heading: true
       show_source: false
-      members: true
+      members:
+        - cassette
+        - record
+        - ReplayModel
+        - MissingRecording

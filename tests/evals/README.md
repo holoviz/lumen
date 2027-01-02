@@ -45,7 +45,7 @@ parsing or a hosted deployment.
 
 ### Optional local semantic search
 
-To compare both encoders offline, use the [model files for local semantic search](../../docs/configuration/flowdash.md#enable-local-semantic-search).
+To compare both encoders offline, use the [model files for local semantic search](../../docs/how-to/chat/add-pdfs.md#enable-optional-local-semantic-search).
 I used `minishlab/potion-base-8M` at `bf8b056651a2c21b8d2565580b8569da283cab23` and
 `BAAI/bge-small-en-v1.5` at `5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, both MIT-licensed.
 Pass the directories in that order:
