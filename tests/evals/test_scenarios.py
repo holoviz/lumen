@@ -38,6 +38,7 @@ from lumen.agent.scenarios.fixtures import (
 )
 from lumen.flowdash import FILTER_ID, VIEW_ID
 from lumen.flowdash.nodes import QueryablePipeline
+from lumen.tests.agent._helpers import with_loads
 
 BASELINE_DIR = Path(__file__).parent / "scenarios"
 BASELINE = BASELINE_DIR / "baseline.json"
@@ -53,7 +54,7 @@ def scripted(*turns):
     A model that lists the tables, then makes each list of tool calls in
     turn, one request each, then answers ``done``.
     """
-    calls = [call for turn in turns for call in [*turn, None]]
+    calls = [call for turn in turns for call in [*with_loads(*turn), None]]
     if calls:
         calls.insert(0, ("list_tables", {}))
 
@@ -606,6 +607,13 @@ async def test_only_replays_run_tool_calls_one_at_a_time(monkeypatch, cassette, 
     model = load_cassette(cassette_path(BASELINE_DIR, "email_schedule")) if cassette else scripted()
     await run_scenario(scenario, model)
     assert seen == [mode]
+
+
+async def test_a_recording_that_loads_tools_replays_strictly():
+    model = load_cassette(cassette_path(BASELINE_DIR, "kpi_top_bar"), strict=True)
+    result = await run_scenario(BY_NAME["kpi_top_bar"], model)
+    assert result.error is None
+    assert model.divergences == []
 
 
 @pytest.mark.parametrize("name", sorted(BY_NAME))

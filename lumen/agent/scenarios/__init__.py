@@ -312,6 +312,25 @@ def _unfenced_part(part: Any) -> Any:
     return part
 
 
+# pydantic-ai tells the model about a tool that load_tools revealed mid-run with a notice it renders as a
+# prompt on the request it sends, while the trace records the part it renders from, so a replay that sends
+# the same request sees one prompt more than the recording holds.
+TOOL_NOTICE = re.compile(r"<system>The following tool\(s\) are (now|no longer) available: [^<]*</system>")
+
+
+def unannounced(message: Any) -> Any:
+    """``message`` without the notices pydantic-ai adds when the tools on offer change."""
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    if not isinstance(message, ModelRequest):
+        return message
+    parts = [
+        part for part in message.parts
+        if not (isinstance(part, UserPromptPart) and isinstance(part.content, str) and TOOL_NOTICE.fullmatch(part.content))
+    ]
+    return dataclasses.replace(message, parts=parts) if len(parts) != len(message.parts) else message
+
+
 def unfenced(message: Any) -> Any:
     """``message`` with the nonce of each data fence in its tool returns left out."""
     from pydantic_ai.messages import ModelRequest
@@ -330,7 +349,8 @@ def _scenario_cassette() -> type:
         A cassette that compares an output retry, e.g. the turn review, with
         the recorded one: a live model gets it as retry feedback, the
         cassette's function model as a lowered user prompt. Tool returns are
-        compared without the nonces of their data fences.
+        compared without the nonces of their data fences, and requests
+        without the notices of tools that load_tools revealed.
         """
 
         def _compare_requests(self, number, messages):
@@ -338,7 +358,7 @@ def _scenario_cassette() -> type:
                 self._requests = [[unfenced(m) for m in requests] for requests in self._requests]
                 self._returns = {call_id: _unfenced_part(part) for call_id, part in self._returns.items()}
                 self._unfenced = True
-            super()._compare_requests(number, [unfenced(unlowered(m)) for m in messages])
+            super()._compare_requests(number, [unannounced(unfenced(unlowered(m))) for m in messages])
 
     return ScenarioCassette
 

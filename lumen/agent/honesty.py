@@ -30,7 +30,7 @@ LOW_ON_REQUESTS_AT = 3
 # How often the same call may fail in a turn before it is refused without running.
 SAME_ERROR_LIMIT = 2
 # The tools that only read, so their success leaves what a failed call needs as it was.
-READING_TOOLS = frozenset({*LOOKING_TOOLS, "run_sql", *(tool.__name__ for tool in DOCUMENT_TOOLS)})
+READING_TOOLS = frozenset({*LOOKING_TOOLS, "run_sql", "load_tools", *(tool.__name__ for tool in DOCUMENT_TOOLS)})
 # Runs whose dashboard and errors are remembered at once; older runs have ended.
 RUNS_REMEMBERED = 64
 # The most changes a review names, and the characters of an error compared to tell a repeat.

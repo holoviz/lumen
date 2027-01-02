@@ -277,7 +277,7 @@ def test_lumen_tools_have_step_labels():
     from lumen.agent.data import data_toolset
 
     names = {*data_toolset().tools, *authoring_toolset().tools, *kpi_toolset().tools, *controls_toolset().tools}
-    assert names == set(TOOL_LABELS)
+    assert names | {"load_tools"} == set(TOOL_LABELS)
     for name, label in TOOL_LABELS.items():
         for args in ({}, {"name": "sales", "table": "orders", "column": "region", "metric": "revenue",
                           "analysis": "Shares", "label": "Revenue", "node": "sales"}):

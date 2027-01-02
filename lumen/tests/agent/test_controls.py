@@ -30,6 +30,7 @@ from lumen.flowdash import FILTER_ID, TABLE_ID, VIEW_ID
 from lumen.flowdash.metrics import read_metrics
 from lumen.flowdash.project import parse_project
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.agent._helpers import reachable, with_loads
 
 # Turbines as in the wind data: p_cap is the project's capacity, repeated on each of its turbines' rows.
 TURBINES = (
@@ -835,7 +836,7 @@ async def test_add_metric_is_offered_with_or_without_metrics():
     seen = []
 
     def respond(messages, info):
-        seen.append({tool.name for tool in info.function_tools})
+        seen.append(reachable(info))
         return ModelResponse(parts=[TextPart("ok")])
 
     metrics = read_metrics(parse_project(PROJECT, "flowdash.yaml"))
@@ -916,7 +917,7 @@ def _surface(monkeypatch, **kwargs):
 
 TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS} | {
     name for toolset in (data_toolset(), authoring_toolset(), kpi_toolset(), controls_toolset()) for name in toolset.tools
-} | {"add_filter", "set_title", "arrange_tiles", "add_node"}
+} | {"add_filter", "set_title", "arrange_tiles", "add_node", "load_tools"}
 
 
 # The command palette actions a served FlowDash app adds to its agent, which FlowDash's own
@@ -925,7 +926,7 @@ APP_ACTIONS = {"list_commands", "run_command"}
 # Words shaped like a tool name: a verb the tools start with, then snake_case.
 TOOL_LIKE = re.compile(
     r"\b(?:add|set|remove|place|arrange|list|describe|distinct|run|get|edit|report|connect|disconnect|"
-    r"declare|bind|open|ask|group|ungroup|replace|validate|preview|save)_[a-z_]*[a-z]\b"
+    r"declare|bind|open|ask|group|ungroup|replace|validate|preview|save|load)_[a-z_]*[a-z]\b"
 )
 
 
@@ -972,7 +973,7 @@ async def test_each_run_is_told_only_of_the_tools_it_is_offered(monkeypatch, pro
     finally:
         session.close()
     [info] = seen
-    problems = prompt_tool_problems(info.instructions, {tool.name for tool in info.function_tools})
+    problems = prompt_tool_problems(info.instructions, reachable(info))
     assert not problems, f"The instructions name tools the run cannot call: {', '.join(problems)}"
 
 
@@ -990,7 +991,7 @@ def test_layout_agent_gets_kpi_and_filter_tools_and_a_shorter_prompt(monkeypatch
     # FlowDash's own instructions send filters to add_filter; Lumen's only add the local case.
     assert layout.count("filter bar") <= 1
     assert assistant.SELECTION_INSTRUCTIONS not in layout
-    assert len(layout[layout.index("## Laying out the dashboard"):]) <= 450
+    assert len(layout[layout.index("## Laying out the dashboard"):layout.index(assistant.ON_DEMAND_HEADER)]) <= 450
 
 
 # Playtest turns, replayed with a scripted model on the layout agent.
@@ -1020,12 +1021,12 @@ async def test_playtest_kpis_requested_by_name_show_in_the_top_bar():
     # as hidden SQL nodes or Vega text charts, never as cards in the top bar.
     sql = ("SELECT COUNT(*) AS total_turbines, SUM(t_cap) / 1000.0 AS capacity_mw, AVG(t_hh) AS avg_hub_height "
            "FROM turbines")
-    session, _ = _layout_session(
+    session, _ = _layout_session(*with_loads(
         ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "headline", "sql": sql}),
         ("add_kpi", {"data": "headline", "node_id": "kpi"}),
         "Added three KPI cards in the top bar.",
-    )
+    ))
     try:
         turn = await session.ask("KPIs for total turbines, capacity in MW and avg hub height")
     finally:
@@ -1041,13 +1042,13 @@ async def test_playtest_kpis_requested_by_name_show_in_the_top_bar():
 async def test_playtest_project_capacity_once_per_project():
     # Playtest A s6 and B s5: SUM(p_cap) over turbine rows counted each project once per turbine; told
     # that p_cap is a project's capacity, the model takes one value per project.
-    session, _ = _layout_session(
+    session, _ = _layout_session(*with_loads(
         ("list_tables", {}),
         ("add_sql", {"source": "data", "name": "turbine_rows", "sql": "SELECT * FROM projects"}),
         ("add_kpi", {"data": "turbine_rows", "name": "capacity", "column": "p_cap", "aggregate": "sum", "unit": "MW",
                      "distinct_by": "p_name"}),
         "Done.",
-    )
+    ))
     try:
         turn = await session.ask("Add a KPI of total project capacity; p_cap is the project's capacity on each turbine")
     finally:
@@ -1055,7 +1056,7 @@ async def test_playtest_project_capacity_once_per_project():
     import duckdb
 
     expected = duckdb.sql(f"SELECT SUM(c) FROM (SELECT MAX(p_cap) AS c FROM ({PROJECTS}) GROUP BY p_name)").fetchall()[0][0]
-    assert f"Total p cap = {expected:,.0f} MW." in turn.tool_results["call-3"]
+    assert f"Total p cap = {expected:,.0f} MW." in turn.tool_results["call-4"]
 
 
 async def test_playtest_local_filter_for_one_chart():
@@ -1082,19 +1083,19 @@ async def test_playtest_local_filter_for_one_chart():
 
 async def test_playtest_metric_is_refused_without_metrics():
     # Playtest C s1 t2 and s3 t3: add_metric was called with invented metrics in an app that has none.
-    session, _ = _layout_session(
+    session, _ = _layout_session(*with_loads(
         ("list_tables", {}),
         ("add_metric", {"metric": "Turbines", "name": "turbines"}),
         ("add_sql", {"source": "data", "name": "turbine_count", "sql": "SELECT COUNT(*) AS turbines FROM turbines"}),
         ("add_kpi", {"data": "turbine_count", "name": "turbines_kpi", "label": "Turbines"}),
         "Added the turbine count.",
-    )
+    ))
     try:
         turn = await session.ask("Show the number of turbines")
     finally:
         session.close()
-    assert turn.tool_results["call-2"].startswith("Refused: this app defines no metrics")
-    assert "Turbines = 5." in turn.tool_results["call-4"]
+    assert turn.tool_results["call-3"].startswith("Refused: this app defines no metrics")
+    assert "Turbines = 5." in turn.tool_results["call-6"]
 
 
 async def test_playtest_number_formatter_retry_is_meaningful():
@@ -1156,6 +1157,8 @@ async def test_only_dashboard_edits_offer_a_filter_control(session, profile):
     def capture(messages, info):
         seen.update({tool.name: tool.description for tool in info.function_tools})
         assert ("add_filter_control" in info.instructions) == (profile == "dashboard_edit")
+        if "add_kpi" not in seen:
+            return ModelResponse(parts=[ToolCallPart("load_tools", {"bundle": "kpis"})])
         return ModelResponse(parts=[TextPart("ok")])
 
     session.deps.surface = profile

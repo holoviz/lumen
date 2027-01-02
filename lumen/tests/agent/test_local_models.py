@@ -259,7 +259,8 @@ async def test_the_tool_of_a_call_ollama_cannot_parse_is_found_from_its_argument
     from lumen.sources.duckdb import DuckDBSource
 
     model, bodies = malformed_ollama([raw])
-    agent = create_agent(model, dashboard_tools="layout")
+    # Every tool from the first request, as once the model has loaded the bundle of add_kpi
+    agent = create_agent(model, dashboard_tools="layout", tool_bundles={})
     session = AgentSession(DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS a"}), model, agent=agent)
     try:
         result = await session.ask("Hi")
@@ -301,7 +302,8 @@ async def test_a_malformed_call_that_several_tools_fit_is_not_handed_to_one_of_t
     from lumen.sources.duckdb import DuckDBSource
 
     model, bodies = malformed_ollama([raw])
-    agent = create_agent(model, dashboard_tools="layout")
+    # Every tool from the first request, as once the model has loaded the bundle of add_kpi
+    agent = create_agent(model, dashboard_tools="layout", tool_bundles={})
     session = AgentSession(DuckDBSource(uri=":memory:", tables={"t": "SELECT 1 AS a"}), model, agent=agent)
     try:
         result = await session.ask("Hi")

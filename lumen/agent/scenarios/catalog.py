@@ -376,18 +376,13 @@ SCENARIOS: list[Scenario] = [
 # xfail, and as XPASS once a change makes them pass.
 EXPECTED_FAILURES: dict[str, dict[str, str]] = {
     # A Lumen table view has no title option, so the model finds no way to give the table a title
-    # and renames the dashboard with set_title instead, leaving the table as it was.
-    "rename_table": {"1/node_title": "W1", "1/in_place": "W1"},
-    # The demo Y lapse the guard does not yet catch: the fifth busiest route from JFK misread.
-    "busiest_from_jfk": {"1/fifth": "W6", "1/answer": "W6"},
+    # and titles a column of it instead.
+    "rename_table": {"1/node_title": "W1"},
     # Failures of the latest recording that vary from one live run to the next (earlier runs
-    # passed these and failed other checks of their own): penguin_batch left its table and charts hidden,
-    # california_quakes counted the quakes without the strongest California record, rolling_average
-    # layered its series without a colour legend and units_gw showed its capacity in other units.
-    "penguin_batch": {"1/table_visible": "W1", "1/chart_visible": "W1"},
+    # passed these and failed other checks of their own): penguin_batch left its table hidden and
+    # california_quakes counted the quakes without the strongest California record.
+    "penguin_batch": {"1/table_visible": "W1"},
     "california_quakes": {"1/value": "W6"},
-    "rolling_average": {"1/legend": "W1"},
-    "units_gw": {"1/numbers": "W4"},
 }
 
 for _scenario in SCENARIOS:

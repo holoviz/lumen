@@ -22,7 +22,8 @@ from lumen.agent import (
 )
 from lumen.agent.assistant import (
     INSTRUCTIONS, MAX_TOKENS, MODEL_SETTINGS, OTHER_MODEL_SETTINGS,
-    REASONING_MAX_TOKENS, create_agent, model_settings_for,
+    REASONING_MAX_TOKENS, TOOL_BUNDLES, create_agent, model_settings_for,
+    without_deferred,
 )
 from lumen.agent.authoring import (
     add_chart, add_map, add_sql, add_table, add_text, check_text, update_chart,
@@ -42,6 +43,10 @@ from lumen.sources.duckdb import DuckDBSource
 from lumen.tests.agent._helpers import (
     BAR, BY_REGION, TABLES, script,
 )
+
+LOAD_TEXT = ToolCallPart("load_tools", {"bundle": "text"}, tool_call_id="load_text")
+# Lumen's instructions without the guidance of the tools offered on demand
+ON_DEMAND_INSTRUCTIONS = without_deferred(INSTRUCTIONS, TOOL_BUNDLES).strip()
 
 try:
     from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401
@@ -243,14 +248,11 @@ async def test_instructions_and_tools_stay_the_same_across_a_conversation():
 
     assert len(seen) == 4 and len({instructions for instructions, _ in seen}) == 1
     assert len({tuple(tools) for _, tools in seen}) == 1
-    assert INSTRUCTIONS.strip() in seen[0][0]
+    assert ON_DEMAND_INSTRUCTIONS in seen[0][0]
     tools = seen[0][1]
-    from lumen.agent.authoring import has_row_map
     expected = [
-        "add_analysis", "add_chart", "add_map", "add_metric",
-        *(["add_row_map"] if has_row_map() else []),
-        "add_sql", "add_table", "add_text", "describe_table", "distinct_values",
-        "list_tables", "match_values", "remove_node", "run_sql", "set_config",
+        "add_chart", "add_sql", "add_table", "describe_table", "distinct_values",
+        "list_tables", "load_tools", "match_values", "remove_node", "run_sql", "set_config",
         "suggest_joins", "update_chart",
     ]
     assert tools == expected
@@ -695,10 +697,10 @@ async def test_data_agent_leaves_out_flowdash_instructions_and_catalogue():
             session.close()
     data, dashboard = seen
     # FlowDash's own text, whatever it says, precedes Lumen's in the dashboard agent's instructions.
-    flowdash, lumen, _ = dashboard.partition(INSTRUCTIONS.strip())
+    flowdash, lumen, _ = dashboard.partition(ON_DEMAND_INSTRUCTIONS)
     flowdash = flowdash.strip()
     assert lumen and flowdash and flowdash not in data
-    assert data.startswith(INSTRUCTIONS.strip()) and "Components you may place" not in data
+    assert data.startswith(ON_DEMAND_INSTRUCTIONS) and "Components you may place" not in data
     assert "Components you may place" in dashboard
 
 
@@ -1232,7 +1234,7 @@ async def test_a_title_added_in_parallel_with_its_charts_stays_at_the_top(arrang
     calls = [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="s")]
     parallel = [ToolCallPart("add_text", {"kind": "heading", "name": "title", "text": "Paid", "size": "Title"}, tool_call_id="t")]
     parallel += [ToolCallPart("add_chart", {"data": "paid_by_region", "name": n, "spec": BAR}, tool_call_id=n) for n in ("one", "two")]
-    steps = [[ToolCallPart("list_tables", {}, tool_call_id="l")], calls, parallel] + ([[ToolCallPart("arrange_tiles", {}, tool_call_id="a")]] if arrange else []) + [[TextPart("Done.")]]
+    steps = [[ToolCallPart("list_tables", {}, tool_call_id="l")], [LOAD_TEXT], calls, parallel] + ([[ToolCallPart("arrange_tiles", {}, tool_call_id="a")]] if arrange else []) + [[TextPart("Done.")]]
     model, _ = script(*steps)
     session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=create_agent(model, dashboard_tools="layout"))
     try:
@@ -1271,7 +1273,7 @@ async def test_a_title_leads_charts_placed_in_the_same_turn(title_first):
     ]
     steps = [title, *charts] if title_first else [*charts, title]
     model, _ = script(
-        [ToolCallPart("list_tables", {}, tool_call_id="l1")],
+        [ToolCallPart("list_tables", {}, tool_call_id="l1")], [LOAD_TEXT],
         [ToolCallPart("add_sql", {"source": "data", "name": "paid_by_region", "sql": BY_REGION}, tool_call_id="s1")],
         *steps, [TextPart("Done.")],
     )
@@ -1306,6 +1308,7 @@ def test_add_text_retries_text_it_cannot_place(ctx, session, args, error):
 
 async def test_set_config_changes_the_text_of_a_text_node_the_agent_placed():
     model, requests = script(
+        [LOAD_TEXT],
         [ToolCallPart("add_text", {"kind": "markdown", "name": "intro", "text": "Draft."}, tool_call_id="a1")],
         [ToolCallPart("set_config", {"name": "intro", "config": {"text": "y" * 5000}}, tool_call_id="s1")],
         [ToolCallPart("set_config", {"name": "intro", "config": {"text": "Paid orders per region."}}, tool_call_id="s2")],
@@ -1318,7 +1321,7 @@ async def test_set_config_changes_the_text_of_a_text_node_the_agent_placed():
     finally:
         session.close()
 
-    (retried,) = requests[2].parts
+    (retried,) = requests[3].parts
     assert "keep it to 4000" in str(retried.content)
     assert config["text"] == "Paid orders per region." and turn.error is None
 

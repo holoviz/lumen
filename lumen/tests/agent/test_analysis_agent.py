@@ -241,6 +241,7 @@ async def test_add_analysis_refuses_when_app_has_no_analyses():
 async def test_add_analysis_runs_in_agent_session_without_approval():
     calls = iter(
         [
+            [ToolCallPart("load_tools", {"bundle": "metrics"})],
             [
                 ToolCallPart(
                     "add_analysis",
