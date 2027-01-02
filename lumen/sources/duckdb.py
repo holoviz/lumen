@@ -580,7 +580,13 @@ class DuckDBSource(BaseSQLSource):
 
     cancels_queries: ClassVar[bool] = True
 
-    _install_extension_pattern = re.compile(r"^\s*INSTALL\s+([A-Za-z_][\w]*)\s*;?\s*$", re.IGNORECASE)
+    _extension_name = r"[A-Za-z_][A-Za-z0-9_]*"
+
+    # ASCII only: with IGNORECASE alone, [A-Za-z] also matches the Kelvin sign and the long s
+    _extension_statement_pattern = re.compile(
+        rf'\s*(INSTALL|LOAD)\s+(")?({_extension_name})(?(2)")(?:\s+FROM\s+community)?\s*;?\s*',
+        re.IGNORECASE | re.ASCII,
+    )
 
     def __init__(self, **params):
         connection = params.pop('_connection', None)
@@ -1220,27 +1226,91 @@ class DuckDBSource(BaseSQLSource):
             # Counted as a write whatever it says: an initializer can change any setting or table
             with self._connection.cursor() as cursor, self._writing():
                 cursor.execute(init)
-            if re.search(r'\bLOAD\s+spatial\b', init, re.IGNORECASE):
+            if re.search(r'\bLOAD\s+"?spatial\b', init, re.IGNORECASE):
                 self._set_axis_order()
         except duckdb.IOException as e:
             message = str(e)
             if "delete file" in message and "duckdb_extension" in message:
                 return
-            match = self._install_extension_pattern.match(init)
+            match = self._extension_statement_pattern.fullmatch(init)
             if (
                 sys.platform == 'win32'
                 and match is not None
+                and match.group(1).upper() == 'INSTALL'
                 and 'Could not move file: Access is denied.' in message
             ):
                 # DuckDB extension installs can hit transient file locking on Windows.
                 # If the extension is already present, LOAD succeeds and we can continue.
-                extension = match.group(1)
+                extension = match.group(3)
                 with self._connection.cursor() as cursor:
                     cursor.execute(f"LOAD {extension};")
                 if extension.lower() == 'spatial':
                     self._set_axis_order()
                 return
             raise
+
+    def load_extension(self, name: str) -> None:
+        """
+        Install and load a DuckDB extension.
+
+        A core extension is installed from DuckDB's default repository, and
+        any other from its community repository, e.g. ``h3``. The statements
+        are added to ``initializers``, so a source rebuilt from its spec or
+        derived from this one loads the extension again. Loading one the
+        source has is a no-op.
+
+        Extensions load only before ``lock_down``: a locked-down connection
+        refuses them, and loading one never lifts the lock.
+
+        Parameters
+        ----------
+        name: str
+            The extension's name, e.g. ``"spatial"`` or ``"h3"``.
+        """
+        name = self._validate_extension_name(name).lower()
+        if self._locked_down():
+            raise RuntimeError(
+                f"Cannot load the DuckDB extension {name!r}: this source's connection is locked down. "
+                "Load extensions before lock_down(), e.g. with lumen.read(..., extensions=[...])."
+            )
+        present = {
+            (match.group(1).upper(), match.group(3).lower())
+            for init in self.initializers
+            if isinstance(init, str) and (match := self._extension_statement_pattern.fullmatch(init))
+        }
+        repository = "" if self._is_core_extension(name) else " FROM community"
+        for verb, statement in (("INSTALL", f'INSTALL "{name}"{repository};'), ("LOAD", f'LOAD "{name}";')):
+            if (verb, name) not in present:
+                self._run_initializer(statement)
+                self.initializers = [*self.initializers, statement]
+
+    @classmethod
+    def _validate_extension_name(cls, name: str) -> str:
+        """Return the name if it is a DuckDB extension name, which is quoted in SQL as is, else raise ValueError."""
+        if not isinstance(name, str) or not re.fullmatch(cls._extension_name, name, re.ASCII):
+            raise ValueError(f"{name!r} is not a DuckDB extension name.")
+        return name
+
+    def _locked_down(self) -> bool:
+        """Whether the connection's configuration is locked or its external access is off, as ``lock_down`` leaves it."""
+        with self._connection.cursor() as cursor:
+            locked, external = cursor.execute(
+                "SELECT current_setting('lock_configuration'), current_setting('enable_external_access')"
+            ).fetchone()
+        return bool(locked) or not external
+
+    def _is_core_extension(self, name: str) -> bool:
+        """Whether DuckDB ships the extension, under its name or an alias, rather than its community repository."""
+        with self._connection.cursor() as cursor:
+            extensions = cursor.execute(
+                "SELECT extension_name, aliases, installed_from FROM duckdb_extensions()"
+            ).fetchall()
+        name = name.lower()
+        # A community extension is listed only once installed, and then from 'community'
+        return any(
+            installed_from in ("", "core") and name in (extension.lower(), *(alias.lower() for alias in aliases))
+            for extension, aliases, installed_from in extensions
+        )
 
     def _is_file_path(self, table_expr: str) -> bool:
         """
