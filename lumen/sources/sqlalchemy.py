@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -375,8 +375,10 @@ class SQLAlchemySource(BaseSQLSource):
     @property
     def cancels_queries(self) -> bool:
         """
-        Whether execute_with_timeout stops the statement, on time and when
-        cancelled: only SQLite through the standard library driver does.
+        Whether execute_with_timeout stops the statement at its deadline:
+        only SQLite through the standard library driver does. File-backed
+        databases also stop when the call is cancelled; an in-memory one
+        runs on the calling thread, so it only stops at the deadline.
         """
         return self._engine is not None and self._engine.dialect.driver == 'pysqlite'
 
@@ -390,8 +392,8 @@ class SQLAlchemySource(BaseSQLSource):
         statement raises QueryTimeoutError and the connection stays usable.
         """
         stop = _STATEMENT_STOP.get()
-        driver = connection.connection.driver_connection if stop is not None else None
-        if not isinstance(driver, sqlite3.Connection):
+        driver = None if stop is None else getattr(getattr(connection, 'connection', None), 'driver_connection', None)
+        if stop is None or not isinstance(driver, sqlite3.Connection):
             yield
             return
         driver.set_progress_handler(stop, _SQLITE_PROGRESS_STEPS)
@@ -402,7 +404,9 @@ class SQLAlchemySource(BaseSQLSource):
                 raise QueryTimeoutError("The query was stopped at its deadline.") from e
             raise
         finally:
-            driver.set_progress_handler(None, 0)
+            # The connection may have been closed in the block; its error must not hide the block's
+            with suppress(sqlite3.Error):
+                driver.set_progress_handler(None, 0)
 
     async def execute_async(self, sql_query: str, params: list | dict | None = None, *args, **kwargs) -> pd.DataFrame:
         """
@@ -458,11 +462,9 @@ class SQLAlchemySource(BaseSQLSource):
         tokens = _STATEMENT_TIMEOUT.set(timeout), _STATEMENT_STOP.set(stop)
         try:
             return await super().execute_with_timeout(sql_query, timeout, fetch)
-        except (QueryTimeoutError, asyncio.CancelledError):
-            # The worker thread outlives the wait, so the statement is stopped there
-            stop.event.set()
-            raise
         finally:
+            # A worker thread can outlive the wait, so its statement is stopped there
+            stop.event.set()
             _STATEMENT_STOP.reset(tokens[1])
             _STATEMENT_TIMEOUT.reset(tokens[0])
 

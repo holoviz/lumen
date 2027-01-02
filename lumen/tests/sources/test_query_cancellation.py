@@ -18,7 +18,9 @@ pytest.importorskip("sqlalchemy")
 from sqlalchemy import event
 
 from lumen.sources.base import QueryTimeoutError
-from lumen.sources.sqlalchemy import _STATEMENT_TIMEOUT, SQLAlchemySource
+from lumen.sources.sqlalchemy import (
+    _STATEMENT_STOP, _STATEMENT_TIMEOUT, SQLAlchemySource, _Stop,
+)
 
 
 def block(delay: float | threading.Event) -> None:
@@ -292,6 +294,15 @@ class Ticks:
                 return True
         return False
 
+    def stopped_sync(self) -> bool:
+        """Whether the statement stops calling tick() within a second, from sync code."""
+        for _ in range(20):
+            before = self.count
+            time.sleep(0.05)
+            if self.count == before:
+                return True
+        return False
+
 
 def sqlite_source(url: str, functions: dict) -> SQLAlchemySource:
     # One pooled connection, so the query after an interrupted one reuses its connection
@@ -322,15 +333,45 @@ async def test_sqlite_stops_a_statement_that_times_out(tmp_path, fetch, database
     assert source.cancels_queries
 
 
-def test_sqlite_stops_a_statement_past_its_deadline_from_sync_code(tmp_path):
+@pytest.mark.parametrize('database', ['file', 'memory'])
+def test_sqlite_stops_a_statement_past_its_deadline_from_sync_code(tmp_path, database):
     ticks = Ticks()
-    source = sqlite_source(f"sqlite:///{tmp_path / 'db.sqlite'}", {'tick': ticks})
+    url = f"sqlite:///{tmp_path / 'db.sqlite'}" if database == 'file' else 'sqlite://'
+    source = sqlite_source(url, {'tick': ticks})
     with pytest.raises(QueryTimeoutError):
         source.execute_with_deadline(ENDLESS, 0.2)
-    count = ticks.count
-    time.sleep(0.2)
-    assert ticks.count == count
+    assert ticks.count and ticks.stopped_sync()
     assert list(source.execute('SELECT 1 AS a')['a']) == [1]
+
+
+def test_sqlite_passes_other_errors_through(tmp_path):
+    source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
+    with pytest.raises(Exception, match='no such table') as info:
+        source.execute_with_deadline('SELECT * FROM missing', 5)
+    assert not isinstance(info.value, QueryTimeoutError)
+
+
+def test_a_connection_closed_while_stoppable_keeps_the_original_error(tmp_path):
+    source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
+    token = _STATEMENT_STOP.set(_Stop(5))
+    try:
+        with source._engine.connect() as connection:
+            with pytest.raises(ValueError, match='original'):
+                with source._stoppable(connection):
+                    connection.connection.driver_connection.close()
+                    raise ValueError('original')
+            connection.invalidate()
+    finally:
+        _STATEMENT_STOP.reset(token)
+
+
+def test_only_a_pysqlite_source_cancels_queries(tmp_path):
+    source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
+    assert source.cancels_queries
+    with patch.object(source._engine.dialect, 'driver', 'aiosqlite'):
+        assert not source.cancels_queries
+    source.close()
+    assert not source.cancels_queries
 
 
 async def test_sqlite_stops_the_statement_of_a_cancelled_query(tmp_path):
@@ -347,13 +388,13 @@ async def test_sqlite_stops_the_statement_of_a_cancelled_query(tmp_path):
 
 
 async def test_stopping_a_sqlite_statement_leaves_a_parallel_query_running(tmp_path):
-    ticks, gate = Ticks(), threading.Event()
+    ticks, gate, started = Ticks(), threading.Event(), threading.Event()
     source = SQLAlchemySource(url=f"sqlite:///{tmp_path / 'db.sqlite'}")
 
     @event.listens_for(source._engine, 'connect')
     def register(connection, record):
         connection.create_function('tick', 0, ticks)
-        connection.create_function('gate', 0, lambda: gate.wait(10))
+        connection.create_function('gate', 0, lambda: started.set() or gate.wait(10))
 
     # Waits inside the statement until the other query has been stopped, then runs on
     parallel = asyncio.ensure_future(source.execute_with_timeout(
@@ -361,6 +402,7 @@ async def test_stopping_a_sqlite_statement_leaves_a_parallel_query_running(tmp_p
         30,
     ))
     try:
+        assert await asyncio.to_thread(started.wait, 5)
         with pytest.raises(QueryTimeoutError):
             await source.execute_with_timeout(ENDLESS, 0.2)
         assert await ticks.stopped()
