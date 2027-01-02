@@ -1,6 +1,6 @@
 # Notebook API
 
-Reference for `lumen.read`, `Answer`, `source.check`, `lumen.notebook.testing`, spatial and gridded queries, front-end rendering and data sharing settings. For a step-by-step introduction, see [Ask questions in a notebook](../get-started/notebook.md).
+Reference for `lumen.read`, `Answer`, `Chat`, `source.check`, `lumen.notebook.testing`, spatial and gridded queries, front-end rendering and data sharing settings. For a step-by-step introduction, see [Ask questions in a notebook](../get-started/notebook.md).
 
 ## Look at the data first
 
@@ -27,7 +27,13 @@ An `Answer` renders as a card with the text, the chart, and collapsed SQL, Spec 
 | `error` | Why the question failed or cannot be answered |
 | `usage` | Tokens and, when the provider prices them, the cost of the answer's LLM calls, e.g. `answer.usage.input_tokens`; the card ends with a one-line summary |
 | `result` | The answer in the type asked for with `returns=`, see below |
-| `why` / `trace` | A summary and a list of steps. Each step records the tool, arguments, result, what it provided, seconds and SQL, if any |
+| `why` / `trace` | A summary and a list of steps. Each step records the tool, arguments, result, status, what it required and provided, seconds and SQL, if any |
+| `question` / `source` | The question asked and the Source it was asked of |
+| `cached` | Whether the answer came from the answer cache |
+| `truncated_at` | The row cap, when the data was cut at it |
+| `selection` | The rows picked on the chart, see [Ask about a point](#ask-about-a-point) |
+
+`answer.retry()`, `answer.refine()` and `answer.ask_about()` below have async forms, `aretry`, `arefine` and `aask_about`.
 
 While a question runs, one line under the cell shows the step it is on. Interrupt the kernel to stop a `source.ask(...)` or `chat.ask(...)`; Lumen cancels the question and its LLM calls. An awaited `aask` is cancelled like any other task.
 
@@ -42,10 +48,10 @@ answers = source.ask_many([
     "What is the average body mass by sex?",
 ], llm=Kilo())
 answers            # each question over its answer's card
-answers.to_frame() # one row per question: status, answer, SQL, seconds, tokens and cost
+answers.to_frame() # one row per question: question, status, value, sql, seconds, tokens and cost
 ```
 
-At most four questions are in flight at a time; `concurrency=` changes that, e.g. `concurrency=1` to stay under a provider's rate limit. A question asked twice is asked once. A question that fails comes back with `status="error"` without stopping the others, and interrupting the kernel cancels them all. `await source.aask_many(...)` is the async form. Each question is asked on its own, so use a [chat](../get-started/notebook.md#follow-up-in-a-chat) when one builds on another.
+At most four questions are in flight at a time; `concurrency=` changes that, e.g. `concurrency=1` to stay under a provider's rate limit. The frame also has a `result` column when you asked with `returns=`. A question asked twice is asked once. A question that fails comes back with `status="error"` without stopping the others, and interrupting the kernel cancels them all. `await source.aask_many(...)` is the async form. Each question is asked on its own, so use a [chat](../get-started/notebook.md#follow-up-in-a-chat) when one builds on another.
 
 ## Check the data
 
@@ -59,7 +65,7 @@ source.check("no penguin weighs under 2 kg")  # (2)!
 1. A SELECT returning the offending rows runs as written, with no LLM.
 2. A rule in plain language costs one LLM call, which writes that SELECT; `result.sql` holds it.
 
-The result is falsy when rows break the rule, so `assert source.check(...)` works in pytest and its failure message shows the rule, the query, the count and the first rows. `result.rows` holds up to 1,000 of them in the type the data was read in, and `result.raise_()` raises the same message outside pytest. Only read-only queries run. To keep a test free of LLM calls, paste the `result.sql` of a plain-language rule into the test.
+`table=` limits a plain-language rule to one table, whose query may read no other; a SELECT runs as written. The result is falsy when rows break the rule, so `assert source.check(...)` works in pytest and its failure message shows the rule, the query, the count and the first rows. `result.count` is how many rows break it and `result.rows` holds up to 1,000 of them in the type the data was read in, and `result.raise_()` raises the same message outside pytest. Only read-only queries run. To keep a test free of LLM calls, paste the `result.sql` of a plain-language rule into the test.
 
 ## Test code that asks
 
@@ -74,7 +80,7 @@ def test_penguins_in_2008():
     assert answer.result == 114
 ```
 
-`cassette` replays by default. Run once with `LUMEN_AI_RECORD=1` to record with the configured model or one you pass to `cassette(path, llm)`. Replay returns the recorded pydantic-ai responses in order. The tools still run locally, so the test needs its input data. A changed prompt or a missing response raises `MissingRecording`. Record older Lumen cassettes again. For separate recording and replay, use `with record(llm, path) as model:` and `ReplayModel(path)`.
+`cassette` replays by default. Run once with `LUMEN_AI_RECORD=1` to record with the configured model or one you pass to `cassette(path, llm)`. Replay matches each request to its recorded response, and plays repeated requests back in recorded order. The tools still run locally, so the test needs its input data. A changed prompt or a missing response raises `MissingRecording`. Record older Lumen cassettes again. For separate recording and replay, use `with record(llm, path) as model:` and `ReplayModel(path)`.
 
 Recording again replaces the file, so calls a changed prompt no longer makes do not linger; `record(llm, path, append=True)` keeps them. A cassette holds every response and the start of each prompt, and at the default `share="sample"` both can carry values from your data, such as sample rows. Check the file before committing it, or record with `cassette(path, preview=False)` to leave the prompts out (a replay miss then cannot name the closest call).
 
@@ -186,7 +192,7 @@ era5 = lumen.read(
 )
 ```
 
-`https://` URLs (Source Cooperative's `https://data.source.coop/...` among them) and public `s3://` and `gs://` buckets work; private buckets are not supported yet. Overture's `bbox` column lets the read skip the files outside the box, but a box still scans the release's file metadata, so expect about a minute.
+A remote Zarr store needs `pip install 'lumen[xarray]' fsspec aiohttp dask`. `https://` URLs (Source Cooperative's `https://data.source.coop/...` among them) and public `s3://` and `gs://` buckets work; private buckets are not supported yet. Overture's `bbox` column lets the read skip the files outside the box, but a box still scans the release's file metadata, so expect about a minute.
 
 ## Workflow
 
@@ -210,7 +216,7 @@ print(answer.plan.graph())       # dependencies between calls
 print(answer.plan.to_mermaid())  # the same graph as Mermaid text
 ```
 
-**Cache answers.** With `configure(cache=True)`, asking the same question of the same Source or Pipeline and model again returns the earlier answer straight away, marked "From the answer cache". The key covers the question, the data's columns, types, row counts and descriptions as Lumen last read them, the model settings, the row cap, the sharing settings and the requested result type. Lumen caches a source's metadata, so a file or database whose values change, or whose row count changes after the first question, is not noticed: call `lumen.notebook.clear_cache()` after such a change. Data you pass as a DataFrame or dict is read afresh for each question, so those answers are never cached. A cache hit gets its own pipeline and chart, so a filter added to one does not show in another. Retries are never cached. Up to 128 answers and 2,000,000 rows of their data are kept, oldest dropped first.
+**Cache answers.** With `configure(cache=True)`, asking the same question of the same Source or Pipeline and model again returns the earlier answer straight away, marked "From the answer cache". The key covers the question, the data's columns, types, row counts and descriptions as Lumen last read them, the model settings, the row cap, the sharing settings and the requested result type. Lumen caches a source's metadata, so a file or database whose values change, or whose row count changes after the first question, is not noticed until `source.clear_cache()`, `source.describe(...)` or a write through a Lumen source in this process, or `lumen.notebook.clear_cache()`, which empties the whole cache. Data you pass as a DataFrame or dict is read afresh for each question, so those answers are never cached, and neither are answers from a source whose changes Lumen cannot track (one with `cache_data=False`, a remote JSON file or a database other than DuckDB), from a model that is not a pydantic-ai model, or asked through a [cassette](#test-code-that-asks). A cache hit gets its own pipeline and chart, so a filter added to one does not show in another. Retries are never cached. Up to 128 answers and 2,000,000 rows of their data are kept, oldest dropped first.
 
 **Ask from a cell.** The `%%lumen` magic takes the source and the question; `{name}` fills in a variable:
 

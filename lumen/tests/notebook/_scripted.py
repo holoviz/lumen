@@ -1,3 +1,5 @@
+import copy
+
 from pydantic_ai.messages import (
     ModelResponse, TextPart, ToolCallPart, UserPromptPart,
 )
@@ -22,7 +24,8 @@ class Scripted:
     """A FunctionModel answering with the given responses in turn, keeping the prompts it was sent."""
 
     def __init__(self, *responses):
-        self.responses = list(responses)
+        # A copy, so a tool that changes the arguments it is given leaves the shared turns alone
+        self.responses = copy.deepcopy(list(responses))
         self.prompts: list[str] = []
         # Every request's whole message history, as sent
         self.requests: list[str] = []

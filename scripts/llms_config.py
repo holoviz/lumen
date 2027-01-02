@@ -40,9 +40,9 @@ answer.value, answer.sql, answer.data, answer.chart
 Things to remember when writing code with Lumen:
 
 - `ask` needs an LLM: pass `llm=`, set a provider key such as `OPENAI_API_KEY`, or call `lumen.notebook.configure(llm=...)`. `lumen.ai.llm.Kilo()` serves free models with no account. Without any of these, `ask` raises "No LLM provider found".
-- `pip install lumen` covers OpenAI, OpenAI-compatible providers (Ollama, Groq, OpenRouter, Kilo) and the coding CLIs. Anthropic, Google and Mistral need `lumen[ai-anthropic]`, `lumen[ai-google]` or `lumen[ai-mistralai]`; xarray, NetCDF and Zarr data need `lumen[xarray]`; maps want `lumen[geo]`.
+- `pip install lumen` covers OpenAI and OpenAI-compatible providers (Ollama, OpenRouter, Kilo); Groq needs `pydantic-ai-slim[groq]`. Anthropic, Google and Mistral need `lumen[ai-anthropic]`, `lumen[ai-google]` or `lumen[ai-mistralai]`; xarray, NetCDF and Zarr data need `lumen[xarray]`; maps want `lumen[geo]`.
 - `lumen.read` takes paths, URLs, DataFrames, pyarrow Tables, xarray Datasets, GeoDataFrames and DuckDB connections. A dict names the tables and puts them in one source, so a question can join them; a ready-made Source cannot go in the dict.
-- Check `answer.status` before using the result: "success", "error" (`answer.error` says why) or "unanswerable" (`answer.why` says what is missing).
+- Check `answer.status` before using the result: "success" or "error" (`answer.error` says why).
 - Queries run locally; prompts get schema and sample values. `lumen.notebook.configure(share="schema")` or `"none"` sends less, and `mask_pii=True` withholds personal-data columns.
 - An answer holds at most 1,000,000 rows; `answer.truncated_at` says when it was cut, and `lumen.notebook.configure(max_rows=...)` changes the cap.
 - In code that already runs an event loop, use `await source.aask(...)`. Follow-ups that build on earlier answers use `chat = source.chat()` and `chat.ask(...)`.
@@ -119,11 +119,21 @@ SECTIONS = {
             "Let people upload tables", "uploads: section, --upload-dir, Add data dialog and custom upload handlers",
         ),
     },
-    ("App and dashboards", "The FlowDash app that lumen serve opens."): {
-        "configuration/flowdash.md": (
-            "The FlowDash app", "lumen serve, sources, metrics, nodes, documents and embedding the app in your own",
+    ("Chat with data and documents", "Ask, check answers and citations, and work with documents."): {
+        "how-to/chat/check-an-answer.md": (
+            "Ask and check an answer", "Home and Explore, steps and retries, SQL and trace, refining, KPI cards and ratings",
         ),
-        "configuration/cli.md": ("Command line", "lumen serve options, including --documents"),
+        "how-to/chat/add-pdfs.md": ("Add PDFs to a project", "uploads, local folders and remote stores, background syncs, local OCR and semantic search"),
+        "how-to/chat/check-a-citation.md": ("Check a citation", "inline source numbers, the citation popover, the split PDF inspector and report comparisons"),
+        "how-to/chat/read-pdf-tables.md": ("Read tables from PDFs", "PDFTables extraction, verified cell citations, review and publishing tables to Data"),
+        "how-to/chat/documents-in-python.md": ("Ask about documents from Python", "DocumentAgentSession, JobQueue publishing, SyncJob and IndexedLibrary"),
+        "how-to/chat/decisions.md": ("Decide over the rows of a table", "yes/no, multiple-choice and scored questions per row with decide_rows or a Decide node"),
+    },
+    ("Dashboards and reports", "Build dashboards and reports from Lumen's nodes."): {
+        "how-to/dashboards/large-point-maps.md": (
+            "Plot hundreds of millions of points", "DatashaderLayer maps of every row and brushing them to filter the dashboard",
+        ),
+        "how-to/dashboards/reports.md": ("Write a report with live numbers", "prose filled from SQL and metric nodes, exports and scheduled sends"),
     },
     ("Share, permissions and deploy", "Access control, sign-in, hosted documents and cloud deployment."): {
         "how-to/share/access-rules.md": (
@@ -154,6 +164,16 @@ SECTIONS = {
         "how-to/extend/assistant.md": ("Customize the assistant", "agent_instructions, create_agent, dashboard_tools, Explore agent and AgentSession"),
         "how-to/extend/components.md": ("Add your own components", "component_libraries, __flowdash_agent_tools__ and the extension Copier template"),
         "how-to/extend/embed.md": ("Embed Lumen in your app", "build_routes, build_project_routes, url_prefix, mount and hosted PDF range routes"),
+    },
+    ("Concepts", "How Lumen relates to FlowDash and where queries run."): {
+        "concepts/lumen-and-flowdash.md": (
+            "Lumen and FlowDash", "what FlowDash provides, what Lumen adds, and what 2.0 removed from 1.x",
+        ),
+        "concepts/queries.md": ("Queries run where the data lives", "one query per view in the source's engine, when rows are fetched, row caps and query time limits"),
+    },
+    ("Reference", "The lumen command and the nodes dashboards are built from."): {
+        "reference/cli.md": ("Command line", "lumen serve and lumen run: every Lumen option, the common server options and exit codes"),
+        "reference/nodes.md": ("Lumen nodes", "every Lumen node's ports and config, previews, brushing, global filters and config checks"),
     },
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),
@@ -215,6 +235,8 @@ def _signature(obj) -> str:
 def api_list() -> str:
     """The notebook API, one line per function, method or attribute, from its docstrings."""
     # Deferred: the build-llms step reads this module without needing Lumen importable
+    import param
+
     import lumen
     import lumen.notebook
 
@@ -231,18 +253,19 @@ def api_list() -> str:
     groups = {
         "lumen": (lumen, ["read"]),
         "lumen.notebook": (lumen.notebook, ["ask", "aask", "ask_many", "aask_many", "chat", "configure", "clear_cache"]),
-        "Source": (Source, ["ask", "aask", "ask_many", "chat", "describe", "overview"]),
-        "Pipeline": (Pipeline, ["ask", "aask", "ask_many"]),
+        "Source": (Source, ["ask", "aask", "ask_many", "aask_many", "chat", "check", "describe", "overview"]),
+        "Pipeline": (Pipeline, ["ask", "aask", "ask_many", "aask_many"]),
         "Chat": (Chat, ["ask", "aask", "to_html", "to_notebook"]),
     }
     for owner, (obj, names) in groups.items():
         lines += [f"## {owner}", ""] + [entry(owner, name, inspect.getattr_static(obj, name)) for name in names] + [""]
     lines += ["## Answer", ""]
     lines += [f"- `Answer.{name}`: {_first_paragraph(Answer.param[name].doc)}" for name in sorted(Answer.param) if name != "name"]
-    methods = sorted(
-        name for name, obj in vars(Answer).items()
+    methods = sorted({
+        name for cls in Answer.__mro__[:Answer.__mro__.index(param.Parameterized)]
+        for name, obj in vars(cls).items()
         if not name.startswith("_") and (isinstance(obj, property) or inspect.isfunction(obj))
-    )
+    })
     lines += [entry("Answer", name, inspect.getattr_static(Answer, name)) for name in methods]
     return "\n".join(lines) + "\n"
 

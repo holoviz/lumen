@@ -49,9 +49,9 @@ STATE_HEADER = "[Dashboard now]"
 STATE_FENCE = re.compile(
     rf"\A{re.escape(STATE_HEADER)} [^\n]*\n<dashboard-(?P<nonce>[0-9a-f]{{32}})>\n.*\n</dashboard-(?P=nonce)>\Z", re.DOTALL,
 )
-# Anything in fenced text that reads as a fence marker, this block's or panel-flowdash's
-# ``<data-...>``, opening or closing, in any case and spacing.
-FENCE_MARKER = re.compile(r"<(?=\s*/?\s*(?:data|dashboard)-)", re.IGNORECASE)
+# Anything in fenced text that reads as a fence marker, this block's, the tables block's or
+# panel-flowdash's ``<data-...>``, opening or closing, in any case and spacing.
+FENCE_MARKER = re.compile(r"<(?=\s*/?\s*(?:data|dashboard|tables)-)", re.IGNORECASE)
 # What an earlier turn's state block becomes in the history, as the latest one supersedes it.
 STATE_STUB = "[The dashboard as it was at this turn; the latest user message has it as it is now.]"
 

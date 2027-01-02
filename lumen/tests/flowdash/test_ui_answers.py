@@ -35,6 +35,7 @@ QUESTIONS = {"count": "How many turbines? Show a KPI.", "capacity": "What is the
 SCRIPTS = {
     "count": [
         ToolCallPart("add_sql", {"source": "local", "name": "total", "sql": "SELECT COUNT(*) AS n FROM turbines"}),
+        ToolCallPart("load_tools", {"bundle": "kpis"}),
         ToolCallPart("add_kpi", {"data": "total", "name": "kpi", "label": "Turbine count"}),
         TextPart("There are three turbines."),
     ],

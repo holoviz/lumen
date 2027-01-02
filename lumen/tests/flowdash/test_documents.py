@@ -1110,3 +1110,89 @@ def test_closing_the_monitor_waits_for_a_query_in_flight():
     reader.join(5)
     closer.join(5)
     assert events == ["query done", "closed"]
+
+
+@pytest.fixture
+def chat_page(tmp_path, monkeypatch, require_document_chat):
+    """A signed-in page of a documents project with the private chat, in a Bokeh server session."""
+    from bokeh.server.contexts import BokehSessionContext
+    from bokeh.server.session import ServerSession
+    from bokeh.util.token import generate_jwt_token
+    from pydantic_ai.models.test import TestModel
+
+    from lumen.flowdash.project import load_project
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(pn.config, "authorize_callback", None)
+    monkeypatch.setattr("panel_flowdash.app.resolve_identity", lambda *a, **kw: Identity("bob", oauth_user="bob"))
+    monkeypatch.setattr("lumen.agent.local.resolve_model", lambda key: TestModel())
+    path = tmp_path / "flowdash.yaml"
+    path.write_text(yaml.safe_dump({
+        "general": {"admins": ["auth:alice"]},
+        "documents": {
+            "project_id": "reports", "storage": str(tmp_path / "private"), "image": "a" * 64,
+            "access": {"allow_users": ["alice", "bob"]}, "assistant_models": ["local:reports"],
+        },
+    }))
+    routes, _ = build_project_routes(
+        project=load_project(path), project_dir=tmp_path, agent_model="local:reports", db_path=tmp_path / "chat.db",
+    )
+    doc = Document()
+    server_session = ServerSession("doc-session", doc, IOLoop.current(), generate_jwt_token("doc-session"))
+    context = BokehSessionContext("doc-session", None, doc)
+    context._set_session(server_session)
+    context._request = SimpleNamespace(path="/", app_path="/", headers={}, cookies={}, arguments={})
+    doc._session_context = lambda: context
+    with set_curdoc(doc):
+        app = routes["/"]()
+    session = app.editor.context[DOCUMENT_SESSION]
+    assert session.chat is app.document_chat
+    assert doc.session_callbacks
+    try:
+        yield server_session, context, doc, app, session
+    finally:
+        app.editor.dispose()
+        app.store.close()
+
+
+@posix
+@pytest.mark.parametrize("chat_fails", [False, True])
+def test_a_destroyed_session_closes_its_document_chat_and_page(chat_page, chat_fails):
+    server_session, context, doc, app, session = chat_page
+    chat = session.chat
+    turns = chat.turns
+    closed = []
+    session.on_close = lambda: closed.append(True)
+    if chat_fails:
+        chat._cleanup.callback(Mock(side_effect=RuntimeError("chat cleanup failed")))
+
+    with patch.object(turns, "clear", wraps=turns.clear) as clear, \
+            patch.object(session.tables, "close", wraps=session.tables.close) as close_tables:
+        # Bokeh's order: destroy the session and its document, then run the document's destroy hooks.
+        server_session.destroy()
+        errors = []
+        for hook in doc.session_destroyed_callbacks:
+            try:
+                hook(context)
+            except RuntimeError as error:
+                errors.append(str(error))
+
+    assert errors == (["chat cleanup failed"] if chat_fails else [])
+
+    close_tables.assert_called_once_with()
+    clear.assert_called_with()
+    assert closed == [True]
+    assert session._closed and chat.session is None
+    assert session.chat is session.on_close is session.on_change is session._app is None
+
+
+@posix
+def test_closing_a_live_document_chat_stops_its_refresh(chat_page):
+    _, _, doc, app, session = chat_page
+    def refreshes():
+        return [cb for cb in doc.session_callbacks if getattr(cb, "period", None) == 2000]
+
+    assert len(refreshes()) == 1
+    session.close()
+    assert refreshes() == []
+    assert session.chat is None and app.document_chat.session is None

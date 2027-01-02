@@ -28,6 +28,11 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     free_threading.register(config)
+    # Timestamps line the captured log of a UI test up with its stall diagnostics and the browser's trace.
+    if config.getoption("--ui") and config.option.log_format is None:
+        config.option.log_format = "%(asctime)s.%(msecs)03d %(levelname)-8s %(name)s:%(filename)s:%(lineno)d %(message)s"
+        if config.option.log_date_format is None:
+            config.option.log_date_format = "%H:%M:%S"
     # Install the extensions once, before xdist starts its workers,
     # so they don't race to download them; on Windows the loser fails with
     # "Access is denied" moving the file into place.

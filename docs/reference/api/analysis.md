@@ -6,4 +6,5 @@ Base class for deterministic analyses, which a FlowDash Analysis node runs.
     options:
       show_root_heading: true
       show_source: false
-      members: true
+      members:
+        - Analysis

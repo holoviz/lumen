@@ -87,7 +87,12 @@ def test_duckdb_resolve_module_type():
     assert DuckDBSource.source_type == 'duckdb'
 
 
-def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypatch):
+@pytest.mark.parametrize("install, load, reload", [
+    ("INSTALL httpfs;", "LOAD httpfs;", "LOAD httpfs;"),
+    ("INSTALL h3 FROM community;", "LOAD h3;", "LOAD h3;"),
+    ('INSTALL "h3" FROM community;', 'LOAD "h3";', "LOAD h3;"),
+])
+def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypatch, install, load, reload):
     class MockCursor:
         def __init__(self):
             self.calls = []
@@ -100,7 +105,7 @@ def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypat
 
         def execute(self, sql):
             self.calls.append(sql)
-            if sql == "INSTALL httpfs;":
+            if sql == install:
                 raise duckdb.IOException("IO Error: Could not move file: Access is denied.")
 
     class MockConnection:
@@ -114,13 +119,135 @@ def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypat
     monkeypatch.setattr("lumen.sources.duckdb.sys.platform", "win32")
 
     with patch("lumen.sources.duckdb.duckdb.connect", return_value=connection):
-        DuckDBSource(uri=":memory:", tables={}, initializers=["INSTALL httpfs;", "LOAD httpfs;"])
+        DuckDBSource(uri=":memory:", tables={}, initializers=[install, load])
 
-    assert connection.cursor_instance.calls == [
-        "INSTALL httpfs;",
-        "LOAD httpfs;",
-        "LOAD httpfs;",
-    ]
+    assert connection.cursor_instance.calls == [install, reload, load]
+
+
+def test_duckdb_load_core_extension():
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.load_extension("json")
+    assert source.initializers == ['INSTALL "json";', 'LOAD "json";']
+    assert source.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
+
+
+@pytest.mark.parametrize("name", ["postgres", "sqlite3", "S3"])
+def test_duckdb_load_extension_alias_is_core(name):
+    source = DuckDBSource(uri=":memory:", tables={})
+    assert source._is_core_extension(name)
+
+
+def test_duckdb_load_community_extension_installs_from_community():
+    source = DuckDBSource(uri=":memory:", tables={})
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("h3")
+    assert [c.args[0] for c in run.call_args_list] == ['INSTALL "h3" FROM community;', 'LOAD "h3";']
+    assert source.initializers == ['INSTALL "h3" FROM community;', 'LOAD "h3";']
+
+
+def test_duckdb_load_extension_twice_is_a_noop():
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.load_extension("json")
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("json")
+    run.assert_not_called()
+    assert source.initializers == ['INSTALL "json";', 'LOAD "json";']
+
+
+@pytest.mark.parametrize("name", [
+    "h3; DROP TABLE t", "", "1abc", "h3 FROM community", 'h3"', "h-3", None, b"json",
+    "json\n", "a\u00e9", "a\u4e2d", "\u212aelvin", "\u017fpatial",
+])
+def test_duckdb_load_extension_rejects_invalid_name(name):
+    source = DuckDBSource(uri=":memory:", tables={})
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        with pytest.raises(ValueError, match="is not a DuckDB extension name"):
+            source.load_extension(name)
+    run.assert_not_called()
+    assert source.initializers == []
+
+
+@pytest.mark.parametrize("init", ['INSTALL "json;', 'INSTALL json";', "INSTALL json\n;x", "INSTALL \u212a;"])
+def test_duckdb_load_extension_ignores_a_malformed_initializer(init):
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.initializers = [init]
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("json")
+    assert [c.args[0] for c in run.call_args_list] == ['INSTALL "json";', 'LOAD "json";']
+
+
+def test_duckdb_load_extension_skips_one_an_initializer_loads():
+    source = DuckDBSource(uri=":memory:", tables={}, initializers=["INSTALL json;", "LOAD json;"])
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("JSON")
+    run.assert_not_called()
+    assert source.initializers == ["INSTALL json;", "LOAD json;"]
+
+
+@pytest.mark.parametrize("name", ["json", "h3"])
+def test_duckdb_load_extension_after_lock_down_raises(tmp_path, name):
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.lock_down([tmp_path])
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        with pytest.raises(RuntimeError, match="locked down. Load extensions before lock_down"):
+            source.load_extension(name)
+    run.assert_not_called()
+    assert source.initializers == []
+    settings = source.execute(
+        "SELECT current_setting('allow_community_extensions') AS community, "
+        "current_setting('allow_unsigned_extensions') AS unsigned, "
+        "current_setting('enable_external_access') AS external, "
+        "current_setting('lock_configuration') AS locked"
+    ).iloc[0].tolist()
+    assert settings == [False, False, False, True]
+
+
+def test_duckdb_load_extension_on_a_derived_source_after_lock_down_raises(tmp_path, duckdb_source):
+    table = duckdb_source.get_tables()[0]
+    derived = duckdb_source.create_sql_expr_source({"derived": f"SELECT * FROM {table}"})
+    duckdb_source.lock_down([tmp_path])
+    with pytest.raises(RuntimeError, match="locked down"):
+        derived.load_extension("json")
+
+
+def test_duckdb_loaded_extension_survives_lock_down(tmp_path):
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.load_extension("json")
+    source.lock_down([tmp_path])
+    assert source.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
+
+
+def test_duckdb_loaded_extension_is_kept_by_a_source_on_a_new_connection(duckdb_source):
+    duckdb_source.load_extension("json")
+    derived = duckdb_source.create_sql_expr_source({"derived": "SELECT 1 AS a"}, uri=":memory:")
+    assert derived._connection is not duckdb_source._connection
+    assert derived.initializers == duckdb_source.initializers
+    assert derived.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
+
+
+def test_duckdb_load_spatial_sets_axis_order():
+    source = DuckDBSource(uri=":memory:", tables={})
+    with (
+        patch.object(DuckDBSource, "_is_core_extension", return_value=True),
+        patch.object(source, "_connection") as connection,
+        patch.object(DuckDBSource, "_locked_down", return_value=False),
+        patch.object(DuckDBSource, "_set_axis_order") as axis_order,
+    ):
+        source.load_extension("spatial")
+    executed = [c.args[0] for c in connection.cursor.return_value.__enter__.return_value.execute.call_args_list]
+    assert executed == ['INSTALL "spatial";', 'LOAD "spatial";']
+    axis_order.assert_called_once()
+
+
+def test_duckdb_load_h3_extension_from_community(tmp_path):
+    source = DuckDBSource(uri=":memory:", tables={})
+    try:
+        source.load_extension("h3")
+    except (duckdb.IOException, duckdb.HTTPException) as e:
+        pytest.skip(f"DuckDB community extensions are unreachable: {e}")
+    source.lock_down([tmp_path])
+    cell = source.execute("SELECT h3_latlng_to_cell(37.77, -122.41, 7) AS cell").iloc[0, 0]
+    assert cell == 608692970719281151
 
 
 def test_duckdb_get_tables(duckdb_source, source_tables):

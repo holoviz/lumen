@@ -1,11 +1,25 @@
 from types import SimpleNamespace
 
+import panel as pn
+
 from panel_flowdash import MemoryAssetStore
 from panel_flowdash.auth import Identity
 
 from lumen.flowdash import SOURCES_KEY
 from lumen.flowdash.project import PROJECT_FILE, load_project
 from lumen.flowdash.uploads import UPLOADS_KEY, Uploads
+
+
+def stop_ui_servers():
+    """
+    Stop the servers a UI test started and forget every session they served.
+
+    A server skips destroying a session while one of its callbacks is still
+    running, which leaves the session's pages registered. Panel syncs every
+    registered page with its global busy state, so a later test would patch
+    the document of a session whose server is gone.
+    """
+    pn.state.reset()
 
 
 def make_project(tmp_path, yaml_text, source, context=None):

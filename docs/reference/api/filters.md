@@ -1,6 +1,6 @@
 # Filters
 
-Filters that narrow a pipeline, used in YAML specs and Python.
+Filters that narrow a pipeline, used from Python.
 
 ::: lumen.filters
     options:

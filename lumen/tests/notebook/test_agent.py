@@ -2638,7 +2638,7 @@ def _filtered_answer(source):
     )
     return answer_module.Answer(
         _backend=AgentBackend(Scripted().model, source, None), pipeline=pipeline, question="Orders?",
-        spec=dict(SPEC), result=[{"amount": [10]}], status="success",
+        spec=copy.deepcopy(SPEC), result=[{"amount": [10]}], status="success",
     )
 
 

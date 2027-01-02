@@ -47,6 +47,7 @@ from lumen.flowdash.metrics import (
     METRICS_KEY, Dimension, Measure, Metric,
 )
 from lumen.sources.duckdb import DuckDBSource
+from lumen.tests.agent._helpers import reachable, with_loads
 
 pytestmark = pytest.mark.filterwarnings("ignore:reference already known")
 
@@ -116,9 +117,8 @@ async def test_row_map_offered_when_embed_and_project_is_available(penguin_sessi
         agent = create_agent(model, dashboard_tools=None if kind == "all" else kind)
     await agent.run("What can you do?", deps=penguin_session.deps)
     [info] = seen
-    tools = {t.name for t in info.function_tools}
-    assert "add_row_map" in tools
-    assert assistant.ROW_MAP_INSTRUCTIONS.strip() in info.instructions
+    assert "add_row_map" in reachable(info)
+    assert assistant.ROW_MAP_DESCRIPTION in info.instructions
 
 
 @pytest.mark.parametrize("kind", ["data", "layout", "explore"])
@@ -818,7 +818,7 @@ def _explains_columns_and_exploratory(columns: list[str]) -> Check:
 
 async def test_scenario_clusters_of_penguins_with_fake_model():
     cols = ["bill_length_mm", "bill_depth_mm", "flipper_length_mm", "body_mass_g"]
-    model, requests = _scripted(
+    model, requests = _scripted(*with_loads(
         ("list_tables", {}),
         ("add_sql", {
             "source": "data",
@@ -840,7 +840,7 @@ async def test_scenario_clusters_of_penguins_with_fake_model():
             "bill_depth_mm, flipper_length_mm and body_mass_g, coloured by species. "
             "Treat the map as exploratory: distances and cluster sizes are not meaningful."
         ),
-    )
+    ))
     scenario = Scenario(
         name="penguin_clusters",
         theme="charts",
@@ -858,15 +858,16 @@ async def test_scenario_clusters_of_penguins_with_fake_model():
     result = await run_scenario(scenario, model)
     assert result.error is None
     assert result.turns[0].verdict == "did", [(c.id, c.passed, c.reason) for c in result.turns[0].checks]
-    # Verify the model actually saw add_row_map and its instructions.
-    _, first_info = requests[0]
-    assert "add_row_map" in {t.name for t in first_info.function_tools}
-    assert "add_row_map" in first_info.instructions
+    # Verify the model could load add_row_map and then saw it and its instructions.
+    first, loaded = requests[0][1], requests[3]
+    assert "add_row_map" in reachable(first)
+    assert "add_row_map" in {t.name for t in loaded[1].function_tools}
+    assert assistant.ROW_MAP_INSTRUCTIONS.strip()[:80] in str(loaded[0])
 
 
 async def test_scenario_outliers_of_turbines_with_auto_columns_and_row_key():
     expected_cols = ["t_state", "p_year", "p_tnum", "p_cap", "t_manu", "t_cap", "t_hh", "xlong", "ylat"]
-    model, _ = _scripted(
+    model, _ = _scripted(*with_loads(
         ("list_tables", {}),
         ("add_sql", {
             "source": "data",
@@ -885,7 +886,7 @@ async def test_scenario_outliers_of_turbines_with_auto_columns_and_row_key():
             "(with case_id as the row key). This map is exploratory: distances and "
             "cluster sizes are not meaningful."
         ),
-    )
+    ))
     session = AgentSession(fixture_source("turbines"), model, agent=scenario_agent(model))
     try:
         before = session.graph()
@@ -916,7 +917,7 @@ async def test_scenario_row_map_in_explore_with_fake_model(tmp_path):
     source_ref = next(iter(bound_sources(session.ops.editor)))
     cols = ["bill_length_mm", "bill_depth_mm", "flipper_length_mm", "body_mass_g"]
 
-    model, requests = _scripted(
+    model, requests = _scripted(*with_loads(
         ("list_tables", {}),
         ("add_sql", {
             "source": source_ref,
@@ -939,7 +940,7 @@ async def test_scenario_row_map_in_explore_with_fake_model(tmp_path):
             "flipper_length_mm and body_mass_g, coloured by species. Distances and cluster "
             "sizes are exploratory and not meaningful."
         ),
-    )
+    ))
     try:
         agent = session.factory_agent("explore", "test", None)
         with agent.override(model=model):

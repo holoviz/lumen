@@ -16,6 +16,7 @@ from lumen.flowdash import (
     METRIC_ID, SOURCE_ID, SQL_ID, bound_sources,
 )
 from lumen.flowdash.app import build_routes
+from lumen.tests.agent._helpers import with_loads
 
 TOTALS = 'SELECT category, SUM(amount) AS total FROM "{table}" GROUP BY category'
 
@@ -228,13 +229,13 @@ BAR = {"mark": "bar", "encoding": {"x": {"field": "category", "type": "nominal"}
 
 
 async def test_explore_can_show_a_kpi_without_editing_the_dashboard(explore_app):
-    explore_app.script(
+    explore_app.script(*with_loads(
         ("add_sql", {"source": _source(explore_app), "name": "totals", "sql": explore_app.totals}),
         ("add_kpi", {"data": "totals", "name": "categories", "aggregate": "count"}),
         "Done.",
-    )
+    ))
     run = await explore_app.ask("Show the number of categories as a KPI")
-    assert "= 2." in results(explore_app.requests)["call-2"]
+    assert "= 2." in results(explore_app.requests)["call-3"]
     assert explore_app.explorations.exploration().leaves(run) == ["categories"]
     assert explore_app.ops.nodes() == []
 
@@ -270,16 +271,16 @@ def metric_app(tmp_path):
 
 
 async def test_explore_builds_on_a_dashboard_metric_and_copies_an_earlier_one(metric_app):
-    metric_app.script(
+    metric_app.script(*with_loads(
         ("add_metric", {"metric": "revenue", "name": "by_category", "measures": ["orders"]}),
         ("add_metric", {"metric": "revenue", "name": "orders", "measures": ["orders"], "dimensions": ["category"]}),
         "Done.",
-    )
+    ))
     first = await metric_app.ask("Count the orders per category")
-    refused, placed = (results(metric_app.requests)[f"call-{n}"] for n in (1, 2))
-    metric_app.script(("add_metric", {"metric": "revenue", "name": "orders", "measures": ["orders"]}), "Done.")
+    refused, placed = (results(metric_app.requests)[f"call-{n}"] for n in (2, 3))
+    metric_app.script(*with_loads(("add_metric", {"metric": "revenue", "name": "orders", "measures": ["orders"]}), "Done."))
     await metric_app.ask("Only the total count")
-    changed = results(metric_app.requests)["call-1"]
+    changed = results(metric_app.requests)["call-2"]
 
     ex = metric_app.explorations
     assert refused.startswith("Refused: 'by_category' is a node of the dashboard") and "under another name" in refused
@@ -293,15 +294,15 @@ async def test_explore_builds_on_a_dashboard_metric_and_copies_an_earlier_one(me
 
 
 async def test_explore_places_text_in_the_feed_without_a_layout(explore_app):
-    explore_app.script(
+    explore_app.script(*with_loads(
         ("add_text", {"kind": "heading", "name": "title", "text": "Sales", "size": "Title", "position": "top"}),
         ("add_text", {"kind": "markdown", "name": "note", "text": "Paid only.", "before": "nowhere"}),
         ("add_text", {"kind": "markdown", "name": "plain", "text": "No layout."}),
         "Done.",
-    )
+    ))
     await explore_app.ask("Title it")
     shown = results(explore_app.requests)
     skipped = " Explore shows it in the feed, so position, before and after do not apply."
-    assert shown["call-1"] == "Placed heading 'title'." + skipped
-    assert shown["call-2"] == "Placed markdown 'note'." + skipped
-    assert shown["call-3"] == "Placed markdown 'plain'."
+    assert shown["call-2"] == "Placed heading 'title'." + skipped
+    assert shown["call-3"] == "Placed markdown 'note'." + skipped
+    assert shown["call-4"] == "Placed markdown 'plain'."
