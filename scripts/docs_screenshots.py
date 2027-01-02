@@ -44,7 +44,7 @@ PENGUINS_URL = "https://datasets.holoviz.org/penguins/v1/penguins.csv"
 
 VIEWPORT = {"width": 1440, "height": 900}
 DEVICE_SCALE = 2
-FORBIDDEN_PORTS = frozenset({5070, 5080, 5081, 5090, 5097})
+FORBIDDEN_PORTS = frozenset({5070, 5080, 5081, 5090, 5097, 5098})
 BROWSER_ARGS = [
     "--use-angle=swiftshader",
     "--enable-unsafe-swiftshader",
@@ -1274,6 +1274,8 @@ def _doc_files(page: Path, target: Path) -> dict[str, Path]:
     text = page.read_text(encoding="utf-8")
     written = {}
     for indent, title, body in re.findall(r'^( *)```\w+ title="([^"]+)"\n(.*?)^\1```', text, re.M | re.S):
+        if Path(title).name != title:
+            raise ValueError(f"Code block title {title!r} is not a plain file name")
         lines = [line[len(indent):] for line in body.splitlines()]
         path = target / title
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1326,6 +1328,8 @@ def _capture_ship_map(browser: Browser, cfg: CaptureConfig, section_dir: Path) -
                 page.get_by_text("Box", exact=True).click()
                 expect(canvas).to_have_attribute("data-selection-tool", "box")
                 box = canvas.bounding_box()
+                if box is None:
+                    raise RuntimeError("The map canvas is not visible")
                 x, y = box["x"] + box["width"] * 0.55, box["y"] + box["height"] * 0.35
                 page.mouse.move(x, y)
                 page.mouse.down()
@@ -1361,7 +1365,10 @@ class _WebhookSink:
         self.url = f"http://127.0.0.1:{self._server.server_port}/hook"
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
-    def close(self):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
         self._server.shutdown()
         self._server.server_close()
 
@@ -1371,8 +1378,7 @@ def _capture_reports(browser: Browser, cfg: CaptureConfig, section_dir: Path) ->
     written: list[Path] = []
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    sink = _WebhookSink()
-    with tempfile.TemporaryDirectory() as tmp:
+    with _WebhookSink() as sink, tempfile.TemporaryDirectory() as tmp:
         # A copy, since schedules are kept in the project's .flowdash folder.
         project = Path(tmp) / "nyc_flights"
         shutil.copytree(NYC_FLIGHTS, project, ignore=shutil.ignore_patterns("dashboards.db", ".flowdash", "uploads"))
@@ -1392,53 +1398,50 @@ def _capture_reports(browser: Browser, cfg: CaptureConfig, section_dir: Path) ->
             "--basic-auth", "demo_users.json", "--cookie-secret", secrets.token_urlsafe(32),
             "--port", str(port), "--address", "127.0.0.1",
         ]
-        try:
-            with launch_server(cmd, cwd=project, url=f"{base}/", env=env):
-                cookies = _basic_auth_cookies(browser, base, "ana", "ana-demo")
-                ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light")
+        with launch_server(cmd, cwd=project, url=f"{base}/", env=env):
+            cookies = _basic_auth_cookies(browser, base, "ana", "ana-demo")
+            ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme="light")
+            ctx.add_cookies(cookies)
+            page = ctx.new_page()
+            _import_dashboard(page, base, files["departures-brief.yaml"])
+            page.wait_for_timeout(6000)
+            page.get_by_role("button", name=re.compile("More actions", re.I)).first.click()
+            page.get_by_role("menuitem", name=re.compile("Create report from this dashboard")).click()
+            page.get_by_role("dialog").get_by_role("button", name="Create report").click()
+            expect(page).to_have_url(re.compile(r"/asset/.*\?edit=true"), timeout=60_000)
+            report_url = page.url.split("?")[0]
+
+            page.goto(f"{base}/admin/schedules", wait_until="domcontentloaded")
+            page.get_by_role("button", name=re.compile("New schedule", re.I)).first.click()
+            dialog = page.get_by_role("dialog")
+            dialog.get_by_role("combobox").first.click()
+            page.get_by_role("option", name=re.compile(r"Departures in brief report \(report\)")).click()
+            dialog.get_by_role("combobox").nth(4).click()
+            page.get_by_role("option", name="Webhook ops").click()
+            dialog.get_by_role("button", name="Save schedule").click()
+            page.get_by_role("button", name="Send now").first.click()
+            page.get_by_text("Sent now").first.wait_for(timeout=120_000)
+            if not sink.posts or "336,776" not in sink.posts[-1]["text"]:
+                raise RuntimeError("The webhook did not receive the report")
+            ctx.close()
+
+            for scheme in ("light", "dark"):
+                ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme)
                 ctx.add_cookies(cookies)
                 page = ctx.new_page()
-                _import_dashboard(page, base, files["departures-brief.yaml"])
-                page.wait_for_timeout(6000)
-                page.get_by_role("button", name=re.compile("More actions", re.I)).first.click()
-                page.get_by_role("menuitem", name=re.compile("Create report from this dashboard")).click()
-                page.get_by_role("dialog").get_by_role("button", name="Create report").click()
-                expect(page).to_have_url(re.compile(r"/asset/.*\?edit=true"), timeout=60_000)
-                report_url = page.url.split("?")[0]
+                page.goto(f"{report_url}?edit=true", wait_until="domcontentloaded")
+                page.get_by_text("26,581").first.wait_for(timeout=60_000)
+                page.locator(".vega-embed").first.wait_for(timeout=60_000)
+                _apply_scheme(page, scheme)
+                page.wait_for_timeout(2000)
+                written.append(save_webp(page, section_dir / f"report-view-{scheme}.webp", cfg.quality))
 
                 page.goto(f"{base}/admin/schedules", wait_until="domcontentloaded")
-                page.get_by_role("button", name=re.compile("New schedule", re.I)).first.click()
-                dialog = page.get_by_role("dialog")
-                dialog.get_by_role("combobox").first.click()
-                page.get_by_role("option", name=re.compile(r"Departures in brief report \(report\)")).click()
-                dialog.get_by_role("combobox").nth(4).click()
-                page.get_by_role("option", name="Webhook ops").click()
-                dialog.get_by_role("button", name="Save schedule").click()
-                page.get_by_role("button", name="Send now").first.click()
-                page.get_by_text("Sent now").first.wait_for(timeout=120_000)
-                if not sink.posts or "336,776" not in sink.posts[-1]["text"]:
-                    raise RuntimeError("The webhook did not receive the report")
+                page.get_by_text("Sent now").first.wait_for(timeout=60_000)
+                _apply_scheme(page, scheme)
+                page.wait_for_timeout(1500)
+                written.append(save_webp(page, section_dir / f"report-schedules-{scheme}.webp", cfg.quality))
                 ctx.close()
-
-                for scheme in ("light", "dark"):
-                    ctx = browser.new_context(viewport=VIEWPORT, device_scale_factor=DEVICE_SCALE, color_scheme=scheme)
-                    ctx.add_cookies(cookies)
-                    page = ctx.new_page()
-                    page.goto(f"{report_url}?edit=true", wait_until="domcontentloaded")
-                    page.get_by_text("26,581").first.wait_for(timeout=60_000)
-                    page.locator(".vega-embed").first.wait_for(timeout=60_000)
-                    _apply_scheme(page, scheme)
-                    page.wait_for_timeout(2000)
-                    written.append(save_webp(page, section_dir / f"report-view-{scheme}.webp", cfg.quality))
-
-                    page.goto(f"{base}/admin/schedules", wait_until="domcontentloaded")
-                    page.get_by_text("Sent now").first.wait_for(timeout=60_000)
-                    _apply_scheme(page, scheme)
-                    page.wait_for_timeout(1500)
-                    written.append(save_webp(page, section_dir / f"report-schedules-{scheme}.webp", cfg.quality))
-                    ctx.close()
-        finally:
-            sink.close()
     return written
 
 

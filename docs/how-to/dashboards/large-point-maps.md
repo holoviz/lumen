@@ -8,7 +8,7 @@
 <p class="lead">Draw every row of a large table on a map with FlowDash's <code>DatashaderLayer</code>, then brush a region or a chart and let the counts and charts beside it follow.</p>
 
 !!! info "Before you start"
-    Install the points extra, `pip install "panel-flowdash[points]"`, and set `FLOWDASH_DATASHADER_BUNDLE` to the datashader-js bundle the browser runs. FlowDash's [Brush a large point map](https://panel-extensions.github.io/panel-flowdash/how-to/link-selections/#brush-a-large-point-map) says how to build it. The basemap needs an internet connection and the browser needs WebGL.
+    Install the points extra, `pip install "panel-flowdash[points]"`, and set `FLOWDASH_DATASHADER_BUNDLE` to the datashader-js bundle the browser runs. Use only a trusted build, since the browser runs it. FlowDash's [Brush a large point map](https://panel-extensions.github.io/panel-flowdash/how-to/link-selections/#brush-a-large-point-map) says how to build it. The basemap needs an internet connection and the browser needs WebGL.
 
 ## Make a sample table
 
@@ -73,7 +73,7 @@ def ship_positions(config):
 __flowdash_components__ = {"Sources/ship_positions": ship_positions}
 ```
 
-The key holds the file's modification time and size, so a new file loads afresh. `lumen serve` takes no component libraries, so serve the app from a short script with `build_routes` (see [Embed Lumen in your app](../extend/embed.md)):
+The key holds the file's modification time and size, so a new file loads afresh. `lumen serve` takes no component libraries, so serve the app from a short script with `build_routes` (see [Embed Lumen in your app](../extend/embed.md)). The map reads `ships.parquet` through the component; passing the file to `build_routes` as well puts it in **Data** and **Ask**:
 
 ```python title="serve.py"
 import panel as pn
@@ -172,7 +172,7 @@ Links need no edges between the views: FlowDash links every view fed from the sa
 
 ## Set the memory cap
 
-The server keeps the map's columns in memory: 4 bytes a row for float32 coordinates, 32-bit numbers and categories, and 8 for other numbers and dates. The sample's `lon`, `lat`, `kind` and `speed` take 16 bytes a row, 160 MB for 10 million rows. A map may hold 4 GiB by default. Above that, or below a cap you set, the map refuses to load and says *Point columns exceed the memory cap. Filter the source or project fewer columns.* Raise the cap with `FLOWDASH_DATASHADER_MAX_BYTES` before starting the server:
+The server keeps the map's columns in memory: 4 bytes a row for float32 coordinates, 32-bit numbers and categories, and 8 for other numbers and dates. The sample's `lon`, `lat`, `kind` and `speed` take 16 bytes a row once loaded, 160 MB for 10 million rows. The check before loading counts more: DuckDB reads the Parquet file's `kind` as text, not as a category, so the sample needs a cap of about 230 MB. A map may hold 4 GiB by default. Above that cap, or above a cap you set, the map refuses to load and says *Point columns exceed the memory cap. Filter the source or project fewer columns.* Raise the cap with `FLOWDASH_DATASHADER_MAX_BYTES` before starting the server:
 
 ```bash
 export FLOWDASH_DATASHADER_MAX_BYTES=10e9

@@ -26,7 +26,7 @@ A report's text blocks hold `{{ node.port }}` placeholders that show the current
 - `{{#each by_origin.result}} ... {{/each}}` repeats its text for each row, with `{{ .origin }}` for a column. Add `limit=5` after the output to stop after five rows.
 - A format spec after a colon formats a number: `{{ totals.result.on_time_rate:.1% }}` shows `78.5%`.
 
-A table node's `pipeline` is a query, not data, so it shows nothing in text. Add a SQL node or a metric node for each total or ranking the prose needs. Save this dashboard as `departures-brief.yaml`:
+A table node's `pipeline` gives the table's raw rows, and `{{ node.pipeline }}` on its own prints `Pipeline` rather than a number. Add a SQL node or a metric node for each total, share or ranking the prose needs. Save this dashboard as `departures-brief.yaml`:
 
 ```yaml title="departures-brief.yaml"
 flowdash: 1
@@ -95,7 +95,7 @@ pip install "panel-flowdash[export,pdf]"
 
 ## Send it on a schedule
 
-Schedules send a dashboard or report by email or webhook, or when a value crosses a threshold. Set up a channel in the project file's `delivery:` section. A webhook's URL must come from an environment variable whose name starts with `FLOWDASH_WEBHOOK_`:
+Schedules send a dashboard or report by email or webhook, or when a value crosses a threshold. Set up a channel by adding a `delivery:` section to the example's `flowdash.yaml`, next to its `permissions:` and `metrics:`. A webhook's URL must come from an environment variable whose name starts with `FLOWDASH_WEBHOOK_`:
 
 ```yaml title="flowdash.yaml"
 delivery:
