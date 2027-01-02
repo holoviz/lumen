@@ -247,7 +247,7 @@ Metrics live in `flowdash.yaml`, are checked when the app starts and are used by
 <p class="lumen-sub">Pick your model, point Lumen at a file, folder, URL or connection string, and open Ask.</p>
 
 !!! info "Lumen 1.x"
-    The `lumen-ai serve` explorer and YAML dashboards are documented in the [1.x docs](https://lumen.holoviz.org/en/docs/1.4.0/). [Moving from 1.x](configuration/flowdash.md#whats-removed-in-20) lists what changed.
+    The `lumen-ai serve` explorer and YAML dashboards are documented in the [1.x docs](https://lumen.holoviz.org/en/docs/1.4.0/). [Moving from 1.x](concepts/lumen-and-flowdash.md#whats-removed-in-20) lists what changed.
 
 Until Lumen 2.0 is released, `pip install lumen` gets 1.x. Lumen 2.0 also needs an unreleased panel-flowdash, which builds its components with esbuild, so install both from git with Node.js and `esbuild` on your `PATH`:
 
