@@ -119,11 +119,21 @@ SECTIONS = {
             "Let people upload tables", "uploads: section, --upload-dir, Add data dialog and custom upload handlers",
         ),
     },
-    ("App and dashboards", "The FlowDash app that lumen serve opens."): {
-        "configuration/flowdash.md": (
-            "The FlowDash app", "lumen serve, sources, metrics, nodes, documents and embedding the app in your own",
+    ("Chat with data and documents", "Ask, check answers and citations, and work with documents."): {
+        "how-to/chat/check-an-answer.md": (
+            "Ask and check an answer", "Home and Explore, steps and retries, SQL and trace, refining, KPI cards and ratings",
         ),
-        "configuration/cli.md": ("Command line", "lumen serve options, including --documents"),
+        "how-to/chat/add-pdfs.md": ("Add PDFs to a project", "uploads, local folders and remote stores, background syncs, local OCR and semantic search"),
+        "how-to/chat/check-a-citation.md": ("Check a citation", "inline source numbers, the citation popover, the split PDF inspector and report comparisons"),
+        "how-to/chat/read-pdf-tables.md": ("Read tables from PDFs", "PDFTables extraction, verified cell citations, review and publishing tables to Data"),
+        "how-to/chat/documents-in-python.md": ("Ask about documents from Python", "DocumentAgentSession, JobQueue publishing, SyncJob and IndexedLibrary"),
+        "how-to/chat/decisions.md": ("Decide over the rows of a table", "yes/no, multiple-choice and scored questions per row with decide_rows or a Decide node"),
+    },
+    ("Dashboards and reports", "Build dashboards and reports from Lumen's nodes."): {
+        "how-to/dashboards/large-point-maps.md": (
+            "Plot hundreds of millions of points", "DatashaderLayer maps of every row and brushing them to filter the dashboard",
+        ),
+        "how-to/dashboards/reports.md": ("Write a report with live numbers", "prose filled from SQL and metric nodes, exports and scheduled sends"),
     },
     ("Share, permissions and deploy", "Access control, sign-in, hosted documents and cloud deployment."): {
         "how-to/share/access-rules.md": (
@@ -154,6 +164,16 @@ SECTIONS = {
         "how-to/extend/assistant.md": ("Customize the assistant", "agent_instructions, create_agent, dashboard_tools, Explore agent and AgentSession"),
         "how-to/extend/components.md": ("Add your own components", "component_libraries, __flowdash_agent_tools__ and the extension Copier template"),
         "how-to/extend/embed.md": ("Embed Lumen in your app", "build_routes, build_project_routes, url_prefix, mount and hosted PDF range routes"),
+    },
+    ("Concepts", "How Lumen relates to FlowDash and where queries run."): {
+        "concepts/lumen-and-flowdash.md": (
+            "Lumen and FlowDash", "what FlowDash provides, what Lumen adds, and what 2.0 removed from 1.x",
+        ),
+        "concepts/queries.md": ("Queries run where the data lives", "one query per view in the source's engine, when rows are fetched, row caps and query time limits"),
+    },
+    ("Reference", "The lumen command and the nodes dashboards are built from."): {
+        "reference/cli.md": ("Command line", "lumen serve and lumen run: every Lumen option, the common server options and exit codes"),
+        "reference/nodes.md": ("Lumen nodes", "every Lumen node's ports and config, previews, brushing, global filters and config checks"),
     },
     ("Optional", "Background and contribution docs, safe to skip."): {
         "faq.md": ("FAQ", "common questions"),

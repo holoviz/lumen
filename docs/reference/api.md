@@ -1,21 +1,14 @@
-# API Reference
+# Python API
 
-Welcome to the Lumen API documentation. Browse the modules below:
+The public classes and functions of Lumen's Python packages, from their docstrings.
 
-## Modules
+- [Notebook](api/notebook.md): `lumen.read`, asking questions, answers, chats, checks, settings and cassettes for tests
+- [Analysis](api/analysis.md): the base class the Lumen Analysis node runs
+- [Data](api/data.md): model-free tools for describing data to a language model and running its SQL safely
+- [Pipeline](api/pipeline.md): a source's table with filters and transforms, queried in the source's engine
+- [Filters](api/filters.md): filters that narrow a pipeline
+- [Sources](api/sources.md): data source connectors
+- [Transforms](api/transforms.md): SQL and data transforms a pipeline applies
+- [Views](api/views.md): visualization components
 
-- [Analysis](api/ai/analyses.md) - The base class the Lumen Analysis node runs
-- [Data](api/data.md) - Model-free tools for describing data to a language model and running its SQL safely
-- [Pipeline](api/pipeline.md) - Data pipeline components
-- [Filters](api/filters.md) - Interactive data filters
-- [Sources](api/sources.md) - Data source connectors
-- [Transforms](api/transforms.md) - Data transformation utilities
-- [Views](api/views.md) - Visualization components
-
-## How-To Guides
-
-These API modules are for reference. For practical guides on using these components, see:
-
-- [Connect a SQL database](../how-to/data/sql-databases.md): connect to databases and warehouses
-- [Serve files and folders](../how-to/data/files-and-folders.md): load files, folders, geospatial data and xarray grids
-- [Choose models and providers](../how-to/models/providers.md): Configure your AI models
+For guides that use these, see [Ask questions in a notebook](../get-started/notebook.md), [Serve files and folders](../how-to/data/files-and-folders.md), [Connect a SQL database](../how-to/data/sql-databases.md) and [Add a source type](../how-to/extend/sources.md).

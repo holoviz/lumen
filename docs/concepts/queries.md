@@ -7,7 +7,7 @@
 
 <p class="lead">Lumen turns a dashboard's nodes and the assistant's questions into queries that the source's own engine runs, fetches only the rows something shows, and puts a time limit on every query.</p>
 
-A warehouse table can hold more rows than a Python process can hold in memory, and the engine that stores it is usually the fastest place to filter, join and aggregate it. So Lumen leaves the data where it is and sends the work there. This page explains what that means for dashboards, for the assistant and for the people running the app. For the nodes themselves, see [FlowDash app](../configuration/flowdash.md#nodes).
+A warehouse table can hold more rows than a Python process can hold in memory, and the engine that stores it is usually the fastest place to filter, join and aggregate it. So Lumen leaves the data where it is and sends the work there. This page explains what that means for dashboards, for the assistant and for the people running the app. For the nodes themselves, see [Lumen nodes](../reference/nodes.md).
 
 ## A dashboard is one query per view
 
@@ -64,7 +64,7 @@ Tools the assistant rarely needs, such as maps, text, KPIs, metrics and analyses
 
 ## See also
 
-- [FlowDash app](../configuration/flowdash.md#nodes): the Lumen nodes, their checks and how filters reach the query.
+- [Lumen nodes](../reference/nodes.md): the Lumen nodes, their checks and how filters reach the query.
 - [Connect a SQL database](../how-to/data/sql-databases.md): sources, DuckDB initializers and table statistics.
 - [Lumen and FlowDash](lumen-and-flowdash.md): which part of the app each project owns.
 

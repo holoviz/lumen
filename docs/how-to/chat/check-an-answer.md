@@ -45,6 +45,8 @@ If a filter, grouping or chart type is not quite right, select **Refine** in the
 
 To keep exploring, type in **Ask a follow-up...** at the bottom of the chat. When a card is worth keeping, choose **Add to...** to place it on an existing dashboard or report, or select **Make a dashboard** in the top bar to turn the conversation into a new dashboard.
 
+A headline number can come back as a KPI card, in a chat or in Explore. It stays in the answer until you add it to a dashboard or report. Asked while you edit a dashboard or report, Ask puts KPIs in the dashboard's top bar or in the report as blocks. Filter controls are added only when you edit a dashboard.
+
 ## Rate an answer
 
 Each answer card in a saved chat includes thumbs-up, thumbs-down and flag (**This was wrong**) buttons in its footer so you can rate the result. Admins review ratings under **Admin > Feedback** without opening private chats; see FlowDash's [Review Feedback on Answers](https://panel-extensions.github.io/panel-flowdash/how-to/answer-feedback/) guide below for rating rules and eval exports.

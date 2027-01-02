@@ -87,7 +87,7 @@ answer
 ## Learn more
 
 - [Documentation](https://lumen.holoviz.org/en/docs/latest/) and the [examples](https://lumen.holoviz.org/en/docs/latest/examples/)
-- [The FlowDash app](https://github.com/holoviz/lumen/blob/branch_2.0/docs/configuration/flowdash.md): options, sources, metrics and nodes
+- [Command line](https://github.com/holoviz/lumen/blob/branch_2.0/docs/reference/cli.md) and [Lumen nodes](https://github.com/holoviz/lumen/blob/branch_2.0/docs/reference/nodes.md): `lumen serve` and `lumen run` options, and the nodes dashboards are built from
 - [Run on local models](https://github.com/holoviz/lumen/blob/branch_2.0/docs/how-to/models/local-models.md) through Ollama
 - Questions and ideas on [Discourse](https://discourse.holoviz.org/c/lumen/) and [Discord](https://discord.com/invite/rb6gPXbdAr)
 
