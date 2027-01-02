@@ -261,8 +261,22 @@ async def run_scenario(scenario: Scenario, model: Any, *, trace: str | os.PathLi
         session.close()
     result.divergences = [
         {"request": d.request, "kind": d.kind, "tool": d.tool_name} for d in getattr(model, "divergences", None) or []
+        if not _announces_tools_only(d)
     ]
     return result
+
+
+# pydantic-ai tells the model about a tool that load_tools revealed mid-run with a notice it renders as a
+# prompt on the request it sends, while the trace records the part it renders from, so a replay that sends
+# the same request sees one prompt more than the recording holds.
+TOOL_NOTICE = re.compile(r"<system>The following tool\(s\) are (now|no longer) available: [^<]*</system>")
+
+
+def _announces_tools_only(divergence) -> bool:
+    if divergence.kind != "prompt" or not isinstance(divergence.actual, list):
+        return False
+    rest = [v for v in divergence.actual if not (isinstance(v, str) and TOOL_NOTICE.fullmatch(v))]
+    return rest == list(divergence.expected or [])
 
 
 # -- cassettes -------------------------------------------------------------------------------------
