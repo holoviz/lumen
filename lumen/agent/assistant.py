@@ -25,8 +25,8 @@ from pydantic_ai.exceptions import (
     ModelAPIError, ModelRequestRejectedError, RetryModelRequest,
 )
 from pydantic_ai.messages import (
-    ModelMessage, ModelRequest, ModelResponse, TextPart, ThinkingPart,
-    ToolCallPart, ToolReturn, UserPromptPart,
+    ModelMessage, ModelRequest, ModelResponse, RetryPromptPart, TextPart,
+    ThinkingPart, ToolCallPart, ToolReturn, ToolReturnPart, UserPromptPart,
 )
 
 from ..flowdash import SOURCE_ID
@@ -34,13 +34,14 @@ from . import _graph, documents
 from ._tools import clone_tools
 from .authoring import (
     AUTHORING_TOOL_NAMES, EMBED_ID, CheckedConfig, _refused, authoring_toolset,
+    has_row_map,
 )
 from .controls import (
     CONTROLS_TOOL_NAMES, KPI_TOOL_NAMES, controls_toolset, kpi_toolset,
 )
 from .data import (
-    TableSearchCapability, WithheldDashboard, _stats_of, data_toolset,
-    node_shown,
+    TableSearchCapability, WithheldDashboard, _stats_of, add_tables,
+    data_toolset, node_shown,
 )
 from .edits import KeepTileSlots, add_dashboard_state
 from .facts import answer_notes, find_value_mismatches
@@ -394,6 +395,168 @@ ROW_MAP_INSTRUCTIONS = """
   12 values) to colour points. In your reply, say which columns were used and that the map
   is exploratory (distances and cluster sizes are not meaningful).
 """
+
+# Tools most questions never use, offered on demand: every request lists each bundle's name and what
+# it is for, and the model calls load_tools for the ones a request needs, which offers their tools for
+# the rest of the conversation and returns their guidance. Leaving them out of the requests of most
+# questions makes the prefix every request sends, and the provider caches, about a third shorter; a
+# load adds the tools and their guidance after the history, so the cached instructions stay.
+@dataclasses.dataclass(frozen=True)
+class ToolBundle:
+    """
+    Tools offered on demand: ``description`` tells the model what they are
+    for, and each ``(block, replacement)`` of ``moves`` takes ``block`` out
+    of the instructions every request sends, leaving ``replacement``, and
+    into what load_tools returns for the bundle.
+    """
+
+    description: str
+    tools: frozenset[str]
+    moves: tuple[tuple[str, str], ...] = ()
+
+    def guidance(self) -> str:
+        return "".join(f"- {block.strip()}\n" if block.startswith(" ") else block for block, _ in self.moves)
+
+
+METRIC_INSTRUCTIONS = """\
+- When a metric in list_tables answers the question, place it with add_metric instead of
+  writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
+- When an analysis in list_tables fits the request, run it on a data node with add_analysis.
+"""
+METRIC_ROUTING = """\
+- When a metric in list_tables answers the question, use it instead of writing SQL: its
+  definitions are the agreed numbers. Otherwise write SQL.
+"""
+METRIC_RANKING = """ Check a ranking from a metric against its table with run_sql before
+  you state it."""
+TEXT_INSTRUCTIONS = """\
+- Place a title, prose or a divider only when asked, with add_text, writing its text in the
+  same call; state numbers only as a node shows them. When you have report tools, prose
+  about a dashboard goes in its report instead.
+"""
+MAP_INSTRUCTIONS = """\
+- When the user asks for a map of rows with longitude and latitude, place it with add_map on a SQL node.
+"""
+
+TOOL_BUNDLES = {
+    "maps": ToolBundle(
+        "add_map for a map of rows with longitude and latitude",
+        frozenset({"add_map", "add_row_map"}), ((MAP_INSTRUCTIONS, ""),),
+    ),
+    "text": ToolBundle(
+        "add_text for a title, prose or a divider the user asks for",
+        frozenset({"add_text"}), ((TEXT_INSTRUCTIONS, ""),),
+    ),
+    "metrics": ToolBundle(
+        "add_metric and add_analysis for the app's agreed metrics and analyses, when list_tables "
+        "lists a metric that answers the question or an analysis that fits it",
+        frozenset({"add_metric", "add_analysis"}), ((METRIC_INSTRUCTIONS, METRIC_ROUTING), (METRIC_RANKING, "")),
+    ),
+    "kpis": ToolBundle("add_kpi for a headline number", KPI_TOOL_NAMES),
+}
+# Added to the maps bundle's description where FlowDash offers add_row_map, see ``_offers_row_map``.
+ROW_MAP_DESCRIPTION = ", and add_row_map for the structure, clusters, similarity or outliers of a table's rows"
+
+LOAD_TOOLS = "load_tools"
+ON_DEMAND_HEADER = "## Tools on demand"
+ON_DEMAND_INSTRUCTIONS = f"""
+{ON_DEMAND_HEADER}
+Before you use the tools of one of these bundles, call {LOAD_TOOLS} with its name. They stay
+offered for the rest of the conversation.
+"""
+
+
+def on_demand_instructions(bundles: dict[str, ToolBundle], row_maps: bool) -> str:
+    """The list of ``bundles`` every request sends; ``row_maps`` names add_row_map in the maps bundle."""
+    lines = [
+        f"- {id}: {bundle.description}{ROW_MAP_DESCRIPTION if row_maps and 'add_row_map' in bundle.tools else ''}."
+        for id, bundle in bundles.items()
+    ]
+    return ON_DEMAND_INSTRUCTIONS + "\n".join(lines) + "\n"
+
+
+def loaded_bundles(messages: Sequence[ModelMessage]) -> set[str]:
+    """The bundles that load_tools loaded in ``messages``."""
+    loaded = {
+        part.tool_call_id for message in messages if isinstance(message, ModelRequest)
+        for part in message.parts if isinstance(part, ToolReturnPart) and part.tool_name == LOAD_TOOLS
+    }
+    return {
+        str(part.args_as_dict().get("bundle")) for message in messages if isinstance(message, ModelResponse)
+        for part in message.parts
+        if isinstance(part, ToolCallPart) and part.tool_name == LOAD_TOOLS and part.tool_call_id in loaded
+    }
+
+
+class OnDemandTools(AbstractCapability[FlowDashDeps]):
+    """Leaves the tools of each of ``bundles`` out of a request until load_tools loaded the bundle."""
+
+    def __init__(self, bundles: dict[str, ToolBundle]):
+        self.bundles = bundles
+
+    async def prepare_tools(self, ctx: RunContext[FlowDashDeps], tool_defs: list[Any]) -> list[Any]:
+        loaded = loaded_bundles(ctx.messages)
+        hidden = {name for id, bundle in self.bundles.items() if id not in loaded for name in bundle.tools}
+        return [tool_def for tool_def in tool_defs if tool_def.name not in hidden]
+
+    async def process_history(self, ctx: RunContext[FlowDashDeps], messages: list[ModelMessage]) -> list[ModelMessage]:
+        # A call to a tool of a bundle not loaded yet, e.g. one a chat saved before the tool was
+        # offered on demand made successfully, is refused as an unknown tool; point the model at
+        # load_tools instead of the tools it has.
+        owner = {name: id for id, bundle in self.bundles.items() for name in bundle.tools}
+
+        def redirect(part):
+            if (
+                isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name in owner
+                and isinstance(part.content, str) and part.content.startswith("Unknown tool name:")
+            ):
+                id = owner[part.tool_name]
+                return dataclasses.replace(part, content=(
+                    f"{part.tool_name} is offered on demand: call {LOAD_TOOLS} with bundle {id!r} "
+                    f"first, then call {part.tool_name} again."
+                ))
+            return part
+
+        out = []
+        for message in messages:
+            if isinstance(message, ModelRequest):
+                parts = [redirect(part) for part in message.parts]
+                if any(new is not old for new, old in zip(parts, message.parts, strict=True)):
+                    message = dataclasses.replace(message, parts=parts)
+            out.append(message)
+        return out
+
+
+def load_tools_toolset(bundles: dict[str, ToolBundle], present: Collection[str]) -> FunctionToolset[FlowDashDeps]:
+    """The load_tools tool, offering the tools of one of ``bundles`` the agent has, ``present``."""
+
+    def load_tools(ctx: RunContext[FlowDashDeps], bundle: str) -> str:
+        """Offer the tools of a bundle listed under "Tools on demand" from now on, and return how to use them.
+
+        Args:
+            bundle: The bundle's name, e.g. "maps".
+        """
+        if bundle not in bundles:
+            raise ModelRetry(f"No bundle {bundle!r}. Bundles: {', '.join(bundles)}.")
+        row_maps = has_row_map(ctx.deps.ops)
+        names = [name for name in sorted(bundles[bundle].tools & set(present)) if name != "add_row_map" or row_maps]
+        if not names:
+            raise ModelRetry(f"The tools of {bundle!r} are not available here.")
+        text = f"You can now use {', '.join(names)}.\n" + bundles[bundle].guidance()
+        if "add_row_map" in names:
+            text += ROW_MAP_INSTRUCTIONS.lstrip("\n")
+        return text.strip()
+
+    return FunctionToolset[FlowDashDeps]([load_tools], max_retries=3)
+
+
+def without_deferred(text: str, bundles: dict[str, ToolBundle]) -> str:
+    """The instructions ``text`` without the guidance of ``bundles``, where it holds it."""
+    for bundle in bundles.values():
+        for block, replacement in bundle.moves:
+            text = text.replace(block, replacement)
+    return text
+
 
 # Whether agents review their turns with ``TurnGuard`` unless told otherwise, see ``create_agent``.
 # Off: in replays of the recorded scenarios the review changed no check while adding about half
@@ -910,6 +1073,7 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
                  dashboard_tools: str | Collection[str] | None = "data",
                  dashboard_instructions: bool | None = None, base_instructions: str = INSTRUCTIONS,
                  shape_check: bool = False, review: bool | None = None, omit_tools: Collection[str] = (),
+                 tool_bundles: dict[str, ToolBundle] | None = None, inline_tables: bool = True,
                  **kwargs: Any) -> Agent[FlowDashDeps, str]:
     """
     The FlowDash agent with Lumen's data and authoring toolsets.
@@ -967,6 +1131,17 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     omit_tools
         Names of Lumen's own tools to leave out, e.g. those whose results
         the host never shows (see ``create_notebook_agent``).
+    tool_bundles
+        Lumen's own tools offered on demand, by the id the model loads them
+        with, ``TOOL_BUNDLES`` by default; ``{}`` offers every tool in every
+        request. A bundle naming a tool the agent lacks, e.g. one left out
+        with ``omit_tools`` or one of ``dashboard_tools`` or ``toolsets``,
+        is not deferred: its tools the agent has are in every request.
+    inline_tables
+        Whether to send the tables of the app's only source with the first
+        message of a conversation, and again when they change, where they
+        are few enough (see ``lumen.agent.data.inline_tables``), so the
+        agent need not call list_tables for them.
     **kwargs
         Passed on to ``panel_flowdash.agent.create_agent``, except
         ``instrument``: pydantic-ai instrumentation for this agent, False
@@ -988,19 +1163,30 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     for toolset in own:
         for name in omit_tools:
             toolset.tools.pop(name, None)
-    toolsets = [*own, *kwargs.pop("toolsets", [])]
-    text = base_instructions + (f"\n{instructions}" if instructions else "")
     editing = [name for toolset in own[1:] for name in toolset.tools]
+    keep_slots = [name for name in authoring.tools if name != "update_chart"]
+    present = {name for toolset in own for name in toolset.tools}
+    # A bundle is offered on demand only where the agent has all of its tools, so neither its
+    # description nor its guidance names a tool the agent lacks; otherwise its tools are in every request.
+    bundles = {
+        id: bundle for id, bundle in (TOOL_BUNDLES if tool_bundles is None else tool_bundles).items()
+        if bundle.tools and bundle.tools <= present
+    }
+    row_maps = "add_row_map" in present
+    toolsets = [*own, *([load_tools_toolset(bundles, present)] if bundles else []), *kwargs.pop("toolsets", [])]
+    text = without_deferred(base_instructions, bundles)
+    text += f"\n{instructions}" if instructions else ""
     calls = DashboardToolCalls(data.tools, editing=editing)
     review = REVIEW_TURNS if review is None else review
     guard = TurnGuard(review=review)
     # Capabilities given here wrap the tools outside CheckedConfig, so e.g. a refusal comes before a test run.
     # The guard wraps the others, so it sees the refusals DashboardToolCalls makes of permission errors.
     capabilities = [
-        ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state), guard, calls,
-        *kwargs.pop("capabilities", []), KeepTileSlots(name for name in authoring.tools if name != "update_chart"),
+        ProcessHistory(stub_superseded_lookups), ProcessHistory(add_dashboard_state),
+        *([ProcessHistory(add_tables)] if inline_tables else []), guard, calls,
+        *kwargs.pop("capabilities", []), KeepTileSlots(keep_slots),
         TableSearchCapability(), WithheldDashboard(), CheckedConfig(), ReasoningRequired(), OllamaContext(),
-        *([ReasoningBudget()] if model_settings is None else []),
+        *([ReasoningBudget()] if model_settings is None else []), *([OnDemandTools(bundles)] if bundles else []),
     ]
     # set_config now runs the SQL it is given, so fixing a query may take a few tries, and a
     # second cut-off answer or the review after an unplaced one would otherwise end the run.
@@ -1011,7 +1197,10 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     lumen_layout = dashboard_tools is not None and "place_tile" in dashboard_tools
 
     def compose(offer: Offer) -> str:
-        return offered_instructions(text, offer, lays_out=lumen_layout, row_maps="add_row_map" in authoring.tools)
+        composed = offered_instructions(
+            text, offer, lays_out=lumen_layout, row_maps=row_maps and not any("add_row_map" in b.tools for b in bundles.values()),
+        )
+        return composed + (on_demand_instructions(bundles, row_maps and _offers_row_map(offer)) if bundles else "")
 
     if lays_out:
         kwargs.setdefault("local_filter", "add_filter_control")
@@ -1107,17 +1296,7 @@ def notebook_instructions(joins: bool = False) -> str:
         """- A message that starts with @name or @"name" is about that node, e.g. "@sales_chart make it
   a line chart" changes sales_chart; "it" and "this" then mean that node.
 """,
-        """- When a metric in list_tables answers the question, place it with add_metric instead of
-  writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
-- When an analysis in list_tables fits the request, run it on a data node with add_analysis.
-""",
-        """- Place a title, prose or a divider only when asked, with add_text, writing its text in the
-  same call; state numbers only as a node shows them. When you have report tools, prose
-  about a dashboard goes in its report instead.
-- When the user asks for a map of rows with longitude and latitude, place it with add_map on a SQL node.
-""",
-        """ Check a ranking from a metric against its table with run_sql before
-  you state it.""",
+        METRIC_INSTRUCTIONS, TEXT_INSTRUCTIONS + MAP_INSTRUCTIONS, METRIC_RANKING,
     ):
         text = _replace(text, block)
     text = _replace(text, BUILD_ON, NOTEBOOK_BUILD_ON)
@@ -1140,5 +1319,5 @@ def create_notebook_agent(model: Any = None, *, joins: bool = False, **kwargs: A
     kwargs.setdefault("name", "Notebook")
     return create_agent(
         model, base_instructions=notebook_instructions(joins), dashboard_tools=NOTEBOOK_DASHBOARD_TOOLS,
-        omit_tools=omit | KPI_TOOL_NAMES, **kwargs,
+        omit_tools=omit | KPI_TOOL_NAMES, inline_tables=False, **kwargs,
     )

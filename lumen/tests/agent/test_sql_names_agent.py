@@ -12,6 +12,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import FunctionModel
 
 from lumen.agent import AgentSession, data
+from lumen.agent.assistant import create_agent
 from lumen.agent.authoring import add_sql
 from lumen.agent.data import (
     describe_table, list_tables, looked_at, run_sql,
@@ -123,7 +124,9 @@ async def test_a_model_that_skips_looking_is_sent_to_describe_the_table(require_
         step = len(requests) - 1
         return ModelResponse(parts=[calls[step]] if step < len(calls) else [TextPart("Done.")])
 
-    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), FunctionModel(respond))
+    model = FunctionModel(respond)
+    # Without the listing in the first message, which counts as looking at every table it lists
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=create_agent(model, inline_tables=False))
     try:
         await session.ask("Total paid")
         refusal = requests[1].parts[0]

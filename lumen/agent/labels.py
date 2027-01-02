@@ -13,7 +13,11 @@ def _node(args: dict) -> str:
     return _quoted(args.get("node_id") or args.get("name"), "a node")
 
 
+# What each bundle of tools offered on demand holds, see ``assistant.TOOL_BUNDLES``.
+BUNDLE_LABELS = {"maps": "map", "text": "text", "metrics": "metric and analysis", "kpis": "KPI"}
+
 TOOL_LABELS: dict[str, str | Callable[[dict], str]] = {
+    "load_tools": lambda a: f"Get the {BUNDLE_LABELS.get(a.get('bundle'), _quoted(a.get('bundle'), 'other'))} tools",
     "list_tables": lambda a: f"Look at {a['node']}" if a.get("node") else "Look at the tables",
     "find_tables": lambda a: f"Search tables for {a['query']}" if a.get("query") else "Search tables",
     "suggest_joins": lambda a: (

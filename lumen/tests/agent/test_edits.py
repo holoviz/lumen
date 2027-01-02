@@ -20,7 +20,7 @@ from lumen.agent import AgentSession, _graph
 from lumen.agent.authoring import (
     add_chart, add_sql, add_table, add_text, update_chart,
 )
-from lumen.agent.data import list_tables
+from lumen.agent.data import TABLES_FENCE, list_tables
 from lumen.agent.edits import (
     STATE_FENCE, STATE_HEADER, STATE_LINE_CHARS, STATE_NODES, STATE_STUB,
     add_dashboard_state, changed_layers, dashboard_state, fenced_state,
@@ -130,13 +130,15 @@ async def test_each_user_turn_comes_with_the_state_and_keeps_the_cached_prefix()
 
     first, _, tool_turn, second = requests
     (prompt_parts,) = [m.parts for m in first if isinstance(m, ModelRequest)]
-    assert [type(p) for p in prompt_parts] == [UserPromptPart, UserPromptPart]
-    assert prompt_parts[0].content == "Quakes per month" and STATE_FENCE.match(prompt_parts[1].content)
-    assert "monthly_quakes" not in prompt_parts[1].content
+    # The prompt, then the source's tables, which the first turn comes with, and the state
+    assert [type(p) for p in prompt_parts] == [UserPromptPart, UserPromptPart, UserPromptPart]
+    assert TABLES_FENCE.match(prompt_parts[1].content)
+    assert prompt_parts[0].content == "Quakes per month" and STATE_FENCE.match(prompt_parts[2].content)
+    assert "monthly_quakes" not in prompt_parts[2].content
     # A tool result gets no state; the next turn does, and the earlier turn's block becomes a stub,
     # so the history up to it keeps the cached prefix but for the listing the placed node superseded.
     assert states(tool_turn) == states(first)
-    assert second[0].parts[0] == tool_turn[0].parts[0] and second[0].parts[1].content == STATE_STUB
+    assert second[0].parts[:2] == tool_turn[0].parts[:2] and second[0].parts[2].content == STATE_STUB
     assert second[1] == tool_turn[1] and second[2].parts[0].content == SUPERSEDED
     assert second[3:len(tool_turn)] == tool_turn[3:]
     assert len(states(second)) == 1 and "- monthly_quakes (SQL" in states(second)[0]
@@ -449,6 +451,7 @@ async def test_add_text_with_a_taken_name_moves_it_where_asked(ctx, session):
 async def test_a_text_placed_at_the_top_does_not_take_a_removed_nodes_tile():
     model, requests = script(
         [ToolCallPart("remove_node", {"name": "quakes_note"}, tool_call_id="r1")],
+        [ToolCallPart("load_tools", {"bundle": "text"}, tool_call_id="l1")],
         [ToolCallPart("add_text", {"kind": "markdown", "name": "quakes_notes", "text": "Notes", "position": "top"},
                       tool_call_id="a1")],
         [TextPart("Done.")],
@@ -465,7 +468,7 @@ async def test_a_text_placed_at_the_top_does_not_take_a_removed_nodes_tile():
     finally:
         session.close()
 
-    placed = next(p for p in requests[2][-1].parts if isinstance(p, ToolReturnPart))
+    placed = next(p for p in requests[3][-1].parts if isinstance(p, ToolReturnPart))
     assert turn.error is None and "took the tile" not in placed.content
     assert order[0] == "quakes_notes"
     layout = placed.content.split("Layout now:\n", 1)[1]

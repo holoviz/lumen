@@ -45,6 +45,7 @@ COLS = ["bill_length_mm", "bill_depth_mm", "flipper_length_mm", "body_mass_g"]
 SCRIPT = [
     ToolCallPart("list_tables", {}),
     ToolCallPart("add_sql", {"source": "local", "name": "penguin_rows", "sql": SQL}),
+    ToolCallPart("load_tools", {"bundle": "maps"}),
     ToolCallPart(
         "add_row_map",
         {
