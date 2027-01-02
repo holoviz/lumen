@@ -607,9 +607,9 @@ class BigQuerySource(BaseSQLSource):
         conditions = list(query.items())
         filter_in_sql = bool(self.filter_in_sql)
         if filter_in_sql:
-            sql_transforms = [SQLFilter(conditions=conditions)] + sql_transforms
+            sql_transforms = [SQLFilter(conditions=conditions, read=self.dialect)] + sql_transforms
         for st in sql_transforms:
-            sql_expr = st.apply(sql_expr)
+            sql_expr = self._in_dialect(st).apply(sql_expr)
         return self.fetch(sql_expr, self.table_params.get(table, []))
 
     async def get_async(self, table, **query):
@@ -634,9 +634,9 @@ class BigQuerySource(BaseSQLSource):
         conditions = list(query.items())
         filter_in_sql = bool(self.filter_in_sql)
         if filter_in_sql:
-            sql_transforms = [SQLFilter(conditions=conditions)] + sql_transforms
+            sql_transforms = [SQLFilter(conditions=conditions, read=self.dialect)] + sql_transforms
         for st in sql_transforms:
-            sql_expr = st.apply(sql_expr)
+            sql_expr = self._in_dialect(st).apply(sql_expr)
         return await self.execute_async(sql_expr, self.table_params.get(table, []))
 
     def close(self):
