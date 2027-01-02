@@ -19,6 +19,14 @@ def test_read_csv_non_utf8_encoding():
     assert df["county"].iloc[0] == "Do\xf1a Ana"
 
 
+def test_read_csv_utf8_character_crosses_sample_boundary():
+    prefix = 'id,name\n1,'
+    name = 'a' * (8191 - len(prefix)) + '茶'
+    content = (prefix + name + '\n').encode('utf-8')
+    result = read_file_to_dataframes(io.BytesIO(content), 'csv', alias='names')
+    assert result.tables['names']['name'].iloc[0] == name
+
+
 def test_read_json_non_utf8_encoding():
     """A latin-1 JSON payload is decoded via encoding detection."""
     content = '[{"county": "Do\xf1a Ana"}]'.encode("latin-1")

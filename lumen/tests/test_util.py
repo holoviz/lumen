@@ -1,4 +1,5 @@
 import datetime as dt
+import io
 import subprocess
 import sys
 
@@ -103,6 +104,21 @@ def test_detect_file_encoding_western_fallback_uses_latin1_for_undefined_cp1252_
     pytest.importorskip("chardet")
     data = b'[{"county": "Do\xf1a Ana\x81"}]'
     assert detect_file_encoding(data) == "latin-1"
+
+
+@pytest.mark.parametrize('char', ['é', '茶', '🌍'])
+def test_detect_file_encoding_split_utf8_character(tmp_path, monkeypatch, char):
+    monkeypatch.setitem(sys.modules, 'chardet', None)
+    text = f'id,name\n1,{char}'
+    data = text.encode('utf-8')
+    path = tmp_path / 'names.csv'
+    path.write_bytes(data)
+    stream = io.BytesIO(data)
+    for source in (path, stream, io.StringIO(text)):
+        assert detect_file_encoding(source, sample_size=len(text)) == 'utf-8'
+    assert stream.tell() == 0
+    # An incomplete sequence at the actual end of the file is still invalid.
+    assert detect_file_encoding(io.BytesIO(data[:-1]), sample_size=len(text)) != 'utf-8'
 
 
 def test_detect_file_encoding_without_chardet(monkeypatch):
