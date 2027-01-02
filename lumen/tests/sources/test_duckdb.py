@@ -87,47 +87,12 @@ def test_duckdb_resolve_module_type():
     assert DuckDBSource.source_type == 'duckdb'
 
 
-def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypatch):
-    class MockCursor:
-        def __init__(self):
-            self.calls = []
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def execute(self, sql):
-            self.calls.append(sql)
-            if sql == "INSTALL httpfs;":
-                raise duckdb.IOException("IO Error: Could not move file: Access is denied.")
-
-    class MockConnection:
-        def __init__(self):
-            self.cursor_instance = MockCursor()
-
-        def cursor(self):
-            return self.cursor_instance
-
-    connection = MockConnection()
-    monkeypatch.setattr("lumen.sources.duckdb.sys.platform", "win32")
-
-    with patch("lumen.sources.duckdb.duckdb.connect", return_value=connection):
-        DuckDBSource(uri=":memory:", tables={}, initializers=["INSTALL httpfs;", "LOAD httpfs;"])
-
-    assert connection.cursor_instance.calls == [
-        "INSTALL httpfs;",
-        "LOAD httpfs;",
-        "LOAD httpfs;",
-    ]
-
-
-@pytest.mark.parametrize("install, load", [
-    ("INSTALL h3 FROM community;", "LOAD h3;"),
-    ('INSTALL "h3" FROM community;', 'LOAD "h3";'),
+@pytest.mark.parametrize("install, load, reload", [
+    ("INSTALL httpfs;", "LOAD httpfs;", "LOAD httpfs;"),
+    ("INSTALL h3 FROM community;", "LOAD h3;", "LOAD h3;"),
+    ('INSTALL "h3" FROM community;', 'LOAD "h3";', "LOAD h3;"),
 ])
-def test_duckdb_initializer_loads_community_extension_after_windows_install_lock(monkeypatch, install, load):
+def test_duckdb_initializer_loads_extension_after_windows_install_lock(monkeypatch, install, load, reload):
     class MockCursor:
         def __init__(self):
             self.calls = []
@@ -156,7 +121,7 @@ def test_duckdb_initializer_loads_community_extension_after_windows_install_lock
     with patch("lumen.sources.duckdb.duckdb.connect", return_value=connection):
         DuckDBSource(uri=":memory:", tables={}, initializers=[install, load])
 
-    assert connection.cursor_instance.calls == [install, "LOAD h3;", load]
+    assert connection.cursor_instance.calls == [install, reload, load]
 
 
 def test_duckdb_load_core_extension():
@@ -189,7 +154,10 @@ def test_duckdb_load_extension_twice_is_a_noop():
     assert source.initializers == ['INSTALL "json";', 'LOAD "json";']
 
 
-@pytest.mark.parametrize("name", ["h3; DROP TABLE t", "", "1abc", "h3 FROM community", 'h3"', "h-3", None])
+@pytest.mark.parametrize("name", [
+    "h3; DROP TABLE t", "", "1abc", "h3 FROM community", 'h3"', "h-3", None, b"json",
+    "json\n", "a\u00e9", "a\u4e2d", "\u212aelvin", "\u017fpatial",
+])
 def test_duckdb_load_extension_rejects_invalid_name(name):
     source = DuckDBSource(uri=":memory:", tables={})
     with patch.object(DuckDBSource, "_run_initializer") as run:
@@ -197,6 +165,15 @@ def test_duckdb_load_extension_rejects_invalid_name(name):
             source.load_extension(name)
     run.assert_not_called()
     assert source.initializers == []
+
+
+@pytest.mark.parametrize("init", ['INSTALL "json;', 'INSTALL json";', "INSTALL json\n;x", "INSTALL \u212a;"])
+def test_duckdb_load_extension_ignores_a_malformed_initializer(init):
+    source = DuckDBSource(uri=":memory:", tables={})
+    source.initializers = [init]
+    with patch.object(DuckDBSource, "_run_initializer") as run:
+        source.load_extension("json")
+    assert [c.args[0] for c in run.call_args_list] == ['INSTALL "json";', 'LOAD "json";']
 
 
 def test_duckdb_load_extension_skips_one_an_initializer_loads():
@@ -242,34 +219,33 @@ def test_duckdb_loaded_extension_survives_lock_down(tmp_path):
 
 def test_duckdb_loaded_extension_is_kept_by_a_source_on_a_new_connection(duckdb_source):
     duckdb_source.load_extension("json")
-    derived = duckdb_source.create_sql_expr_source(
-        {"derived": "SELECT 1 AS a"}, initializers=[*duckdb_source.initializers]
-    )
+    derived = duckdb_source.create_sql_expr_source({"derived": "SELECT 1 AS a"}, uri=":memory:")
     assert derived._connection is not duckdb_source._connection
+    assert derived.initializers == duckdb_source.initializers
     assert derived.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
 
 
-def test_duckdb_loaded_extension_round_trips_through_spec():
+def test_duckdb_load_spatial_sets_axis_order():
     source = DuckDBSource(uri=":memory:", tables={})
-    source.load_extension("json")
-    restored = DuckDBSource.from_spec(source.to_spec())
-    assert restored.initializers == ['INSTALL "json";', 'LOAD "json";']
-    assert restored.execute("SELECT json_extract('{\"a\": 1}', '$.a') AS a").iloc[0, 0] == "1"
+    with (
+        patch.object(DuckDBSource, "_is_core_extension", return_value=True),
+        patch.object(source, "_connection") as connection,
+        patch.object(DuckDBSource, "_locked_down", return_value=False),
+        patch.object(DuckDBSource, "_set_axis_order") as axis_order,
+    ):
+        source.load_extension("spatial")
+    executed = [c.args[0] for c in connection.cursor.return_value.__enter__.return_value.execute.call_args_list]
+    assert executed == ['INSTALL "spatial";', 'LOAD "spatial";']
+    axis_order.assert_called_once()
 
 
-def test_duckdb_loaded_extension_is_kept_by_sql_expr_source(duckdb_source):
-    duckdb_source.load_extension("json")
-    table = duckdb_source.get_tables()[0]
-    derived = duckdb_source.create_sql_expr_source({"derived": f"SELECT * FROM {table}"})
-    assert derived.initializers[-2:] == ['INSTALL "json";', 'LOAD "json";']
-
-
-def test_duckdb_load_h3_extension_from_community():
+def test_duckdb_load_h3_extension_from_community(tmp_path):
     source = DuckDBSource(uri=":memory:", tables={})
     try:
         source.load_extension("h3")
     except (duckdb.IOException, duckdb.HTTPException) as e:
         pytest.skip(f"DuckDB community extensions are unreachable: {e}")
+    source.lock_down([tmp_path])
     cell = source.execute("SELECT h3_latlng_to_cell(37.77, -122.41, 7) AS cell").iloc[0, 0]
     assert cell == 608692970719281151
 

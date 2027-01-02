@@ -213,12 +213,11 @@ def read(
     -------
     Source
     """
-    if extensions:
-        if isinstance(extensions, str):
+    if extensions is not None:
+        if isinstance(extensions, (str, bytes)):
             raise TypeError(f"extensions takes a list of names, e.g. extensions=[{extensions!r}].")
-        for extension in extensions:
-            if not isinstance(extension, str) or not DuckDBSource._extension_name_pattern.match(extension):
-                raise ValueError(f"{extension!r} is not a DuckDB extension name.")
+        extensions = [DuckDBSource._validate_extension_name(extension) for extension in extensions]
+    if extensions:
         source = read(data, variables=variables, sel=sel, bbox=bbox)
         if not isinstance(source, DuckDBSource):
             raise ValueError(

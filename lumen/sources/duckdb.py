@@ -580,15 +580,13 @@ class DuckDBSource(BaseSQLSource):
 
     cancels_queries: ClassVar[bool] = True
 
-    _install_extension_pattern = re.compile(
-        r'^\s*INSTALL\s+"?([A-Za-z_]\w*)"?(?:\s+FROM\s+community)?\s*;?\s*$', re.IGNORECASE
-    )
+    _extension_name = r"[A-Za-z_][A-Za-z0-9_]*"
 
+    # ASCII only: with IGNORECASE alone, [A-Za-z] also matches the Kelvin sign and the long s
     _extension_statement_pattern = re.compile(
-        r'^\s*(INSTALL|LOAD)\s+"?([A-Za-z_]\w*)"?(?:\s+FROM\s+community)?\s*;?\s*$', re.IGNORECASE
+        rf'\s*(INSTALL|LOAD)\s+(")?({_extension_name})(?(2)")(?:\s+FROM\s+community)?\s*;?\s*',
+        re.IGNORECASE | re.ASCII,
     )
-
-    _extension_name_pattern = re.compile(r"^[A-Za-z_]\w*$")
 
     def __init__(self, **params):
         connection = params.pop('_connection', None)
@@ -1234,15 +1232,16 @@ class DuckDBSource(BaseSQLSource):
             message = str(e)
             if "delete file" in message and "duckdb_extension" in message:
                 return
-            match = self._install_extension_pattern.match(init)
+            match = self._extension_statement_pattern.fullmatch(init)
             if (
                 sys.platform == 'win32'
                 and match is not None
+                and match.group(1).upper() == 'INSTALL'
                 and 'Could not move file: Access is denied.' in message
             ):
                 # DuckDB extension installs can hit transient file locking on Windows.
                 # If the extension is already present, LOAD succeeds and we can continue.
-                extension = match.group(1)
+                extension = match.group(3)
                 with self._connection.cursor() as cursor:
                     cursor.execute(f"LOAD {extension};")
                 if extension.lower() == 'spatial':
@@ -1268,24 +1267,29 @@ class DuckDBSource(BaseSQLSource):
         name: str
             The extension's name, e.g. ``"spatial"`` or ``"h3"``.
         """
-        if not isinstance(name, str) or not self._extension_name_pattern.match(name):
-            raise ValueError(f"{name!r} is not a DuckDB extension name.")
-        name = name.lower()
+        name = self._validate_extension_name(name).lower()
         if self._locked_down():
             raise RuntimeError(
                 f"Cannot load the DuckDB extension {name!r}: this source's connection is locked down. "
                 "Load extensions before lock_down(), e.g. with lumen.read(..., extensions=[...])."
             )
         present = {
-            (match.group(1).upper(), match.group(2).lower())
+            (match.group(1).upper(), match.group(3).lower())
             for init in self.initializers
-            if isinstance(init, str) and (match := self._extension_statement_pattern.match(init))
+            if isinstance(init, str) and (match := self._extension_statement_pattern.fullmatch(init))
         }
         repository = "" if self._is_core_extension(name) else " FROM community"
         for verb, statement in (("INSTALL", f'INSTALL "{name}"{repository};'), ("LOAD", f'LOAD "{name}";')):
             if (verb, name) not in present:
                 self._run_initializer(statement)
                 self.initializers = [*self.initializers, statement]
+
+    @classmethod
+    def _validate_extension_name(cls, name: str) -> str:
+        """Return the name if it is a DuckDB extension name, which is quoted in SQL as is, else raise ValueError."""
+        if not isinstance(name, str) or not re.fullmatch(cls._extension_name, name, re.ASCII):
+            raise ValueError(f"{name!r} is not a DuckDB extension name.")
+        return name
 
     def _locked_down(self) -> bool:
         """Whether the connection's configuration is locked or its external access is off, as ``lock_down`` leaves it."""

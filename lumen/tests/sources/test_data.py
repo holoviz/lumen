@@ -502,12 +502,24 @@ def test_read_extensions_into_a_non_duckdb_source_raises():
         read(grid, extensions=['json'])
 
 
-def test_read_extensions_as_a_string_raises():
-    with pytest.raises(TypeError, match=r"extensions=\['json'\]"):
-        read(pd.DataFrame({'a': [1]}), extensions='json')
+@pytest.mark.parametrize('extensions', ['json', '', b'json'])
+def test_read_extensions_as_a_string_raises(extensions):
+    with pytest.raises(TypeError, match=r"extensions=\["):
+        read(pd.DataFrame({'a': [1]}), extensions=extensions)
 
 
-@pytest.mark.parametrize('name', ['json; DROP TABLE data', 'h3 FROM community', '', 3])
+def test_read_extensions_from_a_generator():
+    source = read(pd.DataFrame({'a': [1]}), extensions=(e for e in ['json']))
+    assert source.initializers[-2:] == ['INSTALL "json";', 'LOAD "json";']
+
+
+def test_lumen_read_loads_extensions():
+    import lumen
+    source = lumen.read(pd.DataFrame({'a': [1]}), extensions=['json'])
+    assert source.initializers[-2:] == ['INSTALL "json";', 'LOAD "json";']
+
+
+@pytest.mark.parametrize('name', ['json; DROP TABLE data', 'h3 FROM community', '', 3, 'json\n', 'a\u00e9'])
 def test_read_invalid_extension_name_raises_before_reading(name):
     with patch('lumen.sources.data.resolve_data') as resolve:
         with pytest.raises(ValueError, match='is not a DuckDB extension name'):
