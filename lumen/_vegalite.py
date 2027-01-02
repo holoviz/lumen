@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
+import re
 
+from collections.abc import Iterable
 from typing import Any
 
 VIEW_COMPOSITION_KEYS = ("concat", "hconcat", "vconcat", "facet", "repeat")
@@ -15,6 +17,12 @@ VEGALITE_SCHEMA = "https://vega.github.io/schema/vega-lite/v5.json"
 # image for the LLM. Without any logging set up Python prints them, so in a
 # notebook they land in the cell; a configured logger still receives them.
 logging.getLogger("vl_convert").addHandler(logging.NullHandler())
+
+# A string, skipped as it is no code, or a column an expression reads: datum.name or datum['name'].
+_DATUM_COLUMN = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w$.])datum(?:\.([\w$]++)(?![^\x00-\x7f\s])|\[\s*(['"])([^'"]+)\2\s*\])""")
+
+# An escape, or a slash with no value before it to divide, which starts a regular expression.
+_UNREAD = re.compile(r"""\\|(?:^|[^\s\w$)\]'"])\s*/""")
 
 
 def is_compound_vegalite(spec: dict[str, Any]) -> bool:
@@ -90,7 +98,56 @@ def extract_transform_as_keys(transforms: list[dict[str, Any]]) -> list[str]:
                 for entry in entries:
                     if isinstance(entry, dict) and "as" in entry:
                         as_fields.append(entry["as"])
-    return list(dict.fromkeys(as_fields))
+    return list(dict.fromkeys(name for name in as_fields if isinstance(name, str)))
+
+
+def miscased_columns(spec: Any, columns: Iterable[str]) -> dict[str, str]:
+    """
+    The names ``filter`` and ``calculate`` expressions of a Vega-Lite spec
+    read that match a column only when case is ignored, with that column. None
+    where another transform may have made the name, e.g. fold's ``value``.
+    """
+    steps: list[dict[str, Any]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("transform"), list):
+                steps.extend(step for step in node["transform"] if isinstance(step, dict))
+            node = list(node.values())
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    def names_its_outputs(step: dict[str, Any]) -> bool:
+        if step.keys() & {"filter", "calculate"}:
+            return True
+        entries = step.get("aggregate") or step.get("joinaggregate") or step.get("window")
+        # Vega names an output without ``as`` itself, e.g. rank or mean_co2.
+        return isinstance(entries, list) and all(isinstance(e, dict) and e.get("as") and isinstance(e["as"], str) for e in entries)
+
+    walk(spec)
+    if not all(map(names_its_outputs, steps)):
+        return {}
+    columns = set(columns)
+    # The rows of a map are GeoJSON features, which have these keys. Not every
+    # map can be told from its spec, so they are never taken for a column.
+    known = columns | {"id", "type", "geometry", "properties", *extract_transform_as_keys(steps)}
+    miscased = {}
+    texts = [step.get(key) for step in steps for key in ("filter", "calculate")]
+    # The list grows as it is read: a filter can nest others under and, or and not.
+    for text in texts:
+        if isinstance(text, dict):
+            texts.extend(text.get(key) for key in ("and", "or", "not"))
+        elif isinstance(text, list):
+            texts.extend(text)
+        elif isinstance(text, str) and not _UNREAD.search(text):
+            read = {name or quoted for name, _, quoted in _DATUM_COLUMN.findall(text)} - {""}
+            for name in read - known:
+                found = [column for column in known if str(column).lower() == name.lower()]
+                # An expression reading both names allows for either.
+                if len(found) == 1 and found[0] in columns - read:
+                    miscased[name] = found[0]
+    return miscased
 
 
 def supplies_geometry(data: dict[str, Any]) -> bool:

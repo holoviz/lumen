@@ -26,8 +26,8 @@ from sqlglot.errors import OptimizeError
 from sqlglot.tokens import TokenType
 
 from .._vegalite import (
-    extract_transform_as_keys, prepare_vegalite_spec, validate_vegalite_spec,
-    vegalite_field_references,
+    extract_transform_as_keys, miscased_columns, prepare_vegalite_spec,
+    validate_vegalite_spec, vegalite_field_references,
 )
 from ..data.sql import _parse_read_only_sql, validate_read_only_sql
 from ..data.sql_names import nearest
@@ -706,6 +706,9 @@ def check_chart(spec: dict[str, Any], columns: list[str]) -> dict[str, Any]:
             f"The spec references fields the data does not have: {', '.join(sorted(unknown))}. "
             f"Its columns are: {', '.join(columns)}."
         )
+    if miscased := miscased_columns(spec, columns):
+        names = ", ".join(f"{name!r} should be {column!r}" for name, column in sorted(miscased.items()))
+        raise ValueError(f"The spec's expressions read columns by the wrong case: {names}.")
     try:
         validate_vegalite_spec(prepare_vegalite_spec(copy.deepcopy(spec)))
     except Exception as exc:

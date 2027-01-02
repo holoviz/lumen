@@ -25,6 +25,7 @@ from pydantic_ai import (
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ToolReturn
 
+from .._vegalite import miscased_columns
 from ..data.sql import Disclosure
 from ..data.utils import clean_sql, format_error, model_error
 from ..flowdash import (
@@ -38,6 +39,7 @@ from ..flowdash.analysis import (
     _bounded_pipeline, build_analysis, missing_columns,
 )
 from ..flowdash.chart_design import chart_notes
+from ..flowdash.checks import _transform_fields
 from ..flowdash.home import Scope, scope_of
 from ..flowdash.metrics import MetricError, default_limit, prepare
 from ..flowdash.nodes import (
@@ -267,12 +269,14 @@ def _checked_spec(ops, data: str | None, view, spec: dict[str, Any], columns: li
     if columns is None:
         # Spec fields suffice for structural checks, but cannot tell us the order of the data's columns.
         columns = sorted(view.spec_fields(spec))
+        columns += miscased_columns(spec, columns)
     try:
         return view.check_spec(spec, columns)
     except ValueError:
         if data is None or node_disclosure(ops, data).labels:
             raise
-        unknown = sorted(field for field in view.spec_fields(spec) if field not in columns)
+        missing = view.spec_fields(spec) - set(columns) - _transform_fields(spec)
+        unknown = sorted(missing | miscased_columns(spec, columns).keys())
         lacks = f" It has no field {', '.join(map(repr, unknown))}." if unknown else ""
         raise ValueError(
             f"The spec does not fit {data!r}, whose columns data sharing withholds, so they cannot be listed.{lacks}"

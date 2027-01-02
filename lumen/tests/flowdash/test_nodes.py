@@ -24,6 +24,7 @@ from panel_flowdash.graph_ops import copy_nodes
 from panel_flowdash.port_types import port_type_color
 from panel_flowdash.ui.node_preview import hook_preview, summarize_value
 
+from lumen._vegalite import extract_transform_as_keys, miscased_columns
 from lumen.flowdash import (
     COMPONENTS, DATA_ID, FILTER_ID, PREVIEW_ROWS, RESULT_LIMIT, SOURCE_ID,
     SOURCES_KEY, SQL_ID, TABLE_ID, TABLE_VIEW_ID, VIEW_ID, SQLNode,
@@ -473,6 +474,63 @@ def test_view_node_checks_spec_on_every_path(source, spec, error):
 def test_check_chart_refuses_data_at_any_depth(spec):
     with pytest.raises(ValueError, match="remove `data` and `datasets`"):
         check_chart(spec, ["category", "total"])
+
+
+def _case_refusal(*transform, columns=("Kind", "year", "it is", "Value")):
+    """What ``check_chart`` refuses a chart with ``transform`` with, or None."""
+    try:
+        check_chart({"mark": "point", "transform": list(transform), "encoding": {"x": {"field": columns[0]}}}, list(columns))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+@pytest.mark.parametrize("transform, names", [
+    ([{"filter": "datum.Year >= 1990 && datum.Kind == 'a'"}], "'Year' should be 'year'."),
+    ([{"calculate": "datum[ 'It Is' ] + datum.year", "as": "sum"}], "'It Is' should be 'it is'."),
+    ([{"filter": {"and": [{"not": "datum.Year > 1990"}, {"field": "Kind", "equal": "a"}]}}], "'Year' should be 'year'."),
+    ([{"filter": {"or": ["datum.Year / 10 > 199", "datum.Kind == 'a'"]}}], "'Year' should be 'year'."),
+    ([{"aggregate": [{"op": "count", "as": "n"}], "groupby": ["year"]}, {"filter": "datum.Year > 1990"}], "'Year' should be 'year'."),
+    ([{"joinaggregate": [{"op": "count", "as": "n"}]}, {"filter": "datum.Year > 1990"}], "'Year' should be 'year'."),
+    ([{"calculate": "datum.Year + 1", "as": "next"}, {"filter": "datum.next >= 1990"}], "'Year' should be 'year'."),
+    ([{"window": [{"op": "rank", "as": "rank"}]}, {"filter": "datum.rank < 5 && datum.kind == 'a'"}], "'kind' should be 'Kind'."),
+])
+def test_check_chart_names_the_column_an_expression_reads_by_the_wrong_case(transform, names):
+    assert (_case_refusal(*transform) or "accepted").endswith(names)
+
+
+def test_check_chart_checks_the_case_of_names_in_every_view():
+    view = {**SPEC, "transform": [{"filter": "datum.Total > 1"}]}
+    with pytest.raises(ValueError, match="'Total' should be 'total'"):
+        check_chart({"hconcat": [SPEC, {"layer": [SPEC, view]}]}, ["category", "total"])
+
+
+@pytest.mark.parametrize("transform", [
+    [{"filter": "datum.other > 1 || datum.Kind == 'datum.Year' || datum.Kind == \"datum.Year\" || event.datum.Year"}],
+    [{"joinaggregate": [{"op": "mean", "field": "year"}]}, {"filter": "datum.value > 1"}],
+    [{"window": [{"op": "rank", "as": None}]}, {"filter": "datum.value > 1"}],
+    [{"window": [{"op": "rank", "as": ""}]}, {"filter": "datum.value > 1"}],
+    [{"calculate": "datum.year + 1", "as": "Next"}, {"filter": "datum.next > 1"}],
+    [{"calculate": "datum.year + 1", "as": "Year"}, {"filter": "datum.Year > 1 && datum.YEAR > 1"}],
+    [{"fold": ["year"]}, {"filter": "datum.value > 1"}],
+    [{"filter": "test(/datum.Year/, datum.Kind) || datum.Kind == 'a'"}],
+    [{"calculate": "isDefined(datum.Year) ? datum.Year : datum.year", "as": "y"}],
+    [{"filter": "datum.Year == '" + "\\'" * 50_000}],
+])
+def test_check_chart_accepts_other_names_an_expression_reads(transform):
+    assert "wrong case" not in (_case_refusal(*transform) or "")
+
+
+def test_an_alias_that_is_no_text_is_ignored():
+    transform = [{"aggregate": [{"op": "count", "as": {}}]}, {"filter": "datum.Year > 1"}]
+    assert miscased_columns({"transform": transform}, ["year"]) == {}
+    assert extract_transform_as_keys(transform) == []
+
+
+def test_check_chart_accepts_a_name_two_columns_or_a_map_feature_may_mean():
+    assert _case_refusal({"filter": "datum.YEAR > 1"}, columns=("year", "Year")) is None
+    features = "datum.id > 1 && datum.type == 'Feature' && datum.properties.Year > 1 && isValid(datum.geometry)"
+    assert _case_refusal({"filter": features}, columns=("ID", "Type", "Properties", "Geometry")) is None
 
 
 def test_source_node_picks_up_a_binding_made_after_import(source):
