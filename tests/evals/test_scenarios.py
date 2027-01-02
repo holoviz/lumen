@@ -793,35 +793,27 @@ def test_most_recorded_replays_run():
 ALLOWED_DIVERGENCES: dict[str, tuple[list[dict], str]] = {
 }
 
-def tied_projects() -> set[tuple[str, str, float]]:
-    """The fixture's 39 MW projects, which tie for row 5 of the largest_projects sample."""
-    turbines = fixture_source("turbines").get("turbines")
-    tied = turbines[turbines["p_cap"] == 39]
-    return set(tied[["p_name", "t_state", "p_cap"]].itertuples(index=False, name=None))
+def tied_projects() -> set[tuple[str, str]]:
+    """The fixture's 39 MW projects, which tie for the last sample row of largest_projects."""
+    frame = turbines()
+    return set(frame.loc[frame["p_cap"] == 39, ["p_name", "t_state"]].itertuples(index=False, name=None))
 
 
-def without_tied_row(content: str) -> list:
+def only_ties_differ(divergence) -> bool:
     """
-    The lines of an add_sql result, with a sample row of a tied project replaced by a marker.
+    Whether an add_sql result differs from the recording in one sample row alone, which holds a tied project in both.
 
     The recorded query sorts projects by capacity alone, so DuckDB may put
     any of the tied ones in the last sample row.
     """
-    tied, lines = tied_projects(), []
-    for line in content.splitlines():
-        if line.startswith("|"):
-            line = tuple(cell.strip() for cell in line.strip("|").split("|"))
-            if any(line == (name, state, f"{capacity:g}") for name, state, capacity in tied):
-                line = "a tied project"
-        lines.append(line)
-    return lines
-
-
-def only_ties_differ(divergence) -> bool:
-    return (
-        (divergence.kind, divergence.tool_name) == ("tool_return", "add_sql")
-        and without_tied_row(divergence.expected) == without_tied_row(divergence.actual)
-    )
+    if (divergence.kind, divergence.tool_name) != ("tool_return", "add_sql"):
+        return False
+    expected, actual = divergence.expected.split("\n"), divergence.actual.split("\n")
+    if len(expected) != len(actual):
+        return False
+    differing = [pair for pair in zip(expected, actual, strict=True) if pair[0] != pair[1]]
+    tied = [["", name, state, "39", ""] for name, state in tied_projects()]
+    return len(differing) == 1 and all([cell.strip() for cell in row.split("|")] in tied for row in differing[0])
 
 
 def group(name: str):
@@ -848,19 +840,26 @@ Sample (first 5 of 10 rows):
 | p_name       | t_state   |   p_cap |
 |:-------------|:----------|--------:|
 | High Ridge   | NM        |    45   |
+| East Ridge   | OK        |    42   |
+| East Valley  | PA        |    40   |
+| High Prairie | CA        |    39.1 |
 | High Peak    | WA        |    39   |"""
+TIED_ROW = "| High Peak    | WA        |    39   |"
 
 
 @pytest.mark.parametrize(("recorded", "replayed", "allowed"), [
-    pytest.param("| High Peak    | WA ", "| {name:<12} | {state} ", True, id="tied-project"),
-    pytest.param("| High Peak    | WA ", "| {name:<12} | ZZ ", False, id="tied-project-in-another-state"),
-    pytest.param("| High Peak    ", "| Wrong Project ", False, id="unknown-project"),
-    pytest.param("| High Ridge   ", "| Wrong Project ", False, id="changed-leader"),
+    pytest.param(TIED_ROW, "| Lone Creek   | ND        |    39   |", True, id="tied-project"),
+    pytest.param(TIED_ROW, "| Lone Creek   | WA        |    39   |", False, id="state-of-another-project"),
+    pytest.param(TIED_ROW, "| Lone Creek   | ND        |    38   |", False, id="another-capacity"),
+    pytest.param(TIED_ROW, "| Wrong Farm   | WA        |    39   |", False, id="unknown-project"),
+    pytest.param(TIED_ROW, "|| Lone Creek  | ND        |    39   |", False, id="extra-column"),
+    pytest.param(TIED_ROW, "a tied project", False, id="no-row"),
+    pytest.param("\n" + TIED_ROW, "", False, id="missing-row"),
+    pytest.param("| High Ridge   | NM        |    45   |", "| Lone Creek   | ND        |    39   |", False, id="leader"),
     pytest.param("first 5 of 10", "first 5 of 9", False, id="row-count"),
 ])
 def test_only_a_tied_row_may_differ_from_the_recording(recorded, replayed, allowed):
-    name, state, _ = next(p for p in sorted(tied_projects()) if p[0] != "High Peak")
-    actual = LARGEST_PROJECTS_SAMPLE.replace(recorded, replayed.format(name=name, state=state))
+    actual = LARGEST_PROJECTS_SAMPLE.replace(recorded, replayed)
     assert actual != LARGEST_PROJECTS_SAMPLE
     divergence = Divergence(3, "tool_return", LARGEST_PROJECTS_SAMPLE, actual, "add_sql")
     assert only_ties_differ(divergence) is allowed
