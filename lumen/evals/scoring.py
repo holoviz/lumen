@@ -49,7 +49,17 @@ def _answer_contains(answer: str, expected: str | int | float) -> bool:
 
 
 def _rows_match(rows: list[list[Any]] | None, expected: list[list[Any]]) -> bool:
-    return rows is not None and len(rows) == len(expected) and sorted(rows, key=str) == sorted(expected, key=str)
+    if rows is None or len(rows) != len(expected):
+        return False
+    # Samples are small and can contain unhashable cells. Match by value since
+    # equal numbers (e.g. 1 and 1.0) can sort differently as strings.
+    unmatched = expected.copy()
+    for row in rows:
+        try:
+            unmatched.remove(row)
+        except ValueError:
+            return False
+    return True
 
 
 def _reads(value: int | list[int] | None) -> list[int]:
@@ -111,7 +121,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
         if expected.actors is not None:
             checks["actors"] = all(actor in last.actors for actor in expected.actors)
         if expected.rows is not None:
-            checks["rows"] = last.rows is not None and last.row_count == len(expected.rows) and sorted(last.rows, key=str) == sorted(expected.rows, key=str)
+            checks["rows"] = last.row_count == len(expected.rows) and _rows_match(last.rows, expected.rows)
         if expected.columns is not None:
             checks["columns"] = last.columns == expected.columns
         if expected.view_type is not None:
@@ -143,7 +153,7 @@ class CheckResult(Evaluator[Inputs, Output, Expected]):
             )
         if expected.turn_rows is not None:
             checks["turn_rows"] = len(ctx.output.turns) == len(expected.turn_rows) and all(
-                expected_rows is None or (turn.rows is not None and turn.row_count == len(expected_rows) and sorted(turn.rows, key=str) == sorted(expected_rows, key=str))
+                expected_rows is None or (turn.row_count == len(expected_rows) and _rows_match(turn.rows, expected_rows))
                 for turn, expected_rows in zip(ctx.output.turns, expected.turn_rows, strict=True)
             )
         if expected.turn_tables is not None:
