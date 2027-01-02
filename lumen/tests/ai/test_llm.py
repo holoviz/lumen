@@ -7,6 +7,7 @@ import sys
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -32,7 +33,7 @@ except ModuleNotFoundError:
 
 from instructor import Mode
 from instructor.processing.multimodal import Image
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, create_model
 
 FAKE_ACP_SERVER = r"""
 import json, os, sys
@@ -1491,6 +1492,35 @@ def test_default_temperature_preserved(provider, required, extra_keys, default_t
 def test_google_client_kwargs_unaffected_by_temperature():
     assert Google(model_kwargs={"default": {"model": "m"}}, temperature=None)._client_kwargs == {}
     assert Google(model_kwargs={"default": {"model": "m"}}, temperature=0.5)._client_kwargs == {}
+
+
+@pytest.mark.parametrize("tables", [("penguins",), ("penguins", "islands")], ids=["one_table", "two_tables"])
+def test_google_tool_specs_accept_single_value_literal(tables):
+    # With one value pydantic writes the Literal as "const", which Google's
+    # FunctionDeclaration refused, so the SQL agent failed whenever a single
+    # table was loaded.
+    pytest.importorskip("google.genai")
+
+    Args = create_model("Args", tables=(list[Literal[tables]], ...))  # type: ignore[valid-type]
+    spec = {"type": "function", "function": {
+        "name": "run_sql", "description": "Run SQL", "parameters": Args.model_json_schema(),
+    }}
+    [tool] = Google._translate_tool_specs([spec])
+    items = tool.function_declarations[0].parameters.properties["tables"].items
+    assert items.enum == list(tables)
+
+
+def test_google_const_to_enum_keeps_a_field_named_const():
+    schema = {
+        "type": "object",
+        "properties": {"const": {"const": "x", "type": "string"}},
+        "$defs": {"Mode": {"const": "fast", "type": "string"}},
+    }
+    assert Google._const_to_enum(schema) == {
+        "type": "object",
+        "properties": {"const": {"enum": ["x"], "type": "string"}},
+        "$defs": {"Mode": {"enum": ["fast"], "type": "string"}},
+    }
 
 
 def test_webllm_client_kwargs_never_includes_temperature():
