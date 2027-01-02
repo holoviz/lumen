@@ -29,25 +29,18 @@ def pytest_collection_modifyitems(config, items):
                 item.add_marker(pytest.mark.skip(reason="Pass --ui to run browser tests"))
 
 
-def pytest_configure(config):
-    # Timestamps line the captured log up with the stall diagnostics and the browser's trace.
-    if config.getoption("--ui") and config.option.log_format is None:
-        config.option.log_format = "%(asctime)s.%(msecs)03d %(levelname)-8s %(name)s:%(filename)s:%(lineno)d %(message)s"
-        config.option.log_date_format = "%H:%M:%S"
+_UI_STARTED = pytest.StashKey[float]()
 
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_makereport(item, call):
     report = yield
     since = item.stash.get(_UI_STARTED, None)
-    if since is not None and report.when == "call" and report.failed:
+    if since is not None and report.when in ("setup", "call") and report.failed:
         from lumen.tests.flowdash._stall import diagnostics
 
         report.sections.append(("Captured stall diagnostics", diagnostics(since)))
     return report
-
-
-_UI_STARTED = pytest.StashKey[float]()
 
 
 @pytest.fixture(autouse=True)

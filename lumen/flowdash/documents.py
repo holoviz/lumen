@@ -335,6 +335,12 @@ def document_app(project, models):
     )
 
 
+def _remove_periodic_callback(doc, callback, context):
+    # Bokeh destroys a session's document, and its callbacks with it, before it runs the destroy hooks.
+    if context is None or not context.destroyed:
+        doc.remove_periodic_callback(callback)
+
+
 class _DocumentState(RunState):
     """Stream fixed step labels, then publish the validated answer to Explore.
 
@@ -1867,12 +1873,6 @@ class _Selection:
         return len(indexed) > 1 or any(d.partial for d in self.documents)
 
 
-def _remove_periodic_callback(doc, callback, context):
-    # Bokeh destroys a session's document, and its callbacks with it, before it runs the destroy hooks.
-    if context is None or not context.destroyed:
-        doc.remove_periodic_callback(callback)
-
-
 class _DocumentChat:
     """One signed-in app. Scope lives in FlowDash's session, never on a saved asset."""
 
@@ -2229,13 +2229,13 @@ class _DocumentChat:
     def close(self):
         attached = self.session is not None and self.session.chat is self
         self.session = None
-        self.forget()
         self._catalog = ()
-        try:
-            self._cleanup.close()
-        finally:
+        # Every step runs, in reverse order of registration, even if an earlier one fails.
+        with ExitStack() as steps:
             if attached:
-                self.turns.clear()
+                steps.callback(self.turns.clear)
+            steps.callback(self._cleanup.close)
+            steps.callback(self.forget)
 
     def refresh(self):
         if self.session is None:
