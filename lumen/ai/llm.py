@@ -3812,6 +3812,31 @@ class Google(Llm, GenAIMixin):
         return cls._extract_tool_calls(chunk)
 
     @classmethod
+    def _const_to_enum(cls, schema: Any) -> Any:
+        """Rewrite every ``const`` in a JSON schema as a one-value ``enum``.
+
+        pydantic writes a Literal with a single value, such as the table choice
+        when only one table is loaded, as ``const``. Google's Schema has no
+        ``const`` field and refuses the whole declaration, but it does accept
+        ``enum``, which says the same thing.
+        """
+        if isinstance(schema, list):
+            return [cls._const_to_enum(item) for item in schema]
+        if not isinstance(schema, dict):
+            return schema
+        converted = {}
+        for key, value in schema.items():
+            if key in ('properties', '$defs', 'definitions') and isinstance(value, dict):
+                # The keys here are names chosen by the tool, so a field called
+                # "const" must keep its name; only its schema is converted.
+                converted[key] = {name: cls._const_to_enum(sub) for name, sub in value.items()}
+            else:
+                converted[key] = cls._const_to_enum(value)
+        if 'const' in converted:
+            converted['enum'] = [converted.pop('const')]
+        return converted
+
+    @classmethod
     def _translate_tool_specs(cls, tool_specs: list) -> Any:
         # Convert OpenAI-format tool specs to Google function declarations
         if not tool_specs:
@@ -3823,7 +3848,7 @@ class Google(Llm, GenAIMixin):
             if not isinstance(spec, dict) or spec.get("type") != "function":
                 continue
             func = spec["function"]
-            parameters = dict(func.get("parameters", {}))
+            parameters = cls._const_to_enum(dict(func.get("parameters", {})))
             # Remove keys that are not valid in Google's schema
             parameters.pop("title", None)
             declarations.append(FunctionDeclaration(
