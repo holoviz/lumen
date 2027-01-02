@@ -1148,6 +1148,17 @@ def detect_file_encoding(file_obj: Path | str | io.BytesIO | io.StringIO | bytes
     str
         Detected encoding
     """
+    def read_sample(stream):
+        sample = stream.read(sample_size)
+        # A UTF-8 character may need up to three more continuation bytes.
+        if sample and sample[-1] >= 0x80:
+            for _ in range(3):
+                byte = stream.read(1)
+                if not byte or not 0x80 <= byte[0] <= 0xBF:
+                    break
+                sample += byte
+        return sample
+
     # Get bytes data from different input types
     if isinstance(file_obj, bytes):
         data = file_obj
@@ -1158,18 +1169,18 @@ def detect_file_encoding(file_obj: Path | str | io.BytesIO | io.StringIO | bytes
             data = None
         else:
             with file_path.open("rb") as f:
-                data = f.read(sample_size)
+                data = read_sample(f)
     elif isinstance(file_obj, io.BytesIO):
         # BytesIO - preserve position
         pos = file_obj.tell()
-        data = file_obj.read(sample_size)
+        data = read_sample(file_obj)
         file_obj.seek(pos)
     elif isinstance(file_obj, io.StringIO):
         # StringIO - read and encode
         pos = file_obj.tell()
         content = file_obj.read(sample_size)
         file_obj.seek(pos)
-        data = content.encode('utf-8')[:sample_size]
+        data = content.encode('utf-8')
     else:
         raise ValueError(f"Unsupported file object type: {type(file_obj)}")
 
