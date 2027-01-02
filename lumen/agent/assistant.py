@@ -513,6 +513,8 @@ def load_tools_toolset(bundles: dict[str, ToolBundle], present: Collection[str])
             raise ModelRetry(f"No bundle {bundle!r}. Bundles: {', '.join(bundles)}.")
         row_maps = has_row_map(ctx.deps.ops)
         names = [name for name in sorted(bundles[bundle].tools & set(present)) if name != "add_row_map" or row_maps]
+        if not names:
+            raise ModelRetry(f"The tools of {bundle!r} are not available here.")
         text = f"You can now use {', '.join(names)}.\n" + bundles[bundle].guidance()
         if "add_row_map" in names:
             text += ROW_MAP_INSTRUCTIONS.lstrip("\n")
@@ -521,10 +523,10 @@ def load_tools_toolset(bundles: dict[str, ToolBundle], present: Collection[str])
     return FunctionToolset[FlowDashDeps]([load_tools], max_retries=3)
 
 
-def without_deferred(text: str, bundles: dict[str, ToolBundle], deferred: Collection[str]) -> str:
-    """The instructions ``text`` without the guidance of the ``deferred`` bundles, where it holds it."""
-    for id in deferred:
-        for block, replacement in bundles[id].moves:
+def without_deferred(text: str, bundles: dict[str, ToolBundle]) -> str:
+    """The instructions ``text`` without the guidance of ``bundles``, where it holds it."""
+    for bundle in bundles.values():
+        for block, replacement in bundle.moves:
             text = text.replace(block, replacement)
     return text
 
@@ -1103,9 +1105,11 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
         Names of Lumen's own tools to leave out, e.g. those whose results
         the host never shows (see ``create_notebook_agent``).
     tool_bundles
-        Tools offered on demand, by the id the model loads them with,
-        ``TOOL_BUNDLES`` by default; ``{}`` offers every tool in every
-        request.
+        Lumen's own tools offered on demand, by the id the model loads them
+        with, ``TOOL_BUNDLES`` by default; ``{}`` offers every tool in every
+        request. A bundle naming a tool the agent lacks, e.g. one left out
+        with ``omit_tools`` or one of ``dashboard_tools`` or ``toolsets``,
+        is not deferred: its tools the agent has are in every request.
     inline_tables
         Whether to send the tables of the app's only source with the first
         message of a conversation, and again when they change, where they
@@ -1135,13 +1139,15 @@ def create_agent(model: Any = None, *, instructions: str | None = None, model_se
     editing = [name for toolset in own[1:] for name in toolset.tools]
     keep_slots = [name for name in authoring.tools if name != "update_chart"]
     present = {name for toolset in own for name in toolset.tools}
+    # A bundle is offered on demand only where the agent has all of its tools, so neither its
+    # description nor its guidance names a tool the agent lacks; otherwise its tools are in every request.
     bundles = {
         id: bundle for id, bundle in (TOOL_BUNDLES if tool_bundles is None else tool_bundles).items()
-        if bundle.tools & present
+        if bundle.tools and bundle.tools <= present
     }
     row_maps = "add_row_map" in present
     toolsets = [*own, *([load_tools_toolset(bundles, present)] if bundles else []), *kwargs.pop("toolsets", [])]
-    text = without_deferred(base_instructions, bundles, bundles)
+    text = without_deferred(base_instructions, bundles)
     text += f"\n{instructions}" if instructions else ""
     calls = DashboardToolCalls(data.tools, editing=editing)
     review = REVIEW_TURNS if review is None else review
@@ -1263,17 +1269,7 @@ def notebook_instructions(joins: bool = False) -> str:
         """- A message that starts with @name or @"name" is about that node, e.g. "@sales_chart make it
   a line chart" changes sales_chart; "it" and "this" then mean that node.
 """,
-        """- When a metric in list_tables answers the question, place it with add_metric instead of
-  writing SQL: its definitions are the agreed numbers. Otherwise write SQL.
-- When an analysis in list_tables fits the request, run it on a data node with add_analysis.
-""",
-        """- Place a title, prose or a divider only when asked, with add_text, writing its text in the
-  same call; state numbers only as a node shows them. When you have report tools, prose
-  about a dashboard goes in its report instead.
-- When the user asks for a map of rows with longitude and latitude, place it with add_map on a SQL node.
-""",
-        """ Check a ranking from a metric against its table with run_sql before
-  you state it.""",
+        METRIC_INSTRUCTIONS, TEXT_INSTRUCTIONS + MAP_INSTRUCTIONS, METRIC_RANKING,
     ):
         text = _replace(text, block)
     text = _replace(text, BUILD_ON, NOTEBOOK_BUILD_ON)

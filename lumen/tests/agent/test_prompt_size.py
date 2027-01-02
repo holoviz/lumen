@@ -19,10 +19,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import FunctionModel
 
-from lumen.agent import AgentSession, data as data_module
+from lumen.agent import (
+    AgentSession, assistant as assistant_module, data as data_module,
+)
 from lumen.agent.assistant import (
-    MAP_INSTRUCTIONS, METRIC_INSTRUCTIONS, ON_DEMAND_HEADER, TEXT_INSTRUCTIONS,
-    create_agent,
+    EXPLORE_INSTRUCTIONS, INSTRUCTIONS, MAP_INSTRUCTIONS, METRIC_INSTRUCTIONS,
+    METRIC_RANKING, ON_DEMAND_HEADER, TEXT_INSTRUCTIONS, TOOL_BUNDLES,
+    ToolBundle, create_agent,
 )
 from lumen.agent.authoring import add_map, add_sql
 from lumen.agent.data import TABLES_FENCE, TABLES_HEADER, add_tables
@@ -152,7 +155,7 @@ async def test_a_question_sends_the_data_sql_and_chart_tools_and_lists_the_other
     listed = on_demand(infos[0])
     assert all(f"\n- {bundle}: " in listed for bundle in ("maps", "text", "metrics"))
     assert ("\n- kpis: " in listed) == (dashboard_tools == "layout")
-    for moved in (MAP_INSTRUCTIONS, TEXT_INSTRUCTIONS, METRIC_INSTRUCTIONS):
+    for moved in (MAP_INSTRUCTIONS, TEXT_INSTRUCTIONS, METRIC_INSTRUCTIONS, METRIC_RANKING):
         assert moved not in infos[0].instructions
 
 
@@ -234,6 +237,42 @@ async def test_an_unknown_bundle_is_sent_back_with_the_bundles():
     assert "No bundle 'charts'. Bundles: maps, text, metrics." in str(retry.content)
 
 
+@pytest.mark.parametrize("instructions", [INSTRUCTIONS, EXPLORE_INSTRUCTIONS], ids=["app", "explore"])
+def test_the_guidance_moved_on_demand_is_in_the_instructions(instructions):
+    for bundle in TOOL_BUNDLES.values():
+        for block, _ in bundle.moves:
+            assert block in instructions, block
+
+
+async def test_a_bundle_without_a_tool_to_offer_is_sent_back(monkeypatch):
+    monkeypatch.setattr(assistant_module, "has_row_map", lambda ops: False)
+    rows = ToolBundle("add_row_map for the structure of a table's rows", frozenset({"add_row_map"}))
+    model, _, requests = scripted(("load_tools", {"bundle": "rows"}), "Done.")
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model,
+                           agent=create_agent(model, tool_bundles={"rows": rows}))
+    try:
+        await session.ask("Hi")
+    finally:
+        session.close()
+    assert "The tools of 'rows' are not available here." in str(requests[1][-1].parts[0].content)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"omit_tools": ("add_map",)},
+    {"tool_bundles": {**TOOL_BUNDLES, "maps": ToolBundle("maps", frozenset({"add_row_map", "place_tile"}))}},
+], ids=["omit_tools", "foreign_tool"])
+async def test_a_bundle_the_agent_lacks_a_tool_of_is_not_deferred(kwargs):
+    model, infos, _ = scripted(("load_tools", {"bundle": "maps"}), "Done.")
+    session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model, agent=create_agent(model, **kwargs))
+    try:
+        await session.ask("Hi")
+    finally:
+        session.close()
+    tools = {tool.name for tool in infos[0].function_tools}
+    assert "add_row_map" in tools and ("add_map" in tools) == ("omit_tools" not in kwargs)
+    assert "\n- maps: " not in on_demand(infos[0]) and "\n- text: " in on_demand(infos[0])
+
+
 async def test_tool_bundles_off_offers_every_tool_in_every_request():
     model, infos, _ = scripted("Hi.")
     session = AgentSession(DuckDBSource(uri=":memory:", tables=TABLES), model,
@@ -273,22 +312,19 @@ async def test_a_small_source_comes_with_its_tables_so_a_query_needs_no_listing(
     assert returned(requests, "call-3").startswith("Changed SQL node 'paid_by_region'")
 
 
-async def test_a_changed_listing_is_added_after_the_first_which_stays(monkeypatch):
+async def test_a_changed_listing_is_added_after_the_first_which_stays():
     model, _, requests = scripted("Done.", "Done again.")
-    session = _session(model)
-    real = data_module.inline_tables
+    source = DuckDBSource(uri=":memory:", tables=dict(TABLES))
+    session = AgentSession(source, model, agent=create_agent(model))
     try:
         await session.ask("Hi")
-
-        async def changed(ctx):
-            return (await real(ctx)) + "\nfresh (1 rows)"
-
-        monkeypatch.setattr(data_module, "inline_tables", changed)
+        source.tables = {**source.tables, "fresh": "SELECT * FROM (VALUES (1)) AS t(fresh_id)"}
         await session.ask("And now?")
     finally:
         session.close()
     first, second = listings(requests[0]), listings(requests[1])
-    assert len(first) == 1 and second[0] == first[0] and len(second) == 2 and "fresh (1 rows)" in second[1]
+    assert len(first) == 1 and "fresh" not in first[0]
+    assert len(second) == 2 and second[0] == first[0] and "fresh_id" in second[1]
 
 
 @pytest.mark.parametrize("case", ["over the limit", "too many tables", "off"])
@@ -365,6 +401,44 @@ async def test_the_tables_in_the_first_message_withhold_the_values_data_sharing_
     if setting[0] == "share":
         assert "'Ada'" not in block
     assert TABLES_FENCE.match(block)["listing"] == await data_module.list_tables(hr)
+
+
+HR_SOURCE_LOCKED = """\
+catalog:
+  hr:
+    access:
+      allow_groups: [hr]
+"""
+
+
+def _hr_ctx(catalog=HR_CATALOG, **sources):
+    sources = {"hr": DuckDBSource(uri=":memory:", tables=HR_TABLES), **sources}
+    context = {SOURCES_KEY: sources}
+    context[CATALOG_KEY] = ProjectCatalog(parse_project(catalog, PROJECT_FILE, context))
+    editor = FlowDash(components=COMPONENTS, notifications=False, history=False, context=context)
+    bind_identity(editor, Identity("bob", groups=frozenset({"finance"})))
+    return editor, SimpleNamespace(deps=FlowDashDeps(DashboardOps(editor)), messages=[])
+
+
+@pytest.mark.parametrize("case", ["scoped chat", "document project", "document source", "two sources", "source denied"])
+async def test_the_tables_are_not_inlined_where_list_tables_answers_differently(monkeypatch, case):
+    if case == "scoped chat":
+        monkeypatch.setattr(data_module, "scope_of", lambda ops: object())
+    elif case == "document project":
+        monkeypatch.setattr(data_module, "document_project", lambda context: True)
+    elif case == "document source":
+        monkeypatch.setattr(data_module, "document_read", lambda source: object())
+    extra = {"other": DuckDBSource(uri=":memory:", tables=TABLES)} if case == "two sources" else {}
+    editor, ctx = _hr_ctx(HR_SOURCE_LOCKED if case == "source denied" else HR_CATALOG, **extra)
+    try:
+        if case not in ("scoped chat", "document project", "document source"):
+            assert await data_module.inline_tables(ctx) is None
+        messages = [ModelRequest(parts=[UserPromptPart("Who earns most?")])]
+        assert not listings(await add_tables(ctx, messages))
+    finally:
+        editor.dispose()
+        for source in editor.context[SOURCES_KEY].values():
+            source.close()
 
 
 async def test_text_in_the_tables_cannot_end_their_block():

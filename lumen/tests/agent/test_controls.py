@@ -917,7 +917,7 @@ def _surface(monkeypatch, **kwargs):
 
 TOOL_NAMES = {tool.__name__ for tool in FLOWDASH_TOOLS} | {
     name for toolset in (data_toolset(), authoring_toolset(), kpi_toolset(), controls_toolset()) for name in toolset.tools
-} | {"add_filter", "set_title", "arrange_tiles", "add_node"}
+} | {"add_filter", "set_title", "arrange_tiles", "add_node", "load_tools"}
 
 
 # The command palette actions a served FlowDash app adds to its agent, which FlowDash's own
@@ -926,7 +926,7 @@ APP_ACTIONS = {"list_commands", "run_command"}
 # Words shaped like a tool name: a verb the tools start with, then snake_case.
 TOOL_LIKE = re.compile(
     r"\b(?:add|set|remove|place|arrange|list|describe|distinct|run|get|edit|report|connect|disconnect|"
-    r"declare|bind|open|ask|group|ungroup|replace|validate|preview|save)_[a-z_]*[a-z]\b"
+    r"declare|bind|open|ask|group|ungroup|replace|validate|preview|save|load)_[a-z_]*[a-z]\b"
 )
 
 

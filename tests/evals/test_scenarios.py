@@ -609,6 +609,13 @@ async def test_only_replays_run_tool_calls_one_at_a_time(monkeypatch, cassette, 
     assert seen == [mode]
 
 
+async def test_a_recording_that_loads_tools_replays_strictly():
+    model = load_cassette(cassette_path(BASELINE_DIR, "kpi_top_bar"), strict=True)
+    result = await run_scenario(BY_NAME["kpi_top_bar"], model)
+    assert result.error is None
+    assert model.divergences == []
+
+
 @pytest.mark.parametrize("name", sorted(BY_NAME))
 async def test_an_agent_that_does_nothing_scores_nothing(name):
     """Guards pass when nothing changes, so a turn that does nothing must not earn did or partly from them."""

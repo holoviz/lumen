@@ -46,7 +46,7 @@ from lumen.tests.agent._helpers import (
 
 LOAD_TEXT = ToolCallPart("load_tools", {"bundle": "text"}, tool_call_id="load_text")
 # Lumen's instructions without the guidance of the tools offered on demand
-ON_DEMAND_INSTRUCTIONS = without_deferred(INSTRUCTIONS, TOOL_BUNDLES, TOOL_BUNDLES).strip()
+ON_DEMAND_INSTRUCTIONS = without_deferred(INSTRUCTIONS, TOOL_BUNDLES).strip()
 
 try:
     from pydantic_ai.models.openai import OpenAIChatModel  # noqa: F401

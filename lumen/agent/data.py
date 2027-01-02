@@ -81,7 +81,7 @@ from ..sources.base import BaseSQLSource, Source
 from ..util import as_pandas
 from . import _graph
 from ._tools import clone_tools
-from .edits import STATE_HEADER, escape
+from .edits import FENCE_MARKER, STATE_HEADER, escape
 from .facts import answer_notes, query_notes, table_notes
 from .notices import refused
 
@@ -1897,7 +1897,6 @@ TABLES_HEADER = "[Tables]"
 TABLES_FENCE = re.compile(
     rf"\A{re.escape(TABLES_HEADER)} [^\n]*\n<tables-(?P<nonce>[0-9a-f]{{32}})>\n(?P<listing>.*)\n</tables-(?P=nonce)>\Z", re.DOTALL,
 )
-TABLES_MARKER = re.compile(r"<(?=\s*/?\s*(?:data|dashboard|tables)-)", re.IGNORECASE)
 
 
 async def inline_tables(ctx: RunContext[FlowDashDeps]) -> str | None:
@@ -1925,7 +1924,7 @@ async def inline_tables(ctx: RunContext[FlowDashDeps]) -> str | None:
 
 def fenced_tables(listing: str) -> str:
     """The listing of ``inline_tables`` between markers with a nonce, as data, like the dashboard's state."""
-    listing = TABLES_MARKER.sub(r"<\\", listing)
+    listing = FENCE_MARKER.sub(r"<\\", listing)
     nonce = hashlib.sha256(listing.encode()).hexdigest()[:32]
     return (
         f"{TABLES_HEADER} The tables as list_tables lists them now are between <tables-{nonce}> and "
@@ -1966,7 +1965,7 @@ async def add_tables(ctx: RunContext[FlowDashDeps], messages: list[ModelMessage]
         found for message in reversed(messages[:-1]) if isinstance(message, ModelRequest)
         for part in message.parts if (found := _listed_tables(part)) is not None
     ), None)
-    if sent == TABLES_MARKER.sub(r"<\\", listing):
+    if sent == FENCE_MARKER.sub(r"<\\", listing):
         return messages
     parts = list(last.parts)
     parts.insert(prompts[0] + 1, UserPromptPart(fenced_tables(listing)))
