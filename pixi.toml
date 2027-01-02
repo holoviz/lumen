@@ -150,8 +150,9 @@ PYTHON_GIL = "0"
 [feature.ai.dependencies]
 chardet = "*"
 duckdb = ">=1.2.0"
-# instructor (PyPI) caps jiter below 0.19.
+# instructor (PyPI) caps jiter below 0.19 and regex below 2027.
 jiter = "<0.19"
+regex = "<2027"
 markitdown = "!=0.1.1"
 nbformat = "*"
 openai = ">=3.50.0"
